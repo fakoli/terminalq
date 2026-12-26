@@ -1040,13 +1040,21 @@ fn ci_workflow_wires_fail_closed_promotion_gate_without_bypass_or_suppression() 
     );
     let promotion_job = promotion_job_lines.join("\n");
     assert!(
-        promotion_job.contains("needs: [contracts, rust, web]"),
-        "promotion-gate job must depend on contracts, rust, and web jobs"
+        promotion_job.contains("needs: [contracts, rust, rust-msrv, web]"),
+        "promotion-gate job must depend on contracts, rust, rust-msrv, and web jobs"
     );
     assert!(
-        promotion_job
-            .contains("cargo test --locked -p terminalq-qualification --test promotion_gate_tdd"),
-        "promotion-gate job must run the fail-closed promotion gate test suite with --locked"
+        promotion_job.contains(
+            "cargo test --locked -p terminalq-qualification --test ci_manifest_guard_tdd"
+        ),
+        "promotion-gate job must run the CI & manifest guard suite with --locked"
+    );
+    assert!(
+        promotion_job.contains(
+            "cargo run --locked -p terminalq-qualification --bin terminalq-promotion-gate"
+        ) && promotion_job.contains("${GITHUB_SHA}")
+            && promotion_job.contains("--require-clean-worktree"),
+        "promotion-gate job must generate and verify a real GITHUB_SHA qualification manifest"
     );
 }
 

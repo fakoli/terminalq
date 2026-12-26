@@ -8,6 +8,7 @@
 //! integration. Every error and audit record is redacted so private data and
 //! secret values cannot leak across boundary failures.
 
+use crate::evidence::{ArtifactKind, CheckStatus, EvidenceManifest, RevisionPin};
 use crate::fixtures::{FixtureError, QualificationFixture, validate_offline_value};
 use crate::harness::{
     CanonicalQualificationOutcome, HarnessConfig, HarnessError, LoopbackServerHandle,
@@ -16,6 +17,7 @@ use crate::harness::{
 use crate::live::{
     LiveAuthorization, LiveGateError, LiveVerificationGate, ReleaseCapabilityInventory,
 };
+use crate::promotion::{PromotionDecision, PromotionError, PromotionGate};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -419,9 +421,26 @@ pub struct IsolationAuditEvent {
     pub reason: String,
 }
 
+/// Explicit honesty classification for what an [`IsolationGuard`] enforces.
+///
+/// [`IsolationGuard`] enforces deny-all network, environment, filesystem and
+/// scripted-adapter policies cooperatively across harness entrypoints and
+/// sanitized child-process launches; it does not install kernel-level
+/// seccomp/network-namespace filters over arbitrary in-process sockets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationEnforcementScope {
+    #[default]
+    CooperativeHarnessGuard,
+}
+
 /// Canonical summary of isolation checks performed during a qualification run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsolationSummary {
+    #[serde(default)]
+    pub enforcement_scope: IsolationEnforcementScope,
+    #[serde(default)]
+    pub os_socket_sandbox_enforced: bool,
     pub allowed_count: usize,
     pub blocked_network_count: usize,
     pub blocked_credential_count: usize,
@@ -1549,6 +1568,8 @@ impl IsolationGuard {
             })
             .count();
         IsolationSummary {
+            enforcement_scope: IsolationEnforcementScope::CooperativeHarnessGuard,
+            os_socket_sandbox_enforced: false,
             allowed_count,
             blocked_network_count,
             blocked_credential_count,
@@ -1804,6 +1825,664 @@ pub async fn execute_isolated_qualification_run(
         local_health_status_code,
         isolation,
     })
+}
+
+/// Repository-relative contract files whose SHA-256 digests must be pinned in
+/// every release-grade qualification manifest.
+pub const REQUIRED_CONTRACT_PROVENANCE_PATHS: &[&str] = &[
+    "contracts/openapi.yaml",
+    "contracts/events.yaml",
+    "contracts/v1-baseline.json",
+];
+
+/// Repository-relative fixture files whose SHA-256 digests must be pinned in
+/// every release-grade qualification manifest.
+pub const REQUIRED_FIXTURE_PROVENANCE_PATHS: &[&str] = &["scenarios/qualification/night-wire.json"];
+
+/// Machine-readable reason why [`QualificationManifestGuard`] rejected a
+/// qualification manifest or isolation summary fail-closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManifestGuardReason {
+    InvalidManifestStructure,
+    MissingRequiredProvenance,
+    ProvenanceMismatch,
+    FabricatedStubResult,
+    IsolationAuditFailed,
+    PromotionBlocked,
+}
+
+/// Single credential-free violation emitted by [`QualificationManifestGuard`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestGuardViolation {
+    pub reason: ManifestGuardReason,
+    pub field: String,
+    pub detail: String,
+}
+
+/// Fail-closed error returned by [`QualificationManifestGuard`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestGuardError {
+    pub violations: Vec<ManifestGuardViolation>,
+}
+
+impl ManifestGuardError {
+    fn single(
+        reason: ManifestGuardReason,
+        field: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            violations: vec![ManifestGuardViolation {
+                reason,
+                field: field.into(),
+                detail: detail.into(),
+            }],
+        }
+    }
+
+    /// Returns `true` if any recorded violation has the given [`ManifestGuardReason`].
+    pub fn has_reason(&self, reason: ManifestGuardReason) -> bool {
+        self.violations.iter().any(|item| item.reason == reason)
+    }
+}
+
+impl fmt::Display for ManifestGuardError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            formatter,
+            "qualification manifest guard rejected candidate ({} violation(s)):",
+            self.violations.len()
+        )?;
+        for violation in &self.violations {
+            writeln!(
+                formatter,
+                "- [{:?}] {}: {}",
+                violation.reason, violation.field, violation.detail
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ManifestGuardError {}
+
+/// Expected repository provenance invariants enforced by [`QualificationManifestGuard`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestProvenanceExpectation {
+    pub expected_git_commit: Option<String>,
+    pub expected_dependency_lock_sha256: Option<String>,
+    pub expected_web_lock_sha256: Option<String>,
+    pub required_contract_pins: BTreeMap<String, String>,
+    pub required_fixture_pins: BTreeMap<String, String>,
+    pub require_clean_worktree: bool,
+    pub require_web_lock_sha256: bool,
+    pub require_check_outcome_and_artifacts: bool,
+}
+
+impl Default for ManifestProvenanceExpectation {
+    fn default() -> Self {
+        Self {
+            expected_git_commit: None,
+            expected_dependency_lock_sha256: None,
+            expected_web_lock_sha256: None,
+            required_contract_pins: BTreeMap::new(),
+            required_fixture_pins: BTreeMap::new(),
+            require_clean_worktree: true,
+            require_web_lock_sha256: true,
+            require_check_outcome_and_artifacts: true,
+        }
+    }
+}
+
+impl ManifestProvenanceExpectation {
+    /// Builds repository-bound provenance expectations by hashing the real
+    /// lockfiles, contract files and qualification fixture files under `repo_root`.
+    pub fn from_repo_root(
+        repo_root: &Path,
+        expected_git_commit: Option<String>,
+        require_clean_worktree: bool,
+    ) -> Result<Self, ManifestGuardError> {
+        let dependency_lock_sha256 = hash_repo_file_sha256(repo_root, "Cargo.lock")?;
+        let web_lock_sha256 = hash_repo_file_sha256(repo_root, "apps/web/package-lock.json")?;
+
+        let mut required_contract_pins = BTreeMap::new();
+        for path in REQUIRED_CONTRACT_PROVENANCE_PATHS {
+            let digest = hash_repo_file_sha256(repo_root, path)?;
+            required_contract_pins.insert((*path).to_owned(), digest);
+        }
+
+        let mut required_fixture_pins = BTreeMap::new();
+        for path in REQUIRED_FIXTURE_PROVENANCE_PATHS {
+            let digest = hash_repo_file_sha256(repo_root, path)?;
+            required_fixture_pins.insert((*path).to_owned(), digest);
+        }
+
+        Ok(Self {
+            expected_git_commit,
+            expected_dependency_lock_sha256: Some(dependency_lock_sha256),
+            expected_web_lock_sha256: Some(web_lock_sha256),
+            required_contract_pins,
+            required_fixture_pins,
+            require_clean_worktree,
+            require_web_lock_sha256: true,
+            require_check_outcome_and_artifacts: true,
+        })
+    }
+}
+
+/// Fail-closed validator that rejects qualification manifests with missing
+/// provenance fields, stale repository commits, mismatched lock/contract/fixture
+/// digests, or fabricated stub check results.
+#[derive(Debug, Clone, Default)]
+pub struct QualificationManifestGuard {
+    expectation: ManifestProvenanceExpectation,
+}
+
+impl QualificationManifestGuard {
+    /// Constructs a guard with the given provenance expectations.
+    pub fn new(expectation: ManifestProvenanceExpectation) -> Self {
+        Self { expectation }
+    }
+
+    /// Parses and validates a raw serialized [`EvidenceManifest`] JSON document
+    /// fail-closed against schema, integrity, provenance and anti-stub rules.
+    pub fn validate_json(&self, raw_json: &str) -> Result<EvidenceManifest, ManifestGuardError> {
+        let manifest = EvidenceManifest::from_json_str(raw_json).map_err(|error| {
+            ManifestGuardError::single(
+                ManifestGuardReason::InvalidManifestStructure,
+                "manifest",
+                error.to_string(),
+            )
+        })?;
+        self.validate_manifest(&manifest)?;
+        Ok(manifest)
+    }
+
+    /// Validates an [`EvidenceManifest`] fail-closed against all provenance and
+    /// anti-stub invariants.
+    pub fn validate_manifest(&self, manifest: &EvidenceManifest) -> Result<(), ManifestGuardError> {
+        let mut violations = Vec::new();
+
+        if let Err(error) = manifest.verify_integrity() {
+            violations.push(ManifestGuardViolation {
+                reason: ManifestGuardReason::InvalidManifestStructure,
+                field: "manifest".to_owned(),
+                detail: error.to_string(),
+            });
+            return Err(ManifestGuardError { violations });
+        }
+
+        let build = manifest.build();
+
+        // 1. Reject fabricated/placeholder build digests and identifiers.
+        if is_fabricated_hex_digest(&build.git_commit) {
+            violations.push(ManifestGuardViolation {
+                reason: ManifestGuardReason::FabricatedStubResult,
+                field: "build.git_commit".to_owned(),
+                detail: "build.git_commit uses a placeholder or low-entropy fabricated hex digest"
+                    .to_owned(),
+            });
+        }
+        if is_fabricated_hex_digest(&build.dependency_lock_sha256) {
+            violations.push(ManifestGuardViolation {
+                reason: ManifestGuardReason::FabricatedStubResult,
+                field: "build.dependency_lock_sha256".to_owned(),
+                detail: "build.dependency_lock_sha256 uses a placeholder or fabricated hex digest"
+                    .to_owned(),
+            });
+        }
+        if let Some(web_lock) = &build.web_lock_sha256 {
+            if is_fabricated_hex_digest(web_lock) {
+                violations.push(ManifestGuardViolation {
+                    reason: ManifestGuardReason::FabricatedStubResult,
+                    field: "build.web_lock_sha256".to_owned(),
+                    detail: "build.web_lock_sha256 uses a placeholder or fabricated hex digest"
+                        .to_owned(),
+                });
+            }
+        } else if self.expectation.require_web_lock_sha256 {
+            violations.push(ManifestGuardViolation {
+                reason: ManifestGuardReason::MissingRequiredProvenance,
+                field: "build.web_lock_sha256".to_owned(),
+                detail: "build.web_lock_sha256 is required for release provenance".to_owned(),
+            });
+        }
+
+        if !is_valid_rust_toolchain_provenance(&build.rust_toolchain) {
+            violations.push(ManifestGuardViolation {
+                reason: ManifestGuardReason::FabricatedStubResult,
+                field: "build.rust_toolchain".to_owned(),
+                detail: "build.rust_toolchain must record a real `rustc <major.minor.patch>` version without stub markers".to_owned(),
+            });
+        }
+        if has_stub_marker(&build.release_id) {
+            violations.push(ManifestGuardViolation {
+                reason: ManifestGuardReason::FabricatedStubResult,
+                field: "build.release_id".to_owned(),
+                detail: "build.release_id contains a fabricated stub marker".to_owned(),
+            });
+        }
+        if has_stub_marker(&build.build_profile) {
+            violations.push(ManifestGuardViolation {
+                reason: ManifestGuardReason::FabricatedStubResult,
+                field: "build.build_profile".to_owned(),
+                detail: "build.build_profile contains a fabricated stub marker".to_owned(),
+            });
+        }
+        for env in manifest.environments() {
+            if has_stub_marker(&env.environment_id) {
+                violations.push(ManifestGuardViolation {
+                    reason: ManifestGuardReason::FabricatedStubResult,
+                    field: format!("environments.{}", env.environment_id),
+                    detail: "execution environment_id contains a fabricated stub marker".to_owned(),
+                });
+            }
+        }
+
+        // 2. Enforce clean-worktree and repository provenance pins.
+        if self.expectation.require_clean_worktree && !build.clean_worktree {
+            violations.push(ManifestGuardViolation {
+                reason: ManifestGuardReason::ProvenanceMismatch,
+                field: "build.clean_worktree".to_owned(),
+                detail: "manifest was generated from a dirty worktree".to_owned(),
+            });
+        }
+        if let Some(expected_commit) = &self.expectation.expected_git_commit {
+            if build.git_commit != *expected_commit {
+                violations.push(ManifestGuardViolation {
+                    reason: ManifestGuardReason::ProvenanceMismatch,
+                    field: "build.git_commit".to_owned(),
+                    detail: format!(
+                        "manifest git_commit {} does not match expected commit {}",
+                        build.git_commit, expected_commit
+                    ),
+                });
+            }
+        }
+        if let Some(expected_cargo_lock) = &self.expectation.expected_dependency_lock_sha256 {
+            if build.dependency_lock_sha256 != *expected_cargo_lock {
+                violations.push(ManifestGuardViolation {
+                    reason: ManifestGuardReason::ProvenanceMismatch,
+                    field: "build.dependency_lock_sha256".to_owned(),
+                    detail: "manifest Cargo.lock digest does not match repository Cargo.lock"
+                        .to_owned(),
+                });
+            }
+        }
+        if let Some(expected_web_lock) = &self.expectation.expected_web_lock_sha256 {
+            if let Some(actual_web_lock) = &build.web_lock_sha256 {
+                if actual_web_lock != expected_web_lock {
+                    violations.push(ManifestGuardViolation {
+                        reason: ManifestGuardReason::ProvenanceMismatch,
+                        field: "build.web_lock_sha256".to_owned(),
+                        detail: "manifest web_lock_sha256 does not match repository apps/web/package-lock.json".to_owned(),
+                    });
+                }
+            }
+        }
+
+        validate_pin_set_provenance(
+            "contract_revisions",
+            manifest.contract_revisions(),
+            &self.expectation.required_contract_pins,
+            &mut violations,
+        );
+        validate_pin_set_provenance(
+            "fixture_revisions",
+            manifest.fixture_revisions(),
+            &self.expectation.required_fixture_pins,
+            &mut violations,
+        );
+
+        // 3. Enforce non-empty, real content-addressed artifacts.
+        if self.expectation.require_check_outcome_and_artifacts && manifest.artifacts().is_empty() {
+            violations.push(ManifestGuardViolation {
+                reason: ManifestGuardReason::MissingRequiredProvenance,
+                field: "artifacts".to_owned(),
+                detail: "qualification manifest must attach at least one verifiable artifact"
+                    .to_owned(),
+            });
+        }
+        for artifact in manifest.artifacts() {
+            if artifact.byte_len == 0 {
+                violations.push(ManifestGuardViolation {
+                    reason: ManifestGuardReason::FabricatedStubResult,
+                    field: format!("artifacts.{}.byte_len", artifact.artifact_id),
+                    detail: "artifact byte_len must be > 0 (empty stub artifacts are rejected)"
+                        .to_owned(),
+                });
+            }
+            if is_fabricated_hex_digest(&artifact.sha256) {
+                violations.push(ManifestGuardViolation {
+                    reason: ManifestGuardReason::FabricatedStubResult,
+                    field: format!("artifacts.{}.sha256", artifact.artifact_id),
+                    detail: "artifact sha256 uses a placeholder or fabricated hex digest"
+                        .to_owned(),
+                });
+            }
+        }
+
+        // 4. Enforce non-stub check commands, outcome digests and linked artifacts.
+        for check in manifest.checks() {
+            if let Some(command) = &check.command {
+                if let Some(stub_detail) = detect_stub_check_command(command) {
+                    violations.push(ManifestGuardViolation {
+                        reason: ManifestGuardReason::FabricatedStubResult,
+                        field: format!("checks.{}.command", check.check_id),
+                        detail: stub_detail,
+                    });
+                }
+            }
+            if let Some(outcome_sha256) = &check.outcome_sha256 {
+                if is_fabricated_hex_digest(outcome_sha256) {
+                    violations.push(ManifestGuardViolation {
+                        reason: ManifestGuardReason::FabricatedStubResult,
+                        field: format!("checks.{}.outcome_sha256", check.check_id),
+                        detail: "check outcome_sha256 uses a placeholder or fabricated hex digest"
+                            .to_owned(),
+                    });
+                }
+            }
+
+            if self.expectation.require_check_outcome_and_artifacts
+                && check.required
+                && check.status == CheckStatus::Passed
+            {
+                let Some(outcome_sha256) = &check.outcome_sha256 else {
+                    violations.push(ManifestGuardViolation {
+                        reason: ManifestGuardReason::MissingRequiredProvenance,
+                        field: format!("checks.{}.outcome_sha256", check.check_id),
+                        detail: "passed required check must bind a verifiable outcome_sha256"
+                            .to_owned(),
+                    });
+                    continue;
+                };
+                if check.artifact_ids.is_empty() {
+                    violations.push(ManifestGuardViolation {
+                        reason: ManifestGuardReason::MissingRequiredProvenance,
+                        field: format!("checks.{}.artifact_ids", check.check_id),
+                        detail: "passed required check must link at least one evidence artifact"
+                            .to_owned(),
+                    });
+                }
+                for artifact_id in &check.artifact_ids {
+                    if let Some(artifact) = manifest.artifact(artifact_id) {
+                        if artifact.kind == ArtifactKind::CanonicalOutcome
+                            && artifact.sha256 != *outcome_sha256
+                        {
+                            violations.push(ManifestGuardViolation {
+                                reason: ManifestGuardReason::ProvenanceMismatch,
+                                field: format!("checks.{}.outcome_sha256", check.check_id),
+                                detail: format!(
+                                    "passed check outcome_sha256 does not match linked CanonicalOutcome artifact {:?}",
+                                    artifact_id
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(ManifestGuardError { violations })
+        }
+    }
+
+    /// Validates `manifest` against all provenance and anti-stub rules and then
+    /// enforces `gate`, failing closed on any provenance, stub or promotion violation.
+    pub fn enforce_promotion(
+        &self,
+        gate: &PromotionGate,
+        manifest: &EvidenceManifest,
+    ) -> Result<PromotionDecision, ManifestGuardError> {
+        self.validate_manifest(manifest)?;
+        gate.enforce(manifest).map_err(|error| match error {
+            PromotionError::Blocked(decision) => ManifestGuardError::single(
+                ManifestGuardReason::PromotionBlocked,
+                "promotion_decision",
+                decision.format_blocking_summary(),
+            ),
+            other => ManifestGuardError::single(
+                ManifestGuardReason::InvalidManifestStructure,
+                "promotion_gate",
+                other.to_string(),
+            ),
+        })
+    }
+}
+
+/// Validates an [`IsolationSummary`] fail-closed so dishonest OS-sandbox claims
+/// or failed live-store checks cannot slip into qualification receipts.
+pub fn validate_isolation_summary(summary: &IsolationSummary) -> Result<(), ManifestGuardError> {
+    let mut violations = Vec::new();
+    if summary.enforcement_scope == IsolationEnforcementScope::CooperativeHarnessGuard
+        && summary.os_socket_sandbox_enforced
+    {
+        violations.push(ManifestGuardViolation {
+            reason: ManifestGuardReason::IsolationAuditFailed,
+            field: "isolation.os_socket_sandbox_enforced".to_owned(),
+            detail: "CooperativeHarnessGuard must never claim os_socket_sandbox_enforced=true"
+                .to_owned(),
+        });
+    }
+    if !summary.live_store_absent {
+        violations.push(ManifestGuardViolation {
+            reason: ManifestGuardReason::IsolationAuditFailed,
+            field: "isolation.live_store_absent".to_owned(),
+            detail: "isolated qualification run observed a live store on disk".to_owned(),
+        });
+    }
+    if summary.registered_local_endpoint_count == 0 {
+        violations.push(ManifestGuardViolation {
+            reason: ManifestGuardReason::IsolationAuditFailed,
+            field: "isolation.registered_local_endpoint_count".to_owned(),
+            detail: "isolated qualification run did not register any local loopback listener"
+                .to_owned(),
+        });
+    }
+    if summary.allowed_count == 0 {
+        violations.push(ManifestGuardViolation {
+            reason: ManifestGuardReason::IsolationAuditFailed,
+            field: "isolation.allowed_count".to_owned(),
+            detail: "isolated qualification run recorded zero verified local harness checks"
+                .to_owned(),
+        });
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(ManifestGuardError { violations })
+    }
+}
+
+/// Returns `true` when a hex digest looks like a placeholder or fabricated stub
+/// (all-zero/repeated nibble, short periodic repetition of period `1..=8`, or
+/// fewer than 4 distinct hex digits).
+pub fn is_fabricated_hex_digest(hex: &str) -> bool {
+    let bytes = hex.as_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    let mut seen = [false; 16];
+    let mut distinct = 0usize;
+    for &byte in bytes {
+        let nibble = match byte {
+            b'0'..=b'9' => (byte - b'0') as usize,
+            b'a'..=b'f' => (byte - b'a' + 10) as usize,
+            b'A'..=b'F' => (byte - b'A' + 10) as usize,
+            _ => return true,
+        };
+        if !seen[nibble] {
+            seen[nibble] = true;
+            distinct += 1;
+        }
+    }
+    if distinct < 4 {
+        return true;
+    }
+    for period in 1..=8usize {
+        if period < bytes.len()
+            && bytes
+                .iter()
+                .enumerate()
+                .all(|(idx, &byte)| byte == bytes[idx % period])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_pin_set_provenance(
+    section: &str,
+    pins: &[RevisionPin],
+    required: &BTreeMap<String, String>,
+    violations: &mut Vec<ManifestGuardViolation>,
+) {
+    let mut actual_by_path: BTreeMap<&str, &RevisionPin> = BTreeMap::new();
+    for pin in pins {
+        if is_fabricated_hex_digest(&pin.sha256) {
+            violations.push(ManifestGuardViolation {
+                reason: ManifestGuardReason::FabricatedStubResult,
+                field: format!("{section}.{}.sha256", pin.id),
+                detail: "revision pin sha256 uses a placeholder or fabricated hex digest"
+                    .to_owned(),
+            });
+        }
+        if pin.byte_len == 0 {
+            violations.push(ManifestGuardViolation {
+                reason: ManifestGuardReason::FabricatedStubResult,
+                field: format!("{section}.{}.byte_len", pin.id),
+                detail: "revision pin byte_len must be > 0".to_owned(),
+            });
+        }
+        actual_by_path.insert(pin.path.as_str(), pin);
+    }
+
+    for (required_path, expected_sha256) in required {
+        match actual_by_path.get(required_path.as_str()) {
+            None => violations.push(ManifestGuardViolation {
+                reason: ManifestGuardReason::MissingRequiredProvenance,
+                field: format!("{section}.{required_path}"),
+                detail: format!("required provenance pin for {required_path:?} is missing"),
+            }),
+            Some(pin) => {
+                if pin.sha256 != *expected_sha256 {
+                    violations.push(ManifestGuardViolation {
+                        reason: ManifestGuardReason::ProvenanceMismatch,
+                        field: format!("{section}.{required_path}"),
+                        detail: format!(
+                            "pinned digest for {required_path:?} does not match current repository content"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn hash_repo_file_sha256(
+    repo_root: &Path,
+    relative_path: &str,
+) -> Result<String, ManifestGuardError> {
+    let pin = RevisionPin::from_file("repo-provenance", relative_path, "head", repo_root).map_err(
+        |error| {
+            ManifestGuardError::single(
+                ManifestGuardReason::MissingRequiredProvenance,
+                relative_path,
+                format!("unable to read repository provenance file {relative_path:?}: {error}"),
+            )
+        },
+    )?;
+    Ok(pin.sha256)
+}
+
+fn is_valid_rust_toolchain_provenance(toolchain: &str) -> bool {
+    if has_stub_marker(toolchain) {
+        return false;
+    }
+    let Some(rest) = toolchain.trim().strip_prefix("rustc ") else {
+        return false;
+    };
+    let version_token = rest.split_whitespace().next().unwrap_or("");
+    let core_version = version_token.split('-').next().unwrap_or("");
+    let mut parts = core_version.split('.');
+    let Some(major) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(minor) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(_patch) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    major > 1 || (major == 1 && minor >= 85)
+}
+
+fn has_stub_marker(value: &str) -> bool {
+    value
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|token| {
+            matches!(
+                token.to_ascii_lowercase().as_str(),
+                "stub" | "fake" | "mock" | "placeholder" | "dummy" | "fabricated"
+            )
+        })
+}
+
+fn detect_stub_check_command(command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Some("check command must not be empty".to_owned());
+    }
+    let normalized = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+
+    if matches!(
+        normalized.as_str(),
+        "true" | ":" | "exit 0" | "echo" | "printf"
+    ) || normalized.starts_with("echo ")
+        || normalized.starts_with("printf ")
+    {
+        return Some(format!(
+            "check command {trimmed:?} is a no-op/stub command and cannot substantiate passing evidence"
+        ));
+    }
+
+    for forbidden in [
+        "|| true",
+        "|| :",
+        "; true",
+        "; :",
+        "set +e",
+        "continue-on-error",
+        "promotion_gate_tdd",
+        "--stub",
+        "--fake",
+        "--mock",
+        "stub-pass",
+        "fake-pass",
+        "mock-pass",
+        "fabricated",
+    ] {
+        if normalized.contains(forbidden) {
+            return Some(format!(
+                "check command {trimmed:?} contains forbidden fail-open or fabricated stub directive {forbidden:?}"
+            ));
+        }
+    }
+
+    None
 }
 
 fn record_event(

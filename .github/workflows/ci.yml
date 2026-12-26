@@ -26,12 +26,27 @@ jobs:
       - name: Test contract validation and traceability gates
         run: ./scripts/test-contract-tools
 
+  rust-msrv:
+    name: Rust MSRV 1.85 check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: Check workspace MSRV 1.85 compatibility
+        run: cargo check --locked --workspace --all-targets
+
   rust:
     name: Rust workspace
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85.0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Lint Rust workspace with Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test Rust workspace
         run: cargo test --locked --workspace
 
@@ -53,15 +68,19 @@ jobs:
         run: npm --prefix apps/web test
       - name: Build browser package
         run: npm --prefix apps/web run build
+      - name: Verify embedded web bundle is up to date
+        run: git diff --exit-code crates/terminalq-api/assets/web/
       - name: Audit browser package
         run: npm --prefix apps/web audit --audit-level=low
 
   promotion-gate:
     name: Release promotion gate
     runs-on: ubuntu-latest
-    needs: [contracts, rust, web]
+    needs: [contracts, rust, rust-msrv, web]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85.0
-      - name: Enforce release promotion gate checks
-        run: cargo test --locked -p terminalq-qualification --test promotion_gate_tdd
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify qualification manifest and CI guard suite
+        run: cargo test --locked -p terminalq-qualification --test ci_manifest_guard_tdd
+      - name: Generate and verify real candidate qualification manifest
+        run: cargo run --locked -p terminalq-qualification --bin terminalq-promotion-gate -- --repo-root . --expected-git-commit "${GITHUB_SHA}" --require-clean-worktree

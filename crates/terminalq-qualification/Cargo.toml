@@ -10,6 +10,10 @@ description = "TerminalQ deterministic qualification harness, synthetic fixtures
 name = "terminalq-live-smoke"
 path = "src/bin/terminalq-live-smoke.rs"
 
+[[bin]]
+name = "terminalq-promotion-gate"
+path = "src/bin/terminalq-promotion-gate.rs"
+
 [lints]
 workspace = true
 
