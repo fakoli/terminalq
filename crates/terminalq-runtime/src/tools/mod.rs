@@ -1,10 +1,39 @@
 //! Versioned operator-approved `ToolManifest` registry, uniform
-//! `EvidenceEnvelope` provenance types and initial read-only tool suite
-//! (`document_retrieve`, `portfolio_inspect`, `deterministic_calculate`).
+//! `EvidenceEnvelope` provenance types, initial read-only tool suite
+//! (`document_retrieve`, `portfolio_inspect`, `deterministic_calculate`), and
+//! centralized `ToolBroker` with canonical argument validation, 6-layer
+//! intersection authority, pre-execution rechecks and pre-disclosure checks.
 
+pub mod authority;
+pub mod broker;
+pub mod canonical_args;
 pub mod evidence;
 pub mod manifest;
 pub mod readonly;
+
+pub use authority::{
+    ApprovalVerificationError, ApprovalVerifier, AuthorityDenial, AuthorityDenialReason,
+    AuthoritySnapshot, BotAuthority, DenyAllApprovalVerifier, DisclosureAuthorityCheck,
+    DisclosureDenial, DisclosureDenialReason, EffectiveAuthority, EvidenceRecordStatus,
+    EvidenceStatusResolver, ExecutionAuthorityCheck, FailClosedEvidenceStatusResolver,
+    InMemoryApprovalVerifier, InMemoryEvidenceStatusResolver, InitiatingDelegation,
+    InitiatingDelegationSpec, RoomAuthority, ServiceAuthority, ServiceBindingGrant, ToolGrant,
+    ToolGrantSet, VerifiedApproval, VerifiedDisclosure, evaluate_disclosure_authority,
+    evaluate_execution_authority, required_capabilities_for_manifest,
+};
+pub use broker::{
+    AuthoritySnapshotProvider, BrokerCheckPhase, BrokerDenial, BrokerDenialKind,
+    BrokerExecutionOutcome, DisclosedToolResult, DisclosureOutcome, DispatchOutcome,
+    ExecutedToolInvocation, MAX_OUTCOME_SUMMARY_LEN, ProposedToolInvocation, QueueOutcome,
+    QueuedToolInvocation, ReadOnlySuiteWorker, SanitizedToolCallReceipt, ToolBroker,
+    ToolCallStatus, ToolWorkerDispatcher,
+};
+pub use canonical_args::{
+    CanonicalArgsError, CanonicalizedArgs, MAX_CANONICAL_ARGS_BYTES, MAX_SAFE_INPUT_SUMMARY_LEN,
+    build_rejected_input_summary, build_safe_input_summary, canonical_json_bytes,
+    canonicalize_and_validate_args, canonicalize_value, compute_canonical_args_digest,
+    rejected_args_digest,
+};
 
 pub use evidence::{
     CacheStatus, CalculationId, CalculationLineage, ConfidenceInfo, EvidenceEnvelope,
