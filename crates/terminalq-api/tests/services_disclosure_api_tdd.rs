@@ -25,10 +25,12 @@ use terminalq_api::rooms_lifecycle::{
 };
 use terminalq_api::routes;
 use terminalq_api::services_disclosure_routes::{
-    PROBLEM_SAFE_DETAIL_PRIVACY_CONFLICT, PROBLEM_SAFE_TITLE_PRIVACY_CONFLICT,
-    PROBLEM_SAFE_TYPE_PRIVACY_CONFLICT, ServicesDisclosureState, router_with_authorized_sse,
-    temporary_room_privacy_rules_preview,
+    AuthorizedPrivacySseService, PROBLEM_SAFE_DETAIL_PRIVACY_CONFLICT,
+    PROBLEM_SAFE_TITLE_PRIVACY_CONFLICT, PROBLEM_SAFE_TYPE_PRIVACY_CONFLICT,
+    ServicesDisclosureState, compose_privacy_router, router as privacy_rest_router,
+    router_with_authorized_sse, temporary_room_privacy_rules_preview,
 };
+use terminalq_api::sse::{SseService, router as legacy_sse_router};
 use terminalq_domain::bot::BotId;
 use terminalq_domain::bot_run::BotRunId;
 use terminalq_domain::identity::{Principal, PrincipalId, PrincipalKind};
@@ -49,6 +51,7 @@ use terminalq_store::disclosures::{
     CreateDisclosureProposalRequest, DisclosureAudienceScope, DisclosureStore,
     ReviseDisclosureProposalRequest, compute_content_sha256,
 };
+use terminalq_store::events::EventStore;
 use terminalq_store::room_lifecycle::RoomLifecycleStore;
 use terminalq_store::service_bindings::ServiceBindingStore;
 use terminalq_store::startup;
@@ -1379,4 +1382,603 @@ async fn temporary_room_privacy_policy_expiry_refusal_and_promote_hook_retention
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn round1_regression_api_security_sse_idempotency_and_composition_f01_to_f11() {
+    let h = boot_harness("round1-api-reg", "2026-01-15T14:00:00Z").await;
+    let owner_pid = PrincipalId::parse("prn_owner_human").unwrap();
+    let other_pid = PrincipalId::parse("prn_other_human").unwrap();
+
+    // Create Room 1 (persistent) and Room 2 (temporary) and add prn_other_human to Room 1.
+    let (st, _, r1_json) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/rooms",
+        Some(&h.owner_cookie),
+        Some(json!({
+            "title": "Regression Persistent Room",
+            "profile": "general",
+            "room_kind": "persistent",
+            "idempotency_key": "reg-api-r1-0001"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room1 = r1_json["room"]["room_id"].as_str().unwrap().to_owned();
+    let room1_id = RoomId::parse(&room1).unwrap();
+    sqlx::query(
+        "INSERT OR IGNORE INTO room_members (room_id, principal_id, role)
+         VALUES (?, 'prn_other_human', 'member')",
+    )
+    .bind(&room1)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+
+    let (st, _, r2_json) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/rooms",
+        Some(&h.owner_cookie),
+        Some(json!({
+            "title": "Regression Temp Room",
+            "profile": "general",
+            "room_kind": "temporary",
+            "ttl_hours": 24,
+            "acknowledge_temporary_exceptions": true,
+            "idempotency_key": "reg-api-r2-0001"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room2 = r2_json["room"]["room_id"].as_str().unwrap().to_owned();
+
+    // F01: Bot session is denied GET /rooms/{room_id}/events AND GET /rooms/{room_id}/privacy-policy.
+    let (st, _, _) = send_json(
+        &h.bot_app,
+        Method::GET,
+        &format!("/api/v1/rooms/{room1}/events"),
+        Some(&h.bot_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = send_json(
+        &h.bot_app,
+        Method::GET,
+        &format!("/api/v1/rooms/{room1}/privacy-policy"),
+        Some(&h.bot_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // F02: Bot session missing owner_principal_id fails closed (403), never falls back to prn_owner_human.
+    let orphan_bot_secret = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    let orphan_bot_auth = AuthState::from_bootstrap_secret_for_principal(
+        orphan_bot_secret,
+        Mode::Synthetic,
+        SessionPrincipal {
+            principal_id: "bot_vigil",
+            kind: "bot",
+            display_name: "Orphan Bot",
+            role: "member",
+            owner_principal_id: None,
+        },
+    );
+    let orphan_state = ServicesDisclosureState::new(
+        orphan_bot_auth.clone(),
+        ServiceBindingStore::new(h.pool.clone(), PolicyMode::Synthetic),
+        DisclosureStore::new(h.pool.clone(), PolicyMode::Synthetic),
+        Arc::clone(h.state.revocation_bus()),
+    );
+    let orphan_app =
+        routes::router(orphan_bot_auth).merge(router_with_authorized_sse(orphan_state));
+    let orphan_cookie = bootstrap_cookie(&orphan_app, orphan_bot_secret).await;
+    for path in [
+        "/api/v1/me/services".to_owned(),
+        "/api/v1/me/disclosures".to_owned(),
+        format!("/api/v1/rooms/{room1}/privacy-policy"),
+    ] {
+        let (st, _, _) =
+            send_json(&orphan_app, Method::GET, &path, Some(&orphan_cookie), None).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "orphan bot session without owner_principal_id must fail closed on {path}"
+        );
+    }
+
+    // F03: HTTP POST /promote with invalid retained_content_ids returns 400 and leaves room temporary + untouched.
+    sqlx::raw_sql(&format!(
+        "INSERT INTO room_messages (
+             contribution_id, room_id, room_seq, message_order, revision,
+             author_principal_id, contribution_kind, title, body, summary,
+             status, audience_json, created_at
+         ) VALUES
+             ('ctb_r2_keep', '{room2}', 2, 1, 1, 'prn_owner_human', 'message', 'Keep', 'Keep', 'Keep', 'filed', '[]', '2026-01-15T14:01:00Z');",
+    ))
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (st, _, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/rooms/{room2}/promote"),
+        Some(&h.owner_cookie),
+        Some(json!({
+            "confirm_promotion": true,
+            "expected_revision": 1,
+            "retained_content_ids": ["ctb_missing_999"],
+            "audience_scope": "room_members",
+            "retention_policy": "days_90"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _, r2_pol_still_temp) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/v1/rooms/{room2}/privacy-policy"),
+        Some(&h.owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r2_pol_still_temp["room_kind"], json!("temporary"));
+
+    // F04: Merging privacy_rest_router alongside legacy sse::router succeeds with zero Axum route collision,
+    // AND compose_privacy_router composes cleanly end-to-end.
+    {
+        let comp_auth = AuthState::from_bootstrap_secret_for_principal(
+            SECRET,
+            Mode::Synthetic,
+            owner_principal(),
+        );
+        let comp_svc = ServiceBindingStore::new(h.pool.clone(), PolicyMode::Synthetic);
+        let comp_dsc = DisclosureStore::new(h.pool.clone(), PolicyMode::Synthetic);
+        let comp_rm = RoomLifecycleStore::new(h.pool.clone());
+        let comp_bus = RevocationBus::new();
+        let comp_priv = ServicesDisclosureState::new(
+            comp_auth.clone(),
+            comp_svc.clone(),
+            comp_dsc.clone(),
+            Arc::clone(&comp_bus),
+        );
+        let comp_rooms = RoomsLifecycleState::new(comp_auth.clone(), comp_rm.clone());
+        let merged_with_legacy = routes::router(comp_auth.clone())
+            .merge(rooms_router_with_state(comp_rooms))
+            .merge(privacy_rest_router(comp_priv))
+            .merge(legacy_sse_router(
+                comp_auth.clone(),
+                SseService::new(EventStore::new(h.pool.clone())),
+            ));
+        let cookie_m = bootstrap_cookie(&merged_with_legacy, SECRET).await;
+        let (st, _, _) = send_json(
+            &merged_with_legacy,
+            Method::GET,
+            "/api/v1/me/services",
+            Some(&cookie_m),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let comp_auth_2 = AuthState::from_bootstrap_secret_for_principal(
+            SECRET,
+            Mode::Synthetic,
+            owner_principal(),
+        );
+        let composed = compose_privacy_router(
+            comp_auth_2.clone(),
+            RoomsLifecycleState::new(comp_auth_2.clone(), comp_rm),
+            ServicesDisclosureState::new(comp_auth_2, comp_svc, comp_dsc, comp_bus),
+        );
+        let cookie_c = bootstrap_cookie(&composed, SECRET).await;
+        let (st, _, _) = send_json(
+            &composed,
+            Method::GET,
+            "/api/v1/me/disclosures",
+            Some(&cookie_c),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // F06: Global owner policy_version synced to RevocationBus across Room 1 and Room 2 updates.
+    let (st, _, _) = send_json(
+        &h.app,
+        Method::PUT,
+        &format!("/api/v1/rooms/{room1}/privacy-policy"),
+        Some(&h.owner_cookie),
+        Some(json!({
+            "expected_policy_version": 1,
+            "memory_capture_mode": "explicit_only",
+            "memory_recall_enabled": false,
+            "allow_service_invocations": false,
+            "allowed_service_providers": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bus_v_after_r1 = h.state.revocation_bus().min_policy_version(&owner_pid);
+    assert!(bus_v_after_r1 >= 2);
+    let (st, _, _) = send_json(
+        &h.app,
+        Method::PUT,
+        &format!("/api/v1/rooms/{room2}/privacy-policy"),
+        Some(&h.owner_cookie),
+        Some(json!({
+            "expected_policy_version": 1,
+            "memory_capture_mode": "disabled",
+            "memory_recall_enabled": false,
+            "allow_service_invocations": false,
+            "allowed_service_providers": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bus_v_after_r2 = h.state.revocation_bus().min_policy_version(&owner_pid);
+    assert!(
+        bus_v_after_r2 > bus_v_after_r1,
+        "global owner policy_version must strictly advance across distinct rooms ({bus_v_after_r2} > {bus_v_after_r1})"
+    );
+
+    // F07: PATCH /me/services idempotency detects processing_policy and expires_at differences -> 409!
+    let (st, _, svc_conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/me/services",
+        Some(&h.owner_cookie),
+        Some(json!({
+            "provider": "watchlist",
+            "account_ref": "watch-f07-01",
+            "account_label": "Watchlist F07",
+            "granted_scopes": ["watchlist:read"],
+            "vault_ref": "vlt_watch_f07_01"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let binding_id = svc_conn["binding_id"].as_str().unwrap().to_owned();
+
+    let (st, _, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/me/services/{binding_id}"),
+        Some(&h.owner_cookie),
+        Some(json!({
+            "expected_revision": 1,
+            "expires_at": "2026-06-01T00:00:00Z",
+            "idempotency_key": "patch-f07-0001"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Replaying exact same request returns 200.
+    let (st, _, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/me/services/{binding_id}"),
+        Some(&h.owner_cookie),
+        Some(json!({
+            "expected_revision": 1,
+            "expires_at": "2026-06-01T00:00:00Z",
+            "idempotency_key": "patch-f07-0001"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Same idempotency_key with different expires_at -> 409 conflicting_idempotency_key!
+    let (st, headers, conflict_exp) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/me/services/{binding_id}"),
+        Some(&h.owner_cookie),
+        Some(json!({
+            "expected_revision": 1,
+            "expires_at": null,
+            "idempotency_key": "patch-f07-0001"
+        })),
+    )
+    .await;
+    assert_privacy_conflict(st, &headers, &conflict_exp, "conflicting_idempotency_key");
+
+    // Same idempotency_key with added processing_policy -> 409 conflicting_idempotency_key!
+    let (st, headers, conflict_pol) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/v1/me/services/{binding_id}"),
+        Some(&h.owner_cookie),
+        Some(json!({
+            "expected_revision": 1,
+            "expires_at": "2026-06-01T00:00:00Z",
+            "processing_policy": {
+                "default_destination": {
+                    "kind": "local",
+                    "endpoint_id": "local_anvil",
+                    "destination_id": null,
+                    "provider_id": null
+                },
+                "allowed_local_endpoints": ["local_anvil"],
+                "selected_external_destinations": [],
+                "paid_api_opt_in": false,
+                "paid_api_disabled_in_v1": true
+            },
+            "idempotency_key": "patch-f07-0001"
+        })),
+    )
+    .await;
+    assert_privacy_conflict(st, &headers, &conflict_pol, "conflicting_idempotency_key");
+
+    // Revoke binding to test F05 (fresh connect without Last-Event-ID does NOT reset-loop)
+    // and F10 (fresh AuthorizedPrivacySseService / restart honors durable service.revoked watermark).
+    let (st, _, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/me/services/{binding_id}/revoke"),
+        Some(&h.owner_cookie),
+        Some(json!({
+            "expected_revision": 2,
+            "reason": "Revoke for F05/F10 test"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // F10: Fresh SSE service (empty in-memory auth_watermarks, simulating restart) still emits
+    // reset(authorization_changed) when replaying from Last-Event-ID: 1 across durable service.revoked.
+    let restarted_sse = AuthorizedPrivacySseService::new(
+        EventStore::new(h.pool.clone()),
+        DisclosureStore::new(h.pool.clone(), PolicyMode::Synthetic),
+    );
+    let mut restarted_stream = restarted_sse
+        .subscribe(&other_pid, &room1_id, Some("1"), "2026-01-15T14:00:00Z")
+        .await
+        .expect("restarted subscribe");
+    let reset_frame = restarted_stream.next_frame().await.expect("reset frame");
+    assert_eq!(reset_frame.event, "reset");
+    assert_eq!(reset_frame.data["reason"], json!("authorization_changed"));
+    assert!(restarted_stream.next_frame().await.is_none());
+
+    // F05 + F10: Fresh subscribe with Last-Event-ID = None after revocation stays open,
+    // emits heartbeats (short interval), and delivers live events (F09 + F11)!
+    let fast_hb_sse = h.state.sse().clone().with_heartbeat_timing(
+        std::time::Duration::from_millis(25),
+        Arc::new(|| {
+            DateTime::parse_from_rfc3339("2026-01-15T14:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        }),
+    );
+    let mut owner_fresh = fast_hb_sse
+        .subscribe(&owner_pid, &room1_id, None, "2026-01-15T14:00:00Z")
+        .await
+        .expect("owner fresh subscribe without Last-Event-ID");
+    // Drain initial retained replay frames (must NOT emit reset(authorization_changed) on None cursor),
+    // then confirm the live stream stays open and emits a heartbeat!
+    let mut saw_heartbeat = false;
+    for _ in 0..8 {
+        let frame =
+            tokio::time::timeout(std::time::Duration::from_secs(2), owner_fresh.next_frame())
+                .await
+                .expect("frame arrived in time")
+                .expect("stream stayed open");
+        assert_ne!(
+            frame.event, "reset",
+            "fresh subscribe without Last-Event-ID after revocation must not reset-loop"
+        );
+        if frame.event == "heartbeat" {
+            saw_heartbeat = true;
+            break;
+        }
+    }
+    assert!(
+        saw_heartbeat,
+        "fresh subscribe without Last-Event-ID after revocation must stay live and emit heartbeat"
+    );
+
+    // F11: Member subscribed live receives `contribution.created` on ApproveOnce, and owner receives
+    // `contribution.created` followed by `disclosure.resolved`.
+    let vigil = vigil_bot_caller(&room1, "run_f11_api_01");
+    let dsc_f11 = h
+        .state
+        .disclosure_store()
+        .create_proposal(
+            &vigil,
+            CreateDisclosureProposalRequest {
+                disclosure_id: "dsc_f11_api_01".to_owned(),
+                requester_bot_id: "bot_vigil".to_owned(),
+                requester_display_name: "VIGIL".to_owned(),
+                source_binding_id: None,
+                source_run_id: "run_f11_api_01".to_owned(),
+                destination_room_id: room1_id.clone(),
+                audience_scope: DisclosureAudienceScope::RoomMembers,
+                proposed_summary: "Approved room contribution".to_owned(),
+                non_recallable_notice: None,
+                processing_destination: None,
+                expires_at: "2026-01-15T16:00:00Z".to_owned(),
+                now: "2026-01-15T14:00:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_487_400_000,
+            },
+        )
+        .await
+        .unwrap();
+
+    let watermark_before_f11 = dsc_f11.event.room_sequence().to_string();
+    let mut owner_live = h
+        .state
+        .sse()
+        .subscribe(
+            &owner_pid,
+            &room1_id,
+            Some(&watermark_before_f11),
+            "2026-01-15T14:00:00Z",
+        )
+        .await
+        .unwrap();
+    let mut member_live = h
+        .state
+        .sse()
+        .subscribe(
+            &other_pid,
+            &room1_id,
+            Some(&watermark_before_f11),
+            "2026-01-15T14:00:00Z",
+        )
+        .await
+        .unwrap();
+
+    let (st, _, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/me/disclosures/dsc_f11_api_01/decide",
+        Some(&h.owner_cookie),
+        Some(json!({
+            "decision": "approve_once",
+            "expected_revision": 1,
+            "expected_content_sha256": dsc_f11.proposal.content_sha256,
+            "expected_destination_room_id": room1,
+            "expected_audience_scope": "room_members",
+            "expected_policy_version": dsc_f11.proposal.policy_version,
+            "acknowledge_non_recallable": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let owner_f1 = owner_live.next_frame().await.expect("owner contribution");
+    let owner_f2 = owner_live.next_frame().await.expect("owner resolved");
+    assert_eq!(owner_f1.event, "contribution.created");
+    assert_eq!(owner_f2.event, "disclosure.resolved");
+    assert_eq!(owner_f1.id.unwrap() + 1, owner_f2.id.unwrap());
+
+    let member_f1 = member_live.next_frame().await.expect("member contribution");
+    assert_eq!(member_f1.event, "contribution.created");
+    assert_eq!(member_f1.id, owner_f1.id);
+
+    // F09 + F10: Create an expiring proposal, advance clock, call decide -> HTTP 409 AND owner receives
+    // committed `disclosure.resolved` (status: expired) on live SSE!
+    let dsc_f09 = h
+        .state
+        .disclosure_store()
+        .create_proposal(
+            &vigil,
+            CreateDisclosureProposalRequest {
+                disclosure_id: "dsc_f09_api_01".to_owned(),
+                requester_bot_id: "bot_vigil".to_owned(),
+                requester_display_name: "VIGIL".to_owned(),
+                source_binding_id: None,
+                source_run_id: "run_f09_api_01".to_owned(),
+                destination_room_id: room1_id.clone(),
+                audience_scope: DisclosureAudienceScope::RoomMembers,
+                proposed_summary: "Soon to expire".to_owned(),
+                non_recallable_notice: None,
+                processing_destination: None,
+                expires_at: "2026-01-15T14:10:00Z".to_owned(),
+                now: "2026-01-15T14:00:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_487_400_000,
+            },
+        )
+        .await
+        .unwrap();
+    // Advance clock to 14:20:00Z (past 14:10:00Z expiry).
+    h.clock_epoch.store(
+        DateTime::parse_from_rfc3339("2026-01-15T14:20:00Z")
+            .unwrap()
+            .timestamp(),
+        Ordering::SeqCst,
+    );
+    let watermark_before_f09 = dsc_f09.event.room_sequence().to_string();
+    let mut owner_f09_live = h
+        .state
+        .sse()
+        .subscribe(
+            &owner_pid,
+            &room1_id,
+            Some(&watermark_before_f09),
+            "2026-01-15T14:20:00Z",
+        )
+        .await
+        .unwrap();
+    let (st, headers, exp_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/me/disclosures/dsc_f09_api_01/decide",
+        Some(&h.owner_cookie),
+        Some(json!({
+            "decision": "approve_once",
+            "expected_revision": 1,
+            "expected_content_sha256": dsc_f09.proposal.content_sha256,
+            "expected_destination_room_id": room1,
+            "expected_audience_scope": "room_members",
+            "expected_policy_version": dsc_f09.proposal.policy_version,
+            "acknowledge_non_recallable": true
+        })),
+    )
+    .await;
+    assert_privacy_conflict(st, &headers, &exp_body, "approval_invalidated");
+    let exp_sse_frame = owner_f09_live
+        .next_frame()
+        .await
+        .expect("owner receives committed disclosure.resolved on expiry conflict");
+    assert_eq!(exp_sse_frame.event, "disclosure.resolved");
+    assert_eq!(exp_sse_frame.data["payload"]["status"], json!("expired"));
+
+    // F10: When a non-owner live stream crosses hidden owner-private events and sees a later room-visible
+    // event with a room_seq gap, it MUST emit reset(authorization_changed) instead of exposing a gap!
+    let dsc_gap = h
+        .state
+        .disclosure_store()
+        .create_proposal(
+            &vigil,
+            CreateDisclosureProposalRequest {
+                disclosure_id: "dsc_f10_gap_01".to_owned(),
+                requester_bot_id: "bot_vigil".to_owned(),
+                requester_display_name: "VIGIL".to_owned(),
+                source_binding_id: None,
+                source_run_id: "run_f10_gap_01".to_owned(),
+                destination_room_id: room1_id.clone(),
+                audience_scope: DisclosureAudienceScope::RoomMembers,
+                proposed_summary: "Gap trigger".to_owned(),
+                non_recallable_notice: None,
+                processing_destination: None,
+                expires_at: "2026-01-15T18:00:00Z".to_owned(),
+                now: "2026-01-15T14:20:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_488_600_000,
+            },
+        )
+        .await
+        .unwrap();
+    let (st, _, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/v1/me/disclosures/dsc_f10_gap_01/decide",
+        Some(&h.owner_cookie),
+        Some(json!({
+            "decision": "approve_once",
+            "expected_revision": 1,
+            "expected_content_sha256": dsc_gap.proposal.content_sha256,
+            "expected_destination_room_id": room1,
+            "expected_audience_scope": "room_members",
+            "expected_policy_version": dsc_gap.proposal.policy_version,
+            "acknowledge_non_recallable": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let member_gap_frame = member_live
+        .next_frame()
+        .await
+        .expect("member receives reset across hidden owner-private sequence gap");
+    assert_eq!(member_gap_frame.event, "reset");
+    assert_eq!(
+        member_gap_frame.data["reason"],
+        json!("authorization_changed")
+    );
+    assert!(member_live.next_frame().await.is_none());
 }

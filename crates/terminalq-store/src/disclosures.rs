@@ -68,11 +68,16 @@ const MAX_LIST_LIMIT: usize = 100;
 
 const OP_DISCLOSURE_DECIDE: &str = "disclosure_decide";
 const OP_ROOM_PRIVACY_POLICY_UPDATE: &str = "room_privacy_policy_update";
+const OP_ROOM_PROMOTE: &str = "room_promote";
 
 const VALID_MEMORY_SCOPES: [&str; 4] = ["user_private", "user_bot", "room_shared", "room_bot"];
 
 fn initial_revision() -> Revision {
     Revision::new(1).expect("revision 1 is valid")
+}
+
+fn checked_i64(value: u64, context: &'static str) -> Result<i64, DisclosureStoreError> {
+    i64::try_from(value).map_err(|_| DisclosureStoreError::CorruptData(context))
 }
 
 /// Computes the canonical lowercase 64-char SHA-256 hex digest of a proposed
@@ -408,6 +413,7 @@ pub enum DisclosureStoreError {
     Conflict {
         code: PrivacyConflictCode,
         detail: &'static str,
+        committed_event: Option<Box<PrivacyDurableEvent>>,
     },
     NotFound,
     RoomExpired,
@@ -415,12 +421,34 @@ pub enum DisclosureStoreError {
     Storage(sqlx::Error),
 }
 
+impl DisclosureStoreError {
+    fn conflict(code: PrivacyConflictCode, detail: &'static str) -> Self {
+        Self::Conflict {
+            code,
+            detail,
+            committed_event: None,
+        }
+    }
+
+    fn conflict_with_event(
+        code: PrivacyConflictCode,
+        detail: &'static str,
+        event: PrivacyDurableEvent,
+    ) -> Self {
+        Self::Conflict {
+            code,
+            detail,
+            committed_event: Some(Box::new(event)),
+        }
+    }
+}
+
 impl fmt::Display for DisclosureStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Validation(err) => write!(f, "disclosure validation failed: {err}"),
             Self::Unauthorized(denial) => write!(f, "{denial}"),
-            Self::Conflict { code, detail } => {
+            Self::Conflict { code, detail, .. } => {
                 write!(
                     f,
                     "disclosure privacy conflict ({}): {detail}",
@@ -606,10 +634,12 @@ pub struct DecideDisclosureRequest {
     pub timestamp_epoch_ms: u64,
 }
 
-/// Result of deciding a disclosure proposal plus its committed `disclosure.resolved` event.
+/// Result of deciding a disclosure proposal plus its committed `disclosure.resolved`
+/// event and (on `ApproveOnce`) its distinct room-visible `contribution.created` event.
 #[derive(Debug, Clone)]
 pub struct DecideDisclosureOutcome {
     pub result: DisclosureDecisionResult,
+    pub published_message_event: Option<PrivacyDurableEvent>,
     pub event: PrivacyDurableEvent,
 }
 
@@ -627,10 +657,12 @@ pub struct UpdateRoomPrivacyPolicyRequest {
     pub timestamp_epoch_ms: u64,
 }
 
-/// Updated room privacy policy plus any `disclosure.resolved` invalidation events.
+/// Updated room privacy policy, advanced global owner policy version, and any
+/// `disclosure.resolved` invalidation events.
 #[derive(Debug, Clone)]
 pub struct UpdateRoomPrivacyPolicyOutcome {
     pub policy: RoomPrivacyPolicy,
+    pub owner_policy_version: u64,
     pub invalidated_disclosure_events: Vec<PrivacyDurableEvent>,
 }
 
@@ -646,14 +678,43 @@ pub struct RecordPromotionConfirmationRequest {
     pub timestamp_epoch_ms: u64,
 }
 
-/// Recorded promotion confirmation, updated room privacy policy, pruned message
-/// count and invalidated pending-disclosure events.
+/// Recorded promotion confirmation, updated room privacy policy, global owner
+/// policy version, pruned message count and invalidated pending-disclosure events.
 #[derive(Debug, Clone)]
 pub struct RecordPromotionConfirmationOutcome {
     pub confirmation: RoomPromotionConfirmation,
     pub policy: RoomPrivacyPolicy,
+    pub owner_policy_version: u64,
     pub pruned_message_count: u64,
     pub invalidated_disclosure_events: Vec<PrivacyDurableEvent>,
+}
+
+/// Single-transaction atomic temporary-room promotion + privacy confirmation request.
+#[derive(Debug, Clone)]
+pub struct AtomicPromotionRequest {
+    pub confirm_promotion: bool,
+    pub enable_durable_memory: bool,
+    pub expected_revision: u64,
+    pub retained_content_ids: Vec<String>,
+    pub retained_memory_scope: Option<String>,
+    pub audience_scope: DisclosureAudienceScope,
+    pub retention_policy: PromotionRetentionPolicy,
+    pub idempotency_key: Option<IdempotencyKey>,
+    pub now: String,
+    pub timestamp_epoch_ms: u64,
+}
+
+/// Result of atomically promoting a temporary room and recording privacy confirmation
+/// in one SQLite `BEGIN IMMEDIATE` transaction.
+#[derive(Debug, Clone)]
+pub struct AtomicPromotionOutcome {
+    pub confirmation: RoomPromotionConfirmation,
+    pub policy: RoomPrivacyPolicy,
+    pub owner_policy_version: u64,
+    pub pruned_message_count: u64,
+    pub room_updated_event: Option<PrivacyDurableEvent>,
+    pub invalidated_disclosure_events: Vec<PrivacyDurableEvent>,
+    pub replayed: bool,
 }
 
 /// Durable SQLite store for read-versus-disclosure proposals, room privacy
@@ -783,10 +844,10 @@ impl DisclosureStore {
         }
         if room.room_status == "archived" {
             let _ = tx.rollback().await;
-            return Err(DisclosureStoreError::Conflict {
-                code: PrivacyConflictCode::PolicyChanged,
-                detail: "archived rooms cannot receive new disclosure proposals",
-            });
+            return Err(DisclosureStoreError::conflict(
+                PrivacyConflictCode::PolicyChanged,
+                "archived rooms cannot receive new disclosure proposals",
+            ));
         }
 
         if let Some(binding_id) = req.source_binding_id.as_deref() {
@@ -824,10 +885,10 @@ impl DisclosureStore {
             };
             if binding_status != "connected" || binding_expired {
                 let _ = tx.rollback().await;
-                return Err(DisclosureStoreError::Conflict {
-                    code: PrivacyConflictCode::ApprovalInvalidated,
-                    detail: "source service binding is not actively connected",
-                });
+                return Err(DisclosureStoreError::conflict(
+                    PrivacyConflictCode::ApprovalInvalidated,
+                    "source service binding is not actively connected",
+                ));
             }
         }
 
@@ -839,10 +900,10 @@ impl DisclosureStore {
         .await?;
         if exists {
             let _ = tx.rollback().await;
-            return Err(DisclosureStoreError::Conflict {
-                code: PrivacyConflictCode::ConflictingIdempotencyKey,
-                detail: "a disclosure proposal with this disclosure_id already exists",
-            });
+            return Err(DisclosureStoreError::conflict(
+                PrivacyConflictCode::ConflictingIdempotencyKey,
+                "a disclosure proposal with this disclosure_id already exists",
+            ));
         }
 
         let owner_policy_version =
@@ -873,7 +934,10 @@ impl DisclosureStore {
         .bind(&content_sha256)
         .bind(&notice)
         .bind(&processing_dest_json)
-        .bind(i64::try_from(bound_policy_version).unwrap_or(1))
+        .bind(checked_i64(
+            bound_policy_version,
+            "policy_version overflow",
+        )?)
         .bind(&req.expires_at)
         .bind(&req.now)
         .bind(&req.now)
@@ -1135,21 +1199,72 @@ impl DisclosureStore {
                 req.timestamp_epoch_ms,
             ));
         }
+        // Enforce bot/owner-role authorization consistent with create_proposal:
+        // bots may only revise proposals they themselves requested for their owner;
+        // human callers must hold Owner role.
+        if let Some(bot_attr) = caller.bot_attribution() {
+            if bot_attr.acting_bot_id().as_str() != existing.requester_bot_id {
+                let _ = tx.rollback().await;
+                return Err(deny_direct(
+                    self.policy.mode(),
+                    PolicyDenialReason::BotMutationDenied,
+                    ProtectedSurface::Rest,
+                    OperationKind::Write,
+                    Some(caller.initiating_user_id().clone()),
+                    Some(bot_attr.acting_bot_id().clone()),
+                    Some(bot_attr.room_id().clone()),
+                    Some(bot_attr.originating_execution().clone()),
+                    None,
+                    initial_revision(),
+                    req.timestamp_epoch_ms,
+                ));
+            }
+        } else if !caller.role().satisfies(PrincipalRole::Owner) {
+            let _ = tx.rollback().await;
+            return Err(deny_direct(
+                self.policy.mode(),
+                PolicyDenialReason::InsufficientRole,
+                ProtectedSurface::Rest,
+                OperationKind::Write,
+                Some(caller.initiating_user_id().clone()),
+                None,
+                None,
+                None,
+                None,
+                initial_revision(),
+                req.timestamp_epoch_ms,
+            ));
+        }
         if existing.status != DisclosureStatus::Pending {
             let _ = tx.rollback().await;
-            return Err(DisclosureStoreError::Conflict {
-                code: PrivacyConflictCode::ApprovalInvalidated,
-                detail: "only pending disclosure proposals can be revised",
-            });
+            return Err(DisclosureStoreError::conflict(
+                PrivacyConflictCode::ApprovalInvalidated,
+                "only pending disclosure proposals can be revised",
+            ));
         }
         if validate_utc_timestamp(&existing.expires_at, "expires_at")? <= now_dt {
             let _ = tx.rollback().await;
-            return Err(DisclosureStoreError::Conflict {
-                code: PrivacyConflictCode::ApprovalInvalidated,
-                detail: "expired disclosure proposals cannot be revised",
-            });
+            return Err(DisclosureStoreError::conflict(
+                PrivacyConflictCode::ApprovalInvalidated,
+                "expired disclosure proposals cannot be revised",
+            ));
         }
 
+        let replacement_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM disclosure_proposals WHERE disclosure_id = ?)",
+        )
+        .bind(&req.replacement_disclosure_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if replacement_exists {
+            let _ = tx.rollback().await;
+            return Err(DisclosureStoreError::conflict(
+                PrivacyConflictCode::ConflictingIdempotencyKey,
+                "a disclosure proposal with this replacement_disclosure_id already exists",
+            ));
+        }
+
+        let owner_id = caller.initiating_user_id();
         let next_summary = req
             .proposed_summary
             .unwrap_or_else(|| existing.proposed_summary.clone());
@@ -1159,9 +1274,24 @@ impl DisclosureStore {
                 let room = load_room_meta(&mut tx, &rid)
                     .await?
                     .ok_or(DisclosureStoreError::NotFound)?;
+                ensure_principal_room_member(
+                    &mut tx,
+                    &rid,
+                    owner_id,
+                    self.policy.mode(),
+                    req.timestamp_epoch_ms,
+                )
+                .await?;
                 if is_room_meta_expired(&room, now_dt)? {
                     let _ = tx.rollback().await;
                     return Err(DisclosureStoreError::RoomExpired);
+                }
+                if room.room_status == "archived" {
+                    let _ = tx.rollback().await;
+                    return Err(DisclosureStoreError::conflict(
+                        PrivacyConflictCode::PolicyChanged,
+                        "archived rooms cannot receive revised disclosure proposals",
+                    ));
                 }
                 rid
             }
@@ -1186,7 +1316,7 @@ impl DisclosureStore {
                  updated_at = ?
              WHERE disclosure_id = ?",
         )
-        .bind(i64::try_from(invalidated_rev).unwrap_or(1))
+        .bind(checked_i64(invalidated_rev, "revision overflow")?)
         .bind(&req.now)
         .bind(disclosure_id)
         .execute(&mut *tx)
@@ -1221,7 +1351,6 @@ impl DisclosureStore {
             .map_err(|_| {
                 DisclosureStoreError::CorruptData("failed to serialize processing_destination")
             })?;
-        let owner_id = caller.initiating_user_id();
         let owner_pv = current_owner_policy_version(&mut tx, owner_id, &req.now).await?;
         let room_pv = current_room_policy_version(&mut tx, &next_dest_room_id).await?;
         let bound_pv = owner_pv.max(room_pv);
@@ -1248,7 +1377,7 @@ impl DisclosureStore {
         .bind(&next_sha)
         .bind(&existing.non_recallable_notice)
         .bind(&processing_dest_json)
-        .bind(i64::try_from(bound_pv).unwrap_or(1))
+        .bind(checked_i64(bound_pv, "policy_version overflow")?)
         .bind(&existing.expires_at)
         .bind(&req.now)
         .bind(&req.now)
@@ -1413,10 +1542,10 @@ impl DisclosureStore {
             {
                 if stored_fp.as_slice() != fingerprint.as_slice() {
                     let _ = tx.rollback().await;
-                    return Err(DisclosureStoreError::Conflict {
-                        code: PrivacyConflictCode::ConflictingIdempotencyKey,
-                        detail: "idempotency_key was already used for a different disclosure decision",
-                    });
+                    return Err(DisclosureStoreError::conflict(
+                        PrivacyConflictCode::ConflictingIdempotencyKey,
+                        "idempotency_key was already used for a different disclosure decision",
+                    ));
                 }
                 let decided_at = proposal
                     .decision
@@ -1434,6 +1563,7 @@ impl DisclosureStore {
                         published_contribution_id,
                         decided_at,
                     },
+                    published_message_event: None,
                     event,
                 });
             }
@@ -1458,7 +1588,7 @@ impl DisclosureStore {
                      updated_at = ?
                  WHERE disclosure_id = ?",
             )
-            .bind(i64::try_from(next_rev).unwrap_or(1))
+            .bind(checked_i64(next_rev, "revision overflow")?)
             .bind(&req.now)
             .bind(disclosure_id)
             .execute(&mut *tx)
@@ -1475,7 +1605,7 @@ impl DisclosureStore {
                 next_rev,
                 &req.now,
             );
-            let _ = append_privacy_durable_event(
+            let exp_seq = append_privacy_durable_event(
                 &mut tx,
                 &dest_room_id,
                 disclosure_id,
@@ -1488,10 +1618,12 @@ impl DisclosureStore {
             )
             .await?;
             tx.commit().await?;
-            return Err(DisclosureStoreError::Conflict {
-                code: PrivacyConflictCode::ApprovalInvalidated,
-                detail: "disclosure proposal has expired",
-            });
+            let exp_event = load_committed_event(&self.pool, &dest_room_id, exp_seq).await?;
+            return Err(DisclosureStoreError::conflict_with_event(
+                PrivacyConflictCode::ApprovalInvalidated,
+                "disclosure proposal has expired",
+                exp_event,
+            ));
         }
 
         if proposal.status != DisclosureStatus::Pending {
@@ -1505,10 +1637,10 @@ impl DisclosureStore {
                 }
                 DisclosureStatus::Pending => unreachable!(),
             };
-            return Err(DisclosureStoreError::Conflict {
+            return Err(DisclosureStoreError::conflict(
                 code,
-                detail: "disclosure proposal is no longer pending",
-            });
+                "disclosure proposal is no longer pending",
+            ));
         }
 
         // Verify bound content digest, destination room, and audience scope.
@@ -1519,10 +1651,10 @@ impl DisclosureStore {
             || req.expected_audience_scope != proposal.audience_scope
         {
             let _ = tx.rollback().await;
-            return Err(DisclosureStoreError::Conflict {
-                code: PrivacyConflictCode::ApprovalInvalidated,
-                detail: "disclosure content, destination or audience no longer matches the approved binding",
-            });
+            return Err(DisclosureStoreError::conflict(
+                PrivacyConflictCode::ApprovalInvalidated,
+                "disclosure content, destination or audience no longer matches the approved binding",
+            ));
         }
 
         // Verify source service binding is still actively connected if present.
@@ -1556,7 +1688,7 @@ impl DisclosureStore {
                          updated_at = ?
                      WHERE disclosure_id = ?",
                 )
-                .bind(i64::try_from(next_rev).unwrap_or(1))
+                .bind(checked_i64(next_rev, "revision overflow")?)
                 .bind(&req.now)
                 .bind(disclosure_id)
                 .execute(&mut *tx)
@@ -1573,7 +1705,7 @@ impl DisclosureStore {
                     next_rev,
                     &req.now,
                 );
-                let _ = append_privacy_durable_event(
+                let inv_seq = append_privacy_durable_event(
                     &mut tx,
                     &dest_room_id,
                     disclosure_id,
@@ -1586,10 +1718,12 @@ impl DisclosureStore {
                 )
                 .await?;
                 tx.commit().await?;
-                return Err(DisclosureStoreError::Conflict {
-                    code: PrivacyConflictCode::ApprovalInvalidated,
-                    detail: "source service binding was revoked or expired",
-                });
+                let inv_event = load_committed_event(&self.pool, &dest_room_id, inv_seq).await?;
+                return Err(DisclosureStoreError::conflict_with_event(
+                    PrivacyConflictCode::ApprovalInvalidated,
+                    "source service binding was revoked or expired",
+                    inv_event,
+                ));
             }
         }
 
@@ -1599,10 +1733,10 @@ impl DisclosureStore {
             .ok_or(DisclosureStoreError::NotFound)?;
         if is_room_meta_expired(&room_meta, now_dt)? || room_meta.room_status == "archived" {
             let _ = tx.rollback().await;
-            return Err(DisclosureStoreError::Conflict {
-                code: PrivacyConflictCode::ApprovalInvalidated,
-                detail: "destination room is expired or read-only",
-            });
+            return Err(DisclosureStoreError::conflict(
+                PrivacyConflictCode::ApprovalInvalidated,
+                "destination room is expired or read-only",
+            ));
         }
 
         // Verify monotonic policy version hasn't drifted since the proposal was created.
@@ -1622,7 +1756,7 @@ impl DisclosureStore {
                      updated_at = ?
                  WHERE disclosure_id = ?",
             )
-            .bind(i64::try_from(next_rev).unwrap_or(1))
+            .bind(checked_i64(next_rev, "revision overflow")?)
             .bind(&req.now)
             .bind(disclosure_id)
             .execute(&mut *tx)
@@ -1639,7 +1773,7 @@ impl DisclosureStore {
                 next_rev,
                 &req.now,
             );
-            let _ = append_privacy_durable_event(
+            let drift_seq = append_privacy_durable_event(
                 &mut tx,
                 &dest_room_id,
                 disclosure_id,
@@ -1652,26 +1786,28 @@ impl DisclosureStore {
             )
             .await?;
             tx.commit().await?;
-            return Err(DisclosureStoreError::Conflict {
-                code: PrivacyConflictCode::PolicyChanged,
-                detail: "privacy policy version changed after the disclosure proposal was created",
-            });
+            let drift_event = load_committed_event(&self.pool, &dest_room_id, drift_seq).await?;
+            return Err(DisclosureStoreError::conflict_with_event(
+                PrivacyConflictCode::PolicyChanged,
+                "privacy policy version changed after the disclosure proposal was created",
+                drift_event,
+            ));
         }
         if req.expected_policy_version != proposal.policy_version {
             let _ = tx.rollback().await;
-            return Err(DisclosureStoreError::Conflict {
-                code: PrivacyConflictCode::PolicyChanged,
-                detail: "expected_policy_version does not match the disclosure proposal policy_version",
-            });
+            return Err(DisclosureStoreError::conflict(
+                PrivacyConflictCode::PolicyChanged,
+                "expected_policy_version does not match the disclosure proposal policy_version",
+            ));
         }
 
         // Optimistic concurrency revision check.
         if req.expected_revision.get() != proposal.revision {
             let _ = tx.rollback().await;
-            return Err(DisclosureStoreError::Conflict {
-                code: PrivacyConflictCode::StaleRevision,
-                detail: "expected_revision does not match the current disclosure proposal revision",
-            });
+            return Err(DisclosureStoreError::conflict(
+                PrivacyConflictCode::StaleRevision,
+                "expected_revision does not match the current disclosure proposal revision",
+            ));
         }
 
         let next_rev = proposal
@@ -1680,9 +1816,9 @@ impl DisclosureStore {
             .ok_or(DisclosureStoreError::CorruptData("revision overflow"))?;
         let sanitized_note = req.note.as_deref().map(redact_diagnostic_text);
 
-        let (next_status, published_ctb_id, ack_int) = match req.decision {
+        let (next_status, published_ctb_id, published_msg_seq, ack_int) = match req.decision {
             DisclosureDecisionKind::ApproveOnce => {
-                let ctb_id = publish_approved_disclosure_message(
+                let (ctb_id, msg_seq) = publish_approved_disclosure_message(
                     &mut tx,
                     &dest_room_id,
                     &owner_id,
@@ -1690,10 +1826,16 @@ impl DisclosureStore {
                     &req.now,
                 )
                 .await?;
-                (DisclosureStatus::Approved, Some(ctb_id), 1_i64)
+                (
+                    DisclosureStatus::Approved,
+                    Some(ctb_id),
+                    Some(msg_seq),
+                    1_i64,
+                )
             }
             DisclosureDecisionKind::Deny => (
                 DisclosureStatus::Denied,
+                None,
                 None,
                 if req.acknowledge_non_recallable == Some(true) {
                     1_i64
@@ -1720,12 +1862,15 @@ impl DisclosureStore {
         .bind(next_status.as_str())
         .bind(owner_id.as_str())
         .bind(req.decision.as_str())
-        .bind(i64::try_from(active_policy_version).unwrap_or(1))
+        .bind(checked_i64(
+            active_policy_version,
+            "policy_version overflow",
+        )?)
         .bind(ack_int)
         .bind(sanitized_note.as_deref())
         .bind(&req.now)
         .bind(published_ctb_id.as_deref())
-        .bind(i64::try_from(next_rev).unwrap_or(1))
+        .bind(checked_i64(next_rev, "revision overflow")?)
         .bind(&req.now)
         .bind(disclosure_id)
         .execute(&mut *tx)
@@ -1781,6 +1926,10 @@ impl DisclosureStore {
             ))?;
         tx.commit().await?;
 
+        let published_message_event = match published_msg_seq {
+            Some(seq) => Some(load_committed_event(&self.pool, &dest_room_id, seq).await?),
+            None => None,
+        };
         let event = load_committed_event(&self.pool, &dest_room_id, event_seq).await?;
         Ok(DecideDisclosureOutcome {
             result: DisclosureDecisionResult {
@@ -1788,13 +1937,15 @@ impl DisclosureStore {
                 published_contribution_id: published_ctb_id,
                 decided_at: req.now,
             },
+            published_message_event,
             event,
         })
     }
 
-    /// Reads the active [`RoomPrivacyPolicy`] for an authorized room member.
-    /// Temporary rooms default `memory_capture_mode` to `disabled` and surface
-    /// `temporary_room_rules`; expired temporary rooms refuse access.
+    /// Reads the active [`RoomPrivacyPolicy`] for an authorized human room member.
+    /// Bots are denied fail-closed; temporary rooms default `memory_capture_mode`
+    /// to `disabled` and surface `temporary_room_rules`; expired temporary rooms
+    /// refuse access.
     pub async fn get_room_privacy_policy(
         &self,
         caller: &ResolvedCaller,
@@ -1803,6 +1954,21 @@ impl DisclosureStore {
         timestamp_epoch_ms: u64,
     ) -> Result<RoomPrivacyPolicy, DisclosureStoreError> {
         let now_dt = validate_utc_timestamp(now, "now")?;
+        if let Some(bot_attr) = caller.bot_attribution() {
+            return Err(deny_direct(
+                self.policy.mode(),
+                PolicyDenialReason::BotGrantRequired,
+                ProtectedSurface::Rest,
+                OperationKind::Read,
+                Some(caller.initiating_user_id().clone()),
+                Some(bot_attr.acting_bot_id().clone()),
+                Some(room_id.clone()),
+                Some(bot_attr.originating_execution().clone()),
+                None,
+                initial_revision(),
+                timestamp_epoch_ms,
+            ));
+        }
         let mut connection = self.pool.acquire().await?;
 
         let room = load_room_meta(&mut connection, room_id)
@@ -1924,19 +2090,21 @@ impl DisclosureStore {
             {
                 if stored_fp.as_slice() != fingerprint.as_slice() {
                     let _ = tx.rollback().await;
-                    return Err(DisclosureStoreError::Conflict {
-                        code: PrivacyConflictCode::ConflictingIdempotencyKey,
-                        detail: "idempotency_key was already used for a different privacy policy update",
-                    });
+                    return Err(DisclosureStoreError::conflict(
+                        PrivacyConflictCode::ConflictingIdempotencyKey,
+                        "idempotency_key was already used for a different privacy policy update",
+                    ));
                 }
                 if is_room_meta_expired(&room, now_dt)? {
                     let _ = tx.rollback().await;
                     return Err(DisclosureStoreError::RoomExpired);
                 }
                 let policy = load_or_default_room_privacy_policy(&mut tx, &room).await?;
+                let owner_pv = current_owner_policy_version(&mut tx, &owner_id, &req.now).await?;
                 tx.commit().await?;
                 return Ok(UpdateRoomPrivacyPolicyOutcome {
                     policy,
+                    owner_policy_version: owner_pv,
                     invalidated_disclosure_events: Vec::new(),
                 });
             }
@@ -1948,19 +2116,19 @@ impl DisclosureStore {
         }
         if room.room_status == "archived" {
             let _ = tx.rollback().await;
-            return Err(DisclosureStoreError::Conflict {
-                code: PrivacyConflictCode::PolicyChanged,
-                detail: "archived rooms are read-only",
-            });
+            return Err(DisclosureStoreError::conflict(
+                PrivacyConflictCode::PolicyChanged,
+                "archived rooms are read-only",
+            ));
         }
 
         let current_policy = load_or_default_room_privacy_policy(&mut tx, &room).await?;
         if req.expected_policy_version != current_policy.policy_version {
             let _ = tx.rollback().await;
-            return Err(DisclosureStoreError::Conflict {
-                code: PrivacyConflictCode::StaleRevision,
-                detail: "expected_policy_version does not match the current room privacy policy_version",
-            });
+            return Err(DisclosureStoreError::conflict(
+                PrivacyConflictCode::StaleRevision,
+                "expected_policy_version does not match the current room privacy policy_version",
+            ));
         }
 
         let next_policy_version = current_policy
@@ -2012,7 +2180,8 @@ impl DisclosureStore {
         .execute(&mut *tx)
         .await?;
 
-        advance_owner_policy_version(&mut tx, &owner_id, &req.now).await?;
+        let owner_policy_version =
+            advance_owner_policy_version(&mut tx, &owner_id, &req.now).await?;
 
         // Invalidate pending disclosures targeting this room because policy_version changed.
         let invalidated_seqs = invalidate_pending_room_disclosures(
@@ -2066,6 +2235,7 @@ impl DisclosureStore {
 
         Ok(UpdateRoomPrivacyPolicyOutcome {
             policy: updated_policy,
+            owner_policy_version,
             invalidated_disclosure_events,
         })
     }
@@ -2103,12 +2273,380 @@ impl DisclosureStore {
             return Err(DisclosureStoreError::RoomExpired);
         }
         if room.room_kind != "temporary" || room.room_status != "active" {
-            return Err(DisclosureStoreError::Conflict {
-                code: PrivacyConflictCode::PolicyChanged,
-                detail: "only active temporary rooms can be promoted with privacy confirmation",
-            });
+            return Err(DisclosureStoreError::conflict(
+                PrivacyConflictCode::PolicyChanged,
+                "only active temporary rooms can be promoted with privacy confirmation",
+            ));
         }
         Ok(())
+    }
+
+    /// Atomically promotes an active temporary room to persistent storage,
+    /// records the durable [`RoomPromotionConfirmation`], prunes unconfirmed
+    /// temporary messages, updates `room_privacy_policies`, advances the owner's
+    /// global policy epoch, invalidates pending room disclosures, emits
+    /// `room.updated`, and records idempotency in ONE `BEGIN IMMEDIATE`
+    /// SQLite transaction (R016).
+    pub async fn promote_temporary_room_atomically(
+        &self,
+        caller: &ResolvedCaller,
+        room_id: &RoomId,
+        req: AtomicPromotionRequest,
+    ) -> Result<AtomicPromotionOutcome, DisclosureStoreError> {
+        let now_dt = validate_utc_timestamp(&req.now, "now")?;
+        if !req.confirm_promotion {
+            return Err(DisclosureStoreError::Validation(
+                DisclosureValidationError {
+                    field: "confirm_promotion",
+                    code: "confirmation_required",
+                    detail: "confirm_promotion must be true to promote a temporary room",
+                },
+            ));
+        }
+        if let Some(bot_attr) = caller.bot_attribution() {
+            return Err(deny_direct(
+                self.policy.mode(),
+                PolicyDenialReason::BotMutationDenied,
+                ProtectedSurface::Rest,
+                OperationKind::Write,
+                Some(caller.initiating_user_id().clone()),
+                Some(bot_attr.acting_bot_id().clone()),
+                Some(room_id.clone()),
+                Some(bot_attr.originating_execution().clone()),
+                None,
+                initial_revision(),
+                req.timestamp_epoch_ms,
+            ));
+        }
+        let mut unique_ids = BTreeSet::new();
+        for id in &req.retained_content_ids {
+            validate_prefixed_identifier(id, "retained_content_ids")?;
+            if !unique_ids.insert(id.as_str()) {
+                return Err(DisclosureStoreError::Validation(
+                    DisclosureValidationError {
+                        field: "retained_content_ids",
+                        code: "duplicate_items",
+                        detail: "retained_content_ids must not contain duplicates",
+                    },
+                ));
+            }
+        }
+        if let Some(scope) = req.retained_memory_scope.as_deref() {
+            if !VALID_MEMORY_SCOPES.contains(&scope) {
+                return Err(DisclosureStoreError::Validation(
+                    DisclosureValidationError {
+                        field: "retained_memory_scope",
+                        code: "invalid_enum",
+                        detail: "retained_memory_scope must be user_private, user_bot, room_shared or room_bot",
+                    },
+                ));
+            }
+        }
+
+        let owner_id = caller.initiating_user_id().clone();
+        let fingerprint = fingerprint_atomic_promotion(room_id, &req);
+
+        let mut connection = self.pool.acquire().await?;
+        let mut tx = sqlx::Transaction::<sqlx::Sqlite>::begin(
+            &mut *connection,
+            Some(std::borrow::Cow::Borrowed("BEGIN IMMEDIATE")),
+        )
+        .await?;
+
+        let room = load_room_meta(&mut tx, room_id)
+            .await?
+            .ok_or(DisclosureStoreError::NotFound)?;
+        if room.owner_principal_id != owner_id.as_str()
+            || !caller.role().satisfies(PrincipalRole::Owner)
+        {
+            let _ = tx.rollback().await;
+            return Err(deny_direct(
+                self.policy.mode(),
+                PolicyDenialReason::InsufficientRole,
+                ProtectedSurface::Rest,
+                OperationKind::Write,
+                Some(owner_id),
+                None,
+                Some(room_id.clone()),
+                None,
+                None,
+                initial_revision(),
+                req.timestamp_epoch_ms,
+            ));
+        }
+
+        if let Some(key) = req.idempotency_key.as_ref() {
+            if let Some((stored_fp, _, _)) =
+                load_idempotency_record(&mut tx, &owner_id, OP_ROOM_PROMOTE, key).await?
+            {
+                if stored_fp.as_slice() != fingerprint.as_slice() {
+                    let _ = tx.rollback().await;
+                    return Err(DisclosureStoreError::conflict(
+                        PrivacyConflictCode::ConflictingIdempotencyKey,
+                        "idempotency_key was already used for a different room promotion",
+                    ));
+                }
+                if is_room_meta_expired(&room, now_dt)? {
+                    let _ = tx.rollback().await;
+                    return Err(DisclosureStoreError::RoomExpired);
+                }
+                let confirmation = load_latest_promotion_confirmation(&mut tx, room_id)
+                    .await?
+                    .ok_or(DisclosureStoreError::CorruptData(
+                        "promotion confirmation missing on idempotent replay",
+                    ))?;
+                let policy = load_or_default_room_privacy_policy(&mut tx, &room).await?;
+                let owner_pv = current_owner_policy_version(&mut tx, &owner_id, &req.now).await?;
+                tx.commit().await?;
+                return Ok(AtomicPromotionOutcome {
+                    confirmation,
+                    policy,
+                    owner_policy_version: owner_pv,
+                    pruned_message_count: 0,
+                    room_updated_event: None,
+                    invalidated_disclosure_events: Vec::new(),
+                    replayed: true,
+                });
+            }
+        }
+
+        if is_room_meta_expired(&room, now_dt)? {
+            let _ = tx.rollback().await;
+            return Err(DisclosureStoreError::RoomExpired);
+        }
+        if room.room_kind != "temporary" || room.room_status != "active" {
+            let _ = tx.rollback().await;
+            return Err(DisclosureStoreError::conflict(
+                PrivacyConflictCode::PolicyChanged,
+                "only active temporary rooms can be promoted",
+            ));
+        }
+
+        let current_room_rev = current_room_head_revision_raw(&mut tx, room_id).await?;
+        if req.expected_revision != current_room_rev {
+            let _ = tx.rollback().await;
+            return Err(DisclosureStoreError::conflict(
+                PrivacyConflictCode::StaleRevision,
+                "expected_revision does not match the current room revision",
+            ));
+        }
+
+        for content_id in &req.retained_content_ids {
+            let exists_in_room: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                     SELECT 1 FROM room_messages WHERE room_id = ? AND contribution_id = ?
+                 ) OR EXISTS(
+                     SELECT 1 FROM room_mandate_versions WHERE room_id = ? AND artifact_id = ?
+                 ) OR EXISTS(
+                     SELECT 1 FROM resources WHERE room_id = ? AND id = ?
+                 )",
+            )
+            .bind(room_id.as_str())
+            .bind(content_id)
+            .bind(room_id.as_str())
+            .bind(content_id)
+            .bind(room_id.as_str())
+            .bind(content_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !exists_in_room {
+                let _ = tx.rollback().await;
+                return Err(DisclosureStoreError::Validation(
+                    DisclosureValidationError {
+                        field: "retained_content_ids",
+                        code: "unknown_retained_content_id",
+                        detail: "retained_content_ids must reference existing items in this room",
+                    },
+                ));
+            }
+        }
+
+        let next_settings_policy_rev =
+            room.policy_revision
+                .checked_add(1)
+                .ok_or(DisclosureStoreError::CorruptData(
+                    "policy_revision overflow",
+                ))?;
+        sqlx::query(
+            "UPDATE room_settings
+             SET room_kind = 'persistent',
+                 expires_at = NULL,
+                 temporary_ttl_hours = NULL,
+                 purge_within_minutes = NULL,
+                 backup_excluded = 0,
+                 durable_memory_enabled = ?,
+                 policy_revision = ?,
+                 updated_at = ?
+             WHERE room_id = ?",
+        )
+        .bind(if req.enable_durable_memory {
+            1_i64
+        } else {
+            0_i64
+        })
+        .bind(checked_i64(
+            next_settings_policy_rev,
+            "policy_revision overflow",
+        )?)
+        .bind(&req.now)
+        .bind(room_id.as_str())
+        .execute(&mut *tx)
+        .await?;
+
+        ensure_room_resource_row(&mut tx, room_id, room_id.as_str(), &req.now).await?;
+        let (room_revision, room_updated_seq) = advance_room_head_tx(&mut tx, room_id).await?;
+        let room_updated_payload = serde_json::json!({
+            "room_id": room_id.as_str(),
+            "revision": room_revision,
+            "room_kind": "persistent",
+            "room_status": "active",
+            "policy_revision": next_settings_policy_rev,
+            "roster_revision": room.roster_revision,
+            "title": room.title,
+            "purpose": room.purpose,
+            "expires_at": serde_json::Value::Null,
+        });
+        insert_raw_durable_event(
+            &mut tx,
+            room_id,
+            room_updated_seq,
+            room_id.as_str(),
+            u64::try_from(room_revision)
+                .map_err(|_| DisclosureStoreError::CorruptData("invalid room_revision"))?,
+            "room.updated",
+            "mutation",
+            Some(&owner_id),
+            &req.now,
+            &room_updated_payload,
+        )
+        .await?;
+
+        let current_policy = load_or_default_room_privacy_policy(&mut tx, &room).await?;
+        let next_policy_version = current_policy
+            .policy_version
+            .checked_add(1)
+            .ok_or(DisclosureStoreError::CorruptData("policy_version overflow"))?;
+        let promotion_id =
+            derive_promotion_confirmation_id(room_id, &owner_id, next_policy_version, &req.now);
+        let retained_json = serde_json::to_string(&req.retained_content_ids).map_err(|_| {
+            DisclosureStoreError::CorruptData("failed to serialize retained_content_ids")
+        })?;
+
+        sqlx::query(
+            "INSERT INTO room_promotion_confirmations (
+                 promotion_id, room_id, confirmed_by_principal_id, retained_content_ids_json,
+                 retained_memory_scope, audience_scope, retention_policy,
+                 policy_version, confirmed_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&promotion_id)
+        .bind(room_id.as_str())
+        .bind(owner_id.as_str())
+        .bind(&retained_json)
+        .bind(req.retained_memory_scope.as_deref())
+        .bind(req.audience_scope.as_str())
+        .bind(req.retention_policy.as_str())
+        .bind(checked_i64(next_policy_version, "policy_version overflow")?)
+        .bind(&req.now)
+        .execute(&mut *tx)
+        .await?;
+
+        let pruned_message_count =
+            prune_unconfirmed_room_messages(&mut tx, room_id, &req.retained_content_ids).await?;
+
+        let next_capture_mode = if req.enable_durable_memory {
+            MemoryCaptureMode::ExplicitOnly
+        } else {
+            MemoryCaptureMode::Disabled
+        };
+        let providers_json = serde_json::to_string(&current_policy.allowed_service_providers)
+            .map_err(|_| {
+                DisclosureStoreError::CorruptData("failed to serialize allowed_service_providers")
+            })?;
+        upsert_room_privacy_policy_row(
+            &mut tx,
+            room_id,
+            next_policy_version,
+            next_capture_mode,
+            current_policy.memory_recall_enabled,
+            current_policy.allow_service_invocations,
+            &providers_json,
+            None,
+            owner_id.as_str(),
+            &req.now,
+        )
+        .await?;
+
+        let owner_policy_version =
+            advance_owner_policy_version(&mut tx, &owner_id, &req.now).await?;
+        let invalidated_seqs = invalidate_pending_room_disclosures(
+            &mut tx,
+            room_id,
+            "temporary_room_promoted",
+            next_policy_version,
+            &req.now,
+        )
+        .await?;
+
+        if let Some(key) = req.idempotency_key.as_ref() {
+            let room_rev_u64 = u64::try_from(room_revision)
+                .map_err(|_| DisclosureStoreError::CorruptData("invalid room_revision"))?;
+            let last_seq = invalidated_seqs.last().copied().unwrap_or(room_updated_seq);
+            sqlx::query(
+                "INSERT INTO idempotency_records (
+                     principal_id, room_id, operation, idempotency_key, request_fingerprint,
+                     resource_id, room_revision, entity_revision,
+                     first_event_sequence, last_event_sequence, created_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(owner_id.as_str())
+            .bind(room_id.as_str())
+            .bind(OP_ROOM_PROMOTE)
+            .bind(key.as_str())
+            .bind(fingerprint.as_slice())
+            .bind(room_id.as_str())
+            .bind(checked_i64(room_rev_u64, "room_revision overflow")?)
+            .bind(checked_i64(room_rev_u64, "entity_revision overflow")?)
+            .bind(room_updated_seq)
+            .bind(last_seq)
+            .bind(&req.now)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let refreshed_room = load_room_meta(&mut tx, room_id)
+            .await?
+            .ok_or(DisclosureStoreError::NotFound)?;
+        let updated_policy = load_or_default_room_privacy_policy(&mut tx, &refreshed_room).await?;
+        tx.commit().await?;
+
+        let room_updated_event =
+            Some(load_committed_event(&self.pool, room_id, room_updated_seq).await?);
+        let mut invalidated_disclosure_events = Vec::with_capacity(invalidated_seqs.len());
+        for seq in invalidated_seqs {
+            invalidated_disclosure_events
+                .push(load_committed_event(&self.pool, room_id, seq).await?);
+        }
+
+        Ok(AtomicPromotionOutcome {
+            confirmation: RoomPromotionConfirmation {
+                promotion_id,
+                room_id: room_id.as_str().to_owned(),
+                confirmed_by_principal_id: owner_id.as_str().to_owned(),
+                retained_content_ids: req.retained_content_ids,
+                retained_memory_scope: req.retained_memory_scope,
+                audience_scope: req.audience_scope,
+                retention_policy: req.retention_policy,
+                policy_version: next_policy_version,
+                confirmed_at: req.now,
+            },
+            policy: updated_policy,
+            owner_policy_version,
+            pruned_message_count,
+            room_updated_event,
+            invalidated_disclosure_events,
+            replayed: false,
+        })
     }
 
     /// Returns `true` when `room_id` is an expired temporary room at `now`.
@@ -2244,10 +2782,12 @@ impl DisclosureStore {
                 confirmed_at: row.try_get("confirmed_at")?,
             };
             let policy = load_or_default_room_privacy_policy(&mut tx, &room).await?;
+            let owner_pv = current_owner_policy_version(&mut tx, &owner_id, &req.now).await?;
             tx.commit().await?;
             return Ok(RecordPromotionConfirmationOutcome {
                 confirmation,
                 policy,
+                owner_policy_version: owner_pv,
                 pruned_message_count: 0,
                 invalidated_disclosure_events: Vec::new(),
             });
@@ -2279,7 +2819,7 @@ impl DisclosureStore {
         .bind(req.retained_memory_scope.as_deref())
         .bind(req.audience_scope.as_str())
         .bind(req.retention_policy.as_str())
-        .bind(i64::try_from(next_policy_version).unwrap_or(1))
+        .bind(checked_i64(next_policy_version, "policy_version overflow")?)
         .bind(&req.now)
         .execute(&mut *tx)
         .await?;
@@ -2313,7 +2853,8 @@ impl DisclosureStore {
         )
         .await?;
 
-        advance_owner_policy_version(&mut tx, &owner_id, &req.now).await?;
+        let owner_policy_version =
+            advance_owner_policy_version(&mut tx, &owner_id, &req.now).await?;
         let invalidated_seqs = invalidate_pending_room_disclosures(
             &mut tx,
             room_id,
@@ -2348,6 +2889,7 @@ impl DisclosureStore {
                 confirmed_at: req.now,
             },
             policy: updated_policy,
+            owner_policy_version,
             pruned_message_count,
             invalidated_disclosure_events,
         })
@@ -2422,9 +2964,10 @@ impl DisclosureStore {
         Ok(confirmations)
     }
 
-    /// Commits a metadata-only durable `service.revoked` event on `room_id`
-    /// matching `contracts/events.yaml` and returns the committed
-    /// [`PrivacyDurableEvent`] for per-principal authorized SSE broadcast and replay.
+    /// Commits a metadata-only durable `service.revoked` event on an ACTIVE,
+    /// non-expired `room_id` matching `contracts/events.yaml` and returns the
+    /// committed [`PrivacyDurableEvent`] for per-principal authorized SSE
+    /// broadcast and replay. Refuses archived or expired rooms.
     #[allow(clippy::too_many_arguments)]
     pub async fn append_service_revoked_event(
         &self,
@@ -2441,7 +2984,7 @@ impl DisclosureStore {
         revoked_at: &str,
     ) -> Result<PrivacyDurableEvent, DisclosureStoreError> {
         validate_prefixed_identifier(binding_id, "binding_id")?;
-        let _ = validate_utc_timestamp(revoked_at, "revoked_at")?;
+        let now_dt = validate_utc_timestamp(revoked_at, "revoked_at")?;
         let status_str = match status {
             ServiceConnectionStatus::Revoked => "revoked",
             ServiceConnectionStatus::Unavailable => "unavailable",
@@ -2466,6 +3009,21 @@ impl DisclosureStore {
             Some(std::borrow::Cow::Borrowed("BEGIN IMMEDIATE")),
         )
         .await?;
+
+        let room = load_room_meta(&mut tx, room_id)
+            .await?
+            .ok_or(DisclosureStoreError::NotFound)?;
+        if is_room_meta_expired(&room, now_dt)? {
+            let _ = tx.rollback().await;
+            return Err(DisclosureStoreError::RoomExpired);
+        }
+        if room.room_status != "active" {
+            let _ = tx.rollback().await;
+            return Err(DisclosureStoreError::conflict(
+                PrivacyConflictCode::PolicyChanged,
+                "cannot append revocation events to archived or inactive rooms",
+            ));
+        }
 
         let seq = append_privacy_durable_event(
             &mut tx,
@@ -2498,15 +3056,32 @@ impl DisclosureStore {
         Ok(seq.unwrap_or(0))
     }
 
+    /// Returns the highest durable `service.revoked` sequence committed in `room_id`,
+    /// providing restart-safe and offline-member revocation watermarks.
+    pub async fn durable_service_revoked_watermark(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<Option<i64>, DisclosureStoreError> {
+        let mut connection = self.pool.acquire().await?;
+        let max_seq: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(room_sequence) FROM durable_events
+             WHERE room_id = ? AND event_type = 'service.revoked'",
+        )
+        .bind(room_id.as_str())
+        .fetch_one(&mut *connection)
+        .await?;
+        Ok(max_seq)
+    }
+
     /// Reads committed durable events for `room_id` with `room_sequence > after_sequence`
-    /// (bounded by `limit`) together with `(first_retained_sequence, latest_sequence)`
-    /// for authorized per-principal SSE replay.
+    /// (bounded by `limit`) together with `(first_retained_sequence, latest_sequence,
+    /// events, truncated)` for authorized per-principal SSE replay.
     pub async fn replay_room_events(
         &self,
         room_id: &RoomId,
         after_sequence: i64,
         limit: usize,
-    ) -> Result<(i64, i64, Vec<PrivacyDurableEvent>), DisclosureStoreError> {
+    ) -> Result<(i64, i64, Vec<PrivacyDurableEvent>, bool), DisclosureStoreError> {
         let mut connection = self.pool.acquire().await?;
         let head: Option<i64> = sqlx::query_scalar(
             "SELECT last_event_sequence FROM room_mutation_heads WHERE room_id = ?",
@@ -2523,7 +3098,12 @@ impl DisclosureStore {
         .await?;
         let first_retained = floor.unwrap_or(1);
 
-        let rows: Vec<RawDurableEventRow> = sqlx::query_as(
+        let fetch_limit = checked_i64(
+            u64::try_from(limit.saturating_add(1))
+                .map_err(|_| DisclosureStoreError::CorruptData("replay limit overflow"))?,
+            "replay limit overflow",
+        )?;
+        let mut rows: Vec<RawDurableEventRow> = sqlx::query_as(
             "SELECT event_id, room_id, room_sequence, event_type, entity_id,
                     entity_revision, cause_kind, actor_principal_id, occurred_at, payload_json
              FROM durable_events
@@ -2533,35 +3113,77 @@ impl DisclosureStore {
         )
         .bind(room_id.as_str())
         .bind(after_sequence)
-        .bind(i64::try_from(limit).unwrap_or(10_000))
+        .bind(fetch_limit)
         .fetch_all(&mut *connection)
         .await?;
+
+        let truncated = rows.len() > limit;
+        if truncated {
+            rows.truncate(limit);
+        }
 
         let mut events = Vec::with_capacity(rows.len());
         for row in rows {
             events.push(decode_privacy_durable_event(row)?);
         }
-        Ok((first_retained, latest_sequence, events))
+        Ok((first_retained, latest_sequence, events, truncated))
     }
 
-    /// Lists all active rooms owned by `owner_principal_id` (used to propagate
-    /// `service.revoked` durable events and SSE notifications to rooms where the
-    /// owner has active streams).
+    /// Lists all ACTIVE, non-expired rooms owned by `owner_principal_id` at `now`
+    /// (excluding archived and expired temporary rooms).
     pub async fn list_owner_room_ids(
         &self,
         owner_principal_id: &PrincipalId,
+        now: &str,
     ) -> Result<Vec<RoomId>, DisclosureStoreError> {
+        let now_dt = validate_utc_timestamp(now, "now")?;
         let mut connection = self.pool.acquire().await?;
-        let rows: Vec<String> =
-            sqlx::query_scalar("SELECT id FROM rooms WHERE owner_principal_id = ? ORDER BY id ASC")
-                .bind(owner_principal_id.as_str())
-                .fetch_all(&mut *connection)
-                .await?;
-        rows.into_iter()
-            .map(|id| {
-                RoomId::parse(id).map_err(|_| DisclosureStoreError::CorruptData("invalid room id"))
-            })
-            .collect()
+        let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT r.id,
+                    COALESCE(s.room_kind, 'persistent') AS room_kind,
+                    COALESCE(s.room_status, 'active') AS room_status,
+                    s.expires_at
+             FROM rooms r
+             LEFT JOIN room_settings s ON s.room_id = r.id
+             WHERE r.owner_principal_id = ?
+             ORDER BY r.id ASC",
+        )
+        .bind(owner_principal_id.as_str())
+        .fetch_all(&mut *connection)
+        .await?;
+        let mut active = Vec::new();
+        for (id, kind, status, expires_at) in rows {
+            if status != "active" {
+                continue;
+            }
+            if kind == "temporary" {
+                if let Some(exp) = expires_at.as_deref() {
+                    if validate_utc_timestamp(exp, "expires_at")? <= now_dt {
+                        continue;
+                    }
+                }
+            }
+            active.push(
+                RoomId::parse(id)
+                    .map_err(|_| DisclosureStoreError::CorruptData("invalid room id"))?,
+            );
+        }
+        Ok(active)
+    }
+
+    /// Returns `true` if `room_id` exists, is `active`, and is not an expired
+    /// temporary room at `now`.
+    pub async fn is_room_active(
+        &self,
+        room_id: &RoomId,
+        now: &str,
+    ) -> Result<bool, DisclosureStoreError> {
+        let now_dt = validate_utc_timestamp(now, "now")?;
+        let mut connection = self.pool.acquire().await?;
+        let Some(room) = load_room_meta(&mut connection, room_id).await? else {
+            return Ok(false);
+        };
+        Ok(room.room_status == "active" && !is_room_meta_expired(&room, now_dt)?)
     }
 }
 
@@ -2572,12 +3194,16 @@ impl DisclosureStore {
 struct RoomMeta {
     room_id: String,
     owner_principal_id: String,
+    title: String,
+    purpose: Option<String>,
     room_kind: String,
     room_status: String,
     expires_at: Option<String>,
     temporary_ttl_hours: Option<i64>,
     purge_within_minutes: Option<i64>,
     durable_memory_enabled: bool,
+    policy_revision: u64,
+    roster_revision: u64,
     updated_at: String,
 }
 
@@ -2586,13 +3212,16 @@ async fn load_room_meta(
     room_id: &RoomId,
 ) -> Result<Option<RoomMeta>, DisclosureStoreError> {
     let row = sqlx::query(
-        "SELECT r.id, r.owner_principal_id, r.created_at,
+        "SELECT r.id, r.owner_principal_id, r.title, r.created_at,
+                s.purpose,
                 COALESCE(s.room_kind, 'persistent') AS room_kind,
                 COALESCE(s.room_status, 'active') AS room_status,
                 s.expires_at,
                 s.temporary_ttl_hours,
                 s.purge_within_minutes,
                 COALESCE(s.durable_memory_enabled, 1) AS durable_memory_enabled,
+                COALESCE(s.policy_revision, 0) AS policy_revision,
+                COALESCE(s.roster_revision, 0) AS roster_revision,
                 COALESCE(s.updated_at, r.created_at) AS updated_at
          FROM rooms r
          LEFT JOIN room_settings s ON s.room_id = r.id
@@ -2606,16 +3235,65 @@ async fn load_room_meta(
         return Ok(None);
     };
     let durable_memory_int: i64 = row.try_get("durable_memory_enabled")?;
+    let policy_rev_i64: i64 = row.try_get("policy_revision")?;
+    let roster_rev_i64: i64 = row.try_get("roster_revision")?;
     Ok(Some(RoomMeta {
         room_id: row.try_get("id")?,
         owner_principal_id: row.try_get("owner_principal_id")?,
+        title: row.try_get("title")?,
+        purpose: row.try_get("purpose")?,
         room_kind: row.try_get("room_kind")?,
         room_status: row.try_get("room_status")?,
         expires_at: row.try_get("expires_at")?,
         temporary_ttl_hours: row.try_get("temporary_ttl_hours")?,
         purge_within_minutes: row.try_get("purge_within_minutes")?,
         durable_memory_enabled: durable_memory_int != 0,
+        policy_revision: u64::try_from(policy_rev_i64)
+            .map_err(|_| DisclosureStoreError::CorruptData("invalid policy_revision"))?,
+        roster_revision: u64::try_from(roster_rev_i64)
+            .map_err(|_| DisclosureStoreError::CorruptData("invalid roster_revision"))?,
         updated_at: row.try_get("updated_at")?,
+    }))
+}
+
+async fn load_latest_promotion_confirmation(
+    conn: &mut SqliteConnection,
+    room_id: &RoomId,
+) -> Result<Option<RoomPromotionConfirmation>, DisclosureStoreError> {
+    let row = sqlx::query(
+        "SELECT promotion_id, room_id, confirmed_by_principal_id, retained_content_ids_json,
+                retained_memory_scope, audience_scope, retention_policy,
+                policy_version, confirmed_at
+         FROM room_promotion_confirmations
+         WHERE room_id = ?
+         ORDER BY confirmed_at DESC, promotion_id DESC
+         LIMIT 1",
+    )
+    .bind(room_id.as_str())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let retained_json: String = row.try_get("retained_content_ids_json")?;
+    let retained_content_ids: Vec<String> = serde_json::from_str(&retained_json)
+        .map_err(|_| DisclosureStoreError::CorruptData("invalid retained_content_ids_json"))?;
+    let audience_raw: String = row.try_get("audience_scope")?;
+    let retention_raw: String = row.try_get("retention_policy")?;
+    let policy_version_i64: i64 = row.try_get("policy_version")?;
+    Ok(Some(RoomPromotionConfirmation {
+        promotion_id: row.try_get("promotion_id")?,
+        room_id: row.try_get("room_id")?,
+        confirmed_by_principal_id: row.try_get("confirmed_by_principal_id")?,
+        retained_content_ids,
+        retained_memory_scope: row.try_get("retained_memory_scope")?,
+        audience_scope: DisclosureAudienceScope::parse(&audience_raw)
+            .map_err(|_| DisclosureStoreError::CorruptData("invalid audience_scope"))?,
+        retention_policy: PromotionRetentionPolicy::parse(&retention_raw)
+            .map_err(|_| DisclosureStoreError::CorruptData("invalid retention_policy"))?,
+        policy_version: u64::try_from(policy_version_i64)
+            .map_err(|_| DisclosureStoreError::CorruptData("invalid policy_version"))?,
+        confirmed_at: row.try_get("confirmed_at")?,
     }))
 }
 
@@ -2827,7 +3505,7 @@ async fn advance_owner_policy_version(
          SET policy_version = ?, updated_at = ?
          WHERE owner_principal_id = ?",
     )
-    .bind(i64::try_from(next).unwrap_or(1))
+    .bind(checked_i64(next, "policy_version overflow")?)
     .bind(now)
     .bind(owner_id.as_str())
     .execute(&mut *conn)
@@ -2986,16 +3664,19 @@ async fn publish_approved_disclosure_message(
     owner_id: &PrincipalId,
     proposal: &DisclosureProposal,
     now: &str,
-) -> Result<String, DisclosureStoreError> {
-    let requester_exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principals WHERE id = ?)")
+) -> Result<(String, i64), DisclosureStoreError> {
+    let requester_row: Option<(String, String)> =
+        sqlx::query_as("SELECT kind, display_name FROM principals WHERE id = ?")
             .bind(&proposal.requester_bot_id)
-            .fetch_one(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
-    let author_principal_id = if requester_exists {
-        proposal.requester_bot_id.as_str()
-    } else {
-        owner_id.as_str()
+    let (author_principal_id, author_kind, author_display_name) = match requester_row {
+        Some((kind, display_name)) => (proposal.requester_bot_id.as_str(), kind, display_name),
+        None => (
+            owner_id.as_str(),
+            "human".to_owned(),
+            proposal.requester_display_name.clone(),
+        ),
     };
 
     let next_order: i64 = sqlx::query_scalar(
@@ -3004,14 +3685,8 @@ async fn publish_approved_disclosure_message(
     .bind(room_id.as_str())
     .fetch_one(&mut *tx)
     .await?;
-
-    let next_room_seq: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(last_event_sequence, 0) + 1 FROM room_mutation_heads WHERE room_id = ?",
-    )
-    .bind(room_id.as_str())
-    .fetch_optional(&mut *tx)
-    .await?
-    .unwrap_or(1);
+    let order_u64 = u64::try_from(next_order.max(1))
+        .map_err(|_| DisclosureStoreError::CorruptData("invalid message_order"))?;
 
     let mut hasher = Sha256::new();
     hasher.update(b"terminalq:disclosure_publish:v1\0");
@@ -3022,6 +3697,39 @@ async fn publish_approved_disclosure_message(
     hasher.update(next_order.to_be_bytes());
     let digest = hasher.finalize();
     let contribution_id = format!("ctb_{}", encode_hex(&digest[..12]));
+
+    let title = format!(
+        "Approved disclosure from {}",
+        proposal.requester_display_name
+    );
+    let contribution_payload = serde_json::json!({
+        "contribution_id": contribution_id,
+        "order": order_u64,
+        "author": {
+            "principal_id": author_principal_id,
+            "kind": author_kind,
+            "display_name": author_display_name,
+        },
+        "contribution_kind": "synthesis",
+        "title": title,
+        "summary": proposal.proposed_summary,
+        "status": "filed",
+    });
+
+    // Emit a dedicated durable `contribution.created` event so room_messages.room_seq
+    // matches its own room-visible event and NEVER collides with `disclosure.resolved`.
+    let msg_seq = append_privacy_durable_event(
+        tx,
+        room_id,
+        &contribution_id,
+        1,
+        "contribution.created",
+        "mutation",
+        Some(owner_id),
+        now,
+        &contribution_payload,
+    )
+    .await?;
 
     let audience_json = match proposal.audience_scope {
         DisclosureAudienceScope::OwnerOnly => serde_json::json!([owner_id.as_str()]).to_string(),
@@ -3040,13 +3748,10 @@ async fn publish_approved_disclosure_message(
     )
     .bind(&contribution_id)
     .bind(room_id.as_str())
-    .bind(next_room_seq.max(1))
+    .bind(msg_seq)
     .bind(next_order.max(1))
     .bind(author_principal_id)
-    .bind(format!(
-        "Approved disclosure from {}",
-        proposal.requester_display_name
-    ))
+    .bind(&title)
     .bind(&proposal.proposed_summary)
     .bind(&proposal.proposed_summary)
     .bind(&audience_json)
@@ -3054,7 +3759,7 @@ async fn publish_approved_disclosure_message(
     .execute(&mut *tx)
     .await?;
 
-    Ok(contribution_id)
+    Ok((contribution_id, msg_seq))
 }
 
 async fn invalidate_pending_room_disclosures(
@@ -3077,7 +3782,7 @@ async fn invalidate_pending_room_disclosures(
     let mut emitted_seqs = Vec::with_capacity(pending.len());
     for (disclosure_id, owner_principal_id, rev) in pending {
         let next_rev = u64::try_from(rev)
-            .unwrap_or(1)
+            .map_err(|_| DisclosureStoreError::CorruptData("invalid disclosure revision"))?
             .checked_add(1)
             .ok_or(DisclosureStoreError::CorruptData("revision overflow"))?;
         sqlx::query(
@@ -3089,7 +3794,7 @@ async fn invalidate_pending_room_disclosures(
              WHERE disclosure_id = ?",
         )
         .bind(reason)
-        .bind(i64::try_from(next_rev).unwrap_or(1))
+        .bind(checked_i64(next_rev, "revision overflow")?)
         .bind(now)
         .bind(&disclosure_id)
         .execute(&mut *tx)
@@ -3343,7 +4048,7 @@ async fn advance_room_head_tx(
     Ok((next_rev, next_seq))
 }
 
-async fn current_room_head_revision(
+async fn current_room_head_revision_raw(
     tx: &mut SqliteConnection,
     room_id: &RoomId,
 ) -> Result<u64, DisclosureStoreError> {
@@ -3352,7 +4057,56 @@ async fn current_room_head_revision(
             .bind(room_id.as_str())
             .fetch_optional(&mut *tx)
             .await?;
-    Ok(u64::try_from(rev.unwrap_or(1).max(1)).unwrap_or(1))
+    u64::try_from(rev.unwrap_or(0))
+        .map_err(|_| DisclosureStoreError::CorruptData("invalid room revision"))
+}
+
+async fn current_room_head_revision(
+    tx: &mut SqliteConnection,
+    room_id: &RoomId,
+) -> Result<u64, DisclosureStoreError> {
+    let rev = current_room_head_revision_raw(tx, room_id).await?;
+    Ok(rev.max(1))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_raw_durable_event(
+    tx: &mut SqliteConnection,
+    room_id: &RoomId,
+    seq: i64,
+    entity_id: &str,
+    entity_revision: u64,
+    event_type: &str,
+    cause_kind: &str,
+    actor_principal_id: Option<&PrincipalId>,
+    occurred_at: &str,
+    payload: &serde_json::Value,
+) -> Result<(), DisclosureStoreError> {
+    let event_id_str = derive_event_id(room_id, seq, event_type, entity_id, occurred_at);
+    let payload_json = serde_json::to_string(payload)
+        .map_err(|_| DisclosureStoreError::CorruptData("failed to serialize event payload"))?;
+    sqlx::query(
+        "INSERT INTO durable_events (
+             event_id, room_id, room_sequence, event_type, entity_id, entity_revision,
+             cause_kind, actor_principal_id, occurred_at, payload_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&event_id_str)
+    .bind(room_id.as_str())
+    .bind(seq)
+    .bind(event_type)
+    .bind(entity_id)
+    .bind(checked_i64(
+        entity_revision.max(1),
+        "entity_revision overflow",
+    )?)
+    .bind(cause_kind)
+    .bind(actor_principal_id.map(PrincipalId::as_str))
+    .bind(occurred_at)
+    .bind(&payload_json)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3392,7 +4146,10 @@ async fn append_privacy_durable_event(
     .bind(seq)
     .bind(event_type)
     .bind(entity_id)
-    .bind(i64::try_from(entity_revision.max(1)).unwrap_or(1))
+    .bind(checked_i64(
+        entity_revision.max(1),
+        "entity_revision overflow",
+    )?)
     .bind(cause_kind)
     .bind(actor_principal_id.map(PrincipalId::as_str))
     .bind(occurred_at)
@@ -3486,7 +4243,7 @@ async fn upsert_room_privacy_policy_row(
                  updated_at = ?
              WHERE room_id = ?",
         )
-        .bind(i64::try_from(policy_version).unwrap_or(1))
+        .bind(checked_i64(policy_version, "policy_version overflow")?)
         .bind(memory_capture_mode.as_str())
         .bind(if memory_recall_enabled { 1_i64 } else { 0_i64 })
         .bind(if allow_service_invocations {
@@ -3512,7 +4269,7 @@ async fn upsert_room_privacy_policy_row(
              ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, 1, ?, ?, ?)",
         )
         .bind(room_id.as_str())
-        .bind(i64::try_from(policy_version).unwrap_or(1))
+        .bind(checked_i64(policy_version, "policy_version overflow")?)
         .bind(memory_capture_mode.as_str())
         .bind(if memory_recall_enabled { 1_i64 } else { 0_i64 })
         .bind(if allow_service_invocations {
@@ -3597,14 +4354,46 @@ async fn record_idempotency(
     .bind(key.as_str())
     .bind(fingerprint.as_slice())
     .bind(resource_id)
-    .bind(i64::try_from(room_revision.max(1)).unwrap_or(1))
-    .bind(i64::try_from(entity_revision.max(1)).unwrap_or(1))
+    .bind(checked_i64(room_revision.max(1), "room_revision overflow")?)
+    .bind(checked_i64(
+        entity_revision.max(1),
+        "entity_revision overflow",
+    )?)
     .bind(event_seq.max(1))
     .bind(event_seq.max(1))
     .bind(created_at)
     .execute(&mut *tx)
     .await?;
     Ok(())
+}
+
+fn fingerprint_atomic_promotion(room_id: &RoomId, req: &AtomicPromotionRequest) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"terminalq:room_promote_atomic:v1\0");
+    hasher.update(room_id.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update([
+        u8::from(req.confirm_promotion),
+        u8::from(req.enable_durable_memory),
+    ]);
+    hasher.update(req.expected_revision.to_be_bytes());
+    hasher.update((req.retained_content_ids.len() as u64).to_be_bytes());
+    for id in &req.retained_content_ids {
+        hasher.update((id.len() as u64).to_be_bytes());
+        hasher.update(id.as_bytes());
+    }
+    match req.retained_memory_scope.as_deref() {
+        Some(scope) => {
+            hasher.update([1_u8]);
+            hasher.update((scope.len() as u64).to_be_bytes());
+            hasher.update(scope.as_bytes());
+        }
+        None => hasher.update([0_u8]),
+    }
+    hasher.update(req.audience_scope.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(req.retention_policy.as_str().as_bytes());
+    hasher.finalize().into()
 }
 
 fn fingerprint_decide_disclosure(disclosure_id: &str, req: &DecideDisclosureRequest) -> [u8; 32] {

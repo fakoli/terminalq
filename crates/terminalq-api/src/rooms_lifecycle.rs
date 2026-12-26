@@ -107,19 +107,20 @@ pub struct RoomPromotionHookContext {
 }
 
 /// Optional privacy-confirmation hook invoked by `POST /api/v1/rooms/{room_id}/promote`
-/// so PRD-4 enforces retained-content, audience and retention confirmation without
-/// duplicating the route path.
+/// so PRD-4 enforces retained-content, audience and retention confirmation atomically
+/// in a single transaction without duplicating the route path.
 pub trait RoomPromotionPrivacyHook: Send + Sync {
-    fn before_promote<'a>(
+    /// Atomically validates privacy confirmation fields, promotes the active
+    /// temporary room to persistent, records durable promotion confirmation,
+    /// prunes unconfirmed temporary messages, updates room privacy policy, and
+    /// returns the resulting [`RoomDetailRecord`] (or an HTTP problem [`Response`]).
+    fn promote_room<'a>(
         &'a self,
         ctx: &'a RoomPromotionHookContext,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Response>> + Send + 'a>>;
-
-    fn after_promote<'a>(
-        &'a self,
-        ctx: &'a RoomPromotionHookContext,
-        promoted: &'a RoomDetailRecord,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Response>> + Send + 'a>>;
+        room_store: &'a RoomLifecycleStore,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<RoomDetailRecord, Response>> + Send + 'a>,
+    >;
 }
 
 /// Shared state for `/api/v1/rooms` lifecycle handlers.
@@ -711,10 +712,10 @@ async fn promote_room(
         Err(errors) => return ProblemDetails::validation(&instance, errors).into_response(),
     };
 
-    let hook_ctx = state.promotion_privacy_hook.as_ref().map(|_| {
+    if let Some(hook) = state.promotion_privacy_hook.as_ref() {
         let actor_is_bot = routes::authenticated_session(&state.auth, &headers)
             .is_some_and(|session| session.principal.kind == "bot");
-        RoomPromotionHookContext {
+        let ctx = RoomPromotionHookContext {
             room_id: command.room_id.clone(),
             actor_principal_id: command.actor_principal_id.clone(),
             actor_is_bot,
@@ -731,26 +732,15 @@ async fn promote_room(
                 .map(|k| k.as_str().to_owned()),
             now: command.now.clone(),
             instance: instance.clone(),
-        }
-    });
-
-    if let (Some(hook), Some(ctx)) = (state.promotion_privacy_hook.as_ref(), hook_ctx.as_ref()) {
-        if let Err(response) = hook.before_promote(ctx).await {
-            return response;
-        }
+        };
+        return match hook.promote_room(&ctx, &state.store).await {
+            Ok(detail) => routes::json_response(StatusCode::OK, detail),
+            Err(response) => response,
+        };
     }
 
     match state.store.promote_room(command).await {
-        Ok(detail) => {
-            if let (Some(hook), Some(ctx)) =
-                (state.promotion_privacy_hook.as_ref(), hook_ctx.as_ref())
-            {
-                if let Err(response) = hook.after_promote(ctx, &detail).await {
-                    return response;
-                }
-            }
-            routes::json_response(StatusCode::OK, detail)
-        }
+        Ok(detail) => routes::json_response(StatusCode::OK, detail),
         Err(error) => lifecycle_error_response(&instance, error, true),
     }
 }

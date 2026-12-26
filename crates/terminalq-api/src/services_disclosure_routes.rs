@@ -35,7 +35,10 @@ use crate::errors::{
 use crate::policy_guard::{
     apply_no_store_headers, extract_client_supplied_principals, validate_loopback_host_and_origin,
 };
-use crate::rooms_lifecycle::{RoomPromotionHookContext, RoomPromotionPrivacyHook};
+use crate::rooms_lifecycle::{
+    RoomPromotionHookContext, RoomPromotionPrivacyHook, RoomsLifecycleState,
+    router_with_state as rooms_router_with_state,
+};
 use crate::routes;
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -55,6 +58,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use terminalq_domain::bot::BotId;
 use terminalq_domain::bot_run::BotRunId;
 use terminalq_domain::identity::{Principal, PrincipalId, PrincipalKind};
@@ -64,22 +68,25 @@ use terminalq_domain::policy::{
     PrincipalRole, ProtectedSurface, ResolvedCaller,
 };
 use terminalq_domain::room::RoomId;
-use terminalq_runtime::revocation_bus::{AccountRef, RevocationBus, ServiceBindingRegistration};
+use terminalq_runtime::revocation_bus::{
+    AccountRef, RevocationBus, RevocationError, ServiceBindingRegistration,
+};
 use terminalq_store::disclosures::{
-    DecideDisclosureRequest, DisclosureAudienceScope, DisclosureDecisionKind, DisclosureList,
-    DisclosureStatus, DisclosureStore, DisclosureStoreError, ListDisclosuresFilter,
-    MemoryCaptureMode, PRIVACY_DURABLE_EVENT_TYPES, PrivacyDurableEvent, PromotionRetentionPolicy,
-    RecordPromotionConfirmationRequest, RoomPrivacyPolicy, TemporaryRoomPrivacyRules,
+    AtomicPromotionRequest, DecideDisclosureRequest, DisclosureAudienceScope,
+    DisclosureDecisionKind, DisclosureList, DisclosureStatus, DisclosureStore,
+    DisclosureStoreError, ListDisclosuresFilter, MemoryCaptureMode, PRIVACY_DURABLE_EVENT_TYPES,
+    PrivacyDurableEvent, PromotionRetentionPolicy, RoomPrivacyPolicy, TemporaryRoomPrivacyRules,
     UpdateRoomPrivacyPolicyRequest, default_temporary_room_privacy_rules,
 };
 use terminalq_store::events::{EventStore, EventStoreError, ReplayCursor};
-use terminalq_store::room_lifecycle::RoomDetailRecord;
+use terminalq_store::room_lifecycle::{RoomDetailRecord, RoomLifecycleStore};
 use terminalq_store::service_bindings::{
     ConnectServiceBindingRequest, PrivacyConflictCode, RevokeServiceBindingRequest, ServiceBinding,
     ServiceBindingError, ServiceBindingStore, ServiceConnectionStatus, ServiceProcessingPolicy,
     ServiceProviderKind, UpdateServiceBindingRequest, VaultStatus,
 };
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 const ME_SERVICES_PATH: &str = "/api/v1/me/services";
 const ME_SERVICE_ITEM_PATH: &str = "/api/v1/me/services/{binding_id}";
@@ -98,9 +105,12 @@ const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
 const MAX_IDENTIFIER_LEN: usize = 128;
 const DEFAULT_LIST_LIMIT: usize = 50;
 const MAX_LIST_LIMIT: usize = 100;
+const MAX_SERVICE_IDEMPOTENCY_ENTRIES: usize = 1_024;
 const SSE_SUBSCRIBER_QUEUE_BOUND: usize = 64;
 const SSE_REPLAY_EVENT_CAP: usize = 10_000;
+const SSE_REPLAY_BYTE_CAP: usize = 8 * 1024 * 1024;
 const SSE_SUBSCRIBER_CAP: usize = 1_024;
+const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Frozen OpenAPI constants for `components.schemas.PrivacyConflictProblem` (HTTP 409).
 pub const PROBLEM_SAFE_TYPE_PRIVACY_CONFLICT: &str =
@@ -294,6 +304,17 @@ impl AuthorizedSseFrame {
             }),
         }
     }
+
+    fn heartbeat(room_id: &RoomId, at: DateTime<Utc>) -> Self {
+        Self {
+            id: None,
+            event: "heartbeat".to_owned(),
+            data: serde_json::json!({
+                "at": at.to_rfc3339_opts(SecondsFormat::Secs, true),
+                "room_id": room_id.as_str(),
+            }),
+        }
+    }
 }
 
 const RESET_NONE: u8 = 0;
@@ -313,11 +334,9 @@ struct AuthorizedSseHubInner {
     subscribers: HashMap<u64, AuthorizedSubscriber>,
     /// Per `(room_id, principal_id)` watermark sequence at which authorization
     /// changed (service revocation, room policy tightening, member removal).
-    /// Any replay request with `Last-Event-ID < watermark` receives
-    /// `reset (reason: authorization_changed)` instead of replaying stale events.
+    /// Combined with durable `service.revoked` sequences in SQLite so offline
+    /// room members and restarts preserve revocation boundaries.
     auth_change_watermarks: HashMap<(String, String), i64>,
-    /// Revoked service binding IDs tracked for defense-in-depth replay filtering.
-    revoked_binding_ids: HashSet<String>,
 }
 
 /// Per-principal authorized SSE delivery and replay service.
@@ -327,15 +346,20 @@ struct AuthorizedSseHubInner {
 ///   replay (no client-side filtering; non-owners never observe another user's
 ///   `service.revoked`, `disclosure.requested`, `disclosure.resolved`,
 ///   `memory.updated` or `deletion.progressed` events).
-/// - Expired temporary rooms are refused before opening a stream.
-/// - Revocation / authorization changes emit `reset (reason: authorization_changed)`
-///   to affected streams and on replay across the revocation boundary without
-///   exposing revoked resources.
+/// - Contiguous per-stream `room_seq`: when a non-owner's stream would cross a
+///   hidden owner-private sequence, the server emits `reset (reason:
+///   authorization_changed)` rather than emitting a non-contiguous `room_seq` gap.
+/// - Heartbeats (`contracts/events.yaml#heartbeat`), replay count/byte limits
+///   with explicit `reset (reason: replay_expired)` on truncation, durable
+///   revocation watermarks across restarts/offline members, and expired
+///   temporary-room refusal.
 #[derive(Clone)]
 pub struct AuthorizedPrivacySseService {
     event_store: EventStore,
     disclosure_store: DisclosureStore,
     inner: Arc<Mutex<AuthorizedSseHubInner>>,
+    heartbeat_interval: Duration,
+    clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
 }
 
 impl AuthorizedPrivacySseService {
@@ -344,7 +368,24 @@ impl AuthorizedPrivacySseService {
             event_store,
             disclosure_store,
             inner: Arc::new(Mutex::new(AuthorizedSseHubInner::default())),
+            heartbeat_interval: SSE_HEARTBEAT_INTERVAL,
+            clock: Arc::new(|| DateTime::<Utc>::from(std::time::SystemTime::now())),
         }
+    }
+
+    /// Overrides heartbeat cadence and UTC clock (for deterministic tests).
+    pub fn with_heartbeat_timing(
+        mut self,
+        heartbeat_interval: Duration,
+        clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    ) -> Self {
+        assert!(
+            !heartbeat_interval.is_zero(),
+            "heartbeat interval must be positive"
+        );
+        self.heartbeat_interval = heartbeat_interval;
+        self.clock = clock;
+        self
     }
 
     /// Publishes a committed durable event strictly to authorized live
@@ -393,22 +434,20 @@ impl AuthorizedPrivacySseService {
     /// Records a service revocation boundary on `room_id`:
     /// 1. Delivers the authorized `service.revoked` notification to active
     ///    streams belonging strictly to `owner_principal_id` (never to others).
-    /// 2. Marks the revocation watermark for `(room_id, owner_principal_id)` and
-    ///    records `binding_id` as revoked so any replay with `Last-Event-ID`
-    ///    before this boundary emits `reset (reason: authorization_changed)`
-    ///    without exposing revoked resources.
+    /// 2. Marks the revocation watermark for `(room_id, owner_principal_id)`
+    ///    (backed durably by `durable_events` for restarts and offline members)
+    ///    so any replay with a stale `Last-Event-ID` before this boundary emits
+    ///    `reset (reason: authorization_changed)` without exposing revoked resources.
     /// 3. Signals `reset (reason: authorization_changed)` to any non-owner live
-    ///    subscribers in `room_id` whose effective authorization may have changed,
-    ///    without sending them the owner's `service.revoked` frame.
+    ///    subscribers in `room_id` without sending them the owner's private
+    ///    `service.revoked` payload.
     pub fn notify_service_revoked(
         &self,
         owner_principal_id: &PrincipalId,
-        binding_id: &str,
         revoked_event: &PrivacyDurableEvent,
     ) -> usize {
         let delivered = self.publish_authorized(revoked_event);
         if let Ok(mut inner) = self.inner.lock() {
-            inner.revoked_binding_ids.insert(binding_id.to_owned());
             let room_key = revoked_event.room_id().as_str().to_owned();
             let owner_key = (room_key.clone(), owner_principal_id.as_str().to_owned());
             let seq = revoked_event.room_sequence();
@@ -503,11 +542,12 @@ impl AuthorizedPrivacySseService {
             None => None,
         };
 
-        // Check authorization-change watermark BEFORE replaying any durable rows:
-        // a client replaying from before a revocation/auth-change boundary MUST
-        // receive `reset (reason: authorization_changed)` without exposing
-        // revoked resources.
-        let auth_change_watermark = {
+        // Combine in-memory authorization-change watermark with durable SQLite
+        // `service.revoked` watermark so offline room members and restarts never
+        // miss a revocation boundary. Only emit reset(authorization_changed) when
+        // the client presents a stale Last-Event-ID strictly below the watermark
+        // (omitted Last-Event-ID follows contracts/events.yaml missing_cursor_rule).
+        let in_mem_watermark = {
             let inner = self
                 .inner
                 .lock()
@@ -520,15 +560,24 @@ impl AuthorizedPrivacySseService {
                 ))
                 .copied()
         };
-        if let Some(watermark) = auth_change_watermark {
-            let needs_reset = match cursor_seq {
-                Some(seq) => seq < watermark,
-                None => cursor.is_none(),
-            };
-            if needs_reset {
+        let durable_watermark = self
+            .disclosure_store
+            .durable_service_revoked_watermark(room_id)
+            .await
+            .map_err(|_| AuthorizedSseError::Unavailable)?;
+        let effective_auth_watermark = match (in_mem_watermark, durable_watermark) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let (Some(seq), Some(watermark)) = (cursor_seq, effective_auth_watermark) {
+            if seq < watermark {
                 return Ok(AuthorizedSseStream::terminal_reset(
                     room_id.clone(),
                     "authorization_changed",
+                    self.heartbeat_interval,
+                    Arc::clone(&self.clock),
                 ));
             }
         }
@@ -564,7 +613,7 @@ impl AuthorizedPrivacySseService {
             Some(ReplayCursor::AheadOfStore) => i64::MAX,
             None => 0,
         };
-        let (first_retained, latest_sequence, replayed_events) = match self
+        let (first_retained, latest_sequence, replayed_events, truncated) = match self
             .disclosure_store
             .replay_room_events(room_id, after_seq.min(i64::MAX - 1), SSE_REPLAY_EVENT_CAP)
             .await
@@ -583,35 +632,79 @@ impl AuthorizedPrivacySseService {
             return Ok(AuthorizedSseStream::terminal_reset(
                 room_id.clone(),
                 "sequence_gap",
+                self.heartbeat_interval,
+                Arc::clone(&self.clock),
             ));
         }
-        if first_retained > 1 && cursor_seq.is_none_or(|s| s < first_retained - 1) {
+        if truncated || (first_retained > 1 && cursor_seq.is_none_or(|s| s < first_retained - 1)) {
             self.unregister(sub_id);
             return Ok(AuthorizedSseStream::terminal_reset(
                 room_id.clone(),
                 "replay_expired",
+                self.heartbeat_interval,
+                Arc::clone(&self.clock),
             ));
         }
 
         let mut initial_frames = VecDeque::new();
-        let mut last_replayed_seq = cursor_seq.unwrap_or(0);
+        let mut replay_bytes = 0_usize;
+        let mut last_delivered_seq = cursor_seq.unwrap_or(0);
+        let mut saw_hidden_private_event = false;
+        let mut expected_next_seq = last_delivered_seq.saturating_add(1);
+
         for event in replayed_events {
-            last_replayed_seq = event.room_sequence();
+            let seq = event.room_sequence();
             let Ok(envelope) = event.envelope() else {
-                continue;
+                self.unregister(sub_id);
+                return Ok(AuthorizedSseStream::terminal_reset(
+                    room_id.clone(),
+                    "sequence_gap",
+                    self.heartbeat_interval,
+                    Arc::clone(&self.clock),
+                ));
             };
             // Strict server-side per-principal authorization filter:
+            // non-owners NEVER receive another principal's private events.
             if let Some(required_owner) = extract_privacy_event_owner(event.event_type(), &envelope)
             {
                 if required_owner != principal_id.as_str() {
+                    saw_hidden_private_event = true;
                     continue;
                 }
             }
-            initial_frames.push_back(AuthorizedSseFrame {
-                id: Some(event.room_sequence()),
+            // Enforce contracts/events.yaml sequence_gap_rule: never emit a
+            // non-contiguous room_seq gap across skipped owner-private events.
+            if saw_hidden_private_event || (last_delivered_seq > 0 && seq != expected_next_seq) {
+                self.unregister(sub_id);
+                return Ok(AuthorizedSseStream::terminal_reset(
+                    room_id.clone(),
+                    if saw_hidden_private_event {
+                        "authorization_changed"
+                    } else {
+                        "sequence_gap"
+                    },
+                    self.heartbeat_interval,
+                    Arc::clone(&self.clock),
+                ));
+            }
+            let frame = AuthorizedSseFrame {
+                id: Some(seq),
                 event: event.event_type().to_owned(),
                 data: envelope,
-            });
+            };
+            replay_bytes = replay_bytes.saturating_add(frame.encode().len());
+            if replay_bytes > SSE_REPLAY_BYTE_CAP {
+                self.unregister(sub_id);
+                return Ok(AuthorizedSseStream::terminal_reset(
+                    room_id.clone(),
+                    "replay_expired",
+                    self.heartbeat_interval,
+                    Arc::clone(&self.clock),
+                ));
+            }
+            last_delivered_seq = seq;
+            expected_next_seq = seq.saturating_add(1);
+            initial_frames.push_back(frame);
         }
 
         Ok(AuthorizedSseStream {
@@ -619,11 +712,14 @@ impl AuthorizedPrivacySseService {
             initial: initial_frames,
             close_after_initial: false,
             closed: false,
-            last_delivered_seq: last_replayed_seq,
+            last_delivered_seq,
             receiver: Some(receiver),
             reset_signal,
             sub_id: Some(sub_id),
             hub: Some(Arc::clone(&self.inner)),
+            heartbeat_interval: self.heartbeat_interval,
+            next_heartbeat: Instant::now() + self.heartbeat_interval,
+            clock: Arc::clone(&self.clock),
         })
     }
 
@@ -643,7 +739,7 @@ pub enum AuthorizedSseError {
     Unavailable,
 }
 
-/// Live + replay per-principal authorized SSE stream.
+/// Live + replay per-principal authorized SSE stream with contract heartbeats.
 pub struct AuthorizedSseStream {
     room_id: RoomId,
     initial: VecDeque<AuthorizedSseFrame>,
@@ -654,10 +750,18 @@ pub struct AuthorizedSseStream {
     reset_signal: Arc<AtomicU8>,
     sub_id: Option<u64>,
     hub: Option<Arc<Mutex<AuthorizedSseHubInner>>>,
+    heartbeat_interval: Duration,
+    next_heartbeat: Instant,
+    clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
 }
 
 impl AuthorizedSseStream {
-    fn terminal_reset(room_id: RoomId, reason: &'static str) -> Self {
+    fn terminal_reset(
+        room_id: RoomId,
+        reason: &'static str,
+        heartbeat_interval: Duration,
+        clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    ) -> Self {
         Self {
             initial: VecDeque::from([AuthorizedSseFrame::reset(&room_id, reason)]),
             room_id,
@@ -668,10 +772,14 @@ impl AuthorizedSseStream {
             reset_signal: Arc::new(AtomicU8::new(RESET_NONE)),
             sub_id: None,
             hub: None,
+            heartbeat_interval,
+            next_heartbeat: Instant::now() + heartbeat_interval,
+            clock,
         }
     }
 
-    /// Returns the next authorized SSE frame, or `None` once closed.
+    /// Returns the next authorized SSE frame (replay, live, heartbeat, or reset),
+    /// or `None` once closed.
     pub async fn next_frame(&mut self) -> Option<AuthorizedSseFrame> {
         loop {
             if self.closed {
@@ -687,27 +795,51 @@ impl AuthorizedSseStream {
                 self.close();
                 return Some(AuthorizedSseFrame::reset(&self.room_id, reason));
             }
+            if Instant::now() >= self.next_heartbeat {
+                self.next_heartbeat = Instant::now() + self.heartbeat_interval;
+                return Some(AuthorizedSseFrame::heartbeat(&self.room_id, (self.clock)()));
+            }
             let Some(rx) = self.receiver.as_mut() else {
                 self.close();
                 return None;
             };
-            match rx.recv().await {
-                Some(frame) => {
-                    if let Some(seq) = frame.id {
-                        if seq <= self.last_delivered_seq {
-                            continue;
-                        }
-                        self.last_delivered_seq = seq;
-                    }
-                    return Some(frame);
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(self.next_heartbeat) => {
+                    self.next_heartbeat = Instant::now() + self.heartbeat_interval;
+                    return Some(AuthorizedSseFrame::heartbeat(&self.room_id, (self.clock)()));
                 }
-                None => {
-                    if let Some(reason) = self.take_reset_reason() {
-                        self.close();
-                        return Some(AuthorizedSseFrame::reset(&self.room_id, reason));
+                maybe_frame = rx.recv() => {
+                    match maybe_frame {
+                        Some(frame) => {
+                            if let Some(seq) = frame.id {
+                                if seq <= self.last_delivered_seq {
+                                    continue;
+                                }
+                                // Never expose a non-contiguous room_seq gap across hidden
+                                // owner-private events; emit reset(authorization_changed).
+                                if self.last_delivered_seq > 0
+                                    && seq != self.last_delivered_seq.saturating_add(1)
+                                {
+                                    self.close();
+                                    return Some(AuthorizedSseFrame::reset(
+                                        &self.room_id,
+                                        "authorization_changed",
+                                    ));
+                                }
+                                self.last_delivered_seq = seq;
+                            }
+                            return Some(frame);
+                        }
+                        None => {
+                            if let Some(reason) = self.take_reset_reason() {
+                                self.close();
+                                return Some(AuthorizedSseFrame::reset(&self.room_id, reason));
+                            }
+                            self.close();
+                            return None;
+                        }
                     }
-                    self.close();
-                    return None;
                 }
             }
         }
@@ -770,8 +902,31 @@ struct CachedIdempotencyEntry {
     body_json: serde_json::Value,
 }
 
-type ServiceIdempotencyCache =
-    Arc<Mutex<HashMap<(String, String, String), CachedIdempotencyEntry>>>;
+#[derive(Default)]
+struct BoundedIdempotencyMap {
+    order: VecDeque<(String, String, String)>,
+    entries: HashMap<(String, String, String), CachedIdempotencyEntry>,
+}
+
+impl BoundedIdempotencyMap {
+    fn get(&self, key: &(String, String, String)) -> Option<&CachedIdempotencyEntry> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: (String, String, String), entry: CachedIdempotencyEntry) {
+        if !self.entries.contains_key(&key) {
+            if self.entries.len() >= MAX_SERVICE_IDEMPOTENCY_ENTRIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(key, entry);
+    }
+}
+
+type ServiceIdempotencyCache = Arc<Mutex<BoundedIdempotencyMap>>;
 
 /// Shared state for `/api/v1/me/services*`, `/api/v1/me/disclosures*`,
 /// `/api/v1/rooms/{room_id}/privacy-policy` and authorized privacy SSE routes.
@@ -802,13 +957,25 @@ impl ServicesDisclosureState {
             revocation_bus,
             sse,
             clock: Arc::new(|| DateTime::<Utc>::from(std::time::SystemTime::now())),
-            service_idempotency: Arc::new(Mutex::new(HashMap::new())),
+            service_idempotency: Arc::new(Mutex::new(BoundedIdempotencyMap::default())),
         }
     }
 
     /// Overrides the wall clock for deterministic expiry and revocation tests.
     pub fn with_clock(mut self, clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static) -> Self {
-        self.clock = Arc::new(clock);
+        let clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> = Arc::new(clock);
+        self.sse = self
+            .sse
+            .with_heartbeat_timing(SSE_HEARTBEAT_INTERVAL, Arc::clone(&clock));
+        self.clock = clock;
+        self
+    }
+
+    /// Overrides the SSE heartbeat cadence (for deterministic heartbeat tests).
+    pub fn with_sse_heartbeat_interval(mut self, interval: Duration) -> Self {
+        self.sse = self
+            .sse
+            .with_heartbeat_timing(interval, Arc::clone(&self.clock));
         self
     }
 
@@ -859,11 +1026,13 @@ struct DisclosurePromotionPrivacyHook {
 }
 
 impl RoomPromotionPrivacyHook for DisclosurePromotionPrivacyHook {
-    fn before_promote<'a>(
+    fn promote_room<'a>(
         &'a self,
         ctx: &'a RoomPromotionHookContext,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Response>> + Send + 'a>>
-    {
+        room_store: &'a RoomLifecycleStore,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<RoomDetailRecord, Response>> + Send + 'a>,
+    > {
         Box::pin(async move {
             if ctx.actor_is_bot {
                 return Err(
@@ -898,72 +1067,25 @@ impl RoomPromotionPrivacyHook for DisclosurePromotionPrivacyHook {
                 return Err(ProblemDetails::validation(&ctx.instance, errors).into_response());
             }
 
-            // Allow idempotent replay of an already-promoted room to reach
-            // RoomLifecycleStore::promote_room's idempotency check.
-            let timestamp_ms = DateTime::parse_from_rfc3339(&ctx.now)
-                .ok()
-                .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
-                .unwrap_or(0);
-            match self
-                .disclosure_store
-                .verify_active_temporary_room_for_owner(
-                    &ctx.actor_principal_id,
-                    &ctx.room_id,
-                    &ctx.now,
-                    timestamp_ms,
-                )
-                .await
-            {
-                Ok(()) => Ok(()),
-                Err(DisclosureStoreError::Conflict { .. }) if ctx.idempotency_key.is_some() => {
-                    Ok(())
-                }
-                Err(DisclosureStoreError::RoomExpired) => Err(privacy_conflict_response(
-                    PrivacyConflictCode::PolicyChanged,
-                    &ctx.instance,
-                )),
-                Err(error) => Err(disclosure_error_response(&ctx.instance, error, true)),
-            }
-        })
-    }
-
-    fn after_promote<'a>(
-        &'a self,
-        ctx: &'a RoomPromotionHookContext,
-        promoted: &'a RoomDetailRecord,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Response>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            let audience_scope = ctx
-                .audience_scope
-                .as_deref()
-                .ok_or_else(|| {
+            let audience_scope = DisclosureAudienceScope::parse(
+                ctx.audience_scope.as_deref().expect("validated above"),
+            )
+            .map_err(|err| disclosure_error_response(&ctx.instance, err, true))?;
+            let retention_policy = PromotionRetentionPolicy::parse(
+                ctx.retention_policy.as_deref().expect("validated above"),
+            )
+            .map_err(|err| disclosure_error_response(&ctx.instance, err, true))?;
+            let idempotency_key = match ctx.idempotency_key.as_deref() {
+                Some(raw) => Some(IdempotencyKey::parse(raw).map_err(|_| {
                     routes::validation(
                         &ctx.instance,
-                        "audience_scope",
-                        "confirmation_required",
-                        "Explicit audience_scope confirmation is required.",
+                        "idempotency_key",
+                        "invalid_format",
+                        "Idempotency key must contain 8 to 128 contract-safe characters.",
                     )
-                })
-                .and_then(|raw| {
-                    DisclosureAudienceScope::parse(raw)
-                        .map_err(|err| disclosure_error_response(&ctx.instance, err, true))
-                })?;
-            let retention_policy = ctx
-                .retention_policy
-                .as_deref()
-                .ok_or_else(|| {
-                    routes::validation(
-                        &ctx.instance,
-                        "retention_policy",
-                        "confirmation_required",
-                        "Explicit retention_policy confirmation is required.",
-                    )
-                })
-                .and_then(|raw| {
-                    PromotionRetentionPolicy::parse(raw)
-                        .map_err(|err| disclosure_error_response(&ctx.instance, err, true))
-                })?;
+                })?),
+                None => None,
+            };
 
             let now_dt = DateTime::parse_from_rfc3339(&ctx.now)
                 .map(|dt| dt.with_timezone(&Utc))
@@ -978,17 +1100,23 @@ impl RoomPromotionPrivacyHook for DisclosurePromotionPrivacyHook {
                 ProblemDetails::forbidden(ForbiddenCode::Forbidden, &ctx.instance).into_response()
             })?;
 
+            // Single atomic BEGIN IMMEDIATE SQLite transaction for room promotion,
+            // durable confirmation, unconfirmed message pruning, policy update,
+            // and pending-disclosure invalidation.
             let outcome = self
                 .disclosure_store
-                .record_promotion_confirmation(
+                .promote_temporary_room_atomically(
                     &caller,
                     &ctx.room_id,
-                    RecordPromotionConfirmationRequest {
+                    AtomicPromotionRequest {
+                        confirm_promotion: ctx.confirm_promotion,
+                        enable_durable_memory: ctx.enable_durable_memory.unwrap_or(false),
+                        expected_revision: ctx.expected_revision,
                         retained_content_ids: ctx.retained_content_ids.clone().unwrap_or_default(),
                         retained_memory_scope: ctx.retained_memory_scope.clone(),
                         audience_scope,
                         retention_policy,
-                        enable_durable_memory: promoted.policy.durable_memory_enabled,
+                        idempotency_key,
                         now: ctx.now.clone(),
                         timestamp_epoch_ms: timestamp_ms,
                     },
@@ -996,15 +1124,26 @@ impl RoomPromotionPrivacyHook for DisclosurePromotionPrivacyHook {
                 .await
                 .map_err(|err| disclosure_error_response(&ctx.instance, err, true))?;
 
-            let _ = self.revocation_bus.advance_policy_version(
-                &ctx.actor_principal_id,
-                outcome.policy.policy_version,
-                now_dt,
-            );
-            for evt in &outcome.invalidated_disclosure_events {
-                self.sse.publish_authorized(evt);
+            if !outcome.replayed {
+                sync_revocation_bus_policy_version(
+                    &self.revocation_bus,
+                    &ctx.actor_principal_id,
+                    outcome.owner_policy_version,
+                    now_dt,
+                    &ctx.instance,
+                )?;
+                if let Some(room_evt) = outcome.room_updated_event.as_ref() {
+                    self.sse.publish_authorized(room_evt);
+                }
+                for evt in &outcome.invalidated_disclosure_events {
+                    self.sse.publish_authorized(evt);
+                }
             }
-            Ok(())
+
+            room_store
+                .get_room_detail(&ctx.actor_principal_id, &ctx.room_id, &ctx.now)
+                .await
+                .map_err(|_| ProblemDetails::unavailable(&ctx.instance).into_response())
         })
     }
 }
@@ -1016,6 +1155,9 @@ impl RoomPromotionPrivacyHook for DisclosurePromotionPrivacyHook {
 /// Builds the authenticated, loopback-guarded REST router for
 /// `/api/v1/me/services*`, `/api/v1/me/disclosures*`, and
 /// `/api/v1/rooms/{room_id}/privacy-policy`.
+///
+/// Strictly non-overlapping with `crate::sse::router` and
+/// `crate::rooms_lifecycle::router_with_state`; safe to merge alongside both.
 pub fn router(state: ServicesDisclosureState) -> Router {
     Router::new()
         .route(ME_SERVICES_PATH, get(list_services).post(connect_service))
@@ -1033,6 +1175,10 @@ pub fn router(state: ServicesDisclosureState) -> Router {
 
 /// Builds the authenticated, loopback-guarded per-principal authorized SSE
 /// router for `GET /api/v1/rooms/{room_id}/events`.
+///
+/// Replaces `crate::sse::router` when privacy-authorized per-principal SSE
+/// delivery and replay are enabled; do not merge alongside `crate::sse::router`
+/// on the same Axum `Router`.
 pub fn authorized_sse_router(state: ServicesDisclosureState) -> Router {
     Router::new()
         .route(ROOM_EVENTS_PATH, get(room_authorized_events))
@@ -1040,9 +1186,25 @@ pub fn authorized_sse_router(state: ServicesDisclosureState) -> Router {
         .with_state(state)
 }
 
-/// Builds the combined REST + per-principal authorized SSE router.
+/// Builds the combined REST + per-principal authorized SSE router (replacing
+/// `crate::sse::router`).
 pub fn router_with_authorized_sse(state: ServicesDisclosureState) -> Router {
     router(state.clone()).merge(authorized_sse_router(state))
+}
+
+/// Composes `routes::router`, `rooms_lifecycle` (wired with the atomic
+/// [`RoomPromotionPrivacyHook`]), `services_disclosure_routes::router`, and
+/// `authorized_sse_router` without duplicating `/api/v1/rooms/{room_id}/events`.
+pub fn compose_privacy_router(
+    auth: AuthState,
+    rooms_state: RoomsLifecycleState,
+    privacy_state: ServicesDisclosureState,
+) -> Router {
+    let wired_rooms =
+        rooms_state.with_promotion_privacy_hook(privacy_state.promotion_privacy_hook());
+    routes::router(auth)
+        .merge(rooms_router_with_state(wired_rooms))
+        .merge(router_with_authorized_sse(privacy_state))
 }
 
 async fn enforce_privacy_request_safety(request: Request, next: Next) -> Response {
@@ -1557,11 +1719,15 @@ async fn update_service(
         Err(err) => return service_error_response(&instance, err),
     };
 
-    let _ = state.revocation_bus.advance_policy_version(
+    if let Err(response) = sync_revocation_bus_policy_version(
+        &state.revocation_bus,
         caller.initiating_user_id(),
         updated.policy_version,
         now_dt,
-    );
+        &instance,
+    ) {
+        return response;
+    }
 
     // Signal authorization_changed on any room removed from permitted_room_ids.
     let next_rooms: BTreeSet<&str> = updated
@@ -1715,7 +1881,7 @@ async fn revoke_service(
         .unwrap_or_default();
     if let Ok(owner_rooms) = state
         .disclosure_store
-        .list_owner_room_ids(caller.initiating_user_id())
+        .list_owner_room_ids(caller.initiating_user_id(), &now)
         .await
     {
         for room_id in owner_rooms {
@@ -1747,6 +1913,15 @@ async fn revoke_service(
         .revocation_bus
         .revoke_service_binding(&binding_id, now_dt)
         .ok();
+    if let Err(response) = sync_revocation_bus_policy_version(
+        &state.revocation_bus,
+        caller.initiating_user_id(),
+        revoked.policy_version.get(),
+        now_dt,
+        &instance,
+    ) {
+        return response;
+    }
     let invalidated_cache_entries = bus_receipt
         .as_ref()
         .map(|r| u64::try_from(r.invalidated_cache_entries).unwrap_or(0))
@@ -1764,12 +1939,21 @@ async fn revoke_service(
         .invalidated_disclosure_count
         .max(bus_invalidated_disclosures);
 
-    // Emit durable metadata-only `service.revoked` events to affected rooms and
-    // push per-principal authorized SSE notifications + replay reset boundaries.
+    // Emit durable metadata-only `service.revoked` events to active, non-expired
+    // affected rooms and push per-principal authorized SSE notifications +
+    // replay reset boundaries.
     for room_id_str in affected_rooms {
         let Ok(room_id) = RoomId::parse(room_id_str) else {
             continue;
         };
+        if !state
+            .disclosure_store
+            .is_room_active(&room_id, &now)
+            .await
+            .unwrap_or(false)
+        {
+            continue;
+        }
         if let Ok(event) = state
             .disclosure_store
             .append_service_revoked_event(
@@ -1787,11 +1971,9 @@ async fn revoke_service(
             )
             .await
         {
-            state.sse.notify_service_revoked(
-                caller.initiating_user_id(),
-                &revoked.binding.binding_id,
-                &event,
-            );
+            state
+                .sse
+                .notify_service_revoked(caller.initiating_user_id(), &event);
         }
     }
 
@@ -2041,10 +2223,24 @@ async fn decide_disclosure(
         .await
     {
         Ok(outcome) => outcome,
+        Err(DisclosureStoreError::Conflict {
+            code,
+            committed_event,
+            ..
+        }) => {
+            if let Some(evt) = committed_event.as_deref() {
+                state.sse.publish_authorized(evt);
+            }
+            return privacy_conflict_response(code, &instance);
+        }
         Err(err) => return disclosure_error_response(&instance, err, true),
     };
 
-    // Publish metadata-only `disclosure.resolved` strictly to owner's SSE stream.
+    // Publish approved room contribution (if any) followed by owner-private
+    // metadata-only `disclosure.resolved` in committed room_seq order.
+    if let Some(msg_event) = outcome.published_message_event.as_ref() {
+        state.sse.publish_authorized(msg_event);
+    }
     state.sse.publish_authorized(&outcome.event);
 
     routes::json_response(StatusCode::OK, outcome.result)
@@ -2075,6 +2271,9 @@ async fn get_room_privacy_policy(
         Ok(caller) => caller,
         Err(response) => return response,
     };
+    if caller.bot_attribution().is_some() {
+        return ProblemDetails::forbidden(ForbiddenCode::Forbidden, &instance).into_response();
+    }
     if uri.query().is_some() {
         return routes::validation(
             &instance,
@@ -2198,11 +2397,15 @@ async fn update_room_privacy_policy(
         Err(err) => return disclosure_error_response(&instance, err, true),
     };
 
-    let _ = state.revocation_bus.advance_policy_version(
+    if let Err(response) = sync_revocation_bus_policy_version(
+        &state.revocation_bus,
         caller.initiating_user_id(),
-        outcome.policy.policy_version,
+        outcome.owner_policy_version,
         now_dt,
-    );
+        &instance,
+    ) {
+        return response;
+    }
     for event in &outcome.invalidated_disclosure_events {
         state.sse.publish_authorized(event);
     }
@@ -2235,6 +2438,9 @@ async fn room_authorized_events(
         Ok(caller) => caller,
         Err(response) => return response,
     };
+    if caller.bot_attribution().is_some() {
+        return ProblemDetails::forbidden(ForbiddenCode::Forbidden, &instance).into_response();
+    }
     if uri.query().is_some() {
         return routes::validation(
             &instance,
@@ -2371,15 +2577,16 @@ fn session_to_caller_identity(session: &Session) -> Option<CallerIdentity> {
                 session.principal.display_name,
             )
             .ok()?;
-            let owner_id = PrincipalId::parse(
-                session
-                    .principal
-                    .owner_principal_id
-                    .unwrap_or("prn_owner_human"),
-            )
-            .ok()?;
+            let owner_id_str = session.principal.owner_principal_id?;
+            let owner_id = PrincipalId::parse(owner_id_str).ok()?;
             let owner_principal =
                 Principal::new(owner_id, PrincipalKind::Human, "Workspace Owner").ok()?;
+            let role = match session.principal.role {
+                "owner" => PrincipalRole::Owner,
+                "member" => PrincipalRole::Member,
+                "reader" => PrincipalRole::Reader,
+                _ => return None,
+            };
             let bot_id = BotId::parse(session.principal.principal_id).ok()?;
             let room_id = RoomId::parse("room_bot_session").ok()?;
             let run_id = BotRunId::parse("run_bot_session").ok()?;
@@ -2388,7 +2595,7 @@ fn session_to_caller_identity(session: &Session) -> Option<CallerIdentity> {
                 bot_id,
                 owner_principal,
                 session.session_id.clone(),
-                PrincipalRole::Owner,
+                role,
                 room_id,
                 run_id,
             )
@@ -2396,6 +2603,24 @@ fn session_to_caller_identity(session: &Session) -> Option<CallerIdentity> {
             Some(CallerIdentity::Bot(attr))
         }
         _ => None,
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn sync_revocation_bus_policy_version(
+    bus: &RevocationBus,
+    owner_principal_id: &PrincipalId,
+    target_policy_version: u64,
+    now_dt: DateTime<Utc>,
+    instance: &str,
+) -> Result<(), Response> {
+    if target_policy_version <= bus.min_policy_version(owner_principal_id) {
+        return Ok(());
+    }
+    match bus.advance_policy_version(owner_principal_id, target_policy_version, now_dt) {
+        Ok(_) => Ok(()),
+        Err(RevocationError::PolicyVersionRegression { .. }) => Ok(()),
+        Err(_) => Err(routes::internal_problem(instance)),
     }
 }
 
@@ -2772,74 +2997,91 @@ fn derive_service_binding_id(
     format!("bnd_{}", encode_hex(&digest[..12]))
 }
 
+fn hash_len_prefixed_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(len.to_be_bytes());
+    hasher.update(bytes);
+}
+
+fn hash_opt_str(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        None => hasher.update([0u8]),
+        Some(s) => {
+            hasher.update([1u8]);
+            hash_len_prefixed_bytes(hasher, s.as_bytes());
+        }
+    }
+}
+
+fn hash_opt_nullable_str(hasher: &mut Sha256, value: Option<&Option<String>>) {
+    match value {
+        None => hasher.update([0u8]),
+        Some(None) => hasher.update([1u8]),
+        Some(Some(s)) => {
+            hasher.update([2u8]);
+            hash_len_prefixed_bytes(hasher, s.as_bytes());
+        }
+    }
+}
+
+fn hash_opt_str_vec(hasher: &mut Sha256, value: Option<&[String]>) {
+    match value {
+        None => hasher.update([0u8]),
+        Some(items) => {
+            hasher.update([1u8]);
+            let count = u64::try_from(items.len()).unwrap_or(u64::MAX);
+            hasher.update(count.to_be_bytes());
+            for item in items {
+                hash_len_prefixed_bytes(hasher, item.as_bytes());
+            }
+        }
+    }
+}
+
 fn fingerprint_service_connect(req: &ServiceConnectWireRequest) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"terminalq:svc_connect:v1\0");
-    hasher.update(req.provider.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(req.account_ref.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(req.account_label.as_bytes());
-    hasher.update(b"\0");
-    for s in &req.granted_scopes {
-        hasher.update(s.as_bytes());
-        hasher.update(b",");
-    }
-    hasher.update(b"\0");
-    hasher.update(req.vault_ref.as_bytes());
-    hasher.update(b"\0");
-    if let Some(exp) = req.expires_at.as_deref() {
-        hasher.update(exp.as_bytes());
-    }
+    hasher.update(b"terminalq:svc_connect:v2\0");
+    hash_len_prefixed_bytes(&mut hasher, req.provider.as_bytes());
+    hash_len_prefixed_bytes(&mut hasher, req.account_ref.as_bytes());
+    hash_len_prefixed_bytes(&mut hasher, req.account_label.as_bytes());
+    hash_opt_str_vec(&mut hasher, Some(&req.granted_scopes));
+    hash_len_prefixed_bytes(&mut hasher, req.vault_ref.as_bytes());
+    hash_opt_str(&mut hasher, req.expires_at.as_deref());
     hasher.finalize().into()
 }
 
 fn fingerprint_service_update(binding_id: &str, req: &ServiceUpdateWireRequest) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"terminalq:svc_update:v1\0");
-    hasher.update(binding_id.as_bytes());
-    hasher.update(b"\0");
+    hasher.update(b"terminalq:svc_update:v2\0");
+    hash_len_prefixed_bytes(&mut hasher, binding_id.as_bytes());
     hasher.update(req.expected_revision.to_be_bytes());
-    hasher.update(b"\0");
-    if let Some(label) = req.account_label.as_deref() {
-        hasher.update(label.as_bytes());
-    }
-    hasher.update(b"\0");
-    if let Some(scopes) = req.granted_scopes.as_ref() {
-        for s in scopes {
-            hasher.update(s.as_bytes());
-            hasher.update(b",");
+    hash_opt_str(&mut hasher, req.account_label.as_deref());
+    hash_opt_str_vec(&mut hasher, req.granted_scopes.as_deref());
+    hash_opt_str_vec(&mut hasher, req.permitted_bot_ids.as_deref());
+    hash_opt_str_vec(&mut hasher, req.permitted_room_ids.as_deref());
+    match req.processing_policy.as_ref() {
+        None => hasher.update([0u8]),
+        Some(policy) => {
+            hasher.update([1u8]);
+            let encoded = serde_json::to_vec(policy).unwrap_or_default();
+            hash_len_prefixed_bytes(&mut hasher, &encoded);
         }
     }
-    hasher.update(b"\0");
-    if let Some(bots) = req.permitted_bot_ids.as_ref() {
-        for b in bots {
-            hasher.update(b.as_bytes());
-            hasher.update(b",");
-        }
+    hash_opt_nullable_str(&mut hasher, req.expires_at.as_ref());
+    match req.renew_binding {
+        None => hasher.update([0u8]),
+        Some(false) => hasher.update([1u8]),
+        Some(true) => hasher.update([2u8]),
     }
-    hasher.update(b"\0");
-    if let Some(rooms) = req.permitted_room_ids.as_ref() {
-        for r in rooms {
-            hasher.update(r.as_bytes());
-            hasher.update(b",");
-        }
-    }
-    hasher.update(b"\0");
-    hasher.update([u8::from(req.renew_binding.unwrap_or(false))]);
     hasher.finalize().into()
 }
 
 fn fingerprint_service_revoke(binding_id: &str, req: &ServiceRevokeWireRequest) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"terminalq:svc_revoke:v1\0");
-    hasher.update(binding_id.as_bytes());
-    hasher.update(b"\0");
+    hasher.update(b"terminalq:svc_revoke:v2\0");
+    hash_len_prefixed_bytes(&mut hasher, binding_id.as_bytes());
     hasher.update(req.expected_revision.to_be_bytes());
-    hasher.update(b"\0");
-    if let Some(reason) = req.reason.as_deref() {
-        hasher.update(reason.as_bytes());
-    }
+    hash_opt_str(&mut hasher, req.reason.as_deref());
     hasher.finalize().into()
 }
 

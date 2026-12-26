@@ -18,9 +18,9 @@ use terminalq_domain::policy::{
 use terminalq_domain::room::RoomId;
 use terminalq_domain::room_policy::RoomKind;
 use terminalq_store::disclosures::{
-    CreateDisclosureProposalRequest, DecideDisclosureRequest, DisclosureAudienceScope,
-    DisclosureDecisionKind, DisclosureStatus, DisclosureStore, DisclosureStoreError,
-    ListDisclosuresFilter, MemoryCaptureMode, PRIVACY_DURABLE_EVENT_TYPES,
+    AtomicPromotionRequest, CreateDisclosureProposalRequest, DecideDisclosureRequest,
+    DisclosureAudienceScope, DisclosureDecisionKind, DisclosureStatus, DisclosureStore,
+    DisclosureStoreError, ListDisclosuresFilter, MemoryCaptureMode, PRIVACY_DURABLE_EVENT_TYPES,
     PromotionRetentionPolicy, RecordPromotionConfirmationRequest, ReviseDisclosureProposalRequest,
     UpdateRoomPrivacyPolicyRequest, compute_content_sha256, default_temporary_room_privacy_rules,
 };
@@ -1121,4 +1121,553 @@ fn prd4_sse_event_types_are_registered_and_strictly_validated_in_tx() {
         )
         .is_err()
     );
+
+    // F13: expired/invalidated disclosure.resolved MUST reject non-null decision or published_contribution_id.
+    for terminal_status in ["expired", "invalidated"] {
+        assert!(
+            NewEvent::new(
+                EventId::parse("evt_dsc_bad_term_dec").unwrap(),
+                "disclosure.resolved",
+                serde_json::json!({
+                    "disclosure_id": "dsc_0001",
+                    "owner_principal_id": "prn_owner_human",
+                    "destination_room_id": "room_0001",
+                    "status": terminal_status,
+                    "decision": "deny",
+                    "published_contribution_id": null,
+                    "invalidation_reason": "expired",
+                    "policy_version": 1,
+                    "revision": 2,
+                    "resolved_at": ts
+                })
+                .to_string(),
+                ts,
+            )
+            .is_err(),
+            "{terminal_status} with non-null decision must fail closed"
+        );
+        assert!(
+            NewEvent::new(
+                EventId::parse("evt_dsc_bad_term_pub").unwrap(),
+                "disclosure.resolved",
+                serde_json::json!({
+                    "disclosure_id": "dsc_0001",
+                    "owner_principal_id": "prn_owner_human",
+                    "destination_room_id": "room_0001",
+                    "status": terminal_status,
+                    "decision": null,
+                    "published_contribution_id": "ctb_0001",
+                    "invalidation_reason": "expired",
+                    "policy_version": 1,
+                    "revision": 2,
+                    "resolved_at": ts
+                })
+                .to_string(),
+                ts,
+            )
+            .is_err(),
+            "{terminal_status} with non-null published_contribution_id must fail closed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn round1_regression_store_invariants_f01_f03_f06_f08_f09_f11_f12() {
+    let env = setup("round1-regressions").await;
+    let now = "2026-01-15T14:00:00Z";
+    let owner = human_caller("prn_owner_human", PrincipalRole::Owner);
+    let other = human_caller("prn_other_human", PrincipalRole::Member);
+
+    let active_room = create_room(&env, RoomKind::Persistent, "reg-active-0001", now).await;
+    let temp_room = create_room(&env, RoomKind::Temporary, "reg-temp-0001", now).await;
+    let archived_room = create_room(&env, RoomKind::Persistent, "reg-arch-0001", now).await;
+    let non_member_room = RoomId::parse(
+        env.room_store
+            .create_room(CreateRoomCommand {
+                actor_principal_id: PrincipalId::parse("prn_other_human").unwrap(),
+                title: "Other Owner Room".to_owned(),
+                purpose: Some("Non-member target".to_owned()),
+                profile: RoomProfile::General,
+                room_kind: RoomKind::Persistent,
+                preset_id: None,
+                initial_bot_principal_ids: Vec::new(),
+                reply_policy: None,
+                execution_limits: None,
+                ttl_hours: None,
+                acknowledge_temporary_exceptions: false,
+                idempotency_key: IdempotencyKey::parse("reg-nomem-0001").unwrap(),
+                now: now.to_owned(),
+            })
+            .await
+            .expect("create other owner room")
+            .room
+            .room_id,
+    )
+    .unwrap();
+
+    // Archive `archived_room`.
+    sqlx::query(
+        "UPDATE room_settings SET room_status = 'archived', archived_at = ? WHERE room_id = ?",
+    )
+    .bind(now)
+    .bind(archived_room.as_str())
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    // F01: Bot caller is denied get_room_privacy_policy even when owner is room member.
+    let vigil = bot_caller(
+        "bot_vigil",
+        "prn_owner_human",
+        active_room.as_str(),
+        "run_vigil_f01",
+    );
+    let bot_pol = env
+        .disclosure_store
+        .get_room_privacy_policy(&vigil, &active_room, now, 1_768_487_400_000)
+        .await;
+    assert!(matches!(
+        bot_pol,
+        Err(DisclosureStoreError::Unauthorized(d))
+            if d.reason == PolicyDenialReason::BotGrantRequired
+    ));
+
+    // F08: list_owner_room_ids excludes archived and expired rooms; append_service_revoked_event rejects them.
+    let active_ids = env
+        .disclosure_store
+        .list_owner_room_ids(owner.initiating_user_id(), now)
+        .await
+        .expect("list owner rooms");
+    assert!(active_ids.contains(&active_room));
+    assert!(active_ids.contains(&temp_room));
+    assert!(!active_ids.contains(&archived_room));
+
+    let after_temp_expiry = "2026-01-16T15:00:00Z";
+    let active_after_exp = env
+        .disclosure_store
+        .list_owner_room_ids(owner.initiating_user_id(), after_temp_expiry)
+        .await
+        .expect("list owner rooms after expiry");
+    assert!(active_after_exp.contains(&active_room));
+    assert!(!active_after_exp.contains(&temp_room));
+
+    let rev_archived = env
+        .disclosure_store
+        .append_service_revoked_event(
+            &archived_room,
+            owner.initiating_user_id(),
+            "bnd_test_01",
+            ServiceProviderKind::Portfolio,
+            VaultStatus::Revoked,
+            terminalq_store::service_bindings::ServiceConnectionStatus::Revoked,
+            2,
+            2,
+            2,
+            0,
+            now,
+        )
+        .await;
+    assert!(matches!(
+        rev_archived,
+        Err(DisclosureStoreError::Conflict {
+            code: PrivacyConflictCode::PolicyChanged,
+            ..
+        })
+    ));
+    let rev_expired = env
+        .disclosure_store
+        .append_service_revoked_event(
+            &temp_room,
+            owner.initiating_user_id(),
+            "bnd_test_01",
+            ServiceProviderKind::Portfolio,
+            VaultStatus::Revoked,
+            terminalq_store::service_bindings::ServiceConnectionStatus::Revoked,
+            2,
+            2,
+            2,
+            0,
+            after_temp_expiry,
+        )
+        .await;
+    assert!(matches!(
+        rev_expired,
+        Err(DisclosureStoreError::RoomExpired)
+    ));
+
+    // F03 + F06: promote_temporary_room_atomically rolls back completely on invalid retained_content_ids.
+    sqlx::raw_sql(&format!(
+        "INSERT INTO room_messages (
+             contribution_id, room_id, room_seq, message_order, revision,
+             author_principal_id, contribution_kind, title, body, summary,
+             status, audience_json, created_at
+         ) VALUES
+             ('ctb_atom_keep', '{}', 2, 1, 1, 'prn_owner_human', 'message', 'Keep', 'Keep atom', 'Keep', 'filed', '[]', '2026-01-15T14:10:00Z'),
+             ('ctb_atom_drop', '{}', 3, 2, 1, 'prn_owner_human', 'message', 'Drop', 'Drop atom', 'Drop', 'filed', '[]', '2026-01-15T14:11:00Z');",
+        temp_room.as_str(),
+        temp_room.as_str(),
+    ))
+    .execute(&env.pool)
+    .await
+    .unwrap();
+
+    let bad_promote = env
+        .disclosure_store
+        .promote_temporary_room_atomically(
+            &owner,
+            &temp_room,
+            AtomicPromotionRequest {
+                confirm_promotion: true,
+                enable_durable_memory: true,
+                expected_revision: 1,
+                retained_content_ids: vec!["ctb_nonexistent_99".to_owned()],
+                retained_memory_scope: None,
+                audience_scope: DisclosureAudienceScope::RoomMembers,
+                retention_policy: PromotionRetentionPolicy::Days90,
+                idempotency_key: None,
+                now: "2026-01-15T14:15:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_488_300_000,
+            },
+        )
+        .await;
+    assert!(matches!(
+        bad_promote,
+        Err(DisclosureStoreError::Validation(_))
+    ));
+
+    // Verify zero partial state: room is STILL temporary, both messages remain, zero confirmations.
+    let room_kind_after_fail: String =
+        sqlx::query_scalar("SELECT room_kind FROM room_settings WHERE room_id = ?")
+            .bind(temp_room.as_str())
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(room_kind_after_fail, "temporary");
+    let msg_count_after_fail: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM room_messages WHERE room_id = ?")
+            .bind(temp_room.as_str())
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(msg_count_after_fail, 2);
+    let conf_count_after_fail: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM room_promotion_confirmations WHERE room_id = ?")
+            .bind(temp_room.as_str())
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(conf_count_after_fail, 0);
+
+    // Valid atomic promotion succeeds, prunes unconfirmed, advances owner_policy_version, and replays idempotently.
+    let promo_key = IdempotencyKey::parse("atom-promo-0001").unwrap();
+    let ok_promote = env
+        .disclosure_store
+        .promote_temporary_room_atomically(
+            &owner,
+            &temp_room,
+            AtomicPromotionRequest {
+                confirm_promotion: true,
+                enable_durable_memory: true,
+                expected_revision: 1,
+                retained_content_ids: vec!["ctb_atom_keep".to_owned()],
+                retained_memory_scope: Some("room_shared".to_owned()),
+                audience_scope: DisclosureAudienceScope::RoomMembers,
+                retention_policy: PromotionRetentionPolicy::Days90,
+                idempotency_key: Some(promo_key.clone()),
+                now: "2026-01-15T14:16:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_488_360_000,
+            },
+        )
+        .await
+        .expect("atomic promote succeeds");
+    assert!(!ok_promote.replayed);
+    assert_eq!(ok_promote.pruned_message_count, 1);
+    assert!(ok_promote.owner_policy_version >= 2);
+    assert!(ok_promote.room_updated_event.is_some());
+
+    let replay_promote = env
+        .disclosure_store
+        .promote_temporary_room_atomically(
+            &owner,
+            &temp_room,
+            AtomicPromotionRequest {
+                confirm_promotion: true,
+                enable_durable_memory: true,
+                expected_revision: 1,
+                retained_content_ids: vec!["ctb_atom_keep".to_owned()],
+                retained_memory_scope: Some("room_shared".to_owned()),
+                audience_scope: DisclosureAudienceScope::RoomMembers,
+                retention_policy: PromotionRetentionPolicy::Days90,
+                idempotency_key: Some(promo_key),
+                now: "2026-01-15T14:16:05Z".to_owned(),
+                timestamp_epoch_ms: 1_768_488_365_000,
+            },
+        )
+        .await
+        .expect("idempotent replay succeeds");
+    assert!(replay_promote.replayed);
+
+    // F11: ApproveOnce emits distinct contribution.created at room_seq N and disclosure.resolved at N+1.
+    let created_ok = env
+        .disclosure_store
+        .create_proposal(
+            &vigil,
+            CreateDisclosureProposalRequest {
+                disclosure_id: "dsc_f11_0001".to_owned(),
+                requester_bot_id: "bot_vigil".to_owned(),
+                requester_display_name: "VIGIL".to_owned(),
+                source_binding_id: None,
+                source_run_id: "run_f11_01".to_owned(),
+                destination_room_id: active_room.clone(),
+                audience_scope: DisclosureAudienceScope::RoomMembers,
+                proposed_summary: "F11 contribution event test".to_owned(),
+                non_recallable_notice: None,
+                processing_destination: None,
+                expires_at: "2026-01-15T16:00:00Z".to_owned(),
+                now: "2026-01-15T14:20:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_488_600_000,
+            },
+        )
+        .await
+        .unwrap();
+    let approved_f11 = env
+        .disclosure_store
+        .decide_proposal(
+            &owner,
+            "dsc_f11_0001",
+            DecideDisclosureRequest {
+                decision: DisclosureDecisionKind::ApproveOnce,
+                expected_revision: Revision::new(1).unwrap(),
+                expected_content_sha256: created_ok.proposal.content_sha256,
+                expected_destination_room_id: active_room.clone(),
+                expected_audience_scope: DisclosureAudienceScope::RoomMembers,
+                expected_policy_version: created_ok.proposal.policy_version,
+                acknowledge_non_recallable: Some(true),
+                note: None,
+                idempotency_key: None,
+                now: "2026-01-15T14:21:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_488_660_000,
+            },
+        )
+        .await
+        .unwrap();
+    let msg_evt = approved_f11
+        .published_message_event
+        .expect("ApproveOnce must return contribution.created event");
+    assert_eq!(msg_evt.event_type(), "contribution.created");
+    assert_eq!(approved_f11.event.event_type(), "disclosure.resolved");
+    assert_eq!(
+        msg_evt.room_sequence() + 1,
+        approved_f11.event.room_sequence()
+    );
+    let pub_id = approved_f11
+        .result
+        .published_contribution_id
+        .as_deref()
+        .unwrap();
+    let stored_msg_seq: i64 =
+        sqlx::query_scalar("SELECT room_seq FROM room_messages WHERE contribution_id = ?")
+            .bind(pub_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_msg_seq, msg_evt.room_sequence());
+
+    // F09: Expiry conflict on decide_proposal attaches committed disclosure.resolved event.
+    let exp_prop = env
+        .disclosure_store
+        .create_proposal(
+            &vigil,
+            CreateDisclosureProposalRequest {
+                disclosure_id: "dsc_f09_0001".to_owned(),
+                requester_bot_id: "bot_vigil".to_owned(),
+                requester_display_name: "VIGIL".to_owned(),
+                source_binding_id: None,
+                source_run_id: "run_f09_01".to_owned(),
+                destination_room_id: active_room.clone(),
+                audience_scope: DisclosureAudienceScope::RoomMembers,
+                proposed_summary: "F09 expiry event test".to_owned(),
+                non_recallable_notice: None,
+                processing_destination: None,
+                expires_at: "2026-01-15T14:30:00Z".to_owned(),
+                now: "2026-01-15T14:22:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_488_720_000,
+            },
+        )
+        .await
+        .unwrap();
+    let exp_err = env
+        .disclosure_store
+        .decide_proposal(
+            &owner,
+            "dsc_f09_0001",
+            DecideDisclosureRequest {
+                decision: DisclosureDecisionKind::ApproveOnce,
+                expected_revision: Revision::new(1).unwrap(),
+                expected_content_sha256: exp_prop.proposal.content_sha256,
+                expected_destination_room_id: active_room.clone(),
+                expected_audience_scope: DisclosureAudienceScope::RoomMembers,
+                expected_policy_version: exp_prop.proposal.policy_version,
+                acknowledge_non_recallable: Some(true),
+                note: None,
+                idempotency_key: None,
+                now: "2026-01-15T15:00:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_491_000_000,
+            },
+        )
+        .await;
+    match exp_err {
+        Err(DisclosureStoreError::Conflict {
+            code: PrivacyConflictCode::ApprovalInvalidated,
+            committed_event: Some(evt),
+            ..
+        }) => {
+            assert_eq!(evt.event_type(), "disclosure.resolved");
+            assert!(evt.payload_json().contains(r#""status":"expired""#));
+        }
+        other => panic!("expected Conflict with committed_event, got {other:?}"),
+    }
+
+    // F12: revise_pending_proposal enforces requester bot / owner authorization, active destination,
+    // and unique replacement_disclosure_id.
+    let f12_prop = env
+        .disclosure_store
+        .create_proposal(
+            &vigil,
+            CreateDisclosureProposalRequest {
+                disclosure_id: "dsc_f12_0001".to_owned(),
+                requester_bot_id: "bot_vigil".to_owned(),
+                requester_display_name: "VIGIL".to_owned(),
+                source_binding_id: None,
+                source_run_id: "run_f12_01".to_owned(),
+                destination_room_id: active_room.clone(),
+                audience_scope: DisclosureAudienceScope::OwnerOnly,
+                proposed_summary: "F12 initial summary".to_owned(),
+                non_recallable_notice: None,
+                processing_destination: None,
+                expires_at: "2026-01-15T18:00:00Z".to_owned(),
+                now: "2026-01-15T14:25:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_488_900_000,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = f12_prop;
+
+    // Different bot (QUILL) cannot revise VIGIL's proposal.
+    let quill = bot_caller(
+        "bot_quill",
+        "prn_owner_human",
+        active_room.as_str(),
+        "run_quill_01",
+    );
+    let wrong_bot = env
+        .disclosure_store
+        .revise_pending_proposal(
+            &quill,
+            "dsc_f12_0001",
+            ReviseDisclosureProposalRequest {
+                replacement_disclosure_id: "dsc_f12_bad_bot".to_owned(),
+                proposed_summary: Some("Hijacked".to_owned()),
+                destination_room_id: None,
+                audience_scope: None,
+                now: "2026-01-15T14:26:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_488_960_000,
+            },
+        )
+        .await;
+    assert!(matches!(
+        wrong_bot,
+        Err(DisclosureStoreError::Unauthorized(_))
+    ));
+
+    // Non-owner human cannot revise.
+    let wrong_human = env
+        .disclosure_store
+        .revise_pending_proposal(
+            &other,
+            "dsc_f12_0001",
+            ReviseDisclosureProposalRequest {
+                replacement_disclosure_id: "dsc_f12_bad_human".to_owned(),
+                proposed_summary: Some("Hijacked".to_owned()),
+                destination_room_id: None,
+                audience_scope: None,
+                now: "2026-01-15T14:26:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_488_960_000,
+            },
+        )
+        .await;
+    assert!(matches!(
+        wrong_human,
+        Err(DisclosureStoreError::Unauthorized(_))
+    ));
+
+    // Revising to archived destination fails closed.
+    let archived_dest = env
+        .disclosure_store
+        .revise_pending_proposal(
+            &owner,
+            "dsc_f12_0001",
+            ReviseDisclosureProposalRequest {
+                replacement_disclosure_id: "dsc_f12_bad_arch".to_owned(),
+                proposed_summary: None,
+                destination_room_id: Some(archived_room),
+                audience_scope: None,
+                now: "2026-01-15T14:26:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_488_960_000,
+            },
+        )
+        .await;
+    assert!(matches!(
+        archived_dest,
+        Err(DisclosureStoreError::Conflict {
+            code: PrivacyConflictCode::PolicyChanged,
+            ..
+        })
+    ));
+
+    // Revising to a room where owner is not a member fails closed.
+    let non_member_dest = env
+        .disclosure_store
+        .revise_pending_proposal(
+            &owner,
+            "dsc_f12_0001",
+            ReviseDisclosureProposalRequest {
+                replacement_disclosure_id: "dsc_f12_bad_nomem".to_owned(),
+                proposed_summary: None,
+                destination_room_id: Some(non_member_room),
+                audience_scope: None,
+                now: "2026-01-15T14:26:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_488_960_000,
+            },
+        )
+        .await;
+    assert!(matches!(
+        non_member_dest,
+        Err(DisclosureStoreError::Unauthorized(_))
+    ));
+
+    // Reusing an existing disclosure_id as replacement_disclosure_id fails with Conflict.
+    let dup_id = env
+        .disclosure_store
+        .revise_pending_proposal(
+            &owner,
+            "dsc_f12_0001",
+            ReviseDisclosureProposalRequest {
+                replacement_disclosure_id: "dsc_f11_0001".to_owned(),
+                proposed_summary: Some("Dup id".to_owned()),
+                destination_room_id: None,
+                audience_scope: None,
+                now: "2026-01-15T14:26:00Z".to_owned(),
+                timestamp_epoch_ms: 1_768_488_960_000,
+            },
+        )
+        .await;
+    assert!(matches!(
+        dup_id,
+        Err(DisclosureStoreError::Conflict {
+            code: PrivacyConflictCode::ConflictingIdempotencyKey,
+            ..
+        })
+    ));
 }

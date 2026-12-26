@@ -1259,7 +1259,9 @@ fn parse_event_payload(
                         && published_contribution_id.is_none()
                 }
                 DisclosureResolvedEventStatus::Expired
-                | DisclosureResolvedEventStatus::Invalidated => published_contribution_id.is_none(),
+                | DisclosureResolvedEventStatus::Invalidated => {
+                    decision.is_none() && published_contribution_id.is_none()
+                }
             };
             if !coherent {
                 return Err(MutationError::InvalidMutation(
