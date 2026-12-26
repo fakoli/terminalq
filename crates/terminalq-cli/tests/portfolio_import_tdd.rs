@@ -693,13 +693,13 @@ NVDA,NVIDIA Corp,single_name_equity,10,5000.00,USD,2099-12-31
         );
     }
 
-    // Unknown CSV headers with secret patterns must be redacted in BOTH field and message
-    // for both human and --json stderr output.
+    // Unknown CSV headers with secret patterns (including no-space Authorization:Bearer /
+    // Authorization=Basic) must be redacted in BOTH field and message for human and --json stderr.
     let secret_header_csv = root.join("secret_headers.csv");
     write_file(
         &secret_header_csv,
-        "symbol,name,asset_class,quantity,market_value,currency,as_of,foo=sk-live-hdr-999,Authorization: Bearer opaque_tok_888,api_key: raw_key_777\n\
-         NVDA,NVIDIA Corp,single_name_equity,10,5000.00,USD,2026-01-10,x,y,z\n",
+        "symbol,name,asset_class,quantity,market_value,currency,as_of,foo=sk-live-hdr-999,Authorization: Bearer opaque_tok_888,Authorization:Bearer nospace_tok_666,Authorization=Basic nospace_basic_555,api_key: raw_key_777\n\
+         NVDA,NVIDIA Corp,single_name_equity,10,5000.00,USD,2026-01-10,x,y,z,a,b\n",
     );
     for use_json in [false, true] {
         let mut args = vec![
@@ -718,7 +718,13 @@ NVDA,NVIDIA Corp,single_name_equity,10,5000.00,USD,2099-12-31
         let out = run_tq(&args, &[]);
         assert!(!out.status.success());
         let stderr = String::from_utf8_lossy(&out.stderr);
-        for leaked in ["sk-live-hdr-999", "opaque_tok_888", "raw_key_777"] {
+        for leaked in [
+            "sk-live-hdr-999",
+            "opaque_tok_888",
+            "nospace_tok_666",
+            "nospace_basic_555",
+            "raw_key_777",
+        ] {
             assert!(
                 !stderr.contains(leaked),
                 "secret {leaked:?} leaked in stderr (json={use_json}):\n{stderr}"

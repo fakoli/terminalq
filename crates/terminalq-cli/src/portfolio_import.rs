@@ -430,16 +430,27 @@ pub async fn execute_import(
     })?;
 
     let store_path = app_config.store_path();
-    // Acquire the cross-process provision lock first, then local ownership lock,
-    // matching `provision_night_wire_store` lock ordering so concurrent CLI or
-    // live-server operations fail closed instead of racing on SQLite/WAL state.
-    let _provision_lock = lock_store_path(&store_path).map_err(|err| {
-        PortfolioImportError::runtime(
-            "store_lock_error",
-            format!("cannot acquire live portfolio store lock: {err}"),
-            Vec::new(),
-        )
-    })?;
+    // Acquire the cross-process provision lock via `spawn_blocking` first, then
+    // local ownership lock, matching `provision_night_wire_store` lock ordering
+    // so concurrent CLI or async callers never block the Tokio executor thread
+    // or race on SQLite/WAL state.
+    let lock_path = store_path.clone();
+    let _provision_lock = tokio::task::spawn_blocking(move || lock_store_path(&lock_path))
+        .await
+        .map_err(|err| {
+            PortfolioImportError::runtime(
+                "store_lock_error",
+                format!("live portfolio store lock task failed: {err}"),
+                Vec::new(),
+            )
+        })?
+        .map_err(|err| {
+            PortfolioImportError::runtime(
+                "store_lock_error",
+                format!("cannot acquire live portfolio store lock: {err}"),
+                Vec::new(),
+            )
+        })?;
     let _ownership_lock = acquire_local_ownership(&store_path).map_err(|err| match err {
         StoreOwnershipError::AlreadyOwned => PortfolioImportError::runtime(
             "store_locked",
@@ -761,7 +772,7 @@ fn map_store_error(error: LivePortfolioStoreError) -> PortfolioImportError {
     match error {
         LivePortfolioStoreError::SyntheticStoreForbidden => PortfolioImportError::runtime(
             "synthetic_store_forbidden",
-            "refusing to open synthetic Night Wire store in live mode (zero writes performed)",
+            "refusing to open synthetic Night Wire store in live mode (no database writes performed)",
             Vec::new(),
         ),
         LivePortfolioStoreError::ImportConflict { idempotency_key } => {
@@ -816,10 +827,9 @@ pub fn redact_credentials(input: &str) -> String {
         }
 
         if redact_next {
-            let clean = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            if clean.eq_ignore_ascii_case("bearer") || clean.eq_ignore_ascii_case("basic") {
+            if is_bare_secret_prefix(token) {
                 out.push_str(token);
-                // Keep `redact_next = true` so the token following `Bearer` is scrubbed.
+                // Keep `redact_next = true` so the token following `Bearer`/`Basic` is scrubbed.
                 continue;
             }
             out.push_str("[REDACTED]");
@@ -830,7 +840,10 @@ pub fn redact_credentials(input: &str) -> String {
         if is_secret_like_token(token) {
             out.push_str("[REDACTED]");
         } else if let Some((k, v)) = token.split_once('=') {
-            if is_secret_like_token(v) || (is_secret_key_name(k) && !v.is_empty()) {
+            if is_secret_key_name(k) && is_bare_secret_prefix(v) {
+                out.push_str(token);
+                redact_next = true;
+            } else if is_secret_like_token(v) || (is_secret_key_name(k) && !v.is_empty()) {
                 out.push_str(k);
                 out.push_str("=[REDACTED]");
             } else if is_secret_key_name(k) && v.is_empty() {
@@ -840,7 +853,10 @@ pub fn redact_credentials(input: &str) -> String {
                 out.push_str(token);
             }
         } else if let Some((k, v)) = token.split_once(':') {
-            if is_secret_like_token(v)
+            if is_secret_key_name(k) && is_bare_secret_prefix(v) {
+                out.push_str(token);
+                redact_next = true;
+            } else if is_secret_like_token(v)
                 || (is_secret_key_name(k) && !v.is_empty() && !v.starts_with("//"))
             {
                 out.push_str(k);
