@@ -17,6 +17,7 @@ pub mod night_wire_mandate;
 pub mod policy_guard;
 pub mod rooms_lifecycle;
 pub mod rooms_membership;
+pub mod rooms_messages;
 pub mod routes;
 pub mod runtime_approval_routes;
 pub mod runtime_routes;
