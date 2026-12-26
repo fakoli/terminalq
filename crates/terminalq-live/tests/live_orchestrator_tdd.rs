@@ -4,7 +4,7 @@
 //! `04-memory-services` read-vs-disclosure consent & `RevocationBus` barriers,
 //! and versioned live mandate re-briefing (PRD R010–R012 / D002 / D003 / D006).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use terminalq_domain::bot::{BotId, ProcessingDestination};
 use terminalq_domain::bot_run::{ExecutionGeneration, TurnId};
 use terminalq_domain::identity::{Principal, PrincipalId, PrincipalKind};
+use terminalq_domain::policy::ServiceScope;
 use terminalq_domain::room::RoomId;
 use terminalq_finance::{
     Coverage, EvidenceSourceKind, Horizon, MandateConfig, NightWireAgent, RiskBand,
@@ -27,9 +28,11 @@ use terminalq_live::cache::RevocationBus as LiveCacheRevocationBus;
 use terminalq_live::conflict_ledger::{ConflictLedgerConfig, LiveObservationBatch};
 use terminalq_live::disclosure::{
     DenyAllDisclosureVerifier, DisclosureBarrier, DisclosureCheckRequest, DisclosureDenial,
-    InMemoryDisclosureRecord, InMemoryDisclosureVerifier, LiveBriefingHistory, LiveBriefingStatus,
-    PublicationVisibility, SqliteDisclosureVerifier, canonical_disclosure_payload_summary,
-    compute_disclosure_content_sha256,
+    DisclosureFuture, DisclosureGateOutcome, DisclosureVerifier, InMemoryDisclosureRecord,
+    InMemoryDisclosureVerifier, LiveAccessContext, LiveBriefingHistory, LiveBriefingStatus,
+    MAX_DISCLOSURE_PROPOSED_SUMMARY_LEN, PublicationVisibility, SqliteDisclosureVerifier,
+    VerifiedDisclosureApproval, canonical_disclosure_payload_summary,
+    checked_disclosure_payload_summary, compute_disclosure_content_sha256,
 };
 use terminalq_live::grounding::{
     GroundingDiscrepancy, NumericUnit, extract_numeric_tokens, validate_dispatch_draft,
@@ -1170,7 +1173,18 @@ async fn sqlite_disclosure_verifier_enforces_exact_summary_audience_invocation_a
     .await;
 
     let runtime_bus = RuntimeRevocationBus::new();
-    let verifier = Arc::new(SqliteDisclosureVerifier::new(pool.clone()));
+    let consumption_db_path = tmp_dir.join("live-disclosure-consumptions.sqlite");
+    // F11 defense-in-depth: pointing consumption_pool at the managed v6 store fails closed.
+    let same_db_err = SqliteDisclosureVerifier::open_with_consumption_db(pool.clone(), &db_path)
+        .await
+        .expect_err("consumption DB must refuse targeting managed v6 terminalq-store");
+    assert!(matches!(same_db_err, DisclosureDenial::StorageError { .. }));
+
+    let verifier = Arc::new(
+        SqliteDisclosureVerifier::open_with_consumption_db(pool.clone(), &consumption_db_path)
+            .await
+            .expect("open separate consumption ledger DB"),
+    );
     let barrier = Arc::new(DisclosureBarrier::new(
         Arc::clone(&runtime_bus),
         verifier.clone(),
@@ -1313,9 +1327,18 @@ async fn sqlite_disclosure_verifier_enforces_exact_summary_audience_invocation_a
     assert_eq!(approval.decider_principal_id, TEST_OWNER_ID);
     assert_eq!(approval.content_sha256, expected_sha);
 
-    // 5. Replaying the same single-use disclosure_id on a FRESH SqliteDisclosureVerifier instance
-    //    (simulating process restart / second instance) fails closed with AlreadyConsumed!
-    let restarted_verifier = Arc::new(SqliteDisclosureVerifier::new(pool.clone()));
+    // 5. F11: Close and REOPEN the managed v6 SQLite store via `open_local(&db_path, false)` to
+    //    prove SqliteDisclosureVerifier NEVER polluted the v6 schema, then replay the same
+    //    single-use disclosure_id on a fresh verifier instance and confirm AlreadyConsumed!
+    pool.close().await;
+    let reopened_pool = open_local(&db_path, false)
+        .await
+        .expect("managed v6 terminalq-store must reopen cleanly without schema mismatch");
+    let restarted_verifier = Arc::new(
+        SqliteDisclosureVerifier::open_with_consumption_db(reopened_pool, &consumption_db_path)
+            .await
+            .expect("reopen separate consumption ledger DB"),
+    );
     let restarted_barrier = Arc::new(DisclosureBarrier::new(
         Arc::clone(&runtime_bus),
         restarted_verifier,
@@ -1543,6 +1566,12 @@ async fn live_versioned_mandate_rebriefing_reuses_fresh_cached_envelopes_and_pre
         .rebrief_for_mandate(&mut history, default_request(now_v1, balanced), balanced)
         .await
         .expect("v1 balanced convening succeeds");
+    // F05: Initial v1 run with fresh LiveFetch envelopes preserves LiveFetch provenance
+    // and must NOT falsely report them as CacheHit!
+    assert!(
+        res_v1.reused_cached_evidence_ids.is_empty(),
+        "initial v1 LiveFetch run must not falsely promote envelopes to CacheHit"
+    );
     assert_eq!(history.all_versions().len(), 1);
     assert_eq!(history.current().unwrap().version, 1);
     assert_eq!(
@@ -1551,9 +1580,11 @@ async fn live_versioned_mandate_rebriefing_reuses_fresh_cached_envelopes_and_pre
     );
     assert!(history.current().unwrap().supersedes.is_none());
 
-    // Version 2: Active (25% cap -> AAPL 22.0% clears cap), reusing fresh cached envelopes!
+    // Version 2: Active (22% cap -> AAPL 22.0% clears cap), reusing fresh cached envelopes
+    // retrieved at `now_v1` (60s ago, within DEFAULT_QUOTE_CACHE_TTL = 60s)!
     let active = MandateConfig::new(RiskBand::Active, Horizon::TenYear, Coverage::Us);
     let mut req_v2 = default_request(now_v2, balanced);
+    req_v2.observations = sample_observations(now_v1);
     req_v2.turn_id = TurnId::parse("turn_live_02").unwrap();
     let res_v2 = orchestrator
         .rebrief_for_mandate(&mut history, req_v2, active)
@@ -1575,6 +1606,29 @@ async fn live_versioned_mandate_rebriefing_reuses_fresh_cached_envelopes_and_pre
         res_v2
             .reused_cached_evidence_ids
             .contains(&"ev_sec_aapl_10k".to_string())
+    );
+
+    // F05 cache-TTL check: a quote retrieved 120s ago exceeds DEFAULT_QUOTE_CACHE_TTL (60s)
+    // even while still inside DEFAULT_QUOTE_FRESHNESS_WINDOW (900s), so it must NOT be
+    // reported as a fresh CacheHit!
+    let now_v2_ttl_expired = utc("2026-12-22T21:07:01Z");
+    let mut req_v2_ttl = default_request(now_v2_ttl_expired, active);
+    req_v2_ttl.observations = sample_observations(now_v1);
+    req_v2_ttl.turn_id = TurnId::parse("turn_live_02_ttl").unwrap();
+    let mut ttl_hist = LiveBriefingHistory::new(&room_id);
+    let _ = orchestrator
+        .rebrief_for_mandate(&mut ttl_hist, default_request(now_v1, balanced), balanced)
+        .await
+        .expect("seed ttl_hist v1");
+    let res_ttl = orchestrator
+        .rebrief_for_mandate(&mut ttl_hist, req_v2_ttl, active)
+        .await
+        .expect("v2 with expired quote cache TTL still convenes with downgraded quote");
+    assert!(
+        !res_ttl
+            .reused_cached_evidence_ids
+            .contains(&"ev_quote_aapl_primary".to_string()),
+        "quote older than DEFAULT_QUOTE_CACHE_TTL (60s) must NOT be reported as CacheHit"
     );
 
     // History preserves v1 verbatim (Superseded) and links v2 -> supersedes v1!
@@ -2021,4 +2075,373 @@ async fn review_regressions_non_owner_room_removal_stale_rebrief_scalar_and_diss
             ..
         }
     )));
+}
+
+#[tokio::test]
+async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consume_revocation_dissent_and_vault_redaction()
+ {
+    let now = utc("2026-12-22T21:05:00Z");
+    let mandate = MandateConfig::new(RiskBand::Balanced, Horizon::TenYear, Coverage::Us);
+
+    // 1. F12: Private canonical summary > 4000 chars fails closed cleanly (never exceeds v6 schema).
+    let mut huge_obs_lines = Vec::new();
+    for _ in 0..45 {
+        huge_obs_lines.push("AAPL is $200.00 against Balanced 15% cap and $100,000.00 book value with 22.0% weight.".to_string());
+    }
+    let oversized_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
+        &json!({
+            "summary": "AAPL at $200.00 sits at 22.0%.",
+            "observations": huge_obs_lines,
+            "interpretations": ["HEADLINE: Oversized private summary test"],
+            "citations": ["ev_quote_aapl_primary"]
+        }),
+        true,
+        Some(TEST_BINDING_ID.to_string()),
+    )
+    .unwrap();
+    let cap_err = checked_disclosure_payload_summary(&oversized_lede, &[])
+        .expect_err("canonical summary > 4000 chars must fail closed");
+    match cap_err {
+        DisclosureDenial::PayloadExceedsSummaryLimit {
+            actual_chars,
+            max_chars,
+        } => {
+            assert!(actual_chars > MAX_DISCLOSURE_PROPOSED_SUMMARY_LEN);
+            assert_eq!(max_chars, MAX_DISCLOSURE_PROPOSED_SUMMARY_LEN);
+        }
+        other => panic!("expected PayloadExceedsSummaryLimit, got {other:?}"),
+    }
+
+    // 2. F04: Non-owner room member removed BEFORE DisclosureBarrier is constructed still blocks
+    //    stale-epoch requests (`enqueued_epoch < observed_since_epoch`).
+    let server = LoopbackAnvilReplayServer::start(Arc::new(|agent, _attempt, _req| {
+        chat_completion_ok(TEST_MODEL_ID, grounded_specialist_payload(agent, false))
+    }))
+    .await;
+    let pre_removed_bus = RuntimeRevocationBus::new();
+    let _ = pre_removed_bus.remove_room_member(
+        &RoomId::parse(TEST_ROOM_ID).unwrap(),
+        &PrincipalId::parse("usr_guest_removed_before_init").unwrap(),
+        now,
+    );
+    let recreated_barrier = Arc::new(DisclosureBarrier::new(
+        Arc::clone(&pre_removed_bus),
+        Arc::new(DenyAllDisclosureVerifier),
+    ));
+    let recreated_orch = LiveNightWireOrchestrator::new(
+        LiveOrchestratorConfig::loopback(&server.endpoint_url, TEST_MODEL_ID),
+        recreated_barrier,
+    )
+    .unwrap();
+    let mut stale_epoch_req = default_request(now, mandate);
+    stale_epoch_req.enqueued_epoch = 1; // older than bus epoch after removal
+    let err_recreated = recreated_orch
+        .convene(stale_epoch_req)
+        .await
+        .expect_err("recreated barrier must block requests enqueued before non-owner removal");
+    assert!(matches!(err_recreated, OrchestrationError::Revoked { .. }));
+
+    // 3. F13: Broadcast lag (> 256 events) denies stale requests AND recovers for fresh requests!
+    let lag_bus = RuntimeRevocationBus::new();
+    let lag_barrier = Arc::new(DisclosureBarrier::new(
+        Arc::clone(&lag_bus),
+        Arc::new(DenyAllDisclosureVerifier),
+    ));
+    for idx in 0..270 {
+        let _ = lag_bus.revoke_service_binding(format!("bnd_unrelated_{idx}"), now);
+    }
+    let lag_orch = LiveNightWireOrchestrator::new(
+        LiveOrchestratorConfig::loopback(&server.endpoint_url, TEST_MODEL_ID),
+        lag_barrier,
+    )
+    .unwrap();
+    let mut pre_lag_req = default_request(now, mandate);
+    pre_lag_req.enqueued_epoch = 1;
+    let err_pre_lag = lag_orch
+        .convene(pre_lag_req)
+        .await
+        .expect_err("stale pre-lag request must fail closed");
+    assert!(matches!(err_pre_lag, OrchestrationError::Revoked { .. }));
+
+    let mut post_lag_req = default_request(now, mandate);
+    post_lag_req.enqueued_epoch = lag_bus.epoch();
+    let res_post_lag = lag_orch
+        .convene(post_lag_req)
+        .await
+        .expect("fresh post-lag request must recover cleanly instead of permanent denial");
+    assert_eq!(res_post_lag.visibility, PublicationVisibility::OwnerOnly);
+
+    // 4. F14: Revocation occurring DURING async `verify_and_consume_approval` await blocks publication!
+    struct PausingVerifier {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        inner: Arc<InMemoryDisclosureVerifier>,
+    }
+    impl DisclosureVerifier for PausingVerifier {
+        fn verify_approval<'a>(
+            &'a self,
+            request: &'a DisclosureCheckRequest,
+        ) -> DisclosureFuture<'a, Result<VerifiedDisclosureApproval, DisclosureDenial>> {
+            self.inner.verify_approval(request)
+        }
+        fn verify_and_consume_approval<'a>(
+            &'a self,
+            request: &'a DisclosureCheckRequest,
+        ) -> DisclosureFuture<'a, Result<VerifiedDisclosureApproval, DisclosureDenial>> {
+            let entered = Arc::clone(&self.entered);
+            let release = Arc::clone(&self.release);
+            let inner = Arc::clone(&self.inner);
+            let req = request.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                inner.verify_and_consume_approval(&req).await
+            })
+        }
+    }
+
+    let race_bus = RuntimeRevocationBus::new();
+    let inner_mem = Arc::new(InMemoryDisclosureVerifier::new());
+    let summary_text = "Bounded private summary for race check.".to_string();
+    let summary_sha = compute_disclosure_content_sha256(&summary_text);
+    inner_mem.insert(InMemoryDisclosureRecord {
+        disclosure_id: "dsc_race_01".to_string(),
+        owner_principal_id: PrincipalId::parse(TEST_OWNER_ID).unwrap(),
+        requester_bot_id: BotId::parse("bot_nw_atlas").unwrap(),
+        source_binding_id: TEST_BINDING_ID.to_string(),
+        source_run_id: "turn_race_01:g1".to_string(),
+        destination_room_id: RoomId::parse(TEST_ROOM_ID).unwrap(),
+        audience_scope: DisclosureAudienceScope::RoomMembers,
+        proposed_summary: summary_text.clone(),
+        content_sha256: summary_sha.clone(),
+        policy_version: 1,
+        approved: true,
+        non_recallable_acknowledged: true,
+        decider_principal_id: Some(PrincipalId::parse(TEST_OWNER_ID).unwrap()),
+        expires_at: utc("2026-12-22T22:00:00Z"),
+        consumed: false,
+    });
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let pausing = Arc::new(PausingVerifier {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        inner: Arc::clone(&inner_mem),
+    });
+    let race_barrier = Arc::new(DisclosureBarrier::new(Arc::clone(&race_bus), pausing));
+    let race_ctx = LiveAccessContext {
+        operation_id: "op_race_01".to_string(),
+        owner_principal_id: PrincipalId::parse(TEST_OWNER_ID).unwrap(),
+        acting_bot_id: BotId::parse("bot_nw_atlas").unwrap(),
+        room_id: RoomId::parse(TEST_ROOM_ID).unwrap(),
+        service_binding_id: Some(TEST_BINDING_ID.to_string()),
+        account_ref: Some(AccountRef::parse("acct_local_book_01").unwrap()),
+        grant_id: None,
+        required_scopes: BTreeSet::from([ServiceScope::parse("portfolio.read").unwrap()]),
+        policy_version: 1,
+        enqueued_epoch: race_bus.epoch(),
+        now,
+    };
+    let race_barrier_task = Arc::clone(&race_barrier);
+    let eval_handle = tokio::spawn(async move {
+        race_barrier_task
+            .evaluate_publication(
+                &race_ctx,
+                true,
+                "turn_race_01:g1",
+                &summary_text,
+                DisclosureAudienceScope::RoomMembers,
+                Some("dsc_race_01"),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("evaluate_publication must enter verify_and_consume_approval");
+    // Revoke binding while `verify_and_consume_approval` is in flight!
+    let _ = race_bus.revoke_service_binding(TEST_BINDING_ID, now);
+    release.notify_one();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), eval_handle)
+        .await
+        .expect("evaluate_publication must complete")
+        .expect("join evaluate_publication task");
+    assert!(
+        matches!(outcome, DisclosureGateOutcome::BlockedByRevocation { .. }),
+        "revocation during async consume must block publication, got {outcome:?}"
+    );
+
+    // 5. F16: Conflicting repeated STANCE / DISSENT directives are rejected fail-closed.
+    let dup_dissent = terminalq_live::prompts::parse_dispatch_draft_from_contribution(
+        NightWireAgent::Vigil,
+        &json!({
+            "summary": "AAPL is $200.00.",
+            "observations": ["AAPL is $200.00."],
+            "interpretations": ["DISSENT: true", "DISSENT: false"],
+            "citations": ["ev_quote_aapl_primary"]
+        }),
+        false,
+        None,
+    );
+    assert!(dup_dissent.is_err());
+    let dup_stance = terminalq_live::prompts::parse_dispatch_draft_from_contribution(
+        NightWireAgent::Vigil,
+        &json!({
+            "summary": "AAPL is $200.00.",
+            "observations": ["AAPL is $200.00."],
+            "interpretations": ["STANCE: challenges", "STANCE: supports"],
+            "citations": ["ev_quote_aapl_primary"]
+        }),
+        false,
+        None,
+    );
+    assert!(dup_stance.is_err());
+
+    // 6. F08: Clause-level dissent verification:
+    //    - bare `DISSENT: true` on ATLAS fails SuppressedDissent
+    //    - mixed prose ("VIGIL dissents on concentration while MARA concurs on rates") PASSES
+    //    - two dissenters (VIGIL + MARA) where ATLAS only names VIGIL fails for MARA
+    let obs = sample_observations(now);
+    let ledger = terminalq_live::conflict_ledger::aggregate_conflict_ledger(
+        &obs,
+        &ConflictLedgerConfig::default(),
+        now,
+    )
+    .unwrap();
+    let auth = terminalq_live::grounding::GroundingAuthority::from_live_context(
+        &obs, &ledger, mandate, None, false,
+    )
+    .unwrap();
+    let vigil_dissent = terminalq_live::prompts::parse_dispatch_draft_from_contribution(
+        NightWireAgent::Vigil,
+        &json!({
+            "summary": "AAPL is $200.00.",
+            "observations": ["AAPL is $200.00."],
+            "interpretations": ["STANCE: challenges", "DISSENT: true"],
+            "citations": ["ev_quote_aapl_primary"]
+        }),
+        false,
+        None,
+    )
+    .unwrap();
+    let mara_dissent = terminalq_live::prompts::parse_dispatch_draft_from_contribution(
+        NightWireAgent::Mara,
+        &json!({
+            "summary": "DGS10 is 4.32%.",
+            "observations": ["DGS10 is 4.32%."],
+            "interpretations": ["STANCE: challenges", "DISSENT: true"],
+            "citations": ["ev_fred_dgs10"]
+        }),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let bare_true_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
+        &json!({
+            "summary": "AAPL is $200.00.",
+            "observations": ["AAPL is $200.00."],
+            "interpretations": ["DISSENT: true"],
+            "citations": ["ev_quote_aapl_primary"]
+        }),
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(bare_true_lede.dissent_summary.is_none());
+    let bare_true_rep =
+        validate_lede_draft(&bare_true_lede, &auth, std::slice::from_ref(&vigil_dissent));
+    assert!(bare_true_rep.discrepancies.iter().any(|d| matches!(
+        d,
+        GroundingDiscrepancy::SuppressedDissent {
+            dissenting_agent: NightWireAgent::Vigil,
+            ..
+        }
+    )));
+
+    let mixed_prose_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
+        &json!({
+            "summary": "AAPL is $200.00 and DGS10 is 4.32%.",
+            "observations": ["VIGIL dissents on concentration while MARA concurs on rates."],
+            "interpretations": ["DISSENT: VIGIL dissents on concentration while MARA concurs on rates."],
+            "citations": ["ev_quote_aapl_primary", "ev_fred_dgs10"]
+        }),
+        false,
+        None,
+    )
+    .unwrap();
+    let mixed_rep = validate_lede_draft(
+        &mixed_prose_lede,
+        &auth,
+        std::slice::from_ref(&vigil_dissent),
+    );
+    assert!(
+        mixed_rep.passed,
+        "mixed prose acknowledging VIGIL while MARA concurs must pass: {:?}",
+        mixed_rep.discrepancies
+    );
+
+    let partial_multi_rep = validate_lede_draft(
+        &mixed_prose_lede,
+        &auth,
+        &[vigil_dissent.clone(), mara_dissent],
+    );
+    assert!(partial_multi_rep.discrepancies.iter().any(|d| matches!(
+        d,
+        GroundingDiscrepancy::SuppressedDissent {
+            dissenting_agent: NightWireAgent::Mara,
+            ..
+        }
+    )));
+
+    // 7. F17: Mixed-case vault marker `VLT_Example_01` is redacted from repair prompts and recovers!
+    let vault_server = LoopbackAnvilReplayServer::start(Arc::new(|agent, attempt, _req| {
+        if agent == "MARA" && attempt == 1 {
+            chat_completion_ok(
+                TEST_MODEL_ID,
+                json!({
+                    "summary": "DGS10 is 4.32% and vault VLT_Example_01 was echoed.",
+                    "observations": ["DGS10 is 4.32%."],
+                    "interpretations": ["STANCE: neutral"],
+                    "citations": ["ev_fred_dgs10"]
+                }),
+            )
+        } else {
+            chat_completion_ok(TEST_MODEL_ID, grounded_specialist_payload(agent, false))
+        }
+    }))
+    .await;
+    let vault_barrier = Arc::new(DisclosureBarrier::new(
+        RuntimeRevocationBus::new(),
+        Arc::new(DenyAllDisclosureVerifier),
+    ));
+    let vault_orch = LiveNightWireOrchestrator::new(
+        LiveOrchestratorConfig::loopback(&vault_server.endpoint_url, TEST_MODEL_ID),
+        vault_barrier,
+    )
+    .unwrap();
+    let vault_res = vault_orch
+        .convene(default_request(now, mandate))
+        .await
+        .expect("MARA should recover on attempt 2 after mixed-case VLT_ rejection");
+    let mara_rec = vault_res
+        .agent_receipts
+        .iter()
+        .find(|r| r.agent == NightWireAgent::Mara)
+        .unwrap();
+    assert_eq!(mara_rec.attempts, 2);
+    let mara_reqs: Vec<_> = vault_server
+        .requests()
+        .into_iter()
+        .filter(|r| r.agent == "MARA")
+        .collect();
+    assert_eq!(mara_reqs.len(), 2);
+    assert!(
+        !mara_reqs[1].user_content.contains("VLT_Example_01"),
+        "repair prompt must redact mixed-case VLT_ marker"
+    );
+    assert!(
+        mara_reqs[1]
+            .user_content
+            .contains("[REDACTED_FOR_SENSITIVE_CONTENT]")
+    );
 }

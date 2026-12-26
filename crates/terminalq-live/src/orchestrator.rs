@@ -59,9 +59,10 @@ use terminalq_runtime::revocation_bus::{
 use thiserror::Error;
 
 use crate::adapters::{
-    DEFAULT_CONSENSUS_STALENESS_THRESHOLD, DEFAULT_FILING_FRESHNESS_WINDOW,
-    DEFAULT_FRED_FRESHNESS_WINDOW, DEFAULT_OHLCV_FRESHNESS_WINDOW, DEFAULT_QUOTE_FRESHNESS_WINDOW,
-    EvidenceCacheStatus, EvidenceFreshnessStatus, LiveProviderKind,
+    DEFAULT_CONSENSUS_CACHE_TTL, DEFAULT_CONSENSUS_STALENESS_THRESHOLD, DEFAULT_FILING_CACHE_TTL,
+    DEFAULT_FILING_FRESHNESS_WINDOW, DEFAULT_FRED_CACHE_TTL, DEFAULT_FRED_FRESHNESS_WINDOW,
+    DEFAULT_OHLCV_CACHE_TTL, DEFAULT_OHLCV_FRESHNESS_WINDOW, DEFAULT_QUOTE_CACHE_TTL,
+    DEFAULT_QUOTE_FRESHNESS_WINDOW, EvidenceCacheStatus, EvidenceFreshnessStatus, LiveProviderKind,
 };
 use crate::conflict_ledger::{
     ConflictLedgerConfig, ConflictLedgerError, ConflictLedgerReport, LiveObservationBatch,
@@ -70,7 +71,7 @@ use crate::conflict_ledger::{
 use crate::disclosure::{
     DisclosureBarrier, DisclosureGateOutcome, LiveAccessContext, LiveBriefingHistory,
     PendingDisclosureRequirement, PublicationVisibility, VerifiedDisclosureApproval,
-    canonical_disclosure_payload_summary, validate_and_mark_reusable_envelopes,
+    checked_disclosure_payload_summary, validate_and_mark_reusable_envelopes,
 };
 use crate::grounding::{
     GroundingAuthority, GroundingDiscrepancy, GroundingError, GroundingReport, MAX_REPAIR_RETRIES,
@@ -712,10 +713,21 @@ impl LiveNightWireOrchestrator {
 
         // Phase 3: Disclosure barrier & final revocation gate before publication.
         // Bind the FULL canonical published private payload (lede + private dispatches)
-        // to proposed_summary and content_sha256 so zero private fields escape unbound.
+        // to proposed_summary and content_sha256, failing closed if the payload exceeds
+        // v6 SQLite's disclosure_proposals.proposed_summary limit (4000 chars).
         let contains_private = lede.contains_private_portfolio
             || dispatches.iter().any(|d| d.contains_private_portfolio);
-        let canonical_proposed_summary = canonical_disclosure_payload_summary(&lede, &dispatches);
+        let canonical_proposed_summary = if contains_private {
+            checked_disclosure_payload_summary(&lede, &dispatches).map_err(|err| {
+                OrchestrationError::StrictCompletionFailed {
+                    missing_sources: Vec::new(),
+                    failed_agents: Vec::new(),
+                    summary: err.to_string(),
+                }
+            })?
+        } else {
+            lede.summary.clone()
+        };
 
         let gate_outcome = self
             .barrier
@@ -801,84 +813,76 @@ impl LiveNightWireOrchestrator {
                 reason: d.reason,
             })?;
 
-        // Re-validate freshness against `request.now` and provider TTL windows +
-        // auth-partitioned cache revocation before marking envelopes `CacheHit`.
-        let mut verified_reused = Vec::new();
-        verified_reused.extend(
-            validate_and_mark_reusable_envelopes(
-                &mut request.observations.quotes,
-                DEFAULT_QUOTE_FRESHNESS_WINDOW,
-                &self.barrier,
-                &access,
-            )
-            .map_err(|d| OrchestrationError::Revoked {
-                stage: d.stage,
-                reason: d.reason,
-            })?,
-        );
-        verified_reused.extend(
-            validate_and_mark_reusable_envelopes(
-                &mut request.observations.ohlcv,
-                DEFAULT_OHLCV_FRESHNESS_WINDOW,
-                &self.barrier,
-                &access,
-            )
-            .map_err(|d| OrchestrationError::Revoked {
-                stage: d.stage,
-                reason: d.reason,
-            })?,
-        );
-        verified_reused.extend(
-            validate_and_mark_reusable_envelopes(
-                &mut request.observations.macro_series,
-                DEFAULT_FRED_FRESHNESS_WINDOW,
-                &self.barrier,
-                &access,
-            )
-            .map_err(|d| OrchestrationError::Revoked {
-                stage: d.stage,
-                reason: d.reason,
-            })?,
-        );
-        verified_reused.extend(
-            validate_and_mark_reusable_envelopes(
-                &mut request.observations.sec_filings,
-                DEFAULT_FILING_FRESHNESS_WINDOW,
-                &self.barrier,
-                &access,
-            )
-            .map_err(|d| OrchestrationError::Revoked {
-                stage: d.stage,
-                reason: d.reason,
-            })?,
-        );
-        verified_reused.extend(
-            validate_and_mark_reusable_envelopes(
-                &mut request.observations.consensus_estimates,
-                DEFAULT_CONSENSUS_STALENESS_THRESHOLD,
-                &self.barrier,
-                &access,
-            )
-            .map_err(|d| OrchestrationError::Revoked {
-                stage: d.stage,
-                reason: d.reason,
-            })?,
-        );
-        verified_reused.sort();
-        verified_reused.dedup();
+        // Re-validate cache TTL, freshness against `request.now`, and auth-partitioned
+        // cache revocation before marking prior-fetch envelopes `CacheHit`.
+        // On an empty history (v1), `LiveFetch` envelopes retain `LiveFetch` provenance.
+        let has_prior_version = history.current().is_some();
+        validate_and_mark_reusable_envelopes(
+            &mut request.observations.quotes,
+            DEFAULT_QUOTE_CACHE_TTL,
+            DEFAULT_QUOTE_FRESHNESS_WINDOW,
+            has_prior_version,
+            &self.barrier,
+            &access,
+        )
+        .map_err(|d| OrchestrationError::Revoked {
+            stage: d.stage,
+            reason: d.reason,
+        })?;
+        validate_and_mark_reusable_envelopes(
+            &mut request.observations.ohlcv,
+            DEFAULT_OHLCV_CACHE_TTL,
+            DEFAULT_OHLCV_FRESHNESS_WINDOW,
+            has_prior_version,
+            &self.barrier,
+            &access,
+        )
+        .map_err(|d| OrchestrationError::Revoked {
+            stage: d.stage,
+            reason: d.reason,
+        })?;
+        validate_and_mark_reusable_envelopes(
+            &mut request.observations.macro_series,
+            DEFAULT_FRED_CACHE_TTL,
+            DEFAULT_FRED_FRESHNESS_WINDOW,
+            has_prior_version,
+            &self.barrier,
+            &access,
+        )
+        .map_err(|d| OrchestrationError::Revoked {
+            stage: d.stage,
+            reason: d.reason,
+        })?;
+        validate_and_mark_reusable_envelopes(
+            &mut request.observations.sec_filings,
+            DEFAULT_FILING_CACHE_TTL,
+            DEFAULT_FILING_FRESHNESS_WINDOW,
+            has_prior_version,
+            &self.barrier,
+            &access,
+        )
+        .map_err(|d| OrchestrationError::Revoked {
+            stage: d.stage,
+            reason: d.reason,
+        })?;
+        validate_and_mark_reusable_envelopes(
+            &mut request.observations.consensus_estimates,
+            DEFAULT_CONSENSUS_CACHE_TTL,
+            DEFAULT_CONSENSUS_STALENESS_THRESHOLD,
+            has_prior_version,
+            &self.barrier,
+            &access,
+        )
+        .map_err(|d| OrchestrationError::Revoked {
+            stage: d.stage,
+            reason: d.reason,
+        })?;
 
         request.mandate = new_mandate;
 
         // Re-run full live 5-agent orchestration under the new mandate;
-        // `convene` automatically collects all verified `CacheHit` IDs.
-        let mut result = self.convene(request).await?;
-        for id in verified_reused {
-            if !result.reused_cached_evidence_ids.contains(&id) {
-                result.reused_cached_evidence_ids.push(id);
-            }
-        }
-        result.reused_cached_evidence_ids.sort();
-        result.reused_cached_evidence_ids.dedup();
+        // `convene` is the single source of truth for verified `CacheHit` IDs.
+        let result = self.convene(request).await?;
 
         // Append versioned briefing to history while preserving prior versions verbatim.
         history.record_version(

@@ -976,17 +976,25 @@ pub fn validate_lede_draft(
         &mut discrepancies,
     );
 
-    // Preserve explicit specialist dissent: ATLAS must not fabricate unanimity
-    // or negate dissent when VIGIL (or any specialist) filed an explicit dissent.
+    // Preserve explicit specialist dissent: ATLAS must substantively acknowledge
+    // EACH dissenting specialist without bare boolean placeholders or negation,
+    // while allowing valid mixed-position prose (e.g., "VIGIL dissents while MARA concurs").
+    let dissenting_count = specialist_dispatches.iter().filter(|s| s.dissent).count();
     for specialist in specialist_dispatches {
         if specialist.dissent {
-            let summary_acknowledges = draft
-                .dissent_summary
-                .as_deref()
-                .is_some_and(is_substantive_dissent_acknowledgment);
-            let prose_acknowledges = fields
-                .iter()
-                .any(|(_, text)| prose_substantively_acknowledges_dissent(text, specialist.agent));
+            let single_dissenter = dissenting_count == 1;
+            let summary_acknowledges = draft.dissent_summary.as_deref().is_some_and(|ds| {
+                clauses_acknowledge_dissenter(ds, specialist.agent, true, single_dissenter)
+            });
+            let prose_acknowledges = fields.iter().any(|(field_name, text)| {
+                let is_dissent_field = field_name == "dissent_summary";
+                clauses_acknowledge_dissenter(
+                    text,
+                    specialist.agent,
+                    is_dissent_field,
+                    single_dissenter,
+                )
+            });
             if !summary_acknowledges && !prose_acknowledges {
                 discrepancies.push(GroundingDiscrepancy::SuppressedDissent {
                     dissenting_agent: specialist.agent,
@@ -1554,32 +1562,78 @@ fn is_fred_percent_series(series_id: &str, units: Option<&str>) -> bool {
     }
 }
 
-fn is_substantive_dissent_acknowledgment(text: &str) -> bool {
-    let lower = text.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
+fn split_dissent_clauses(text: &str) -> Vec<String> {
+    let mut clauses = Vec::new();
+    for part in text.split([';', '\n']) {
+        // Split on sentence boundaries (". ") and contrastive conjunctions so
+        // mixed positions ("VIGIL dissents on caps while MARA concurs on rates")
+        // are evaluated independently per clause.
+        let normalized = part
+            .replace(". ", "\x1f")
+            .replace(" while ", "\x1f")
+            .replace(" whereas ", "\x1f")
+            .replace(" although ", "\x1f")
+            .replace(" but ", "\x1f");
+        for sub in normalized.split('\x1f') {
+            let trimmed = sub.trim();
+            if !trimmed.is_empty() {
+                clauses.push(trimmed.to_string());
+            }
+        }
     }
-    let negated = lower.contains("no dissent")
-        || lower.contains("without dissent")
-        || lower.contains("no objection")
-        || lower.contains("concurs")
-        || lower.contains("agrees unanimously")
-        || lower.contains("unanimous")
-        || matches!(lower.as_str(), "none" | "false" | "no" | "n/a" | "na");
-    !negated
+    clauses
 }
 
-fn prose_substantively_acknowledges_dissent(text: &str, agent: NightWireAgent) -> bool {
-    let lower = text.to_ascii_lowercase();
-    if !is_substantive_dissent_acknowledgment(&lower) {
-        return false;
+fn clauses_acknowledge_dissenter(
+    text: &str,
+    agent: NightWireAgent,
+    is_dissent_field: bool,
+    single_dissenter: bool,
+) -> bool {
+    let callsign = agent.callsign().to_ascii_lowercase();
+    for clause in split_dissent_clauses(text) {
+        let lower = clause.to_ascii_lowercase();
+        let trimmed = lower.trim_end_matches('.');
+        // Reject bare boolean or trivial single-word placeholders (e.g., "true", "yes", "ok").
+        if trimmed.split_whitespace().count() < 2
+            || matches!(
+                trimmed,
+                "none" | "false" | "true" | "yes" | "no" | "n/a" | "na"
+            )
+        {
+            continue;
+        }
+        // Reject negated or unanimous assertions in this clause.
+        let clause_negated = lower.contains("no dissent")
+            || lower.contains("without dissent")
+            || lower.contains("no objection")
+            || lower.contains("unanimous")
+            || lower.contains(&format!("{callsign} concurs"))
+            || lower.contains(&format!("{callsign} agrees"))
+            || lower.contains("all specialists agree");
+        if clause_negated {
+            continue;
+        }
+
+        let names_agent = lower.contains(&callsign);
+        let has_dissent_marker = lower.contains("dissent")
+            || lower.contains("challenge")
+            || lower.contains("objection")
+            || lower.contains("disagree")
+            || lower.contains("breach")
+            || lower.contains("warn")
+            || lower.contains("risk")
+            || lower.contains("trim");
+
+        if is_dissent_field {
+            if (names_agent || single_dissenter) && has_dissent_marker {
+                return true;
+            }
+        } else if names_agent && has_dissent_marker {
+            return true;
+        }
     }
-    lower.contains("dissent")
-        || lower.contains("challenge")
-        || lower.contains("objection")
-        || lower.contains("disagree")
-        || (lower.contains(&agent.callsign().to_ascii_lowercase())
-            && (lower.contains("breach") || lower.contains("warn") || lower.contains("risk")))
+    false
 }
 
 fn push_fact(

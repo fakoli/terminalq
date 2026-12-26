@@ -25,6 +25,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -33,6 +34,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use terminalq_domain::bot::BotId;
 use terminalq_domain::identity::PrincipalId;
@@ -115,6 +117,24 @@ pub fn canonical_disclosure_payload_summary(
         "private_dispatches": private_dispatches,
     });
     serde_json::to_string(&canonical).unwrap_or_else(|_| lede.summary.clone())
+}
+
+/// Builds the canonical room-published private payload summary and validates
+/// that its character length fits within v6 SQLite's
+/// `disclosure_proposals.proposed_summary` limit (`<= 4000` characters).
+pub fn checked_disclosure_payload_summary(
+    lede: &LedeDraft,
+    dispatches: &[DispatchDraft],
+) -> Result<String, DisclosureDenial> {
+    let summary = canonical_disclosure_payload_summary(lede, dispatches);
+    let actual_chars = summary.chars().count();
+    if actual_chars > MAX_DISCLOSURE_PROPOSED_SUMMARY_LEN {
+        return Err(DisclosureDenial::PayloadExceedsSummaryLimit {
+            actual_chars,
+            max_chars: MAX_DISCLOSURE_PROPOSED_SUMMARY_LEN,
+        });
+    }
+    Ok(summary)
 }
 
 /// Effective publication visibility of a live Night Wire finding or briefing.
@@ -217,6 +237,14 @@ pub enum DisclosureDenial {
 
     #[error("room privacy policy denies service disclosure for room {room_id:?}")]
     RoomPrivacyPolicyDenied { room_id: String },
+
+    #[error(
+        "canonical private disclosure payload ({actual_chars} chars) exceeds disclosure_proposals limit ({max_chars} chars)"
+    )]
+    PayloadExceedsSummaryLimit {
+        actual_chars: usize,
+        max_chars: usize,
+    },
 
     #[error("disclosure storage verification failed: {detail}")]
     StorageError { detail: String },
@@ -395,40 +423,85 @@ impl DisclosureVerifier for DenyAllDisclosureVerifier {
     }
 }
 
-/// Production [`DisclosureVerifier`] wired directly against `terminalq-store`'s
+/// Production [`DisclosureVerifier`] wired read-only against `terminalq-store`'s
 /// v6 `disclosure_proposals`, `service_bindings`, `privacy_policy_epochs`,
 /// `service_binding_bot_grants`, `service_binding_room_grants`, and
-/// `room_privacy_policies` SQLite tables.
+/// `room_privacy_policies` SQLite tables, paired with a separate durable
+/// consumption ledger SQLite database (`consumption_pool`).
 ///
-/// Persists single-use consumption durably inside SQLite (`live_disclosure_consumptions`
-/// append-only table) inside a transaction so replays fail closed across process
-/// restarts and multiple verifier instances while respecting v6's immutability
-/// trigger on `'approved'` `disclosure_proposals` rows. Verifies
-/// `service_bindings.status == 'connected'`, `vault_status == 'available'`,
-/// active policy epoch, bot/room grants, and room privacy policy.
+/// Keeping `store_pool` strictly read-only preserves 100% compatibility with
+/// `terminalq-store`'s exact v6 schema validation on store reopen (`open_local`),
+/// while persisting single-use consumption durably in `consumption_pool` so
+/// replays fail closed across process restarts and multiple verifier instances.
 #[derive(Debug, Clone)]
 pub struct SqliteDisclosureVerifier {
-    pool: SqlitePool,
+    store_pool: SqlitePool,
+    consumption_pool: SqlitePool,
 }
 
 impl SqliteDisclosureVerifier {
-    /// Creates a verifier backed by a migrated v6 `terminalq-store` SQLite pool.
-    pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    /// Creates a verifier backed by a migrated v6 `terminalq-store` SQLite pool
+    /// (queried read-only) and a separate durable SQLite consumption ledger pool.
+    pub fn new(store_pool: SqlitePool, consumption_pool: SqlitePool) -> Self {
+        Self {
+            store_pool,
+            consumption_pool,
+        }
+    }
+
+    /// Opens (or creates) a dedicated SQLite WAL consumption ledger database at
+    /// `consumption_db_path` paired with a read-only `store_pool` handle to the
+    /// managed v6 `terminalq-store` database.
+    pub async fn open_with_consumption_db(
+        store_pool: SqlitePool,
+        consumption_db_path: &Path,
+    ) -> Result<Self, DisclosureDenial> {
+        let opts = SqliteConnectOptions::new()
+            .filename(consumption_db_path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal);
+        let consumption_pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(opts)
+            .await
+            .map_err(|err| DisclosureDenial::StorageError {
+                detail: err.to_string(),
+            })?;
+        let verifier = Self {
+            store_pool,
+            consumption_pool,
+        };
+        verifier.ensure_consumption_table().await?;
+        Ok(verifier)
     }
 
     async fn ensure_consumption_table(&self) -> Result<(), DisclosureDenial> {
+        // Guard against accidentally pointing `consumption_pool` at the managed
+        // `terminalq-store` v6 database (which validates exact table lists on reopen).
+        let is_managed_store: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'disclosure_proposals'",
+        )
+        .fetch_optional(&self.consumption_pool)
+        .await
+        .map_err(|err| DisclosureDenial::StorageError {
+            detail: err.to_string(),
+        })?;
+        if is_managed_store.is_some() {
+            return Err(DisclosureDenial::StorageError {
+                detail: "consumption_pool must be a separate SQLite database from terminalq-store"
+                    .to_string(),
+            });
+        }
+
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS live_disclosure_consumptions (
-                disclosure_id TEXT NOT NULL PRIMARY KEY
-                    REFERENCES disclosure_proposals(disclosure_id)
-                    ON UPDATE RESTRICT ON DELETE RESTRICT,
+                disclosure_id TEXT NOT NULL PRIMARY KEY,
                 source_run_id TEXT NOT NULL,
                 content_sha256 TEXT NOT NULL,
                 consumed_at TEXT NOT NULL
             )",
         )
-        .execute(&self.pool)
+        .execute(&self.consumption_pool)
         .await
         .map_err(|err| DisclosureDenial::StorageError {
             detail: err.to_string(),
@@ -447,29 +520,35 @@ impl SqliteDisclosureVerifier {
             .ok_or_else(|| DisclosureDenial::PolicyVersionMismatch {
                 disclosure_id: request.disclosure_id.clone(),
             })?;
+        if request.proposed_summary.chars().count() > MAX_DISCLOSURE_PROPOSED_SUMMARY_LEN {
+            return Err(DisclosureDenial::PayloadExceedsSummaryLimit {
+                actual_chars: request.proposed_summary.chars().count(),
+                max_chars: MAX_DISCLOSURE_PROPOSED_SUMMARY_LEN,
+            });
+        }
 
         self.ensure_consumption_table().await?;
 
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|err| DisclosureDenial::StorageError {
-                detail: err.to_string(),
-            })?;
-
-        // 1. Check durable single-use consumption table first.
+        // 1. Check durable single-use consumption ledger (never mutating store_pool!).
         let already_consumed_row: Option<String> = sqlx::query_scalar(
             "SELECT disclosure_id FROM live_disclosure_consumptions WHERE disclosure_id = ?",
         )
         .bind(&request.disclosure_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&self.consumption_pool)
         .await
         .map_err(|err| DisclosureDenial::StorageError {
             detail: err.to_string(),
         })?;
 
-        // 2. Fetch the v6 disclosure_proposals row.
+        // 2. Read-only snapshot transaction on managed v6 terminalq-store.
+        let mut tx =
+            self.store_pool
+                .begin()
+                .await
+                .map_err(|err| DisclosureDenial::StorageError {
+                    detail: err.to_string(),
+                })?;
+
         let row = sqlx::query(
             "SELECT
                 owner_principal_id,
@@ -689,20 +768,30 @@ impl SqliteDisclosureVerifier {
         .map_err(|err| DisclosureDenial::StorageError {
             detail: err.to_string(),
         })?;
-        if let Some(rpp) = rpp_row {
-            let allow_invocations: i64 = rpp.get("allow_service_invocations");
-            let providers_json: String = rpp.get("allowed_service_providers_json");
-            let allowed_providers: Vec<String> =
-                serde_json::from_str(&providers_json).unwrap_or_default();
-            if allow_invocations != 1 || !allowed_providers.iter().any(|p| p == &b_provider) {
-                return Err(DisclosureDenial::RoomPrivacyPolicyDenied {
-                    room_id: request.destination_room_id.as_str().to_string(),
-                });
-            }
+        let Some(rpp) = rpp_row else {
+            return Err(DisclosureDenial::RoomPrivacyPolicyDenied {
+                room_id: request.destination_room_id.as_str().to_string(),
+            });
+        };
+        let allow_invocations: i64 = rpp.get("allow_service_invocations");
+        let providers_json: String = rpp.get("allowed_service_providers_json");
+        let allowed_providers: Vec<String> =
+            serde_json::from_str(&providers_json).unwrap_or_default();
+        if allow_invocations != 1 || !allowed_providers.iter().any(|p| p == &b_provider) {
+            return Err(DisclosureDenial::RoomPrivacyPolicyDenied {
+                room_id: request.destination_room_id.as_str().to_string(),
+            });
         }
+        drop(tx);
 
+        // 7. Durably record single-use consumption inside the separate consumption ledger DB.
         if consume {
             let consumed_at = request.now.to_rfc3339_opts(SecondsFormat::Secs, true);
+            let mut c_tx = self.consumption_pool.begin().await.map_err(|err| {
+                DisclosureDenial::StorageError {
+                    detail: err.to_string(),
+                }
+            })?;
             let insert_res = sqlx::query(
                 "INSERT INTO live_disclosure_consumptions (
                     disclosure_id, source_run_id, content_sha256, consumed_at
@@ -712,12 +801,12 @@ impl SqliteDisclosureVerifier {
             .bind(&request.source_run_id)
             .bind(&request.content_sha256)
             .bind(&consumed_at)
-            .execute(&mut *tx)
+            .execute(&mut *c_tx)
             .await;
 
             match insert_res {
                 Ok(_) => {
-                    tx.commit()
+                    c_tx.commit()
                         .await
                         .map_err(|err| DisclosureDenial::StorageError {
                             detail: err.to_string(),
@@ -911,16 +1000,21 @@ pub struct LiveAccessContext {
 }
 
 /// Tracks room membership removal events observed on [`RuntimeRevocationBus`]
-/// so removing ANY room participant (including non-owners) immediately invalidates
-/// in-flight room audience publication even when the disclosure record lives in SQLite.
+/// with a synchronized `observed_since_epoch` floor so:
+/// - A newly constructed barrier detects any earlier room-membership change
+///   between `enqueued_epoch` and barrier creation (`enqueued_epoch < observed_since_epoch`).
+/// - Broadcast channel lag advances `observed_since_epoch` to the current
+///   `RuntimeRevocationBus::epoch()`, failing closed only for requests whose
+///   pre-lag audience cannot be established while automatically recovering for
+///   all newly enqueued requests.
 struct RoomMembershipTracker {
     rx: broadcast::Receiver<RuntimeRevocationEvent>,
     latest_removal_by_room: HashMap<String, (String, u64)>,
-    lagged: bool,
+    observed_since_epoch: u64,
 }
 
 impl RoomMembershipTracker {
-    fn drain(&mut self) {
+    fn drain(&mut self, current_bus_epoch: u64) {
         loop {
             match self.rx.try_recv() {
                 Ok(RuntimeRevocationEvent::RoomMemberRemoved {
@@ -941,7 +1035,7 @@ impl RoomMembershipTracker {
                 Ok(_) => {}
                 Err(broadcast::error::TryRecvError::Empty) => break,
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                    self.lagged = true;
+                    self.observed_since_epoch = self.observed_since_epoch.max(current_bus_epoch);
                 }
                 Err(broadcast::error::TryRecvError::Closed) => break,
             }
@@ -975,6 +1069,7 @@ impl DisclosureBarrier {
         verifier: Arc<dyn DisclosureVerifier>,
     ) -> Self {
         let rx = runtime_bus.subscribe();
+        let observed_since_epoch = runtime_bus.epoch();
         Self {
             runtime_bus,
             live_cache_bus: None,
@@ -982,7 +1077,7 @@ impl DisclosureBarrier {
             room_tracker: Mutex::new(RoomMembershipTracker {
                 rx,
                 latest_removal_by_room: HashMap::new(),
-                lagged: false,
+                observed_since_epoch,
             }),
         }
     }
@@ -1037,23 +1132,12 @@ impl DisclosureBarrier {
         ctx: &LiveAccessContext,
         stage: ReauthorizationStage,
     ) -> Result<(), ReauthorizationDenied> {
+        let current_epoch = self.runtime_bus.epoch();
         let mut tracker = self
             .room_tracker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tracker.drain();
-        if tracker.lagged {
-            return Err(ReauthorizationDenied {
-                operation_id: ctx.operation_id.clone(),
-                stage,
-                reason: RuntimeRevocationReason::StaleAuthorizationEpoch {
-                    observed_epoch: ctx.enqueued_epoch,
-                    revoked_at_epoch: self.runtime_bus.epoch(),
-                },
-                current_epoch: self.runtime_bus.epoch(),
-                checked_at: ctx.now,
-            });
-        }
+        tracker.drain(current_epoch);
         if let Some((removed_principal, removal_epoch)) =
             tracker.latest_removal_by_room.get(ctx.room_id.as_str())
         {
@@ -1066,10 +1150,22 @@ impl DisclosureBarrier {
                         principal_id: removed_principal.clone(),
                         epoch: *removal_epoch,
                     },
-                    current_epoch: self.runtime_bus.epoch(),
+                    current_epoch,
                     checked_at: ctx.now,
                 });
             }
+        }
+        if ctx.enqueued_epoch < tracker.observed_since_epoch {
+            return Err(ReauthorizationDenied {
+                operation_id: ctx.operation_id.clone(),
+                stage,
+                reason: RuntimeRevocationReason::StaleAuthorizationEpoch {
+                    observed_epoch: ctx.enqueued_epoch,
+                    revoked_at_epoch: tracker.observed_since_epoch,
+                },
+                current_epoch,
+                checked_at: ctx.now,
+            });
         }
         Ok(())
     }
@@ -1287,11 +1383,35 @@ impl DisclosureBarrier {
             };
         }
 
-        // Step 6: Atomically re-verify and durably consume the single-use approval.
+        // Step 6: Atomically re-verify and durably consume the single-use approval,
+        // then run a final synchronous post-consumption revocation & room-audience
+        // gate so any revocation occurring during the async consumption await
+        // still blocks publication fail-closed.
         match self.verifier.verify_and_consume_approval(&check_req).await {
-            Ok(approval) => DisclosureGateOutcome::RoomPublished {
-                approval: Some(approval),
-            },
+            Ok(approval) => {
+                if let Err(denied) = self.check_stage(
+                    ctx,
+                    ReauthorizationStage::PrePersistence,
+                    disclosure_binding,
+                ) {
+                    return DisclosureGateOutcome::BlockedByRevocation {
+                        stage: denied.stage,
+                        reason: denied.reason,
+                    };
+                }
+                if let Err(denied) = self.check_room_audience_membership_unchanged(
+                    ctx,
+                    ReauthorizationStage::PrePersistence,
+                ) {
+                    return DisclosureGateOutcome::BlockedByRevocation {
+                        stage: denied.stage,
+                        reason: denied.reason,
+                    };
+                }
+                DisclosureGateOutcome::RoomPublished {
+                    approval: Some(approval),
+                }
+            }
             Err(err) => map_verifier_denial(err, &self.runtime_bus, make_requirement),
         }
     }
@@ -1470,64 +1590,117 @@ impl LiveBriefingHistory {
 }
 
 /// Re-validates cached [`EvidenceEnvelope`] items against `ctx.now`, provider
-/// freshness windows, and auth-partitioned cache revocation keys before reuse
-/// during live mandate re-briefing (PRD R011 / R012).
+/// cache TTLs, provider freshness windows, and auth-partitioned cache revocation
+/// keys before reuse during live mandate re-briefing (PRD R011 / R012).
 ///
-/// Envelopes whose age at `ctx.now` now exceeds `freshness_window` are
-/// downgraded to [`EvidenceFreshnessStatus::Stale`] rather than falsely marked
-/// as fresh cache hits.
+/// - When `allow_promote_prior_fetch_to_cache_hit` is `false` (initial v1 run
+///   with no prior briefing history), `LiveFetch` envelopes preserve `LiveFetch`
+///   provenance rather than being falsely relabeled as `CacheHit`.
+/// - When `allow_promote_prior_fetch_to_cache_hit` is `true` (v2+ mandate
+///   re-briefing over previously fetched envelopes), an envelope is marked
+///   `CacheHit` ONLY if its partition key is valid and non-revoked, its age
+///   since `retrieved_at` is within `cache_ttl`, and its observation age is
+///   within `freshness_window`.
+/// - Any envelope (including a pre-existing `CacheHit`) whose observation age
+///   exceeds `freshness_window` or whose cache age exceeds `cache_ttl` is
+///   downgraded (`Stale` / `StaleCache`) and excluded from fresh cache reuse.
 pub fn validate_and_mark_reusable_envelopes<T>(
     envelopes: &mut [EvidenceEnvelope<T>],
+    cache_ttl: Duration,
     freshness_window: Duration,
+    allow_promote_prior_fetch_to_cache_hit: bool,
     barrier: &DisclosureBarrier,
     ctx: &LiveAccessContext,
 ) -> Result<Vec<String>, ReauthorizationDenied> {
     let mut reusable = Vec::new();
-    let max_age_secs = freshness_window.as_secs();
+    let max_cache_age_secs = cache_ttl.as_secs();
+    let max_obs_age_secs = freshness_window.as_secs();
 
     for env in envelopes.iter_mut() {
-        // Verify auth-partitioned cache key is non-revoked when live cache bus is attached.
+        // Validate auth-partitioned cache key fail-closed (never silently skip invalid keys).
+        let key = AdapterCacheKey::new(
+            &ctx.owner_principal_id,
+            ctx.service_binding_id.clone(),
+            ctx.policy_version,
+            env.provider_id.clone(),
+            env.query.clone(),
+        )
+        .map_err(|_| ReauthorizationDenied {
+            operation_id: ctx.operation_id.clone(),
+            stage: ReauthorizationStage::PreExecution,
+            reason: RuntimeRevocationReason::InvalidIdentifier {
+                field: "adapter_cache_key".to_string(),
+            },
+            current_epoch: barrier.runtime_revocation_bus().epoch(),
+            checked_at: ctx.now,
+        })?;
+
         if let Some(cache_bus) = barrier.live_cache_revocation_bus() {
-            if let Ok(key) = AdapterCacheKey::new(
-                &ctx.owner_principal_id,
-                ctx.service_binding_id.clone(),
-                ctx.policy_version,
-                env.provider_id.clone(),
-                env.query.clone(),
-            ) {
-                if let Err(live_reason) = cache_bus.check_key(&key) {
-                    return Err(ReauthorizationDenied {
-                        operation_id: ctx.operation_id.clone(),
-                        stage: ReauthorizationStage::PreExecution,
-                        reason: map_live_cache_revocation(live_reason),
-                        current_epoch: barrier.runtime_revocation_bus().epoch(),
-                        checked_at: ctx.now,
-                    });
-                }
+            if let Err(live_reason) = cache_bus.check_key(&key) {
+                return Err(ReauthorizationDenied {
+                    operation_id: ctx.operation_id.clone(),
+                    stage: ReauthorizationStage::PreExecution,
+                    reason: map_live_cache_revocation(live_reason),
+                    current_epoch: barrier.runtime_revocation_bus().epoch(),
+                    checked_at: ctx.now,
+                });
             }
         }
 
         if env.freshness_status != EvidenceFreshnessStatus::Fresh || env.payload.is_none() {
+            if env.cache_status == crate::adapters::EvidenceCacheStatus::CacheHit {
+                env.cache_status = crate::adapters::EvidenceCacheStatus::StaleCache;
+            }
             continue;
         }
         let Some(obs_time) = env.observation_time else {
             env.freshness_status = EvidenceFreshnessStatus::Stale;
+            if env.cache_status == crate::adapters::EvidenceCacheStatus::CacheHit {
+                env.cache_status = crate::adapters::EvidenceCacheStatus::StaleCache;
+            }
             continue;
         };
-        let signed_age = ctx.now.signed_duration_since(obs_time).num_seconds();
-        if signed_age < -MAX_ENVELOPE_FUTURE_SKEW_SECS {
+
+        let signed_obs_age = ctx.now.signed_duration_since(obs_time).num_seconds();
+        let signed_cache_age = ctx
+            .now
+            .signed_duration_since(env.retrieved_at)
+            .num_seconds();
+        if signed_obs_age < -MAX_ENVELOPE_FUTURE_SKEW_SECS
+            || signed_cache_age < -MAX_ENVELOPE_FUTURE_SKEW_SECS
+        {
             env.freshness_status = EvidenceFreshnessStatus::Stale;
-            continue;
-        }
-        let age_secs = u64::try_from(signed_age.max(0)).unwrap_or(u64::MAX);
-        env.staleness_seconds = Some(age_secs);
-        if age_secs > max_age_secs {
-            env.freshness_status = EvidenceFreshnessStatus::Stale;
+            if env.cache_status == crate::adapters::EvidenceCacheStatus::CacheHit {
+                env.cache_status = crate::adapters::EvidenceCacheStatus::StaleCache;
+            }
             continue;
         }
 
-        env.cache_status = crate::adapters::EvidenceCacheStatus::CacheHit;
-        reusable.push(env.evidence_id.clone());
+        let obs_age_secs = u64::try_from(signed_obs_age.max(0)).unwrap_or(u64::MAX);
+        let cache_age_secs = u64::try_from(signed_cache_age.max(0)).unwrap_or(u64::MAX);
+        env.staleness_seconds = Some(obs_age_secs);
+
+        if obs_age_secs > max_obs_age_secs {
+            env.freshness_status = EvidenceFreshnessStatus::Stale;
+            if env.cache_status == crate::adapters::EvidenceCacheStatus::CacheHit {
+                env.cache_status = crate::adapters::EvidenceCacheStatus::StaleCache;
+            }
+            continue;
+        }
+
+        if cache_age_secs > max_cache_age_secs {
+            if env.cache_status == crate::adapters::EvidenceCacheStatus::CacheHit {
+                env.cache_status = crate::adapters::EvidenceCacheStatus::StaleCache;
+            }
+            continue;
+        }
+
+        if env.cache_status == crate::adapters::EvidenceCacheStatus::CacheHit {
+            reusable.push(env.evidence_id.clone());
+        } else if allow_promote_prior_fetch_to_cache_hit {
+            env.cache_status = crate::adapters::EvidenceCacheStatus::CacheHit;
+            reusable.push(env.evidence_id.clone());
+        }
     }
 
     Ok(reusable)

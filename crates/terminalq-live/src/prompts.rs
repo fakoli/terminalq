@@ -445,7 +445,7 @@ pub fn build_repair_prompt(
     }
     if let Some(prior) = prior_payload {
         if let Ok(serialized) = serde_json::to_string(prior) {
-            if contains_sensitive_marker(&serialized) || serialized.contains("vlt_") {
+            if contains_sensitive_or_vault_marker(&serialized) {
                 repair_section.push_str("PRIOR_WITHHELD_DRAFT: [REDACTED_FOR_SENSITIVE_CONTENT]\n");
             } else {
                 let truncated: String = serialized.chars().take(1024).collect();
@@ -501,9 +501,29 @@ pub fn parse_dispatch_draft_from_contribution(
                 title = Some(rest.to_string());
             }
         } else if let Some(rest) = strip_directive_prefix(&line, "STANCE:") {
-            explicit_stance = Some(parse_stance(rest)?);
+            let parsed_stance = parse_stance(rest)?;
+            if let Some(prev) = explicit_stance {
+                if prev != parsed_stance {
+                    return Err(PromptDraftError::MalformedDraft {
+                        reason: format!(
+                            "conflicting repeated STANCE directives: {prev:?} vs {parsed_stance:?}"
+                        ),
+                    });
+                }
+            }
+            explicit_stance = Some(parsed_stance);
         } else if let Some(rest) = strip_directive_prefix(&line, "DISSENT:") {
-            explicit_dissent = Some(parse_bool_directive("DISSENT", rest)?);
+            let parsed_dissent = parse_bool_directive("DISSENT", rest)?;
+            if let Some(prev) = explicit_dissent {
+                if prev != parsed_dissent {
+                    return Err(PromptDraftError::MalformedDraft {
+                        reason: format!(
+                            "conflicting repeated DISSENT directives: {prev} vs {parsed_dissent}"
+                        ),
+                    });
+                }
+            }
+            explicit_dissent = Some(parsed_dissent);
         } else {
             interpretations.push(line);
         }
@@ -732,10 +752,14 @@ fn validate_clean_draft_field(field: &'static str, value: &str) -> Result<(), Pr
             return Err(PromptDraftError::ForbiddenDraftContent { field });
         }
     }
-    if contains_sensitive_marker(value) || lowered.contains("vlt_") {
+    if contains_sensitive_or_vault_marker(value) {
         return Err(PromptDraftError::ForbiddenDraftContent { field });
     }
     Ok(())
+}
+
+fn contains_sensitive_or_vault_marker(value: &str) -> bool {
+    contains_sensitive_marker(value) || value.to_ascii_lowercase().contains("vlt_")
 }
 
 fn is_absent_or_negated_dissent(raw: &str) -> bool {
@@ -745,6 +769,8 @@ fn is_absent_or_negated_dissent(raw: &str) -> bool {
             norm.as_str(),
             "none"
                 | "false"
+                | "true"
+                | "yes"
                 | "no"
                 | "n/a"
                 | "na"
@@ -772,7 +798,7 @@ fn validate_clean_input_text(field: &'static str, value: &str) -> Result<(), Pro
             reason: format!("{field} contains control characters"),
         });
     }
-    if contains_sensitive_marker(trimmed) || trimmed.to_ascii_lowercase().contains("vlt_") {
+    if contains_sensitive_or_vault_marker(trimmed) {
         return Err(PromptDraftError::SensitivePromptContent { field });
     }
     Ok(())
@@ -785,7 +811,7 @@ fn validate_prompt_bounds_and_hygiene(payload: &str) -> Result<(), PromptDraftEr
             max_bytes: MAX_LIVE_PROMPT_BYTES,
         });
     }
-    if contains_sensitive_marker(payload) || payload.to_ascii_lowercase().contains("vlt_") {
+    if contains_sensitive_or_vault_marker(payload) {
         return Err(PromptDraftError::SensitivePromptContent {
             field: "user_payload",
         });
