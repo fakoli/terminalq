@@ -1291,6 +1291,20 @@ export function ServicesPanel({
   const [disconnectReason, setDisconnectReason] = useState("");
   const [disconnectValidationError, setDisconnectValidationError] = useState<string | null>(null);
 
+  // Active draft refs so late async completions never clear/focus an unrelated binding's editor (F18)
+  const activeRestrictTargetRef = useRef<PanelDraftTarget | null>(null);
+  const activeDisconnectTargetRef = useRef<PanelDraftTarget | null>(null);
+
+  const setRestrictDraftTarget = (next: PanelDraftTarget | null) => {
+    activeRestrictTargetRef.current = next;
+    setRestrictTarget(next);
+  };
+
+  const setDisconnectDraftTarget = (next: PanelDraftTarget | null) => {
+    activeDisconnectTargetRef.current = next;
+    setDisconnectTarget(next);
+  };
+
   // Focus management refs (stable callbacks so typing/rerenders never steal focus)
   const connectToggleRef = useRef<HTMLButtonElement | null>(null);
   const connectLabelInputRef = useRef<HTMLInputElement | null>(null);
@@ -1341,6 +1355,8 @@ export function ServicesPanel({
   );
 
   useEffect(() => {
+    activeRestrictTargetRef.current = null;
+    activeDisconnectTargetRef.current = null;
     setRestrictTarget(null);
     setDisconnectTarget(null);
     setDisconnectReason("");
@@ -1350,8 +1366,8 @@ export function ServicesPanel({
 
   const handleSelectBinding = (bindingId: string) => {
     setUncontrolledSelectedId(bindingId);
-    setRestrictTarget(null);
-    setDisconnectTarget(null);
+    setRestrictDraftTarget(null);
+    setDisconnectDraftTarget(null);
     setDisconnectReason("");
     setRestrictValidationError(null);
     setDisconnectValidationError(null);
@@ -1465,13 +1481,14 @@ export function ServicesPanel({
     setDraftBots([...service.permitted_bot_ids]);
     setDraftRooms([...service.permitted_room_ids]);
     setRestrictValidationError(null);
-    setDisconnectTarget(null);
+    setDisconnectDraftTarget(null);
+    setDisconnectReason("");
     setDisconnectValidationError(null);
-    setRestrictTarget({ bindingId: service.binding_id, revision: service.revision });
+    setRestrictDraftTarget({ bindingId: service.binding_id, revision: service.revision });
   };
 
   const closeRestrictEditor = () => {
-    setRestrictTarget(null);
+    setRestrictDraftTarget(null);
     setRestrictValidationError(null);
     restrictToggleRef.current?.focus();
   };
@@ -1488,7 +1505,7 @@ export function ServicesPanel({
         busyBindingIds?.has(service.binding_id) ||
         Boolean(conflictByBindingId?.[service.binding_id])
       ) {
-        setRestrictTarget(null);
+        setRestrictDraftTarget(null);
         return;
       }
       if (draftScopes.length === 0) {
@@ -1508,18 +1525,26 @@ export function ServicesPanel({
           if (result === null || result === false) {
             return;
           }
-          setRestrictTarget((prev) =>
-            prev &&
-            prev.bindingId === capturedTarget.bindingId &&
-            prev.revision === capturedTarget.revision
-              ? null
-              : prev,
-          );
-          restrictToggleRef.current?.focus();
+          const currentActive = activeRestrictTargetRef.current;
+          if (
+            currentActive &&
+            currentActive.bindingId === capturedTarget.bindingId &&
+            currentActive.revision === capturedTarget.revision
+          ) {
+            setRestrictDraftTarget(null);
+            restrictToggleRef.current?.focus();
+          }
         } catch {
-          setRestrictValidationError(
-            "Unable to save restrictions. Your selections have been preserved.",
-          );
+          const currentActive = activeRestrictTargetRef.current;
+          if (
+            currentActive &&
+            currentActive.bindingId === capturedTarget.bindingId &&
+            currentActive.revision === capturedTarget.revision
+          ) {
+            setRestrictValidationError(
+              "Unable to save restrictions. Your selections have been preserved.",
+            );
+          }
         }
       })();
     };
@@ -1539,7 +1564,7 @@ export function ServicesPanel({
   };
 
   const closeDisconnectConfirm = () => {
-    setDisconnectTarget(null);
+    setDisconnectDraftTarget(null);
     setDisconnectReason("");
     setDisconnectValidationError(null);
     disconnectToggleRef.current?.focus();
@@ -1554,7 +1579,7 @@ export function ServicesPanel({
       busyBindingIds?.has(service.binding_id) ||
       Boolean(conflictByBindingId?.[service.binding_id])
     ) {
-      setDisconnectTarget(null);
+      setDisconnectDraftTarget(null);
       return;
     }
     const capturedTarget = disconnectTarget;
@@ -1568,19 +1593,27 @@ export function ServicesPanel({
         if (result === null || result === false) {
           return;
         }
-        setDisconnectTarget((prev) =>
-          prev &&
-          prev.bindingId === capturedTarget.bindingId &&
-          prev.revision === capturedTarget.revision
-            ? null
-            : prev,
-        );
-        setDisconnectReason("");
-        disconnectToggleRef.current?.focus();
+        const currentActive = activeDisconnectTargetRef.current;
+        if (
+          currentActive &&
+          currentActive.bindingId === capturedTarget.bindingId &&
+          currentActive.revision === capturedTarget.revision
+        ) {
+          setDisconnectDraftTarget(null);
+          setDisconnectReason("");
+          disconnectToggleRef.current?.focus();
+        }
       } catch {
-        setDisconnectValidationError(
-          "Unable to disconnect service. Refresh state or try again.",
-        );
+        const currentActive = activeDisconnectTargetRef.current;
+        if (
+          currentActive &&
+          currentActive.bindingId === capturedTarget.bindingId &&
+          currentActive.revision === capturedTarget.revision
+        ) {
+          setDisconnectValidationError(
+            "Unable to disconnect service. Refresh state or try again.",
+          );
+        }
       }
     })();
   };
@@ -1682,9 +1715,10 @@ export function ServicesPanel({
         ) {
           closeDisconnectConfirm();
         } else {
-          setRestrictTarget(null);
+          setRestrictDraftTarget(null);
+          setDisconnectReason("");
           setDisconnectValidationError(null);
-          setDisconnectTarget({ bindingId: service.binding_id, revision: service.revision });
+          setDisconnectDraftTarget({ bindingId: service.binding_id, revision: service.revision });
         }
       }}
       onCloseDisconnect={closeDisconnectConfirm}

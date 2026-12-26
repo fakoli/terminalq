@@ -540,6 +540,10 @@ function isServiceBindingShape(value: unknown): value is ServiceBinding {
     isProcessingPolicyShape(value.processing_policy) &&
     isNullableUtcTimestamp(value.expires_at) &&
     isNullableUtcTimestamp(value.revoked_at) &&
+    (value.status !== "revoked" ||
+      (value.vault_status === "revoked" &&
+        typeof value.revoked_at === "string" &&
+        isUtcTimestamp(value.revoked_at))) &&
     isSafeIntegerAtLeast(value.policy_version, 0) &&
     isSafeIntegerAtLeast(value.revision, 1) &&
     (value.recent_activity === undefined ||

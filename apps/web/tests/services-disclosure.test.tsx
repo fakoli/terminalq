@@ -841,7 +841,7 @@ describe("Round 1 review regression guards (F1-F12)", () => {
     }).getService("srv_demo_portfolio_01");
     expect(fetched.processing_policy.default_destination.endpoint_id).toBe(longSlug);
 
-    // 3. Rejects policy_version 0 and over-length summary > 4000 chars (F12)
+    // 3. Rejects policy_version 0, over-length summary > 4000 chars (F12, F23), and revoked binding with null revoked_at (F20)
     const badVersionProposal = makeDisclosureProposal({ policy_version: 0 });
     const fetchBadVersion = vi.fn(async () =>
       jsonResponse({
@@ -854,6 +854,35 @@ describe("Round 1 review regression guards (F1-F12)", () => {
     );
     await expect(
       createServicesPrivacyClient({ fetchImplementation: fetchBadVersion }).listDisclosures(),
+    ).rejects.toBeInstanceOf(ApiPayloadError);
+
+    const oversizedSummaryProposal = makeDisclosureProposal({
+      policy_version: 1,
+      proposed_summary: "x".repeat(4001),
+    });
+    const fetchOversizedSummary = vi.fn(async () =>
+      jsonResponse({
+        principal_id: "prn_owner_demo",
+        items: [oversizedSummaryProposal],
+        pending_count: 1,
+        next_cursor: null,
+        total: 1,
+      }),
+    );
+    await expect(
+      createServicesPrivacyClient({ fetchImplementation: fetchOversizedSummary }).listDisclosures(),
+    ).rejects.toBeInstanceOf(ApiPayloadError);
+
+    const revokedWithoutTimestamp = makeServiceBinding({
+      status: "revoked",
+      vault_status: "revoked",
+      revoked_at: null,
+    });
+    const fetchBadRevoked = vi.fn(async () => jsonResponse(revokedWithoutTimestamp));
+    await expect(
+      createServicesPrivacyClient({ fetchImplementation: fetchBadRevoked }).getService(
+        "srv_demo_portfolio_01",
+      ),
     ).rejects.toBeInstanceOf(ApiPayloadError);
   });
 
@@ -882,7 +911,12 @@ describe("Round 1 review regression guards (F1-F12)", () => {
       const method = init?.method ?? "GET";
       if (url.includes("/me/services/") && url.endsWith("/revoke") && method === "POST") {
         const result: ServiceRevokeResult = {
-          binding: makeServiceBinding({ status: "revoked", vault_status: "revoked", revision: 3 }),
+          binding: makeServiceBinding({
+            status: "revoked",
+            vault_status: "revoked",
+            revoked_at: "2026-12-26T06:40:00Z",
+            revision: 3,
+          }),
           revocation_epoch: 9,
           policy_version: 4,
           invalidated_disclosure_count: 1,
