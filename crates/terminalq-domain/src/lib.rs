@@ -15,6 +15,7 @@ pub mod bot_run;
 pub mod identity;
 pub mod ids;
 pub mod membership;
+pub mod memory;
 pub mod policy;
 pub mod room;
 pub mod room_policy;
