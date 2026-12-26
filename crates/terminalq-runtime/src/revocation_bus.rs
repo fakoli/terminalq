@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
@@ -171,10 +171,6 @@ pub enum DisclosureStatus {
         consumed_at: DateTime<Utc>,
         consumed_epoch: u64,
     },
-    Denied {
-        decider_principal_id: String,
-        denied_at: DateTime<Utc>,
-    },
     Expired {
         epoch: u64,
     },
@@ -282,6 +278,9 @@ pub enum RevocationReason {
     },
     DisclosureOwnerMismatch {
         disclosure_id: String,
+    },
+    InvalidIdentifier {
+        field: String,
     },
     InvalidPolicyVersion,
     UnsupportedOrForbiddenScope,
@@ -421,7 +420,7 @@ impl fmt::Display for RevocationError {
             Self::InvalidPolicyVersion => f.write_str("policy_version must be >= 1"),
             Self::PolicyVersionRegression { current, requested } => write!(
                 f,
-                "policy_version regression rejected: current {current}, requested {requested}"
+                "policy_version must strictly advance: current {current}, requested {requested}"
             ),
             Self::InvalidExpiry { reason } => write!(f, "invalid expiry: {reason}"),
             Self::EmptyOrUnsupportedScopes => {
@@ -438,7 +437,7 @@ impl fmt::Display for RevocationError {
                 f.write_str("bot principals cannot approve disclosure proposals")
             }
             Self::UnauthorizedApprover => {
-                f.write_str("only the owning human principal may approve or deny a disclosure")
+                f.write_str("only the owning human principal may approve a disclosure")
             }
             Self::DisclosureNotPending { disclosure_id } => {
                 write!(f, "disclosure {disclosure_id} is not pending")
@@ -498,11 +497,9 @@ pub struct ServiceBindingRegistration {
 
 #[derive(Debug, Clone)]
 struct TrackedServiceBinding {
-    binding_id: String,
     owner_principal_id: PrincipalId,
     account_ref: AccountRef,
     policy_version: u64,
-    revoked_epoch: Option<u64>,
 }
 
 /// Input specification for registering a bounded [`AuthorizationGrant`].
@@ -854,8 +851,12 @@ struct RevocationState {
 /// policy-version updates advance the monotonic epoch, cascade invalidation
 /// across tracked grants and pending disclosures, synchronously purge all
 /// attached [`crate::auth_cache::AuthPartitionedCache`] instances, and emit a
-/// broadcast [`RevocationEvent`] within `<= 1s`.
+/// broadcast [`RevocationEvent`] in strict monotonic epoch order within `<= 1s`.
 pub struct RevocationBus {
+    /// Serializes revocation mutation + listener purge + broadcast send so
+    /// concurrent revocations always deliver events in strict monotonic epoch
+    /// order while remaining deadlock-free with [`AuthPartitionedCache`].
+    dispatch_lock: Mutex<()>,
     state: RwLock<RevocationState>,
     tx: broadcast::Sender<RevocationEvent>,
 }
@@ -873,6 +874,7 @@ impl RevocationBus {
     pub fn new() -> Arc<Self> {
         let (tx, _) = broadcast::channel(REVOCATION_BROADCAST_CAPACITY);
         Arc::new(Self {
+            dispatch_lock: Mutex::new(()),
             state: RwLock::new(RevocationState {
                 epoch: 1,
                 ..RevocationState::default()
@@ -946,13 +948,11 @@ impl RevocationBus {
             ));
         }
         state.bindings.insert(
-            binding_id.clone(),
+            binding_id,
             TrackedServiceBinding {
-                binding_id,
                 owner_principal_id: reg.owner_principal_id,
                 account_ref: reg.account_ref,
                 policy_version: reg.policy_version,
-                revoked_epoch: None,
             },
         );
         Ok(state.epoch)
@@ -1268,77 +1268,86 @@ impl RevocationBus {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let current_epoch = state.epoch;
-        let Some(existing) = state.disclosures.get(disclosure_id).cloned() else {
+        let RevocationState {
+            revoked_bindings,
+            disconnected_accounts,
+            removed_room_members,
+            room_membership_epochs,
+            revoked_principals,
+            min_policy_versions,
+            grants,
+            disclosures,
+            ..
+        } = &mut *state;
+
+        let Some(entry) = disclosures.get_mut(disclosure_id) else {
             return Err(RevocationError::NotFound {
                 field: "disclosure_id",
                 id: disclosure_id.to_string(),
             });
         };
-        if authorizer.id() != &existing.owner_principal_id {
+        if authorizer.id() != &entry.owner_principal_id {
             return Err(RevocationError::UnauthorizedApprover);
         }
-        if !matches!(existing.status, DisclosureStatus::Pending) {
+        if !matches!(entry.status, DisclosureStatus::Pending) {
             return Err(RevocationError::DisclosureNotPending {
-                disclosure_id: existing.disclosure_id,
+                disclosure_id: entry.disclosure_id.clone(),
             });
         }
-        if now >= existing.expires_at {
-            if let Some(entry) = state.disclosures.get_mut(disclosure_id) {
-                entry.status = DisclosureStatus::Expired {
-                    epoch: current_epoch,
-                };
-            }
+        if now >= entry.expires_at {
+            entry.status = DisclosureStatus::Expired {
+                epoch: current_epoch,
+            };
             return Err(RevocationError::AlreadyRevoked(
                 RevocationReason::DisclosureExpired {
-                    disclosure_id: existing.disclosure_id,
-                    expires_at: existing.expires_at,
+                    disclosure_id: entry.disclosure_id.clone(),
+                    expires_at: entry.expires_at,
                 },
             ));
         }
-        if existing.content_sha256 != expected_content_sha256 {
+        if entry.content_sha256 != expected_content_sha256 {
             let reason = RevocationReason::DisclosureContentChanged {
-                disclosure_id: existing.disclosure_id.clone(),
+                disclosure_id: entry.disclosure_id.clone(),
             };
-            if let Some(entry) = state.disclosures.get_mut(disclosure_id) {
-                entry.status = DisclosureStatus::Invalidated {
-                    epoch: current_epoch,
-                    reason: reason.clone(),
-                };
-            }
+            entry.status = DisclosureStatus::Invalidated {
+                epoch: current_epoch,
+                reason: reason.clone(),
+            };
             return Err(RevocationError::AlreadyRevoked(reason));
         }
-        if existing.audience_scope != expected_audience_scope
-            || &existing.destination_room_id != expected_destination_room_id
+        if entry.audience_scope != expected_audience_scope
+            || &entry.destination_room_id != expected_destination_room_id
         {
             let reason = RevocationReason::DisclosureAudienceChanged {
-                disclosure_id: existing.disclosure_id.clone(),
+                disclosure_id: entry.disclosure_id.clone(),
             };
-            if let Some(entry) = state.disclosures.get_mut(disclosure_id) {
-                entry.status = DisclosureStatus::Invalidated {
-                    epoch: current_epoch,
-                    reason: reason.clone(),
-                };
-            }
+            entry.status = DisclosureStatus::Invalidated {
+                epoch: current_epoch,
+                reason: reason.clone(),
+            };
             return Err(RevocationError::AlreadyRevoked(reason));
         }
 
         // Verify all upstream dependencies are still active.
-        if let Err(reason) = check_disclosure_dependencies_locked(&state, &existing, now) {
-            if let Some(entry) = state.disclosures.get_mut(disclosure_id) {
-                entry.status = DisclosureStatus::Invalidated {
-                    epoch: current_epoch,
-                    reason: reason.clone(),
-                };
-            }
+        if let Err(reason) = check_disclosure_dependencies_fields(
+            current_epoch,
+            revoked_principals,
+            min_policy_versions,
+            revoked_bindings,
+            disconnected_accounts,
+            removed_room_members,
+            room_membership_epochs,
+            grants,
+            entry,
+            now,
+        ) {
+            entry.status = DisclosureStatus::Invalidated {
+                epoch: current_epoch,
+                reason: reason.clone(),
+            };
             return Err(RevocationError::AlreadyRevoked(reason));
         }
 
-        let Some(entry) = state.disclosures.get_mut(disclosure_id) else {
-            return Err(RevocationError::NotFound {
-                field: "disclosure_id",
-                id: disclosure_id.to_string(),
-            });
-        };
         entry.status = DisclosureStatus::Approved {
             authorizer_principal_id: authorizer.id().as_str().to_string(),
             approved_at: now,
@@ -1370,15 +1379,33 @@ impl RevocationBus {
             current_epoch,
             checked_at: now,
         };
+        let RevocationState {
+            revoked_bindings,
+            disconnected_accounts,
+            removed_room_members,
+            room_membership_epochs,
+            revoked_principals,
+            min_policy_versions,
+            grants,
+            disclosures,
+            ..
+        } = &mut *state;
 
-        let Some(existing) = state.disclosures.get(disclosure_id).cloned() else {
+        let Some(entry) = disclosures.get_mut(disclosure_id) else {
             return Err(deny(RevocationReason::DisclosureNotFound {
                 disclosure_id: disclosure_id.to_string(),
             }));
         };
-        if let Err(reason) = check_disclosure_delivery_locked(
-            &state,
-            &existing,
+        if let Err(reason) = check_disclosure_delivery_fields(
+            current_epoch,
+            revoked_principals,
+            min_policy_versions,
+            revoked_bindings,
+            disconnected_accounts,
+            removed_room_members,
+            room_membership_epochs,
+            grants,
+            entry,
             owner_principal_id,
             Some(expected_destination_room_id),
             Some(expected_content_sha256),
@@ -1388,11 +1415,6 @@ impl RevocationBus {
             return Err(deny(reason));
         }
 
-        let Some(entry) = state.disclosures.get_mut(disclosure_id) else {
-            return Err(deny(RevocationReason::DisclosureNotFound {
-                disclosure_id: disclosure_id.to_string(),
-            }));
-        };
         entry.status = DisclosureStatus::Consumed {
             consumed_at: now,
             consumed_epoch: current_epoch,
@@ -1412,19 +1434,16 @@ impl RevocationBus {
         self.apply_revocation(|state, epoch| {
             state.revoked_bindings.insert(binding_id.clone(), epoch);
             let (owner_principal_id, account_ref, policy_version) =
-                match state.bindings.get_mut(&binding_id) {
-                    Some(binding) => {
-                        binding.revoked_epoch = Some(epoch);
-                        (
-                            Some(binding.owner_principal_id.as_str().to_string()),
-                            Some(binding.account_ref.clone()),
-                            state
-                                .min_policy_versions
-                                .get(binding.owner_principal_id.as_str())
-                                .copied()
-                                .unwrap_or(binding.policy_version),
-                        )
-                    }
+                match state.bindings.get(&binding_id) {
+                    Some(binding) => (
+                        Some(binding.owner_principal_id.as_str().to_string()),
+                        Some(binding.account_ref.clone()),
+                        state
+                            .min_policy_versions
+                            .get(binding.owner_principal_id.as_str())
+                            .copied()
+                            .unwrap_or(binding.policy_version),
+                    ),
                     None => (None, None, 1),
                 };
 
@@ -1477,12 +1496,11 @@ impl RevocationBus {
                 .insert((owner_str.clone(), account_ref.clone()), epoch);
 
             let mut affected_binding_ids = Vec::new();
-            for binding in state.bindings.values_mut() {
+            for (binding_id, binding) in &state.bindings {
                 if binding.owner_principal_id.as_str() == owner_str
                     && binding.account_ref == account_ref
                 {
-                    binding.revoked_epoch = Some(epoch);
-                    affected_binding_ids.push(binding.binding_id.clone());
+                    affected_binding_ids.push(binding_id.clone());
                 }
             }
             for b_id in &affected_binding_ids {
@@ -1601,9 +1619,13 @@ impl RevocationBus {
         })
     }
 
-    /// Explicitly expires a grant, advancing `revocation_epoch` and
+    /// Explicitly expires an active grant, advancing `revocation_epoch` and
     /// synchronously invalidating dependent disclosures and cached entries
     /// within `<= 1s`.
+    ///
+    /// Fails closed with [`RevocationError::AlreadyRevoked`] if the grant is
+    /// already in a terminal (`Revoked` or `Expired`) state, preserving its
+    /// existing status and avoiding duplicate epoch advances.
     pub fn expire_grant(
         &self,
         grant_id: impl AsRef<str>,
@@ -1618,14 +1640,32 @@ impl RevocationBus {
                         id: grant_id.clone(),
                     });
                 };
-                grant.status = GrantStatus::Expired { epoch };
-                if expired_at < grant.expires_at {
-                    grant.expires_at = expired_at;
+                match &grant.status {
+                    GrantStatus::Active => {
+                        grant.status = GrantStatus::Expired { epoch };
+                        if expired_at < grant.expires_at {
+                            grant.expires_at = expired_at;
+                        }
+                        (
+                            grant.owner_principal_id.as_str().to_string(),
+                            grant.expires_at,
+                        )
+                    }
+                    GrantStatus::Revoked { reason, .. } => {
+                        return Err(RevocationError::AlreadyRevoked(reason.clone()));
+                    }
+                    GrantStatus::Expired {
+                        epoch: expired_epoch,
+                    } => {
+                        return Err(RevocationError::AlreadyRevoked(
+                            RevocationReason::GrantExpired {
+                                grant_id: grant_id.clone(),
+                                expires_at: grant.expires_at,
+                                epoch: *expired_epoch,
+                            },
+                        ));
+                    }
                 }
-                (
-                    grant.owner_principal_id.as_str().to_string(),
-                    grant.expires_at,
-                )
             };
 
             let mut invalidated_grants = BTreeSet::new();
@@ -1663,6 +1703,9 @@ impl RevocationBus {
     }
 
     /// Explicitly revokes an active grant before its natural expiry.
+    ///
+    /// Fails closed with [`RevocationError::AlreadyRevoked`] if the grant is
+    /// already in a terminal (`Revoked` or `Expired`) state.
     pub fn revoke_grant(
         &self,
         grant_id: impl AsRef<str>,
@@ -1681,11 +1724,29 @@ impl RevocationBus {
                         id: grant_id.clone(),
                     });
                 };
-                grant.status = GrantStatus::Revoked {
-                    epoch,
-                    reason: reason.clone(),
-                };
-                grant.owner_principal_id.as_str().to_string()
+                match &grant.status {
+                    GrantStatus::Active => {
+                        grant.status = GrantStatus::Revoked {
+                            epoch,
+                            reason: reason.clone(),
+                        };
+                        grant.owner_principal_id.as_str().to_string()
+                    }
+                    GrantStatus::Revoked { reason, .. } => {
+                        return Err(RevocationError::AlreadyRevoked(reason.clone()));
+                    }
+                    GrantStatus::Expired {
+                        epoch: expired_epoch,
+                    } => {
+                        return Err(RevocationError::AlreadyRevoked(
+                            RevocationReason::GrantExpired {
+                                grant_id: grant_id.clone(),
+                                expires_at: grant.expires_at,
+                                epoch: *expired_epoch,
+                            },
+                        ));
+                    }
+                }
             };
 
             let mut invalidated_grants = BTreeSet::new();
@@ -1721,6 +1782,10 @@ impl RevocationBus {
     /// `revocation_epoch` and purging dependent disclosures and caches for each
     /// expired grant.
     ///
+    /// Grants that concurrently transitioned to a terminal state (`Revoked` or
+    /// `Expired`) before the write lock is acquired are skipped cleanly without
+    /// overwriting their status or emitting duplicate epochs.
+    ///
     /// Note that reauthorization gates and cache lookups ALSO enforce
     /// `now >= expires_at` immediately without waiting for a sweep.
     pub fn sweep_expired_grants(
@@ -1742,7 +1807,11 @@ impl RevocationBus {
 
         let mut receipts = Vec::with_capacity(expired_ids.len());
         for grant_id in expired_ids {
-            receipts.push(self.expire_grant(&grant_id, now)?);
+            match self.expire_grant(&grant_id, now) {
+                Ok(receipt) => receipts.push(receipt),
+                Err(RevocationError::AlreadyRevoked(_)) => continue,
+                Err(err) => return Err(err),
+            }
         }
         Ok(receipts)
     }
@@ -1760,10 +1829,9 @@ impl RevocationBus {
                 .revoked_principals
                 .insert(principal_str.clone(), epoch);
             let mut revoked_binding_ids = Vec::new();
-            for binding in state.bindings.values_mut() {
+            for (binding_id, binding) in &state.bindings {
                 if binding.owner_principal_id.as_str() == principal_str {
-                    binding.revoked_epoch = Some(epoch);
-                    revoked_binding_ids.push(binding.binding_id.clone());
+                    revoked_binding_ids.push(binding_id.clone());
                 }
             }
             for b_id in revoked_binding_ids {
@@ -1825,7 +1893,7 @@ impl RevocationBus {
                 .get(&principal_str)
                 .copied()
                 .unwrap_or(1);
-            if min_policy_version < current {
+            if min_policy_version <= current {
                 return Err(RevocationError::PolicyVersionRegression {
                     current,
                     requested: min_policy_version,
@@ -1956,7 +2024,41 @@ impl RevocationBus {
             return Err(deny(reason));
         }
 
-        if let Some(ref binding_id) = auth.binding_id {
+        let normalized_binding_id = match auth.binding_id.as_deref() {
+            Some(raw) => match validate_prefixed_identifier(raw, "binding_id") {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    return Err(deny(RevocationReason::InvalidIdentifier {
+                        field: "binding_id".to_string(),
+                    }));
+                }
+            },
+            None => None,
+        };
+        let normalized_grant_id = match auth.grant_id.as_deref() {
+            Some(raw) => match validate_prefixed_identifier(raw, "grant_id") {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    return Err(deny(RevocationReason::InvalidIdentifier {
+                        field: "grant_id".to_string(),
+                    }));
+                }
+            },
+            None => None,
+        };
+        let normalized_disclosure_id = match auth.disclosure_id.as_deref() {
+            Some(raw) => match validate_prefixed_identifier(raw, "disclosure_id") {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    return Err(deny(RevocationReason::InvalidIdentifier {
+                        field: "disclosure_id".to_string(),
+                    }));
+                }
+            },
+            None => None,
+        };
+
+        if let Some(ref binding_id) = normalized_binding_id {
             if let Some(&epoch) = state.revoked_bindings.get(binding_id) {
                 return Err(deny(RevocationReason::ServiceBindingRevoked {
                     binding_id: binding_id.clone(),
@@ -2009,13 +2111,19 @@ impl RevocationBus {
             }
         }
 
-        if let Some(ref grant_id) = auth.grant_id {
-            if let Err(reason) = check_grant_for_work_locked(&state, grant_id, auth, now) {
+        if let Some(ref grant_id) = normalized_grant_id {
+            if let Err(reason) = check_grant_for_work_locked(
+                &state,
+                grant_id,
+                normalized_binding_id.as_deref(),
+                auth,
+                now,
+            ) {
                 return Err(deny(reason));
             }
         }
 
-        if let Some(ref disclosure_id) = auth.disclosure_id {
+        if let Some(ref disclosure_id) = normalized_disclosure_id {
             let Some(disclosure) = state.disclosures.get(disclosure_id) else {
                 return Err(deny(RevocationReason::DisclosureNotFound {
                     disclosure_id: disclosure_id.clone(),
@@ -2030,13 +2138,22 @@ impl RevocationBus {
                     disclosure_id: disclosure_id.clone(),
                 }));
             }
-            if require_exact_binding && auth.expected_audience_scope.is_none() {
+            if require_exact_binding
+                && (auth.expected_audience_scope.is_none() || auth.room_id.is_none())
+            {
                 return Err(deny(RevocationReason::DisclosureAudienceChanged {
                     disclosure_id: disclosure_id.clone(),
                 }));
             }
-            if let Err(reason) = check_disclosure_delivery_locked(
-                &state,
+            if let Err(reason) = check_disclosure_delivery_fields(
+                state.epoch,
+                &state.revoked_principals,
+                &state.min_policy_versions,
+                &state.revoked_bindings,
+                &state.disconnected_accounts,
+                &state.removed_room_members,
+                &state.room_membership_epochs,
+                &state.grants,
                 disclosure,
                 &auth.owner_principal_id,
                 auth.room_id.as_ref(),
@@ -2191,14 +2308,6 @@ impl RevocationBus {
                             epoch: state.epoch,
                         });
                     }
-                    if let Some(ref b_id) = grant.binding_id {
-                        if let Some(&epoch) = state.revoked_bindings.get(b_id) {
-                            return Err(RevocationReason::ServiceBindingRevoked {
-                                binding_id: b_id.clone(),
-                                epoch,
-                            });
-                        }
-                    }
                     grant_expires_at = Some(grant.expires_at);
                 }
                 GrantStatus::Revoked { reason, .. } => return Err(reason.clone()),
@@ -2250,6 +2359,10 @@ impl RevocationBus {
             -> Result<(RevocationEvent, u64, BTreeSet<String>, Vec<String>), RevocationError>,
     {
         let started = Instant::now();
+        let _dispatch_guard = self
+            .dispatch_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (event, policy_version, invalidated_grants, invalidated_disclosures, live_listeners) = {
             let mut state = self
                 .state
@@ -2279,6 +2392,7 @@ impl RevocationBus {
         }
 
         let _ = self.tx.send(event.clone());
+        drop(_dispatch_guard);
         let propagation_latency = started.elapsed();
 
         Ok(RevocationReceipt {
@@ -2293,34 +2407,51 @@ impl RevocationBus {
     }
 }
 
-fn check_principal_and_version_locked(
-    state: &RevocationState,
+fn check_principal_and_version_fields(
+    current_epoch: u64,
+    revoked_principals: &HashMap<String, u64>,
+    min_policy_versions: &HashMap<String, u64>,
     principal_id: &PrincipalId,
     policy_version: u64,
 ) -> Result<(), RevocationReason> {
     let principal_str = principal_id.as_str();
-    if let Some(&epoch) = state.revoked_principals.get(principal_str) {
+    if let Some(&epoch) = revoked_principals.get(principal_str) {
         return Err(RevocationReason::PrincipalRevoked {
             principal_id: principal_str.to_string(),
             epoch,
         });
     }
-    if let Some(&min_active) = state.min_policy_versions.get(principal_str) {
+    if let Some(&min_active) = min_policy_versions.get(principal_str) {
         if policy_version < min_active {
             return Err(RevocationReason::PolicyVersionSuperseded {
                 principal_id: principal_str.to_string(),
                 policy_version,
                 min_active_policy_version: min_active,
-                epoch: state.epoch,
+                epoch: current_epoch,
             });
         }
     }
     Ok(())
 }
 
+fn check_principal_and_version_locked(
+    state: &RevocationState,
+    principal_id: &PrincipalId,
+    policy_version: u64,
+) -> Result<(), RevocationReason> {
+    check_principal_and_version_fields(
+        state.epoch,
+        &state.revoked_principals,
+        &state.min_policy_versions,
+        principal_id,
+        policy_version,
+    )
+}
+
 fn check_grant_for_work_locked(
     state: &RevocationState,
     grant_id: &str,
+    normalized_binding_id: Option<&str>,
     auth: &WorkAuthorization,
     now: DateTime<Utc>,
 ) -> Result<(), RevocationReason> {
@@ -2347,8 +2478,8 @@ fn check_grant_for_work_locked(
             field: "room_id".to_string(),
         });
     }
-    if let Some(ref req_binding) = auth.binding_id {
-        if grant.binding_id.as_deref() != Some(req_binding.as_str()) {
+    if let Some(req_binding) = normalized_binding_id {
+        if grant.binding_id.as_deref() != Some(req_binding) {
             return Err(RevocationReason::GrantContextMismatch {
                 grant_id: grant_id.to_string(),
                 field: "binding_id".to_string(),
@@ -2381,19 +2512,6 @@ fn check_grant_for_work_locked(
             account_ref: account_key.1,
             epoch,
         });
-    }
-    if let Some(ref grant_room) = grant.room_id {
-        let member_key = (
-            grant_room.as_str().to_string(),
-            grant.owner_principal_id.as_str().to_string(),
-        );
-        if let Some(&epoch) = state.removed_room_members.get(&member_key) {
-            return Err(RevocationReason::RoomMemberRemoved {
-                room_id: member_key.0,
-                principal_id: member_key.1,
-                epoch,
-            });
-        }
     }
     if auth.required_scopes.is_empty() || !auth.required_scopes.is_subset(&grant.scopes) {
         return Err(RevocationReason::ScopeNotGranted {
@@ -2434,18 +2552,28 @@ fn check_grant_for_work_locked(
     }
 }
 
-fn check_disclosure_dependencies_locked(
-    state: &RevocationState,
+#[allow(clippy::too_many_arguments)]
+fn check_disclosure_dependencies_fields(
+    current_epoch: u64,
+    revoked_principals: &HashMap<String, u64>,
+    min_policy_versions: &HashMap<String, u64>,
+    revoked_bindings: &HashMap<String, u64>,
+    disconnected_accounts: &HashMap<(String, AccountRef), u64>,
+    removed_room_members: &HashMap<(String, String), u64>,
+    room_membership_epochs: &HashMap<String, u64>,
+    grants: &BTreeMap<String, AuthorizationGrant>,
     disclosure: &PendingDisclosure,
     now: DateTime<Utc>,
 ) -> Result<(), RevocationReason> {
-    check_principal_and_version_locked(
-        state,
+    check_principal_and_version_fields(
+        current_epoch,
+        revoked_principals,
+        min_policy_versions,
         &disclosure.owner_principal_id,
         disclosure.policy_version,
     )?;
     if let Some(ref b_id) = disclosure.source_binding_id {
-        if let Some(&epoch) = state.revoked_bindings.get(b_id) {
+        if let Some(&epoch) = revoked_bindings.get(b_id) {
             return Err(RevocationReason::ServiceBindingRevoked {
                 binding_id: b_id.clone(),
                 epoch,
@@ -2457,7 +2585,7 @@ fn check_disclosure_dependencies_locked(
             disclosure.owner_principal_id.as_str().to_string(),
             acct.clone(),
         );
-        if let Some(&epoch) = state.disconnected_accounts.get(&key) {
+        if let Some(&epoch) = disconnected_accounts.get(&key) {
             return Err(RevocationReason::AccountDisconnected {
                 owner_principal_id: key.0,
                 account_ref: key.1,
@@ -2469,7 +2597,7 @@ fn check_disclosure_dependencies_locked(
         disclosure.destination_room_id.as_str().to_string(),
         disclosure.owner_principal_id.as_str().to_string(),
     );
-    if let Some(&epoch) = state.removed_room_members.get(&member_key) {
+    if let Some(&epoch) = removed_room_members.get(&member_key) {
         return Err(RevocationReason::RoomMemberRemoved {
             room_id: member_key.0,
             principal_id: member_key.1,
@@ -2477,9 +2605,8 @@ fn check_disclosure_dependencies_locked(
         });
     }
     if disclosure.audience_scope.includes_room_audience() {
-        if let Some(&membership_epoch) = state
-            .room_membership_epochs
-            .get(disclosure.destination_room_id.as_str())
+        if let Some(&membership_epoch) =
+            room_membership_epochs.get(disclosure.destination_room_id.as_str())
         {
             if membership_epoch > disclosure.issued_epoch {
                 return Err(RevocationReason::DisclosureAudienceChanged {
@@ -2489,7 +2616,7 @@ fn check_disclosure_dependencies_locked(
         }
     }
     if let Some(ref g_id) = disclosure.source_grant_id {
-        let Some(grant) = state.grants.get(g_id) else {
+        let Some(grant) = grants.get(g_id) else {
             return Err(RevocationReason::GrantNotFound {
                 grant_id: g_id.clone(),
             });
@@ -2500,7 +2627,7 @@ fn check_disclosure_dependencies_locked(
                     return Err(RevocationReason::GrantExpired {
                         grant_id: g_id.clone(),
                         expires_at: grant.expires_at,
-                        epoch: state.epoch,
+                        epoch: current_epoch,
                     });
                 }
             }
@@ -2517,8 +2644,16 @@ fn check_disclosure_dependencies_locked(
     Ok(())
 }
 
-fn check_disclosure_delivery_locked(
-    state: &RevocationState,
+#[allow(clippy::too_many_arguments)]
+fn check_disclosure_delivery_fields(
+    current_epoch: u64,
+    revoked_principals: &HashMap<String, u64>,
+    min_policy_versions: &HashMap<String, u64>,
+    revoked_bindings: &HashMap<String, u64>,
+    disconnected_accounts: &HashMap<(String, AccountRef), u64>,
+    removed_room_members: &HashMap<(String, String), u64>,
+    room_membership_epochs: &HashMap<String, u64>,
+    grants: &BTreeMap<String, AuthorizationGrant>,
     disclosure: &PendingDisclosure,
     owner_principal_id: &PrincipalId,
     expected_room_id: Option<&RoomId>,
@@ -2545,9 +2680,7 @@ fn check_disclosure_delivery_locked(
                 expires_at: disclosure.expires_at,
             });
         }
-        DisclosureStatus::Pending
-        | DisclosureStatus::Denied { .. }
-        | DisclosureStatus::Consumed { .. } => {
+        DisclosureStatus::Pending | DisclosureStatus::Consumed { .. } => {
             return Err(RevocationReason::DisclosureNotApproved {
                 disclosure_id: disclosure.disclosure_id.clone(),
             });
@@ -2580,7 +2713,18 @@ fn check_disclosure_delivery_locked(
             });
         }
     }
-    check_disclosure_dependencies_locked(state, disclosure, now)
+    check_disclosure_dependencies_fields(
+        current_epoch,
+        revoked_principals,
+        min_policy_versions,
+        revoked_bindings,
+        disconnected_accounts,
+        removed_room_members,
+        room_membership_epochs,
+        grants,
+        disclosure,
+        now,
+    )
 }
 
 fn invalidate_grants_matching(
@@ -2691,7 +2835,7 @@ pub(crate) fn validate_prefixed_identifier(
     Ok(trimmed.to_string())
 }
 
-fn validate_sha256_hex(raw: &str) -> Result<(), RevocationError> {
+pub(crate) fn validate_sha256_hex(raw: &str) -> Result<(), RevocationError> {
     if raw.len() != SHA256_HEX_LEN || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(RevocationError::InvalidContentDigest);
     }

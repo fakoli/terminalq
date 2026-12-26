@@ -22,8 +22,9 @@ use terminalq_domain::identity::{Principal, PrincipalId, PrincipalKind};
 use terminalq_domain::policy::ServiceScope;
 use terminalq_domain::room::RoomId;
 use terminalq_runtime::auth_cache::{
-    AuthPartitionedCache, CacheAccessDescriptor, CacheError, CacheLookup,
-    DEFAULT_MAX_CACHE_ENTRIES, EffectiveAuthContext, EffectiveAuthContextSpec,
+    AuthCacheKey, AuthPartitionedCache, CacheAccessDescriptor, CacheError, CacheLookup,
+    DEFAULT_MAX_CACHE_ENTRIES, EffectiveAuthContext, EffectiveAuthContextDigest,
+    EffectiveAuthContextSpec,
 };
 use terminalq_runtime::revocation_bus::{
     AccountRef, AuthorizationGrantSpec, BotHandoffOutcome, BotHandoffStep, DisclosureAudienceScope,
@@ -872,10 +873,8 @@ fn queued_and_inflight_work_reauthorize_at_pre_execution_pre_delivery_and_pre_pe
     let analyst = bot_id("bot_portfolio_analyst");
     let room = room_id("rm_alpha_desk");
     let acct = account_ref("synth-acct-core-01");
-    let t0 = ts(2026, 12, 26, 10, 0, 0);
     let t1 = ts(2026, 12, 26, 10, 1, 0);
     let t2 = ts(2026, 12, 26, 10, 2, 0);
-    let exp = ts(2026, 12, 26, 12, 0, 0);
 
     bus.register_service_binding(ServiceBindingRegistration {
         binding_id: "bnd_queued_001".to_string(),
@@ -996,7 +995,6 @@ fn queued_and_inflight_work_reauthorize_at_pre_execution_pre_delivery_and_pre_pe
         })
     ));
     assert!(cache.is_empty());
-    let _ = (t0, exp);
 }
 
 #[test]
@@ -1889,4 +1887,250 @@ async fn concurrent_revocation_and_cache_access_is_race_free_and_within_1s() {
         cache.get(&desc, t0),
         CacheLookup::Revoked(RevocationReason::ServiceBindingRevoked { .. })
     ));
+}
+
+#[tokio::test]
+async fn regression_r1_untrimmed_ids_disclosure_room_terminal_grants_ordering_and_serde() {
+    let bus = RevocationBus::new();
+    let alice = human_principal("prn_owner_alice", "Alice");
+    let bob = principal_id("prn_member_bob");
+    let analyst = bot_id("bot_portfolio_analyst");
+    let room_a = room_id("rm_alpha_desk");
+    let acct = account_ref("synth-acct-core-01");
+    let t0 = ts(2026, 12, 26, 10, 0, 0);
+    let t1 = ts(2026, 12, 26, 10, 1, 0);
+    let exp = ts(2026, 12, 26, 11, 0, 0);
+    let digest = sha256_hex('f');
+
+    // F01: Untrimmed revoked or cross-principal binding_id and malformed IDs fail closed.
+    bus.register_service_binding(ServiceBindingRegistration {
+        binding_id: "bnd_revoked_trim".to_string(),
+        owner_principal_id: alice.id().clone(),
+        account_ref: acct.clone(),
+        policy_version: 1,
+    })
+    .expect("register binding 1");
+    bus.register_service_binding(ServiceBindingRegistration {
+        binding_id: "bnd_alice_trim".to_string(),
+        owner_principal_id: alice.id().clone(),
+        account_ref: acct.clone(),
+        policy_version: 1,
+    })
+    .expect("register binding 2");
+    bus.revoke_service_binding("bnd_revoked_trim", t1)
+        .expect("revoke binding 1");
+
+    let padded_revoked_work = WorkAuthorization {
+        operation_id: "op_padded_revoked".to_string(),
+        owner_principal_id: alice.id().clone(),
+        acting_bot_id: None,
+        room_id: None,
+        binding_id: Some("  bnd_revoked_trim  ".to_string()),
+        account_ref: Some(acct.clone()),
+        grant_id: None,
+        required_scopes: scopes(&["portfolio.read"]),
+        disclosure_id: None,
+        expected_content_sha256: None,
+        expected_audience_scope: None,
+        policy_version: 1,
+        enqueued_epoch: 1,
+    };
+    assert!(matches!(
+        bus.reauthorize_pre_execution(&padded_revoked_work, t1),
+        Err(ref d) if matches!(
+            &d.reason,
+            RevocationReason::ServiceBindingRevoked { binding_id, .. } if binding_id == "bnd_revoked_trim"
+        )
+    ));
+
+    let padded_cross_owner = WorkAuthorization {
+        operation_id: "op_padded_cross".to_string(),
+        owner_principal_id: bob,
+        acting_bot_id: None,
+        room_id: None,
+        binding_id: Some(" bnd_alice_trim ".to_string()),
+        account_ref: Some(acct.clone()),
+        grant_id: None,
+        required_scopes: scopes(&["portfolio.read"]),
+        disclosure_id: None,
+        expected_content_sha256: None,
+        expected_audience_scope: None,
+        policy_version: 1,
+        enqueued_epoch: 1,
+    };
+    assert!(matches!(
+        bus.reauthorize_pre_delivery(&padded_cross_owner, t1),
+        Err(ref d) if matches!(
+            &d.reason,
+            RevocationReason::GrantContextMismatch { field, .. } if field == "owner_principal_id"
+        )
+    ));
+
+    let malformed_binding = WorkAuthorization {
+        operation_id: "op_bad_binding".to_string(),
+        owner_principal_id: alice.id().clone(),
+        acting_bot_id: None,
+        room_id: None,
+        binding_id: Some("../bad_binding".to_string()),
+        account_ref: None,
+        grant_id: None,
+        required_scopes: scopes(&["portfolio.read"]),
+        disclosure_id: None,
+        expected_content_sha256: None,
+        expected_audience_scope: None,
+        policy_version: 1,
+        enqueued_epoch: 1,
+    };
+    assert!(matches!(
+        bus.reauthorize_pre_persistence(&malformed_binding, t1),
+        Err(ref d) if matches!(
+            &d.reason,
+            RevocationReason::InvalidIdentifier { field } if field == "binding_id"
+        )
+    ));
+
+    // F02: Disclosure PreDelivery and PrePersistence must require room_id.
+    bus.register_pending_disclosure(PendingDisclosureSpec {
+        disclosure_id: "dsc_room_required".to_string(),
+        owner_principal_id: alice.id().clone(),
+        requester_bot_id: analyst.clone(),
+        destination_room_id: room_a.clone(),
+        source_binding_id: None,
+        account_ref: None,
+        source_grant_id: None,
+        audience_scope: DisclosureAudienceScope::RoomMembers,
+        content_sha256: digest.clone(),
+        policy_version: 1,
+        created_at: t0,
+        expires_at: exp,
+    })
+    .expect("register disclosure");
+    bus.approve_disclosure(
+        "dsc_room_required",
+        &alice,
+        &digest,
+        DisclosureAudienceScope::RoomMembers,
+        &room_a,
+        t1,
+    )
+    .expect("approve disclosure");
+
+    let missing_room_disclosure = WorkAuthorization {
+        operation_id: "op_missing_room".to_string(),
+        owner_principal_id: alice.id().clone(),
+        acting_bot_id: Some(analyst),
+        room_id: None,
+        binding_id: None,
+        account_ref: None,
+        grant_id: None,
+        required_scopes: BTreeSet::new(),
+        disclosure_id: Some("dsc_room_required".to_string()),
+        expected_content_sha256: Some(digest.clone()),
+        expected_audience_scope: Some(DisclosureAudienceScope::RoomMembers),
+        policy_version: 1,
+        enqueued_epoch: 1,
+    };
+    assert!(matches!(
+        bus.reauthorize_pre_delivery(&missing_room_disclosure, t1),
+        Err(ref d) if matches!(d.reason, RevocationReason::DisclosureAudienceChanged { .. })
+    ));
+    assert!(matches!(
+        bus.reauthorize_pre_persistence(&missing_room_disclosure, t1),
+        Err(ref d) if matches!(d.reason, RevocationReason::DisclosureAudienceChanged { .. })
+    ));
+
+    // F03: Terminal grant states cannot be overwritten and never advance epoch twice.
+    bus.register_grant(AuthorizationGrantSpec {
+        grant_id: "grt_terminal_001".to_string(),
+        owner_principal_id: alice.id().clone(),
+        acting_bot_id: None,
+        room_id: None,
+        binding_id: None,
+        account_ref: acct.clone(),
+        scopes: scopes(&["portfolio.read"]),
+        policy_version: 1,
+        issued_at: t0,
+        expires_at: t1,
+    })
+    .expect("register terminal grant");
+    bus.revoke_grant("grt_terminal_001", t0)
+        .expect("revoke grant");
+    let epoch_after_revoke = bus.epoch();
+    assert!(matches!(
+        bus.expire_grant("grt_terminal_001", t1),
+        Err(RevocationError::AlreadyRevoked(
+            RevocationReason::GrantRevoked { .. }
+        ))
+    ));
+    assert_eq!(bus.epoch(), epoch_after_revoke);
+    assert!(matches!(
+        bus.get_grant("grt_terminal_001").expect("grant").status,
+        GrantStatus::Revoked { .. }
+    ));
+    let sweep = bus.sweep_expired_grants(t1).expect("sweep skips revoked");
+    assert!(sweep.is_empty());
+    assert_eq!(bus.epoch(), epoch_after_revoke);
+
+    // F12: Equal policy_version is rejected as non-advancing without advancing epoch.
+    assert_eq!(
+        bus.advance_policy_version(alice.id(), 1, t1),
+        Err(RevocationError::PolicyVersionRegression {
+            current: 1,
+            requested: 1,
+        })
+    );
+    assert_eq!(bus.epoch(), epoch_after_revoke);
+
+    // F04: Concurrent revocations deliver broadcast events in strict monotonic epoch order.
+    let order_bus = RevocationBus::new();
+    let mut rx = order_bus.subscribe();
+    let mut handles = Vec::new();
+    for idx in 0..16u32 {
+        let bus_clone = Arc::clone(&order_bus);
+        handles.push(tokio::spawn(async move {
+            let bid = format!("bnd_order_{idx:02}");
+            bus_clone
+                .revoke_service_binding(&bid, t1)
+                .expect("concurrent revoke")
+        }));
+    }
+    for handle in handles {
+        handle.await.expect("join revoke task");
+    }
+    let mut prev_epoch = 1u64;
+    for _ in 0..16 {
+        let ev = rx.try_recv().expect("event received");
+        assert_eq!(
+            ev.epoch(),
+            prev_epoch + 1,
+            "broadcast events must arrive in strict monotonic epoch order"
+        );
+        prev_epoch = ev.epoch();
+    }
+
+    // F11: Deserializing EffectiveAuthContextDigest and AuthCacheKey enforces invariants.
+    assert!(serde_json::from_str::<EffectiveAuthContextDigest>("\"not-a-sha256\"").is_err());
+    assert!(
+        serde_json::from_str::<EffectiveAuthContextDigest>(&format!("\"{}\"", "A".repeat(64)))
+            .is_err()
+    );
+    let valid_key_json = format!(
+        r#"{{"account_ref":"synth-acct-core-01","effective_auth_context_digest":"{digest}","policy_version":1,"resource_key":"positions"}}"#
+    );
+    let parsed_key: AuthCacheKey =
+        serde_json::from_str(&valid_key_json).expect("valid AuthCacheKey JSON");
+    assert_eq!(parsed_key.policy_version(), 1);
+    assert_eq!(parsed_key.resource_key(), "positions");
+    let zero_ver_json = format!(
+        r#"{{"account_ref":"synth-acct-core-01","effective_auth_context_digest":"{digest}","policy_version":0,"resource_key":"positions"}}"#
+    );
+    assert!(serde_json::from_str::<AuthCacheKey>(&zero_ver_json).is_err());
+    let secret_key_json = format!(
+        r#"{{"account_ref":"synth-acct-core-01","effective_auth_context_digest":"{digest}","policy_version":1,"resource_key":"bearer=secret12345"}}"#
+    );
+    assert!(serde_json::from_str::<AuthCacheKey>(&secret_key_json).is_err());
+    let unknown_field_json = format!(
+        r#"{{"account_ref":"synth-acct-core-01","effective_auth_context_digest":"{digest}","policy_version":1,"resource_key":"positions","extra":true}}"#
+    );
+    assert!(serde_json::from_str::<AuthCacheKey>(&unknown_field_json).is_err());
 }

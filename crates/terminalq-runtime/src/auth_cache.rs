@@ -18,7 +18,7 @@ use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use terminalq_domain::bot::BotId;
 use terminalq_domain::identity::PrincipalId;
@@ -27,7 +27,7 @@ use terminalq_domain::room::RoomId;
 
 use crate::revocation_bus::{
     AccountRef, DisclosureAudienceScope, RevocationBus, RevocationEvent, RevocationListener,
-    RevocationReason, validate_prefixed_identifier,
+    RevocationReason, validate_prefixed_identifier, validate_sha256_hex,
 };
 
 /// Default maximum number of cached entries retained per [`AuthPartitionedCache`].
@@ -41,11 +41,21 @@ const AUTH_CONTEXT_DIGEST_DOMAIN: &[u8] = b"terminalq.auth_context.v1\0";
 
 /// Lowercase 64-character SHA-256 hex digest of a canonical
 /// [`EffectiveAuthContext`].
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct EffectiveAuthContextDigest(String);
 
 impl EffectiveAuthContextDigest {
+    /// Parses and validates a 64-character lowercase hexadecimal SHA-256 digest.
+    pub fn parse(raw: impl AsRef<str>) -> Result<Self, CacheError> {
+        let value = raw.as_ref();
+        validate_sha256_hex(value).map_err(|_| CacheError::InvalidKey {
+            field: "effective_auth_context_digest",
+            reason: "effective_auth_context_digest must be a 64-character lowercase hex SHA-256 digest",
+        })?;
+        Ok(Self(value.to_string()))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -54,6 +64,16 @@ impl EffectiveAuthContextDigest {
 impl fmt::Display for EffectiveAuthContextDigest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for EffectiveAuthContextDigest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -184,12 +204,41 @@ impl EffectiveAuthContext {
 /// Canonical cache key strictly binding
 /// `(account_ref, effective_auth_context_digest, policy_version)` together with
 /// a validated `resource_key` query selector.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct AuthCacheKey {
-    pub account_ref: AccountRef,
-    pub effective_auth_context_digest: EffectiveAuthContextDigest,
-    pub policy_version: u64,
-    pub resource_key: String,
+    account_ref: AccountRef,
+    effective_auth_context_digest: EffectiveAuthContextDigest,
+    policy_version: u64,
+    resource_key: String,
+}
+
+impl<'de> Deserialize<'de> for AuthCacheKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawAuthCacheKey {
+            account_ref: AccountRef,
+            effective_auth_context_digest: EffectiveAuthContextDigest,
+            policy_version: u64,
+            resource_key: String,
+        }
+
+        let raw = RawAuthCacheKey::deserialize(deserializer)?;
+        if raw.policy_version == 0 {
+            return Err(serde::de::Error::custom("policy_version must be >= 1"));
+        }
+        let resource_key =
+            validate_resource_key(&raw.resource_key).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            account_ref: raw.account_ref,
+            effective_auth_context_digest: raw.effective_auth_context_digest,
+            policy_version: raw.policy_version,
+            resource_key,
+        })
+    }
 }
 
 impl AuthCacheKey {
@@ -369,7 +418,7 @@ impl<T: Send + Sync + 'static> RevocationListener for CacheStore<T> {
     fn on_revocation(
         &self,
         event: &RevocationEvent,
-        invalidated_grants: &std::collections::BTreeSet<String>,
+        invalidated_grants: &BTreeSet<String>,
     ) -> usize {
         let mut inner = self
             .inner
@@ -414,9 +463,9 @@ impl<T: Send + Sync + 'static> RevocationListener for CacheStore<T> {
                     let is_removed_member = entry.meta.principal_id == *principal_id;
                     !(is_removed_member || entry.meta.audience_includes_room)
                 }
-                RevocationEvent::GrantExpired { grant_id, .. }
-                | RevocationEvent::GrantRevoked { grant_id, .. } => {
-                    entry.meta.grant_id.as_deref() != Some(grant_id.as_str())
+                RevocationEvent::GrantExpired { .. } | RevocationEvent::GrantRevoked { .. } => {
+                    // Matching grant entries were already evicted via `invalidated_grants` above.
+                    true
                 }
                 RevocationEvent::PrincipalRevoked { principal_id, .. } => {
                     entry.meta.principal_id != *principal_id
@@ -788,7 +837,7 @@ fn validate_resource_key(raw: &str) -> Result<String, CacheError> {
     if trimmed.is_empty() || trimmed.len() > MAX_RESOURCE_KEY_LEN {
         return Err(CacheError::InvalidKey {
             field: "resource_key",
-            reason: "resource_key must be 1..=512 characters",
+            reason: "resource_key must be 1..=512 UTF-8 bytes",
         });
     }
     if trimmed.chars().any(char::is_control) {
