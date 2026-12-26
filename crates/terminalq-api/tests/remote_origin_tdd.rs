@@ -13,9 +13,7 @@ use terminalq_api::health::LiveDependencies;
 use terminalq_api::policy_guard::{
     AllowedOrigin, validate_request_host_and_origin, verify_asset_free_of_auth_tokens,
 };
-use terminalq_api::server::{
-    initialize_services_with_preferences, router_with_auth_and_services,
-};
+use terminalq_api::server::{initialize_services_with_preferences, router_with_auth_and_services};
 use terminalq_store::preferences::PreferenceStore;
 use tower::ServiceExt;
 
@@ -50,7 +48,8 @@ fn synthetic_config(root: &std::path::Path) -> AppConfig {
 fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {
     let mut map = HeaderMap::new();
     for (name, value) in pairs {
-        let name = axum::http::header::HeaderName::from_bytes(name.as_bytes()).expect("header name");
+        let name =
+            axum::http::header::HeaderName::from_bytes(name.as_bytes()).expect("header name");
         let value = HeaderValue::from_str(value).expect("header value");
         map.append(name, value);
     }
@@ -226,7 +225,10 @@ fn host_and_origin_validation_enforces_opt_in_allowed_origin() {
 
 #[tokio::test]
 async fn remote_origin_full_router_enforces_secure_cookie_and_origin_guards() {
-    assert_eq!(REMOTE_BOOTSTRAP_LIFETIME, std::time::Duration::from_secs(600));
+    assert_eq!(
+        REMOTE_BOOTSTRAP_LIFETIME,
+        std::time::Duration::from_secs(600)
+    );
     let root = scratch_dir("full-router");
     let config = synthetic_config(&root);
     let prefs = PreferenceStore::open(config.store_path())
@@ -292,9 +294,7 @@ async fn remote_origin_full_router_enforces_secure_cookie_and_origin_guards() {
         .expect("Set-Cookie header")
         .to_str()
         .expect("utf8 cookie");
-    let cookie_attrs = set_cookie
-        .split_once(';')
-        .map_or("", |(_, attrs)| attrs);
+    let cookie_attrs = set_cookie.split_once(';').map_or("", |(_, attrs)| attrs);
     assert!(
         set_cookie.ends_with("; HttpOnly; Secure; SameSite=Strict; Path=/api/v1"),
         "expected Secure cookie suffix, got attributes: ;{cookie_attrs}"

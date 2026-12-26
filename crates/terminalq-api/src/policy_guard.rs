@@ -298,9 +298,8 @@ pub fn validate_request_host_and_origin(
     match origin {
         Some(value) => {
             let value = value.to_str().map_err(|_| ForbiddenCode::ForbiddenOrigin)?;
-            let matches_allowed_remote = allowed_origin.is_some_and(|allowed| {
-                AllowedOrigin::parse(value).ok().as_ref() == Some(allowed)
-            });
+            let matches_allowed_remote = allowed_origin
+                .is_some_and(|allowed| AllowedOrigin::parse(value).ok().as_ref() == Some(allowed));
             match host_kind {
                 HostKind::Loopback(loopback_auth) => {
                     let matches_loopback = value
