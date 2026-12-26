@@ -207,14 +207,14 @@ impl WorkerIsolationReceiptRecord {
                 "worker isolation requires read_only_root_fs = true",
             ));
         }
-        if let Some(ref vault_ref) = self.vault_ref
-            && !is_valid_contract_identifier(vault_ref)
-        {
-            return Err(RuntimeValidationError::new(
-                "isolation.vault_ref",
-                "invalid_identifier",
-                "isolation.vault_ref must be an opaque contract identifier, never a credential",
-            ));
+        if let Some(ref vault_ref) = self.vault_ref {
+            if !is_valid_contract_identifier(vault_ref) {
+                return Err(RuntimeValidationError::new(
+                    "isolation.vault_ref",
+                    "invalid_identifier",
+                    "isolation.vault_ref must be an opaque contract identifier, never a credential",
+                ));
+            }
         }
         Ok(())
     }
@@ -594,31 +594,45 @@ impl ToolCallStore {
                 "initial_status must be requested, awaiting_approval, authorized or denied",
             ));
         }
-        if let Err(err) = validate_safe_public_text(
+        let safe_input_summary = match validate_safe_public_text(
             &cmd.safe_input_summary,
             "safe_input_summary",
             MAX_TOOL_CALL_SUMMARY_CHARS,
         ) {
-            errors.push(err);
-        }
-        if let Some(ref outcome) = cmd.outcome_summary
-            && let Err(err) =
-                validate_safe_public_text(outcome, "outcome_summary", MAX_TOOL_CALL_SUMMARY_CHARS)
-        {
-            errors.push(err);
-        }
+            Ok(trimmed) => trimmed,
+            Err(err) => {
+                errors.push(err);
+                String::new()
+            }
+        };
+        let outcome_summary = match cmd.outcome_summary.as_deref() {
+            Some(outcome) => match validate_safe_public_text(
+                outcome,
+                "outcome_summary",
+                MAX_TOOL_CALL_SUMMARY_CHARS,
+            ) {
+                Ok(trimmed) => Some(trimmed),
+                Err(err) => {
+                    errors.push(err);
+                    None
+                }
+            },
+            None => None,
+        };
         if let Err(err) = cmd.isolation.validate() {
             errors.push(err);
         }
         if let Err(err) = cmd.cost.validate() {
             errors.push(err);
         }
+        let mut sanitized_warnings = Vec::with_capacity(cmd.warnings.len());
         for warning in &cmd.warnings {
-            if let Err(err) =
-                validate_safe_public_text(warning, "warnings", MAX_TOOL_CALL_WARNING_CHARS)
-            {
-                errors.push(err);
-                break;
+            match validate_safe_public_text(warning, "warnings", MAX_TOOL_CALL_WARNING_CHARS) {
+                Ok(trimmed) => sanitized_warnings.push(trimmed),
+                Err(err) => {
+                    errors.push(err);
+                    break;
+                }
             }
         }
         if let Err(err) = validate_utc_timestamp(&cmd.requested_at, "requested_at") {
@@ -627,6 +641,10 @@ impl ToolCallStore {
         if !errors.is_empty() {
             return Err(ToolCallStoreError::Validation(errors));
         }
+        let mut cmd = cmd;
+        cmd.safe_input_summary = safe_input_summary;
+        cmd.outcome_summary = outcome_summary;
+        cmd.warnings = sanitized_warnings;
 
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
@@ -892,37 +910,50 @@ impl ToolCallStore {
         cmd: TransitionToolCallCommand,
     ) -> Result<ToolCallReceiptRecord, ToolCallStoreError> {
         let mut errors = Vec::new();
-        if let Some(ref outcome) = cmd.outcome_summary
-            && let Err(err) =
-                validate_safe_public_text(outcome, "outcome_summary", MAX_TOOL_CALL_SUMMARY_CHARS)
-        {
-            errors.push(err);
-        }
-        if let Some(ref isolation) = cmd.isolation
-            && let Err(err) = isolation.validate()
-        {
-            errors.push(err);
-        }
-        if let Some(ref cost) = cmd.cost
-            && let Err(err) = cost.validate()
-        {
-            errors.push(err);
-        }
-        if let Some(ref lineage) = cmd.calculation_lineage
-            && let Err(err) = lineage.validate()
-        {
-            errors.push(err);
-        }
-        if let Some(ref warnings) = cmd.warnings {
-            for warning in warnings {
-                if let Err(err) =
-                    validate_safe_public_text(warning, "warnings", MAX_TOOL_CALL_WARNING_CHARS)
-                {
+        let validated_outcome = match cmd.outcome_summary.as_deref() {
+            Some(outcome) => match validate_safe_public_text(
+                outcome,
+                "outcome_summary",
+                MAX_TOOL_CALL_SUMMARY_CHARS,
+            ) {
+                Ok(trimmed) => Some(trimmed),
+                Err(err) => {
                     errors.push(err);
-                    break;
+                    None
                 }
+            },
+            None => None,
+        };
+        if let Some(ref isolation) = cmd.isolation {
+            if let Err(err) = isolation.validate() {
+                errors.push(err);
             }
         }
+        if let Some(ref cost) = cmd.cost {
+            if let Err(err) = cost.validate() {
+                errors.push(err);
+            }
+        }
+        if let Some(ref lineage) = cmd.calculation_lineage {
+            if let Err(err) = lineage.validate() {
+                errors.push(err);
+            }
+        }
+        let validated_warnings = if let Some(ref warnings) = cmd.warnings {
+            let mut trimmed_warnings = Vec::with_capacity(warnings.len());
+            for warning in warnings {
+                match validate_safe_public_text(warning, "warnings", MAX_TOOL_CALL_WARNING_CHARS) {
+                    Ok(trimmed) => trimmed_warnings.push(trimmed),
+                    Err(err) => {
+                        errors.push(err);
+                        break;
+                    }
+                }
+            }
+            Some(trimmed_warnings)
+        } else {
+            None
+        };
         let mut seen_evidence = BTreeSet::new();
         for ev in &cmd.evidence_ids {
             if !is_valid_contract_identifier(ev.as_str()) || !seen_evidence.insert(ev.as_str()) {
@@ -951,6 +982,9 @@ impl ToolCallStore {
         if !errors.is_empty() {
             return Err(ToolCallStoreError::Validation(errors));
         }
+        let mut cmd = cmd;
+        cmd.outcome_summary = validated_outcome;
+        cmd.warnings = validated_warnings;
 
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let current = load_tool_call_tx(&mut tx, &cmd.room_id, &cmd.tool_call_id).await?;
@@ -973,6 +1007,22 @@ impl ToolCallStore {
                     cmd.expected_execution_generation.get(),
                     current.execution_generation
                 ),
+            });
+        }
+
+        // Once marked post-revocation redacted, an active tool call cannot continue execution;
+        // only terminal cancellation or denial is permitted (and durable events stay redacted).
+        if current.post_revocation_redacted
+            && !matches!(
+                cmd.next_status,
+                ToolCallStatus::Cancelled | ToolCallStatus::Denied
+            )
+        {
+            return Err(ToolCallStoreError::Conflict {
+                code: RuntimeConflictCode::ApprovalRevoked,
+                detail:
+                    "post-revocation redacted tool call may only transition to cancelled or denied"
+                        .to_owned(),
             });
         }
 
@@ -1030,6 +1080,67 @@ impl ToolCallStore {
                 ),
             ]));
         }
+        if let Some(ref existing_started_at) = current.started_at {
+            let (started_dt, _) = parse_rfc3339_utc_epoch_ms(existing_started_at, "started_at")
+                .map_err(|_| ToolCallStoreError::CorruptData("corrupt tool_call started_at"))?;
+            if occurred_dt < started_dt {
+                return Err(ToolCallStoreError::Validation(vec![
+                    RuntimeValidationError::new(
+                        "occurred_at",
+                        "non_monotonic_timestamp",
+                        "occurred_at must not precede started_at",
+                    ),
+                ]));
+            }
+        }
+
+        // Validate caller-supplied approval_id binding, immutability and status before persisting.
+        if let Some(ref supplied_approval_id) = cmd.approval_id {
+            if let Some(ref existing_approval_id) = current.approval_id {
+                if existing_approval_id != supplied_approval_id.as_str() {
+                    return Err(ToolCallStoreError::Conflict {
+                        code: RuntimeConflictCode::BindingMismatch,
+                        detail: "cannot overwrite an existing bound approval_id on tool call"
+                            .to_owned(),
+                    });
+                }
+            }
+            let approval_row: Option<(String, String, String, String)> = sqlx::query_as(
+                "SELECT tool_call_id, run_id, room_id, status
+                 FROM approvals
+                 WHERE approval_id = ?",
+            )
+            .bind(supplied_approval_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((apr_tc_id, apr_run_id, apr_room_id, apr_status)) = approval_row else {
+                return Err(ToolCallStoreError::NotFound(format!(
+                    "approval {supplied_approval_id} not found"
+                )));
+            };
+            if apr_tc_id != current.tool_call_id
+                || apr_run_id != current.run_id
+                || apr_room_id != current.room_id
+            {
+                return Err(ToolCallStoreError::Conflict {
+                    code: RuntimeConflictCode::BindingMismatch,
+                    detail: "approval_id does not belong to this tool call, run and room"
+                        .to_owned(),
+                });
+            }
+            if matches!(
+                cmd.next_status,
+                ToolCallStatus::Authorized | ToolCallStatus::Running | ToolCallStatus::Completed
+            ) && !matches!(apr_status.as_str(), "approved" | "consumed")
+            {
+                return Err(ToolCallStoreError::Conflict {
+                    code: RuntimeConflictCode::ApprovalNotPending,
+                    detail: format!(
+                        "approval {supplied_approval_id} in status {apr_status} cannot authorize tool execution"
+                    ),
+                });
+            }
+        }
 
         let next_revision = cmd
             .expected_revision
@@ -1040,30 +1151,49 @@ impl ToolCallStore {
             .as_ref()
             .map(|id| id.as_str().to_owned())
             .or_else(|| current.approval_id.clone());
-        let evidence_ids: Vec<String> = if cmd.evidence_ids.is_empty() {
-            current.evidence_ids.clone()
-        } else {
-            cmd.evidence_ids
-                .iter()
-                .map(|id| id.as_str().to_owned())
-                .collect()
-        };
+        let evidence_ids: Vec<String> =
+            if cmd.next_status == ToolCallStatus::Denied || current.post_revocation_redacted {
+                Vec::new()
+            } else if cmd.evidence_ids.is_empty() {
+                current.evidence_ids.clone()
+            } else {
+                cmd.evidence_ids
+                    .iter()
+                    .map(|id| id.as_str().to_owned())
+                    .collect()
+            };
         let evidence_ids_json = serde_json::to_string(&evidence_ids)
             .map_err(|_| ToolCallStoreError::CorruptData("serialize evidence_ids_json"))?;
-        let lineage = cmd.calculation_lineage.or(current.calculation_lineage);
+        let lineage =
+            if cmd.next_status == ToolCallStatus::Denied || current.post_revocation_redacted {
+                None
+            } else {
+                cmd.calculation_lineage.or(current.calculation_lineage)
+            };
         let calculation_lineage_json = lineage
             .as_ref()
             .map(serde_json::to_string)
             .transpose()
             .map_err(|_| ToolCallStoreError::CorruptData("serialize calculation_lineage_json"))?;
-        let isolation = cmd.isolation.unwrap_or(current.isolation);
+        let mut isolation = cmd.isolation.unwrap_or(current.isolation);
+        if current.post_revocation_redacted {
+            isolation.vault_ref = None;
+        }
         let isolation_json = serde_json::to_string(&isolation)
             .map_err(|_| ToolCallStoreError::CorruptData("serialize isolation_json"))?;
         let cost = cmd.cost.unwrap_or(current.cost);
-        let warnings = cmd.warnings.unwrap_or(current.warnings);
+        let warnings = if current.post_revocation_redacted {
+            Vec::new()
+        } else {
+            cmd.warnings.unwrap_or(current.warnings)
+        };
         let warnings_json = serde_json::to_string(&warnings)
             .map_err(|_| ToolCallStoreError::CorruptData("serialize warnings_json"))?;
-        let outcome_summary = cmd.outcome_summary.or(current.outcome_summary);
+        let outcome_summary = if current.post_revocation_redacted {
+            Some(WITHHELD_AFTER_REVOCATION_SUMMARY.to_owned())
+        } else {
+            cmd.outcome_summary.or(current.outcome_summary)
+        };
         let started_at = if current.started_at.is_some() {
             current.started_at
         } else if matches!(cmd.next_status, ToolCallStatus::Running) {
@@ -1123,6 +1253,16 @@ impl ToolCallStore {
             });
         }
 
+        let event_safe_input_summary = if current.post_revocation_redacted {
+            REDACTED_INPUT_SUMMARY
+        } else {
+            current.safe_input_summary.as_str()
+        };
+        let event_outcome_summary = if current.post_revocation_redacted {
+            Some(WITHHELD_AFTER_REVOCATION_SUMMARY)
+        } else {
+            outcome_summary.as_deref()
+        };
         let payload = json!({
             "tool_call_id": &current.tool_call_id,
             "run_id": &current.run_id,
@@ -1136,8 +1276,8 @@ impl ToolCallStore {
             "execution_mode": current.execution_mode.as_str(),
             "approval_id": approval_id.as_deref(),
             "evidence_ids": &evidence_ids,
-            "safe_input_summary": &current.safe_input_summary,
-            "outcome_summary": outcome_summary.as_deref(),
+            "safe_input_summary": event_safe_input_summary,
+            "outcome_summary": event_outcome_summary,
         });
         append_validated_runtime_event_tx(
             &mut tx,
@@ -1190,11 +1330,9 @@ impl ToolCallStore {
                     _ => "tool_call_failed",
                 },
             ),
-            ToolCallStatus::Requested => (
-                RuntimeAuditActionKind::ToolCallRequested,
-                RuntimePolicyDecision::Allow,
-                "tool_call_requested",
-            ),
+            ToolCallStatus::Requested => {
+                unreachable!("can_transition_to forbids Requested")
+            }
         };
         let parsed_bot_id = BotId::parse(&current.bot_id)
             .map_err(|_| ToolCallStoreError::CorruptData("corrupt tool_call bot_id"))?;
@@ -1256,15 +1394,21 @@ impl ToolCallStore {
         cmd: MarkToolCallRedactedCommand,
     ) -> Result<ToolCallReceiptRecord, ToolCallStoreError> {
         let mut errors = Vec::new();
-        if let Err(err) = validate_safe_public_text(&cmd.reason, "reason", 240) {
-            errors.push(err);
-        }
+        let trimmed_reason = match validate_safe_public_text(&cmd.reason, "reason", 240) {
+            Ok(trimmed) => trimmed,
+            Err(err) => {
+                errors.push(err);
+                String::new()
+            }
+        };
         if let Err(err) = validate_utc_timestamp(&cmd.occurred_at, "occurred_at") {
             errors.push(err);
         }
         if !errors.is_empty() {
             return Err(ToolCallStoreError::Validation(errors));
         }
+        let mut cmd = cmd;
+        cmd.reason = trimmed_reason;
 
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         match principal_kind_tx(&mut tx, &cmd.actor_principal_id)
@@ -1289,17 +1433,43 @@ impl ToolCallStore {
         }
 
         let current = load_tool_call_tx(&mut tx, &cmd.room_id, &cmd.tool_call_id).await?;
-        if let Some(expected_rev) = cmd.expected_revision
-            && current.revision != expected_rev.get()
-        {
-            return Err(ToolCallStoreError::Conflict {
-                code: RuntimeConflictCode::StaleRevision,
-                detail: format!(
-                    "expected tool call revision {}, actual {}",
-                    expected_rev.get(),
-                    current.revision
-                ),
-            });
+        let is_room_owner: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM rooms WHERE id = ? AND owner_principal_id = ?)",
+        )
+        .bind(cmd.room_id.as_str())
+        .bind(cmd.actor_principal_id.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        let is_active_member = is_active_room_member_tx(
+            &mut tx,
+            cmd.room_id.as_str(),
+            cmd.actor_principal_id.as_str(),
+        )
+        .await?;
+        let is_historical_principal = is_historical_tool_call_principal_tx(
+            &mut tx,
+            cmd.actor_principal_id.as_str(),
+            &current.run_id,
+            &current.tool_call_id,
+        )
+        .await?;
+        if !is_room_owner && !is_active_member && !is_historical_principal {
+            return Err(ToolCallStoreError::Forbidden(format!(
+                "principal {} is not authorized to redact tool call {}",
+                cmd.actor_principal_id, cmd.tool_call_id
+            )));
+        }
+        if let Some(expected_rev) = cmd.expected_revision {
+            if current.revision != expected_rev.get() {
+                return Err(ToolCallStoreError::Conflict {
+                    code: RuntimeConflictCode::StaleRevision,
+                    detail: format!(
+                        "expected tool call revision {}, actual {}",
+                        expected_rev.get(),
+                        current.revision
+                    ),
+                });
+            }
         }
 
         let current_rev = Revision::new(current.revision)
@@ -1667,12 +1837,12 @@ fn decode_tool_call_row(row: ToolCallRow) -> Result<ToolCallReceiptRecord, ToolC
             ));
         }
     };
-    if let Some(ref status_str) = row.approval_status
-        && parse_approval_status(status_str).is_none()
-    {
-        return Err(ToolCallStoreError::CorruptData(
-            "unknown joined approval status",
-        ));
+    if let Some(ref status_str) = row.approval_status {
+        if parse_approval_status(status_str).is_none() {
+            return Err(ToolCallStoreError::CorruptData(
+                "unknown joined approval status",
+            ));
+        }
     }
 
     Ok(ToolCallReceiptRecord {

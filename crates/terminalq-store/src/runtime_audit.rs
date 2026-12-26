@@ -19,6 +19,8 @@ use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::fmt;
+use std::net::Ipv6Addr;
+use std::str::FromStr;
 use terminalq_domain::approval::ApprovalId;
 use terminalq_domain::bot::{BotId, BotVersion, ToolId, ToolVersion};
 use terminalq_domain::bot_run::{BotRunId, ExecutionGeneration};
@@ -145,16 +147,63 @@ fn contains_private_host_or_tailnet(lower: &str) -> bool {
         }
     }
 
-    // Detect private/tailnet IPv4 literals (100.64.0.0/10, 10.0.0.0/8, 192.168.0.0/16, 172.16.0.0/12).
+    // Detect private/tailnet/link-local IPv4 literals
+    // (100.64.0.0/10, 10.0.0.0/8, 192.168.0.0/16, 172.16.0.0/12, 169.254.0.0/16).
     for token in lower.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
-        if let Some([a, b, _c, _d]) = parse_ipv4_octets(token) {
-            let is_tailnet_cgnat = a == 100 && (64..=127).contains(&b);
-            let is_rfc1918 =
-                a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b));
-            if is_tailnet_cgnat || is_rfc1918 {
+        if let Some(octets) = parse_ipv4_octets(token) {
+            if is_private_or_tailnet_ipv4(octets) {
                 return true;
             }
         }
+    }
+
+    // Detect IPv6 ULA/Tailscale (fc00::/7, including fd7a:115c:a1e0::/48),
+    // IPv6 link-local (fe80::/10), and IPv4-mapped private/tailnet addresses.
+    for raw_token in lower.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '<' | '>' | '/')
+    }) {
+        if !raw_token.contains(':') {
+            continue;
+        }
+        if contains_private_or_tailnet_ipv6_token(raw_token) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_private_or_tailnet_ipv4([a, b, _c, _d]: [u8; 4]) -> bool {
+    let is_tailnet_cgnat = a == 100 && (64..=127).contains(&b);
+    let is_rfc1918 = a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b));
+    let is_link_local = a == 169 && b == 254;
+    is_tailnet_cgnat || is_rfc1918 || is_link_local
+}
+
+fn contains_private_or_tailnet_ipv6_token(raw_token: &str) -> bool {
+    let candidate = if let Some(rest) = raw_token.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((inner, _after)) => inner,
+            None => rest,
+        }
+    } else {
+        raw_token.trim_matches(|c: char| !c.is_ascii_hexdigit() && c != ':')
+    };
+    let candidate = candidate.split('%').next().unwrap_or(candidate);
+    if let Ok(addr) = Ipv6Addr::from_str(candidate) {
+        return is_private_or_tailnet_ipv6(addr);
+    }
+    false
+}
+
+fn is_private_or_tailnet_ipv6(addr: Ipv6Addr) -> bool {
+    let seg0 = addr.segments()[0];
+    let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7 (includes Tailscale fd7a:115c:a1e0::/48)
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+    if is_ula || is_link_local {
+        return true;
+    }
+    if let Some(mapped_v4) = addr.to_ipv4_mapped() {
+        return is_private_or_tailnet_ipv4(mapped_v4.octets());
     }
     false
 }
@@ -213,7 +262,7 @@ pub(crate) fn validate_safe_public_text(
             "field must not be blank",
         ));
     }
-    if value.chars().count() > max_chars {
+    if trimmed.chars().count() > max_chars {
         return Err(RuntimeValidationError::new(
             field,
             "text_too_long",
@@ -227,7 +276,7 @@ pub(crate) fn validate_safe_public_text(
             "field contains redacted credentials, private reasoning, raw streams, prompt bodies or private host/path data",
         ));
     }
-    Ok(value.to_owned())
+    Ok(trimmed.to_owned())
 }
 
 pub(crate) fn parse_rfc3339_utc_epoch_ms(
@@ -539,10 +588,88 @@ struct RuntimeAuditRow {
     occurred_at: String,
 }
 
+#[derive(sqlx::FromRow)]
+struct RuntimeAuditListRow {
+    audit_event_id: String,
+    room_id: Option<String>,
+    principal_id: String,
+    authorizer_principal_id: Option<String>,
+    bot_id: Option<String>,
+    bot_version: Option<i64>,
+    run_id: Option<String>,
+    execution_generation: Option<i64>,
+    tool_id: Option<String>,
+    tool_version: Option<String>,
+    tool_call_id: Option<String>,
+    approval_id: Option<String>,
+    action_kind: String,
+    policy_decision: String,
+    policy_revision: i64,
+    outcome_code: String,
+    outcome_summary: String,
+    redacted: i64,
+    occurred_at: String,
+    withhold_details: i64,
+}
+
 const RUNTIME_AUDIT_SELECT_COLUMNS: &str = "audit_event_id, room_id, principal_id, \
     authorizer_principal_id, bot_id, bot_version, run_id, execution_generation, \
     tool_id, tool_version, tool_call_id, approval_id, action_kind, policy_decision, \
     policy_revision, outcome_code, outcome_summary, redacted, occurred_at";
+
+const RUNTIME_AUDIT_ALIASED_COLUMNS: &str = "r.audit_event_id, r.room_id, r.principal_id, \
+    r.authorizer_principal_id, r.bot_id, r.bot_version, r.run_id, r.execution_generation, \
+    r.tool_id, r.tool_version, r.tool_call_id, r.approval_id, r.action_kind, r.policy_decision, \
+    r.policy_revision, r.outcome_code, r.outcome_summary, r.redacted, r.occurred_at";
+
+const RUNTIME_AUDIT_AUTH_FROM_WHERE: &str = "FROM runtime_audit_records r
+    LEFT JOIN room_tombstones rt ON rt.room_id = r.room_id
+    LEFT JOIN tool_calls tc ON tc.tool_call_id = r.tool_call_id
+    LEFT JOIN approvals a ON a.approval_id = r.approval_id
+    LEFT JOIN tool_calls atc ON atc.tool_call_id = a.tool_call_id
+    LEFT JOIN service_bindings sb ON sb.binding_id = a.target_resource_id
+    WHERE (?1 IS NULL OR r.room_id = ?1)
+      AND (?2 IS NULL OR r.run_id = ?2)
+      AND (?3 IS NULL OR r.bot_id = ?3)
+      AND (?4 IS NULL OR r.tool_id = ?4)
+      AND (?5 IS NULL OR r.principal_id = ?5)
+      AND (?6 IS NULL OR r.approval_id = ?6)
+      AND (?7 IS NULL OR r.tool_call_id = ?7)
+      AND (?8 IS NULL OR r.action_kind = ?8)
+      AND (
+          ?9 = 1
+          OR r.principal_id = ?10
+          OR r.authorizer_principal_id = ?10
+          OR (
+              r.room_id IS NOT NULL
+              AND rt.room_id IS NULL
+              AND EXISTS(
+                  SELECT 1 FROM room_members rm
+                  WHERE rm.room_id = r.room_id AND rm.principal_id = ?10
+              )
+              AND NOT EXISTS(
+                  SELECT 1 FROM room_member_details rmd
+                  WHERE rmd.room_id = r.room_id
+                    AND rmd.principal_id = ?10
+                    AND rmd.status <> 'active'
+              )
+          )
+          OR (
+              a.approval_id IS NOT NULL
+              AND (
+                  a.owner_principal_id = ?10
+                  OR a.acting_principal_id = ?10
+                  OR a.authorizer_principal_id = ?10
+              )
+          )
+          OR (
+              r.run_id IS NOT NULL
+              AND EXISTS(
+                  SELECT 1 FROM bot_runs br
+                  WHERE br.run_id = r.run_id AND br.initiating_principal_id = ?10
+              )
+          )
+      )";
 
 /// Cloneable SQLite store for separate append-only redacted `runtime_audit_records`.
 #[derive(Debug, Clone)]
@@ -670,87 +797,132 @@ impl RuntimeAuditStore {
             }
         }
 
-        let sql = format!(
-            "SELECT {RUNTIME_AUDIT_SELECT_COLUMNS}
-             FROM runtime_audit_records
-             WHERE (? IS NULL OR room_id = ?)
-               AND (? IS NULL OR run_id = ?)
-               AND (? IS NULL OR bot_id = ?)
-               AND (? IS NULL OR tool_id = ?)
-               AND (? IS NULL OR principal_id = ?)
-               AND (? IS NULL OR approval_id = ?)
-               AND (? IS NULL OR tool_call_id = ?)
-               AND (? IS NULL OR action_kind = ?)
-             ORDER BY occurred_at ASC, audit_event_id ASC"
-        );
-        let rows: Vec<RuntimeAuditRow> = sqlx::query_as(&sql)
-            .bind(query.room_id.as_ref().map(RoomId::as_str))
-            .bind(query.room_id.as_ref().map(RoomId::as_str))
-            .bind(query.run_id.as_ref().map(BotRunId::as_str))
-            .bind(query.run_id.as_ref().map(BotRunId::as_str))
-            .bind(query.bot_id.as_ref().map(BotId::as_str))
-            .bind(query.bot_id.as_ref().map(BotId::as_str))
-            .bind(query.tool_id.as_ref().map(ToolId::as_str))
-            .bind(query.tool_id.as_ref().map(ToolId::as_str))
-            .bind(query.principal_id.as_ref().map(PrincipalId::as_str))
-            .bind(query.principal_id.as_ref().map(PrincipalId::as_str))
-            .bind(query.approval_id.as_ref().map(ApprovalId::as_str))
-            .bind(query.approval_id.as_ref().map(ApprovalId::as_str))
-            .bind(query.tool_call_id.as_ref().map(ResourceId::as_str))
-            .bind(query.tool_call_id.as_ref().map(ResourceId::as_str))
-            .bind(query.action_kind.map(RuntimeAuditActionKind::as_str))
-            .bind(query.action_kind.map(RuntimeAuditActionKind::as_str))
-            .fetch_all(&mut *tx)
-            .await?;
+        let is_operator: i64 = match query.viewer_scope {
+            AuditViewerScope::Operator => 1,
+            AuditViewerScope::Principal => 0,
+        };
 
-        let mut authorized = Vec::with_capacity(rows.len());
-        for row in rows {
-            let mut record = decode_audit_row(row)?;
-            match evaluate_viewer_access_tx(
-                &mut tx,
-                &query.viewer_principal_id,
-                query.viewer_scope,
-                &record,
-            )
-            .await?
-            {
-                AuditAccessDecision::Denied => {}
-                AuditAccessDecision::Allowed { withhold_details } => {
-                    if withhold_details {
-                        record.outcome_summary = WITHHELD_AFTER_REVOCATION_SUMMARY.to_owned();
-                    }
-                    authorized.push(record);
-                }
-            }
-        }
-        tx.commit().await?;
+        let count_sql = format!("SELECT COUNT(*) {RUNTIME_AUDIT_AUTH_FROM_WHERE}");
+        let total_i64: i64 = sqlx::query_scalar(&count_sql)
+            .bind(query.room_id.as_ref().map(RoomId::as_str))
+            .bind(query.run_id.as_ref().map(BotRunId::as_str))
+            .bind(query.bot_id.as_ref().map(BotId::as_str))
+            .bind(query.tool_id.as_ref().map(ToolId::as_str))
+            .bind(query.principal_id.as_ref().map(PrincipalId::as_str))
+            .bind(query.approval_id.as_ref().map(ApprovalId::as_str))
+            .bind(query.tool_call_id.as_ref().map(ResourceId::as_str))
+            .bind(query.action_kind.map(RuntimeAuditActionKind::as_str))
+            .bind(is_operator)
+            .bind(query.viewer_principal_id.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
 
         if query.room_id.is_some()
             && query.viewer_scope == AuditViewerScope::Principal
             && !room_filter_active_member
-            && authorized.is_empty()
+            && total_i64 == 0
         {
             return Err(RuntimeAuditStoreError::Forbidden(
                 "viewer is not an active member of the requested room and has no permitted historical audit attribution".to_owned(),
             ));
         }
 
-        let total = u64::try_from(authorized.len())
-            .map_err(|_| RuntimeAuditStoreError::CorruptData("audit record count overflow"))?;
+        let total = u64::try_from(total_i64)
+            .map_err(|_| RuntimeAuditStoreError::CorruptData("negative audit record count"))?;
 
-        let after_cursor: Vec<RuntimeAuditRecord> = match parsed_cursor {
-            Some((cursor_ts, cursor_id)) => authorized
-                .into_iter()
-                .filter(|item| {
-                    let item_key = (item.occurred_at.as_str(), item.audit_event_id.as_str());
-                    item_key > (cursor_ts.as_str(), cursor_id.as_str())
-                })
-                .collect(),
-            None => authorized,
-        };
+        let page_sql = format!(
+            "SELECT {RUNTIME_AUDIT_ALIASED_COLUMNS},
+                    CASE
+                        WHEN r.policy_decision = 'redact'
+                          OR rt.room_id IS NOT NULL
+                          OR COALESCE(tc.post_revocation_redacted, 0) = 1
+                          OR COALESCE(atc.post_revocation_redacted, 0) = 1
+                          OR (
+                              sb.binding_id IS NOT NULL
+                              AND (sb.status <> 'connected' OR sb.vault_status <> 'available')
+                          )
+                          OR (
+                              ?9 = 0
+                              AND r.room_id IS NOT NULL
+                              AND NOT (
+                                  rt.room_id IS NULL
+                                  AND EXISTS(
+                                      SELECT 1 FROM room_members rm
+                                      WHERE rm.room_id = r.room_id AND rm.principal_id = ?10
+                                  )
+                                  AND NOT EXISTS(
+                                      SELECT 1 FROM room_member_details rmd
+                                      WHERE rmd.room_id = r.room_id
+                                        AND rmd.principal_id = ?10
+                                        AND rmd.status <> 'active'
+                                  )
+                              )
+                          )
+                        THEN 1
+                        ELSE 0
+                    END AS withhold_details
+             {RUNTIME_AUDIT_AUTH_FROM_WHERE}
+               AND (
+                   ?11 IS NULL
+                   OR r.occurred_at > ?11
+                   OR (r.occurred_at = ?11 AND r.audit_event_id > ?12)
+               )
+             ORDER BY r.occurred_at ASC, r.audit_event_id ASC
+             LIMIT ?13"
+        );
+        let cursor_ts = parsed_cursor.as_ref().map(|(ts, _)| ts.as_str());
+        let cursor_id = parsed_cursor.as_ref().map(|(_, id)| id.as_str());
+        let fetch_limit = i64::try_from(limit + 1)
+            .map_err(|_| RuntimeAuditStoreError::CorruptData("limit overflow"))?;
 
-        let has_more = after_cursor.len() > limit;
-        let items: Vec<RuntimeAuditRecord> = after_cursor.into_iter().take(limit).collect();
+        let rows: Vec<RuntimeAuditListRow> = sqlx::query_as(&page_sql)
+            .bind(query.room_id.as_ref().map(RoomId::as_str))
+            .bind(query.run_id.as_ref().map(BotRunId::as_str))
+            .bind(query.bot_id.as_ref().map(BotId::as_str))
+            .bind(query.tool_id.as_ref().map(ToolId::as_str))
+            .bind(query.principal_id.as_ref().map(PrincipalId::as_str))
+            .bind(query.approval_id.as_ref().map(ApprovalId::as_str))
+            .bind(query.tool_call_id.as_ref().map(ResourceId::as_str))
+            .bind(query.action_kind.map(RuntimeAuditActionKind::as_str))
+            .bind(is_operator)
+            .bind(query.viewer_principal_id.as_str())
+            .bind(cursor_ts)
+            .bind(cursor_id)
+            .bind(fetch_limit)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        let has_more = rows.len() > limit;
+        let mut items = Vec::with_capacity(rows.len().min(limit));
+        for row in rows.into_iter().take(limit) {
+            let withhold = row.withhold_details != 0;
+            let mut record = decode_audit_row(RuntimeAuditRow {
+                audit_event_id: row.audit_event_id,
+                room_id: row.room_id,
+                principal_id: row.principal_id,
+                authorizer_principal_id: row.authorizer_principal_id,
+                bot_id: row.bot_id,
+                bot_version: row.bot_version,
+                run_id: row.run_id,
+                execution_generation: row.execution_generation,
+                tool_id: row.tool_id,
+                tool_version: row.tool_version,
+                tool_call_id: row.tool_call_id,
+                approval_id: row.approval_id,
+                action_kind: row.action_kind,
+                policy_decision: row.policy_decision,
+                policy_revision: row.policy_revision,
+                outcome_code: row.outcome_code,
+                outcome_summary: row.outcome_summary,
+                redacted: row.redacted,
+                occurred_at: row.occurred_at,
+            })?;
+            if withhold || contains_forbidden_runtime_content(&record.outcome_summary) {
+                record.outcome_summary = WITHHELD_AFTER_REVOCATION_SUMMARY.to_owned();
+            }
+            items.push(record);
+        }
         let next_cursor = if has_more {
             items
                 .last()
@@ -776,14 +948,14 @@ pub(crate) async fn append_runtime_audit_record_tx(
     cmd: RecordRuntimeAuditCommand,
 ) -> Result<RuntimeAuditRecord, RuntimeAuditStoreError> {
     let mut errors = Vec::new();
-    if let Some(ref id) = cmd.audit_event_id
-        && !is_valid_contract_identifier(id)
-    {
-        errors.push(RuntimeValidationError::new(
-            "audit_event_id",
-            "invalid_identifier",
-            "audit_event_id must be a valid contract identifier",
-        ));
+    if let Some(ref id) = cmd.audit_event_id {
+        if !is_valid_contract_identifier(id) {
+            errors.push(RuntimeValidationError::new(
+                "audit_event_id",
+                "invalid_identifier",
+                "audit_event_id must be a valid contract identifier",
+            ));
+        }
     }
     if cmd.bot_version.is_some() && cmd.bot_id.is_none() {
         errors.push(RuntimeValidationError::new(
@@ -816,14 +988,14 @@ pub(crate) async fn append_runtime_audit_record_tx(
     if let Err(err) = validate_utc_timestamp(&cmd.occurred_at, "occurred_at") {
         errors.push(err);
     }
-    if let Some(ref tool_id) = cmd.tool_id
-        && !is_valid_runtime_slug(tool_id.as_str())
-    {
-        errors.push(RuntimeValidationError::new(
-            "tool_id",
-            "invalid_tool_id",
-            "tool_id must be a valid runtime slug",
-        ));
+    if let Some(ref tool_id) = cmd.tool_id {
+        if !is_valid_runtime_slug(tool_id.as_str()) {
+            errors.push(RuntimeValidationError::new(
+                "tool_id",
+                "invalid_tool_id",
+                "tool_id must be a valid runtime slug",
+            ));
+        }
     }
     if !errors.is_empty() {
         return Err(RuntimeAuditStoreError::Validation(errors));
@@ -860,13 +1032,13 @@ pub(crate) async fn append_runtime_audit_record_tx(
         }
     }
 
-    if let Some(ref room_id) = cmd.room_id
-        && !room_exists_tx(&mut *conn, room_id).await?
-    {
-        return Err(RuntimeAuditStoreError::NotFound(format!(
-            "room {} not found",
-            room_id
-        )));
+    if let Some(ref room_id) = cmd.room_id {
+        if !room_exists_tx(&mut *conn, room_id).await? {
+            return Err(RuntimeAuditStoreError::NotFound(format!(
+                "room {} not found",
+                room_id
+            )));
+        }
     }
 
     let safe_summary = sanitize_audit_summary(&cmd.outcome_summary, &cmd.outcome_code);
@@ -1071,48 +1243,55 @@ async fn evaluate_viewer_access_tx(
         || record.policy_decision == RuntimePolicyDecision::Redact
         || contains_forbidden_runtime_content(&record.outcome_summary);
 
-    if !withhold_details && let Some(room_id) = record.room_id.as_deref() {
-        let room_tombstoned: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM room_tombstones WHERE room_id = ?)")
-                .bind(room_id)
-                .fetch_one(&mut *conn)
-                .await?;
-        if room_tombstoned {
-            withhold_details = true;
+    if !withhold_details {
+        if let Some(room_id) = record.room_id.as_deref() {
+            let room_tombstoned: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM room_tombstones WHERE room_id = ?)",
+            )
+            .bind(room_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if room_tombstoned {
+                withhold_details = true;
+            }
         }
     }
 
-    if !withhold_details && let Some(tool_call_id) = record.tool_call_id.as_deref() {
-        let redacted: Option<i64> = sqlx::query_scalar(
-            "SELECT post_revocation_redacted FROM tool_calls WHERE tool_call_id = ?",
-        )
-        .bind(tool_call_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-        if redacted == Some(1) {
-            withhold_details = true;
+    if !withhold_details {
+        if let Some(tool_call_id) = record.tool_call_id.as_deref() {
+            let redacted: Option<i64> = sqlx::query_scalar(
+                "SELECT post_revocation_redacted FROM tool_calls WHERE tool_call_id = ?",
+            )
+            .bind(tool_call_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if redacted == Some(1) {
+                withhold_details = true;
+            }
         }
     }
 
-    if !withhold_details && let Some(approval_id) = record.approval_id.as_deref() {
-        let approval_redacted: bool = sqlx::query_scalar(
-            "SELECT EXISTS(
-                 SELECT 1
-                 FROM approvals a
-                 LEFT JOIN tool_calls tc ON tc.tool_call_id = a.tool_call_id
-                 LEFT JOIN service_bindings sb ON sb.binding_id = a.target_resource_id
-                 WHERE a.approval_id = ?
-                   AND (
-                       COALESCE(tc.post_revocation_redacted, 0) = 1
-                       OR (sb.binding_id IS NOT NULL AND (sb.status <> 'connected' OR sb.vault_status <> 'available'))
-                   )
-             )",
-        )
-        .bind(approval_id)
-        .fetch_one(&mut *conn)
-        .await?;
-        if approval_redacted {
-            withhold_details = true;
+    if !withhold_details {
+        if let Some(approval_id) = record.approval_id.as_deref() {
+            let approval_redacted: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                     SELECT 1
+                     FROM approvals a
+                     LEFT JOIN tool_calls tc ON tc.tool_call_id = a.tool_call_id
+                     LEFT JOIN service_bindings sb ON sb.binding_id = a.target_resource_id
+                     WHERE a.approval_id = ?
+                       AND (
+                           COALESCE(tc.post_revocation_redacted, 0) = 1
+                           OR (sb.binding_id IS NOT NULL AND (sb.status <> 'connected' OR sb.vault_status <> 'available'))
+                       )
+                 )",
+            )
+            .bind(approval_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if approval_redacted {
+                withhold_details = true;
+            }
         }
     }
 

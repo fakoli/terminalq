@@ -1522,7 +1522,32 @@ async fn personal_approval_queue_isolation_pagination_cancel_and_batch_expiry() 
         .expect("expire overdue");
     assert_eq!(expired_ids, vec![apr1.clone()]);
 
-    // Cancel apr2 explicitly.
+    // Outsider human outside the room cannot cancel another user's approval.
+    sqlx::query(
+        "INSERT INTO principals (id, kind, display_name, created_at)
+         VALUES ('usr_outsider', 'human', 'Outsider', '2026-12-26T00:00:00Z')",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("seed outsider");
+    let outsider = PrincipalId::parse("usr_outsider").unwrap();
+    let outsider_cancel = apr_store
+        .cancel_approval(CancelApprovalCommand {
+            approval_id: apr2.clone(),
+            actor_principal_id: Some(outsider),
+            reason: "Unauthorized outsider cancel attempt".to_owned(),
+            occurred_at: "2026-12-26T00:16:15Z".to_owned(),
+        })
+        .await;
+    assert!(matches!(
+        outsider_cancel,
+        Err(ApprovalStoreError::Forbidden {
+            reason: ApprovalRejectionReason::AuthorizerNotHumanOwner,
+            ..
+        })
+    ));
+
+    // Cancel apr2 explicitly as owner.
     let cancelled = apr_store
         .cancel_approval(CancelApprovalCommand {
             approval_id: apr2.clone(),

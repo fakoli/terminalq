@@ -251,6 +251,11 @@ async fn sanitized_tool_call_receipts_reject_streams_prompts_reasoning_and_secre
         "Connect to https://user:pass@api.example.test/v1",
         "Route via node.example.ts.net",
         "Call 100.64.0.42 directly",
+        "Metadata at 169.254.169.254/latest",
+        "Tailscale IPv6 fd7a:115c:a1e0::1",
+        "ULA host [fc00::1]:8443",
+        "Link-local fe80::1%eth0",
+        "Mapped IPv6 ::ffff:100.64.0.10",
         "line1\nline2",
     ];
     for (idx, bad) in dirty_inputs.iter().enumerate() {
@@ -441,6 +446,238 @@ async fn sanitized_tool_call_receipts_reject_streams_prompts_reasoning_and_secre
         })
     ));
 
+    // Regression checks for F-001, F-003, F-004, F-005, F-006, F-011:
+    // 1. Trimmed summaries, monotonic started_at <= completed_at, Denied clears prior evidence,
+    //    and unowned approval_id fails closed.
+    let tc_reg = ResourceId::parse("tc_reg_1").unwrap();
+    let created_reg = tc_store
+        .create_tool_call(CreateToolCallCommand {
+            tool_call_id: tc_reg.clone(),
+            run_id: fx.run_id.clone(),
+            turn_id: fx.turn_id.clone(),
+            room_id: fx.room_id.clone(),
+            bot_id: fx.bot_id.clone(),
+            bot_version: BotVersion::new(1).unwrap(),
+            tool_id: fx.tool_id.clone(),
+            tool_version: fx.tool_version.clone(),
+            initial_status: ToolCallStatus::Requested,
+            execution_generation: ExecutionGeneration::new(1).unwrap(),
+            execution_mode: ExecutionMode::Synthetic,
+            canonical_args_digest: CanonicalArgsDigest::parse(DIGEST_A).unwrap(),
+            safe_input_summary: "  Trimmed input summary  ".to_owned(),
+            outcome_summary: None,
+            isolation: WorkerIsolationReceiptRecord::synthetic_default(),
+            cost: ToolCallCostSummaryRecord::default(),
+            warnings: Vec::new(),
+            actor_principal_id: Some(fx.alice.clone()),
+            requested_at: "2026-12-26T00:12:00Z".to_owned(),
+        })
+        .await
+        .expect("create regression tool call");
+    assert_eq!(created_reg.safe_input_summary, "Trimmed input summary");
+
+    // Nonexistent/unowned approval_id fails closed on transition.
+    let bad_apr = tc_store
+        .transition_tool_call(TransitionToolCallCommand {
+            room_id: fx.room_id.clone(),
+            tool_call_id: tc_reg.clone(),
+            expected_revision: Revision::new(1).unwrap(),
+            expected_execution_generation: ExecutionGeneration::new(1).unwrap(),
+            next_status: ToolCallStatus::Authorized,
+            outcome_summary: None,
+            approval_id: Some(ApprovalId::parse("apr_nonexistent_9").unwrap()),
+            evidence_ids: Vec::new(),
+            calculation_lineage: None,
+            isolation: None,
+            cost: None,
+            warnings: None,
+            actor_principal_id: Some(fx.alice.clone()),
+            occurred_at: "2026-12-26T00:12:05Z".to_owned(),
+        })
+        .await;
+    assert!(matches!(bad_apr, Err(ToolCallStoreError::NotFound(_))));
+
+    // Running attaches interim evidence; completed_at < started_at is rejected; Running -> Denied clears evidence.
+    tc_store
+        .transition_tool_call(TransitionToolCallCommand {
+            room_id: fx.room_id.clone(),
+            tool_call_id: tc_reg.clone(),
+            expected_revision: Revision::new(1).unwrap(),
+            expected_execution_generation: ExecutionGeneration::new(1).unwrap(),
+            next_status: ToolCallStatus::Running,
+            outcome_summary: None,
+            approval_id: None,
+            evidence_ids: vec![ResourceId::parse("ev_interim_1").unwrap()],
+            calculation_lineage: None,
+            isolation: None,
+            cost: None,
+            warnings: None,
+            actor_principal_id: Some(fx.alice.clone()),
+            occurred_at: "2026-12-26T00:12:10Z".to_owned(),
+        })
+        .await
+        .expect("running with interim evidence");
+
+    let inverted_ts = tc_store
+        .transition_tool_call(TransitionToolCallCommand {
+            room_id: fx.room_id.clone(),
+            tool_call_id: tc_reg.clone(),
+            expected_revision: Revision::new(2).unwrap(),
+            expected_execution_generation: ExecutionGeneration::new(1).unwrap(),
+            next_status: ToolCallStatus::Completed,
+            outcome_summary: Some("Should fail timestamp monotonicity".to_owned()),
+            approval_id: None,
+            evidence_ids: Vec::new(),
+            calculation_lineage: None,
+            isolation: None,
+            cost: None,
+            warnings: None,
+            actor_principal_id: Some(fx.alice.clone()),
+            occurred_at: "2026-12-26T00:12:05Z".to_owned(),
+        })
+        .await;
+    assert!(matches!(
+        inverted_ts,
+        Err(ToolCallStoreError::Validation(_))
+    ));
+
+    let denied_reg = tc_store
+        .transition_tool_call(TransitionToolCallCommand {
+            room_id: fx.room_id.clone(),
+            tool_call_id: tc_reg.clone(),
+            expected_revision: Revision::new(2).unwrap(),
+            expected_execution_generation: ExecutionGeneration::new(1).unwrap(),
+            next_status: ToolCallStatus::Denied,
+            outcome_summary: Some("Denied before disclosure".to_owned()),
+            approval_id: None,
+            evidence_ids: Vec::new(),
+            calculation_lineage: None,
+            isolation: None,
+            cost: None,
+            warnings: None,
+            actor_principal_id: Some(fx.alice.clone()),
+            occurred_at: "2026-12-26T00:12:12Z".to_owned(),
+        })
+        .await
+        .expect("running -> denied clears prior evidence");
+    assert!(denied_reg.evidence_ids.is_empty());
+
+    // 2. Outsider cannot redact a tool call (F-006), and transitioning an active redacted tool call
+    //    never leaks raw summaries or evidence into durable_events (F-001).
+    let tc_red_active = ResourceId::parse("tc_red_active_1").unwrap();
+    tc_store
+        .create_tool_call(CreateToolCallCommand {
+            tool_call_id: tc_red_active.clone(),
+            run_id: fx.run_id.clone(),
+            turn_id: fx.turn_id.clone(),
+            room_id: fx.room_id.clone(),
+            bot_id: fx.bot_id.clone(),
+            bot_version: BotVersion::new(1).unwrap(),
+            tool_id: fx.tool_id.clone(),
+            tool_version: fx.tool_version.clone(),
+            initial_status: ToolCallStatus::Requested,
+            execution_generation: ExecutionGeneration::new(1).unwrap(),
+            execution_mode: ExecutionMode::Synthetic,
+            canonical_args_digest: CanonicalArgsDigest::parse(DIGEST_A).unwrap(),
+            safe_input_summary: "Sensitive private query summary".to_owned(),
+            outcome_summary: None,
+            isolation: WorkerIsolationReceiptRecord::synthetic_default(),
+            cost: ToolCallCostSummaryRecord::default(),
+            warnings: Vec::new(),
+            actor_principal_id: Some(fx.alice.clone()),
+            requested_at: "2026-12-26T00:13:00Z".to_owned(),
+        })
+        .await
+        .expect("create active call for redaction");
+
+    let outsider_redact = tc_store
+        .mark_post_revocation_redacted(MarkToolCallRedactedCommand {
+            room_id: fx.room_id.clone(),
+            tool_call_id: tc_red_active.clone(),
+            actor_principal_id: fx.outsider.clone(),
+            expected_revision: Some(Revision::new(1).unwrap()),
+            reason: "Outsider redact attempt".to_owned(),
+            occurred_at: "2026-12-26T00:13:02Z".to_owned(),
+        })
+        .await;
+    assert!(matches!(
+        outsider_redact,
+        Err(ToolCallStoreError::Forbidden(_))
+    ));
+
+    tc_store
+        .mark_post_revocation_redacted(MarkToolCallRedactedCommand {
+            room_id: fx.room_id.clone(),
+            tool_call_id: tc_red_active.clone(),
+            actor_principal_id: fx.alice.clone(),
+            expected_revision: Some(Revision::new(1).unwrap()),
+            reason: "Owner revoked mid-flight".to_owned(),
+            occurred_at: "2026-12-26T00:13:03Z".to_owned(),
+        })
+        .await
+        .expect("owner redacts active call");
+
+    // Non-terminal transition on redacted call fails closed.
+    let resume_redacted = tc_store
+        .transition_tool_call(TransitionToolCallCommand {
+            room_id: fx.room_id.clone(),
+            tool_call_id: tc_red_active.clone(),
+            expected_revision: Revision::new(2).unwrap(),
+            expected_execution_generation: ExecutionGeneration::new(1).unwrap(),
+            next_status: ToolCallStatus::Running,
+            outcome_summary: None,
+            approval_id: None,
+            evidence_ids: Vec::new(),
+            calculation_lineage: None,
+            isolation: None,
+            cost: None,
+            warnings: None,
+            actor_principal_id: Some(fx.alice.clone()),
+            occurred_at: "2026-12-26T00:13:04Z".to_owned(),
+        })
+        .await;
+    assert!(matches!(
+        resume_redacted,
+        Err(ToolCallStoreError::Conflict {
+            code: RuntimeConflictCode::ApprovalRevoked,
+            ..
+        })
+    ));
+
+    // Terminal cancellation on redacted call emits ONLY redacted summaries in durable_events.
+    tc_store
+        .transition_tool_call(TransitionToolCallCommand {
+            room_id: fx.room_id.clone(),
+            tool_call_id: tc_red_active.clone(),
+            expected_revision: Revision::new(2).unwrap(),
+            expected_execution_generation: ExecutionGeneration::new(1).unwrap(),
+            next_status: ToolCallStatus::Cancelled,
+            outcome_summary: Some("Original unredacted reason".to_owned()),
+            approval_id: None,
+            evidence_ids: Vec::new(),
+            calculation_lineage: None,
+            isolation: None,
+            cost: None,
+            warnings: None,
+            actor_principal_id: Some(fx.alice.clone()),
+            occurred_at: "2026-12-26T00:13:05Z".to_owned(),
+        })
+        .await
+        .expect("cancel redacted active call");
+
+    let cancel_payload: String = sqlx::query_scalar(
+        "SELECT payload_json
+         FROM durable_events
+         WHERE entity_id = 'tc_red_active_1' AND entity_revision = 3",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("fetch cancelled event payload");
+    assert!(cancel_payload.contains(REDACTED_INPUT_SUMMARY));
+    assert!(cancel_payload.contains(WITHHELD_AFTER_REVOCATION_SUMMARY));
+    assert!(!cancel_payload.contains("Sensitive private query summary"));
+    assert!(!cancel_payload.contains("Original unredacted reason"));
+
     // Durable toolcall.status events replay cleanly via EventStore.
     let event_store = EventStore::new(db.pool.clone());
     let limits = ReplayLimits {
@@ -469,7 +706,7 @@ async fn sanitized_tool_call_receipts_reject_streams_prompts_reasoning_and_secre
     let tc_events: Vec<_> = page
         .into_events()
         .into_iter()
-        .filter(|e| e.event_type() == "toolcall.status")
+        .filter(|e| e.event_type() == "toolcall.status" && e.entity_id().as_str() == "tc_clean_1")
         .collect();
     assert_eq!(tc_events.len(), 3);
 }

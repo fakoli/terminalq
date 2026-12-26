@@ -9,15 +9,16 @@ use crate::bot_runs::{BotRunStoreError, EventCauseKind, append_validated_runtime
 use crate::idempotency::{NewIdempotencyRecord, RequestFingerprint, insert_record, load_record};
 use crate::runtime_audit::{
     RecordRuntimeAuditCommand, RuntimeAuditActionKind, RuntimeAuditStoreError,
-    RuntimePolicyDecision, append_runtime_audit_record_tx, is_active_room_member_tx,
-    is_valid_cursor_chars, parse_rfc3339_utc_epoch_ms, validate_safe_public_text,
+    RuntimePolicyDecision, WITHHELD_AFTER_REVOCATION_SUMMARY, append_runtime_audit_record_tx,
+    is_active_room_member_tx, is_valid_cursor_chars, parse_rfc3339_utc_epoch_ms,
+    validate_safe_public_text,
 };
 use crate::runtime_bots::{
     ProcessingDestinationKind, ProcessingDestinationRecord, RuntimeConflictCode,
     RuntimeValidationError, is_valid_contract_identifier, load_room_grant_tx, principal_kind_tx,
     validate_utc_timestamp,
 };
-use crate::tool_calls::parse_approval_status;
+use crate::tool_calls::{REDACTED_INPUT_SUMMARY, parse_approval_status};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -697,37 +698,57 @@ impl ApprovalStore {
                 "standing approvals are forbidden in v1: max_uses must be 1",
             ));
         }
-        if let Err(err) = validate_safe_public_text(
+        let requester_display_name = match validate_safe_public_text(
             &cmd.requester_display_name,
             "requester_display_name",
             MAX_DISPLAY_NAME_CHARS,
         ) {
-            errors.push(err);
-        }
-        if let Err(err) = validate_safe_public_text(&cmd.purpose, "purpose", MAX_PURPOSE_CHARS) {
-            errors.push(err);
-        }
-        if let Err(err) = validate_safe_public_text(
+            Ok(trimmed) => trimmed,
+            Err(err) => {
+                errors.push(err);
+                String::new()
+            }
+        };
+        let purpose = match validate_safe_public_text(&cmd.purpose, "purpose", MAX_PURPOSE_CHARS) {
+            Ok(trimmed) => trimmed,
+            Err(err) => {
+                errors.push(err);
+                String::new()
+            }
+        };
+        let action_summary = match validate_safe_public_text(
             &cmd.action_summary,
             "action_summary",
             MAX_ACTION_SUMMARY_CHARS,
         ) {
-            errors.push(err);
-        }
-        if let Err(err) = validate_safe_public_text(
+            Ok(trimmed) => trimmed,
+            Err(err) => {
+                errors.push(err);
+                String::new()
+            }
+        };
+        let affected_resource_summary = match validate_safe_public_text(
             &cmd.affected_resource_summary,
             "affected_resource_summary",
             MAX_RESOURCE_SUMMARY_CHARS,
         ) {
-            errors.push(err);
-        }
-        if let Err(err) = validate_safe_public_text(
+            Ok(trimmed) => trimmed,
+            Err(err) => {
+                errors.push(err);
+                String::new()
+            }
+        };
+        let safe_input_summary = match validate_safe_public_text(
             &cmd.safe_input_summary,
             "safe_input_summary",
             MAX_SAFE_INPUT_SUMMARY_CHARS,
         ) {
-            errors.push(err);
-        }
+            Ok(trimmed) => trimmed,
+            Err(err) => {
+                errors.push(err);
+                String::new()
+            }
+        };
         let domain_destination = match cmd.destination.to_domain() {
             Ok(dest) => Some(dest),
             Err(err) => {
@@ -751,13 +772,14 @@ impl ApprovalStore {
         };
         if let (Some((created_dt, created_ms)), Some((expires_dt, expires_ms))) =
             (created_pair, expires_pair)
-            && (created_dt >= expires_dt || created_ms >= expires_ms)
         {
-            errors.push(RuntimeValidationError::new(
-                "expires_at",
-                "already_expired",
-                "expires_at must be strictly later than created_at",
-            ));
+            if created_dt >= expires_dt || created_ms >= expires_ms {
+                errors.push(RuntimeValidationError::new(
+                    "expires_at",
+                    "already_expired",
+                    "expires_at must be strictly later than created_at",
+                ));
+            }
         }
         match &cmd.disclosure_audience {
             DisclosureAudience::PrivateOwner(principal_id) => {
@@ -782,6 +804,12 @@ impl ApprovalStore {
         if !errors.is_empty() {
             return Err(ApprovalStoreError::Validation(errors));
         }
+        let mut cmd = cmd;
+        cmd.requester_display_name = requester_display_name;
+        cmd.purpose = purpose;
+        cmd.action_summary = action_summary;
+        cmd.affected_resource_summary = affected_resource_summary;
+        cmd.safe_input_summary = safe_input_summary;
 
         let (_, created_ms) = created_pair.expect("validated created_at");
         let (_, expires_ms) = expires_pair.expect("validated expires_at");
@@ -939,17 +967,18 @@ impl ApprovalStore {
         if let Some(grant) = load_room_grant_tx(&mut tx, &cmd.room_id, &cmd.requester_bot_id)
             .await
             .map_err(|_| ApprovalStoreError::CorruptData("failed to load bot room grant"))?
-            && grant.policy_revision != cmd.policy_revision.get()
         {
-            return Err(ApprovalStoreError::Conflict {
-                code: RuntimeConflictCode::StalePolicyRevision,
-                reason: ApprovalRejectionReason::StalePolicyRevision,
-                detail: format!(
-                    "approval policy_revision {} does not match active room grant policy_revision {}",
-                    cmd.policy_revision.get(),
-                    grant.policy_revision
-                ),
-            });
+            if grant.policy_revision != cmd.policy_revision.get() {
+                return Err(ApprovalStoreError::Conflict {
+                    code: RuntimeConflictCode::StalePolicyRevision,
+                    reason: ApprovalRejectionReason::StalePolicyRevision,
+                    detail: format!(
+                        "approval policy_revision {} does not match active room grant policy_revision {}",
+                        cmd.policy_revision.get(),
+                        grant.policy_revision
+                    ),
+                });
+            }
         }
 
         // Verify ToolManifest is enabled.
@@ -995,11 +1024,12 @@ impl ApprovalStore {
             Option<String>,
             String,
             String,
+            i64,
         );
         let tc_row: Option<ToolCallBindingRow> = sqlx::query_as(
             "SELECT bot_id, bot_version, tool_id, tool_version, canonical_args_digest,
                     status, revision, execution_generation, execution_mode, approval_id,
-                    evidence_ids_json, safe_input_summary
+                    evidence_ids_json, safe_input_summary, post_revocation_redacted
              FROM tool_calls
              WHERE tool_call_id = ? AND run_id = ? AND room_id = ?",
         )
@@ -1021,6 +1051,7 @@ impl ApprovalStore {
             tc_approval_id,
             tc_evidence_ids_json,
             tc_safe_input_summary,
+            tc_redacted,
         )) = tc_row
         else {
             return Err(ApprovalStoreError::NotFound(format!(
@@ -1028,6 +1059,16 @@ impl ApprovalStore {
                 cmd.tool_call_id, cmd.run_id, cmd.room_id
             )));
         };
+        if tc_redacted != 0 {
+            return Err(ApprovalStoreError::Conflict {
+                code: RuntimeConflictCode::ApprovalRevoked,
+                reason: ApprovalRejectionReason::Revoked,
+                detail: format!(
+                    "tool call {} has been redacted after revocation and cannot request approval",
+                    cmd.tool_call_id
+                ),
+            });
+        }
         if !matches!(tc_status.as_str(), "requested" | "awaiting_approval") {
             return Err(ApprovalStoreError::Conflict {
                 code: RuntimeConflictCode::ApprovalCancelled,
@@ -1260,11 +1301,16 @@ impl ApprovalStore {
         cmd: DecideApprovalCommand,
     ) -> Result<ApprovalDecisionOutcome, ApprovalStoreError> {
         let mut errors = Vec::new();
-        if let Some(ref note) = cmd.note
-            && let Err(err) = validate_safe_public_text(note, "note", MAX_DECISION_NOTE_CHARS)
-        {
-            errors.push(err);
-        }
+        let validated_note = match cmd.note.as_deref() {
+            Some(note) => match validate_safe_public_text(note, "note", MAX_DECISION_NOTE_CHARS) {
+                Ok(trimmed) => Some(trimmed),
+                Err(err) => {
+                    errors.push(err);
+                    None
+                }
+            },
+            None => None,
+        };
         let decided_pair = match parse_rfc3339_utc_epoch_ms(&cmd.decided_at, "decided_at") {
             Ok(pair) => Some(pair),
             Err(err) => {
@@ -1275,6 +1321,8 @@ impl ApprovalStore {
         if !errors.is_empty() {
             return Err(ApprovalStoreError::Validation(errors));
         }
+        let mut cmd = cmd;
+        cmd.note = validated_note;
         let (decided_dt, decided_ms) = decided_pair.expect("validated decided_at");
 
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -1355,43 +1403,44 @@ impl ApprovalStore {
             &cmd.expected_canonical_args_digest,
             cmd.note.as_deref(),
         );
-        if let Some(ref key) = cmd.idempotency_key
-            && let Some(stored) = load_record(
+        if let Some(ref key) = cmd.idempotency_key {
+            if let Some(stored) = load_record(
                 &mut tx,
                 &cmd.authorizer_principal_id,
                 IDEMPOTENCY_OP_DECIDE_APPROVAL,
                 key,
             )
             .await?
-        {
-            if stored.request_fingerprint.as_slice() == fingerprint.as_bytes()
-                && stored.resource_id == cmd.approval_id.as_str()
             {
-                let approval = decode_approval_row(row)?;
+                if stored.request_fingerprint.as_slice() == fingerprint.as_bytes()
+                    && stored.resource_id == cmd.approval_id.as_str()
+                {
+                    let approval = decode_approval_row(row)?;
+                    tx.commit().await?;
+                    return Ok(ApprovalDecisionOutcome {
+                        approval,
+                        idempotent_replay: true,
+                    });
+                }
+                record_approval_rejection_audit_tx(
+                    &mut tx,
+                    &row,
+                    &cmd.authorizer_principal_id,
+                    Some(&cmd.authorizer_principal_id),
+                    RuntimePolicyDecision::Deny,
+                    ApprovalRejectionReason::ConflictingIdempotencyKey,
+                    "Idempotency key reused with conflicting approval decision parameters.",
+                    &cmd.decided_at,
+                )
+                .await?;
                 tx.commit().await?;
-                return Ok(ApprovalDecisionOutcome {
-                    approval,
-                    idempotent_replay: true,
+                return Err(ApprovalStoreError::Conflict {
+                    code: RuntimeConflictCode::ConflictingIdempotencyKey,
+                    reason: ApprovalRejectionReason::ConflictingIdempotencyKey,
+                    detail: "idempotency key was already used for a different approval decision"
+                        .to_owned(),
                 });
             }
-            record_approval_rejection_audit_tx(
-                &mut tx,
-                &row,
-                &cmd.authorizer_principal_id,
-                Some(&cmd.authorizer_principal_id),
-                RuntimePolicyDecision::Deny,
-                ApprovalRejectionReason::ConflictingIdempotencyKey,
-                "Idempotency key reused with conflicting approval decision parameters.",
-                &cmd.decided_at,
-            )
-            .await?;
-            tx.commit().await?;
-            return Err(ApprovalStoreError::Conflict {
-                code: RuntimeConflictCode::ConflictingIdempotencyKey,
-                reason: ApprovalRejectionReason::ConflictingIdempotencyKey,
-                detail: "idempotency key was already used for a different approval decision"
-                    .to_owned(),
-            });
         }
 
         let current_status = parse_approval_status(&row.status)
@@ -1553,29 +1602,30 @@ impl ApprovalStore {
         if let Some(grant) = load_room_grant_tx(&mut tx, &room_id, &bot_id)
             .await
             .map_err(|_| ApprovalStoreError::CorruptData("failed to load room grant"))?
-            && grant.policy_revision != stored_policy_rev.get()
         {
-            record_approval_rejection_audit_tx(
-                &mut tx,
-                &row,
-                &cmd.authorizer_principal_id,
-                Some(&cmd.authorizer_principal_id),
-                RuntimePolicyDecision::Deny,
-                ApprovalRejectionReason::StalePolicyRevision,
-                "Approval decision rejected because room grant policy_revision advanced.",
-                &cmd.decided_at,
-            )
-            .await?;
-            tx.commit().await?;
-            return Err(ApprovalStoreError::Conflict {
-                code: RuntimeConflictCode::StalePolicyRevision,
-                reason: ApprovalRejectionReason::StalePolicyRevision,
-                detail: format!(
-                    "room grant policy_revision {} supersedes approval policy_revision {}",
-                    grant.policy_revision,
-                    stored_policy_rev.get()
-                ),
-            });
+            if grant.policy_revision != stored_policy_rev.get() {
+                record_approval_rejection_audit_tx(
+                    &mut tx,
+                    &row,
+                    &cmd.authorizer_principal_id,
+                    Some(&cmd.authorizer_principal_id),
+                    RuntimePolicyDecision::Deny,
+                    ApprovalRejectionReason::StalePolicyRevision,
+                    "Approval decision rejected because room grant policy_revision advanced.",
+                    &cmd.decided_at,
+                )
+                .await?;
+                tx.commit().await?;
+                return Err(ApprovalStoreError::Conflict {
+                    code: RuntimeConflictCode::StalePolicyRevision,
+                    reason: ApprovalRejectionReason::StalePolicyRevision,
+                    detail: format!(
+                        "room grant policy_revision {} supersedes approval policy_revision {}",
+                        grant.policy_revision,
+                        stored_policy_rev.get()
+                    ),
+                });
+            }
         }
 
         // Check active membership for acting principal.
@@ -1738,8 +1788,8 @@ impl ApprovalStore {
         .await?;
 
         let mut last_seq = first_seq;
-        if cmd.decision == ApprovalDecisionKind::Deny
-            && let Some(tc_seq) = transition_linked_tool_call_terminal_tx(
+        if cmd.decision == ApprovalDecisionKind::Deny {
+            if let Some(tc_seq) = transition_linked_tool_call_terminal_tx(
                 &mut tx,
                 &room_id,
                 &row.tool_call_id,
@@ -1749,8 +1799,9 @@ impl ApprovalStore {
                 &cmd.decided_at,
             )
             .await?
-        {
-            last_seq = tc_seq;
+            {
+                last_seq = tc_seq;
+            }
         }
 
         if let Some(ref key) = cmd.idempotency_key {
@@ -1886,16 +1937,22 @@ impl ApprovalStore {
         cmd: RevokeApprovalCommand,
     ) -> Result<ApprovalRecord, ApprovalStoreError> {
         let mut errors = Vec::new();
-        if let Err(err) = validate_safe_public_text(&cmd.reason, "reason", MAX_DECISION_NOTE_CHARS)
-        {
-            errors.push(err);
-        }
+        let trimmed_reason =
+            match validate_safe_public_text(&cmd.reason, "reason", MAX_DECISION_NOTE_CHARS) {
+                Ok(trimmed) => trimmed,
+                Err(err) => {
+                    errors.push(err);
+                    String::new()
+                }
+            };
         if let Err(err) = validate_utc_timestamp(&cmd.occurred_at, "occurred_at") {
             errors.push(err);
         }
         if !errors.is_empty() {
             return Err(ApprovalStoreError::Validation(errors));
         }
+        let mut cmd = cmd;
+        cmd.reason = trimmed_reason;
 
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let actor_kind = principal_kind_tx(&mut tx, &cmd.actor_principal_id).await?;
@@ -2022,16 +2079,22 @@ impl ApprovalStore {
         cmd: CancelApprovalCommand,
     ) -> Result<ApprovalRecord, ApprovalStoreError> {
         let mut errors = Vec::new();
-        if let Err(err) = validate_safe_public_text(&cmd.reason, "reason", MAX_DECISION_NOTE_CHARS)
-        {
-            errors.push(err);
-        }
+        let trimmed_reason =
+            match validate_safe_public_text(&cmd.reason, "reason", MAX_DECISION_NOTE_CHARS) {
+                Ok(trimmed) => trimmed,
+                Err(err) => {
+                    errors.push(err);
+                    String::new()
+                }
+            };
         if let Err(err) = validate_utc_timestamp(&cmd.occurred_at, "occurred_at") {
             errors.push(err);
         }
         if !errors.is_empty() {
             return Err(ApprovalStoreError::Validation(errors));
         }
+        let mut cmd = cmd;
+        cmd.reason = trimmed_reason;
 
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let Some(row) = load_approval_row_opt_tx(&mut tx, &cmd.approval_id).await? else {
@@ -2043,7 +2106,40 @@ impl ApprovalStore {
 
         let human_actor = match cmd.actor_principal_id.as_ref() {
             Some(actor) => match principal_kind_tx(&mut tx, actor).await?.as_deref() {
-                Some("human") => Some(actor.clone()),
+                Some("human") => {
+                    let is_authorized = row.owner_principal_id == actor.as_str()
+                        || row.acting_principal_id == actor.as_str()
+                        || is_active_room_member_tx(&mut tx, &row.room_id, actor.as_str()).await?
+                        || sqlx::query_scalar::<_, bool>(
+                            "SELECT EXISTS(SELECT 1 FROM rooms WHERE id = ? AND owner_principal_id = ?)",
+                        )
+                        .bind(&row.room_id)
+                        .bind(actor.as_str())
+                        .fetch_one(&mut *tx)
+                        .await?;
+                    if !is_authorized {
+                        record_approval_rejection_audit_tx(
+                            &mut tx,
+                            &row,
+                            actor,
+                            Some(actor),
+                            RuntimePolicyDecision::Deny,
+                            ApprovalRejectionReason::AuthorizerNotHumanOwner,
+                            "Unauthorized human principal attempted to cancel another user's approval.",
+                            &cmd.occurred_at,
+                        )
+                        .await?;
+                        tx.commit().await?;
+                        return Err(ApprovalStoreError::Forbidden {
+                            reason: ApprovalRejectionReason::AuthorizerNotHumanOwner,
+                            detail: format!(
+                                "principal {actor} is not authorized to cancel approval {}",
+                                cmd.approval_id
+                            ),
+                        });
+                    }
+                    Some(actor.clone())
+                }
                 Some("bot") => {
                     record_approval_rejection_audit_tx(
                         &mut tx,
@@ -2635,27 +2731,27 @@ async fn verify_approval_inner_tx(
             ),
         });
     }
-    if let Some(expected_gen) = expected_execution_generation
-        && expected_gen.as_i64() != run_generation
-    {
-        audit_rejection(
-            &mut *conn,
-            &acting_pid,
-            Some(&authorizer_pid),
-            RuntimePolicyDecision::Deny,
-            ApprovalRejectionReason::StaleExecutionGeneration,
-            "Approval consumption rejected due to stale execution_generation.",
-        )
-        .await?;
-        return Err(ApprovalStoreError::Conflict {
-            code: RuntimeConflictCode::StaleExecutionGeneration,
-            reason: ApprovalRejectionReason::StaleExecutionGeneration,
-            detail: format!(
-                "expected execution_generation {} does not match active run generation {}",
-                expected_gen.get(),
-                run_generation
-            ),
-        });
+    if let Some(expected_gen) = expected_execution_generation {
+        if expected_gen.as_i64() != run_generation {
+            audit_rejection(
+                &mut *conn,
+                &acting_pid,
+                Some(&authorizer_pid),
+                RuntimePolicyDecision::Deny,
+                ApprovalRejectionReason::StaleExecutionGeneration,
+                "Approval consumption rejected due to stale execution_generation.",
+            )
+            .await?;
+            return Err(ApprovalStoreError::Conflict {
+                code: RuntimeConflictCode::StaleExecutionGeneration,
+                reason: ApprovalRejectionReason::StaleExecutionGeneration,
+                detail: format!(
+                    "expected execution_generation {} does not match active run generation {}",
+                    expected_gen.get(),
+                    run_generation
+                ),
+            });
+        }
     }
 
     let bot_status: String = sqlx::query_scalar("SELECT status FROM bots WHERE bot_id = ?")
@@ -2705,26 +2801,27 @@ async fn verify_approval_inner_tx(
     if let Some(grant) = load_room_grant_tx(&mut *conn, &room_id, &bot_id)
         .await
         .map_err(|_| ApprovalStoreError::CorruptData("failed to load room grant"))?
-        && grant.policy_revision != stored_policy_rev.get()
     {
-        audit_rejection(
-            &mut *conn,
-            &acting_pid,
-            Some(&authorizer_pid),
-            RuntimePolicyDecision::Deny,
-            ApprovalRejectionReason::StalePolicyRevision,
-            "Approval consumption rejected because room grant policy_revision changed.",
-        )
-        .await?;
-        return Err(ApprovalStoreError::Conflict {
-            code: RuntimeConflictCode::StalePolicyRevision,
-            reason: ApprovalRejectionReason::StalePolicyRevision,
-            detail: format!(
-                "active room grant policy_revision {} supersedes approval policy_revision {}",
-                grant.policy_revision,
-                stored_policy_rev.get()
-            ),
-        });
+        if grant.policy_revision != stored_policy_rev.get() {
+            audit_rejection(
+                &mut *conn,
+                &acting_pid,
+                Some(&authorizer_pid),
+                RuntimePolicyDecision::Deny,
+                ApprovalRejectionReason::StalePolicyRevision,
+                "Approval consumption rejected because room grant policy_revision changed.",
+            )
+            .await?;
+            return Err(ApprovalStoreError::Conflict {
+                code: RuntimeConflictCode::StalePolicyRevision,
+                reason: ApprovalRejectionReason::StalePolicyRevision,
+                detail: format!(
+                    "active room grant policy_revision {} supersedes approval policy_revision {}",
+                    grant.policy_revision,
+                    stored_policy_rev.get()
+                ),
+            });
+        }
     }
 
     if !is_active_room_member_tx(&mut *conn, &row.room_id, &row.acting_principal_id).await? {
@@ -3240,11 +3337,12 @@ async fn transition_linked_tool_call_terminal_tx(
         Option<String>,
         String,
         String,
+        i64,
     );
     let row: Option<ActiveTc> = sqlx::query_as(
         "SELECT run_id, turn_id, bot_id, tool_id, tool_version, status, revision,
                 execution_generation, execution_mode, approval_id,
-                evidence_ids_json, safe_input_summary
+                evidence_ids_json, safe_input_summary, post_revocation_redacted
          FROM tool_calls
          WHERE room_id = ? AND tool_call_id = ?
            AND status IN ('requested', 'awaiting_approval', 'authorized')",
@@ -3266,9 +3364,18 @@ async fn transition_linked_tool_call_terminal_tx(
         approval_id,
         evidence_ids_json,
         safe_input_summary,
+        post_revocation_redacted,
     )) = row
     else {
         return Ok(None);
+    };
+
+    let is_redacted = post_revocation_redacted != 0;
+    let clear_evidence = target_status == "denied" || is_redacted;
+    let persisted_outcome = if is_redacted {
+        WITHHELD_AFTER_REVOCATION_SUMMARY
+    } else {
+        outcome_summary
     };
 
     let current_rev = Revision::from_i64(revision)
@@ -3276,23 +3383,45 @@ async fn transition_linked_tool_call_terminal_tx(
     let next_rev = current_rev
         .checked_next()
         .map_err(|_| ApprovalStoreError::CorruptData("tool_call revision overflow"))?;
-    let updated = sqlx::query(
-        "UPDATE tool_calls
-         SET status = ?,
-             revision = ?,
-             outcome_summary = ?,
-             completed_at = ?
-         WHERE room_id = ? AND tool_call_id = ? AND revision = ?",
-    )
-    .bind(target_status)
-    .bind(next_rev.as_i64())
-    .bind(outcome_summary)
-    .bind(occurred_at)
-    .bind(room_id.as_str())
-    .bind(tool_call_id)
-    .bind(current_rev.as_i64())
-    .execute(&mut *conn)
-    .await?;
+    let updated = if clear_evidence {
+        sqlx::query(
+            "UPDATE tool_calls
+             SET status = ?,
+                 revision = ?,
+                 outcome_summary = ?,
+                 evidence_ids_json = '[]',
+                 calculation_lineage_json = NULL,
+                 completed_at = ?
+             WHERE room_id = ? AND tool_call_id = ? AND revision = ?",
+        )
+        .bind(target_status)
+        .bind(next_rev.as_i64())
+        .bind(persisted_outcome)
+        .bind(occurred_at)
+        .bind(room_id.as_str())
+        .bind(tool_call_id)
+        .bind(current_rev.as_i64())
+        .execute(&mut *conn)
+        .await?
+    } else {
+        sqlx::query(
+            "UPDATE tool_calls
+             SET status = ?,
+                 revision = ?,
+                 outcome_summary = ?,
+                 completed_at = ?
+             WHERE room_id = ? AND tool_call_id = ? AND revision = ?",
+        )
+        .bind(target_status)
+        .bind(next_rev.as_i64())
+        .bind(persisted_outcome)
+        .bind(occurred_at)
+        .bind(room_id.as_str())
+        .bind(tool_call_id)
+        .bind(current_rev.as_i64())
+        .execute(&mut *conn)
+        .await?
+    };
     if updated.rows_affected() != 1 {
         return Err(ApprovalStoreError::Conflict {
             code: RuntimeConflictCode::StaleRevision,
@@ -3301,8 +3430,17 @@ async fn transition_linked_tool_call_terminal_tx(
         });
     }
 
-    let evidence_ids: Vec<String> = serde_json::from_str(&evidence_ids_json)
-        .map_err(|_| ApprovalStoreError::CorruptData("invalid tool_call evidence_ids_json"))?;
+    let evidence_ids: Vec<String> = if clear_evidence {
+        Vec::new()
+    } else {
+        serde_json::from_str(&evidence_ids_json)
+            .map_err(|_| ApprovalStoreError::CorruptData("invalid tool_call evidence_ids_json"))?
+    };
+    let event_safe_input = if is_redacted {
+        REDACTED_INPUT_SUMMARY
+    } else {
+        safe_input_summary.as_str()
+    };
     let payload = json!({
         "tool_call_id": tool_call_id,
         "run_id": run_id,
@@ -3317,8 +3455,8 @@ async fn transition_linked_tool_call_terminal_tx(
         "execution_mode": execution_mode,
         "approval_id": approval_id,
         "evidence_ids": evidence_ids,
-        "safe_input_summary": safe_input_summary,
-        "outcome_summary": outcome_summary,
+        "safe_input_summary": event_safe_input,
+        "outcome_summary": persisted_outcome,
     });
     let (_evt_id, seq) = append_validated_runtime_event_tx(
         &mut *conn,
