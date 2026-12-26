@@ -344,15 +344,12 @@ pub fn evaluate_provider_health(
 
     // Case 1: Unconfigured provider (strictly enforces OpenAPI allOf invariant).
     if !input.configured {
-        let diagnostic_code = Some(sanitize_diagnostic_code(
-            input.probe_error_code.as_deref(),
-            "provider_unconfigured",
-        ));
-        let diagnostic_summary = Some(sanitize_diagnostic_summary(
-            input.probe_error_summary.as_deref(),
+        let code =
+            sanitize_diagnostic_code(input.probe_error_code.as_deref(), "provider_unconfigured");
+        let summary = controlled_diagnostic_summary(
+            &code,
             "Provider is not configured; live mode will not fall back to synthetic data.",
-            &input.redacted_terms,
-        ));
+        );
         return Ok(ProviderHealthSummary {
             provider_id,
             provider_kind: input.provider_kind,
@@ -370,8 +367,8 @@ pub fn evaluate_provider_health(
             checked_at: checked_at_str,
             staleness_seconds: None,
             conflict_count: 0,
-            diagnostic_code,
-            diagnostic_summary,
+            diagnostic_code: Some(code),
+            diagnostic_summary: Some(summary),
         });
     }
 
@@ -394,15 +391,12 @@ pub fn evaluate_provider_health(
         let staleness_seconds = input
             .last_observation_at
             .map(|obs| age_seconds(checked_at, obs));
-        let diagnostic_code = Some(sanitize_diagnostic_code(
-            input.probe_error_code.as_deref(),
-            "provider_unreachable",
-        ));
-        let diagnostic_summary = Some(sanitize_diagnostic_summary(
-            input.probe_error_summary.as_deref(),
+        let code =
+            sanitize_diagnostic_code(input.probe_error_code.as_deref(), "provider_unreachable");
+        let summary = controlled_diagnostic_summary(
+            &code,
             "Provider is unreachable or failed its latest read-only health check.",
-            &input.redacted_terms,
-        ));
+        );
         return Ok(ProviderHealthSummary {
             provider_id,
             provider_kind: input.provider_kind,
@@ -420,8 +414,8 @@ pub fn evaluate_provider_health(
             checked_at: checked_at_str,
             staleness_seconds,
             conflict_count: input.conflict_count,
-            diagnostic_code,
-            diagnostic_summary,
+            diagnostic_code: Some(code),
+            diagnostic_summary: Some(summary),
         });
     }
 
@@ -435,10 +429,9 @@ pub fn evaluate_provider_health(
                 LiveProviderStatus::Stale,
                 EvidenceFreshnessStatus::Stale,
                 Some("observation_stale".to_string()),
-                Some(sanitize_diagnostic_summary(
-                    input.probe_error_summary.as_deref(),
+                Some(controlled_diagnostic_summary(
+                    "observation_stale",
                     "Latest verified observation exceeds the configured freshness window.",
-                    &input.redacted_terms,
                 )),
             )
         } else if input.conflict_count > 0 {
@@ -525,7 +518,6 @@ fn evaluate_from_observations(
     let mut latest_observation_at: Option<DateTime<Utc>> = input.last_observation_at;
     let mut latest_success_at: Option<DateTime<Utc>> = input.last_success_at;
     let mut first_diag_code: Option<&str> = None;
-    let mut first_diag_summary: Option<&str> = None;
 
     let mut seen_stale_cache = false;
     let mut seen_live_fetch = false;
@@ -556,9 +548,6 @@ fn evaluate_from_observations(
 
         if first_diag_code.is_none() && obs.diagnostic_code.is_some() {
             first_diag_code = obs.diagnostic_code.as_deref();
-        }
-        if first_diag_summary.is_none() && obs.diagnostic_summary.is_some() {
-            first_diag_summary = obs.diagnostic_summary.as_deref();
         }
     }
 
@@ -634,13 +623,10 @@ fn evaluate_from_observations(
             fallback,
         )
     });
-    let diagnostic_summary = default_summary.map(|fallback| {
-        sanitize_diagnostic_summary(
-            input.probe_error_summary.as_deref().or(first_diag_summary),
-            fallback,
-            &input.redacted_terms,
-        )
-    });
+    let diagnostic_summary = match (&diagnostic_code, default_summary) {
+        (Some(code), Some(fallback)) => Some(controlled_diagnostic_summary(code, fallback)),
+        _ => None,
+    };
 
     let staleness_seconds = latest_observation_at.map(|obs| age_seconds(checked_at, obs));
 
@@ -839,23 +825,41 @@ fn sanitize_diagnostic_code(raw: Option<&str>, fallback: &str) -> String {
     fallback.to_string()
 }
 
-fn sanitize_diagnostic_summary(
-    raw: Option<&str>,
-    fallback: &str,
-    redacted_terms: &[String],
-) -> String {
-    if let Some(candidate) = raw {
-        let cleaned: String = candidate
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect::<String>()
-            .trim()
-            .to_string();
-        if !cleaned.is_empty() && !contains_forbidden_diagnostic_content(&cleaned, redacted_terms) {
-            return cleaned.chars().take(MAX_DIAGNOSTIC_SUMMARY_LEN).collect();
+/// Maps a validated machine-readable diagnostic code to a controlled,
+/// credential-free status explanation so raw upstream error strings, credentials,
+/// response bodies, or private holdings can never reach the wire.
+fn controlled_diagnostic_summary(code: &str, fallback: &str) -> String {
+    let message = match code {
+        "provider_unconfigured" => {
+            "Provider is not configured; live mode will not fall back to synthetic data."
         }
-    }
-    fallback.chars().take(MAX_DIAGNOSTIC_SUMMARY_LEN).collect()
+        "provider_unreachable" | "transport_connect_refused" | "transport_timeout" => {
+            "Provider endpoint is unreachable or timed out during read-only health check."
+        }
+        "provider_unavailable" | "upstream_503" | "upstream_5xx" => {
+            "Provider observations are unavailable; no synthetic fallback was used."
+        }
+        "provider_partial_outage" => {
+            "One or more observations from this provider were unavailable."
+        }
+        "consensus_stale" => "Consensus estimate exceeds the configured freshness window.",
+        "quote_stale" | "ohlcv_stale" | "observation_stale" => {
+            "Latest verified observation exceeds the configured freshness window."
+        }
+        "cross_provider_conflict" => {
+            "Provider observations conflict with another configured source."
+        }
+        "schema_drift_malformed_json"
+        | "schema_drift_duplicate_key"
+        | "schema_drift_validation_failed" => {
+            "Upstream response failed closed-schema validation; no synthetic data was substituted."
+        }
+        _ if code.starts_with("stale_cache_fallback.") => {
+            "Serving stale cached observations after a transient upstream failure."
+        }
+        _ => fallback,
+    };
+    message.chars().take(MAX_DIAGNOSTIC_SUMMARY_LEN).collect()
 }
 
 fn validate_display_name(raw: &str) -> Result<String, &'static str> {
@@ -920,11 +924,13 @@ pub(crate) fn contains_forbidden_diagnostic_content(text: &str, redacted_terms: 
         .collect();
 
     let mut prev_sensitive_key = false;
+    let mut prev_standalone_sensitive_key = false;
     for raw_token in &raw_tokens {
         let trimmed =
             raw_token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '{' | '}'));
         if trimmed.is_empty() {
             prev_sensitive_key = false;
+            prev_standalone_sensitive_key = false;
             continue;
         }
 
@@ -934,6 +940,14 @@ pub(crate) fn contains_forbidden_diagnostic_content(text: &str, redacted_terms: 
         if prev_sensitive_key {
             return true;
         }
+
+        // Handle spaced delimiters such as `password = short` or `token : abc123`.
+        if prev_standalone_sensitive_key && matches!(trimmed, "=" | ":") {
+            prev_sensitive_key = true;
+            prev_standalone_sensitive_key = false;
+            continue;
+        }
+        prev_standalone_sensitive_key = false;
 
         let clean = trimmed.trim_end_matches(':');
         if has_secret_token_prefix(clean) || looks_like_secret_value(clean) {
@@ -960,6 +974,9 @@ pub(crate) fn contains_forbidden_diagnostic_content(text: &str, redacted_terms: 
 
         prev_sensitive_key = (trimmed.ends_with(':') || trimmed.ends_with('='))
             && is_sensitive_param_name(trimmed.trim_end_matches([':', '=']));
+        if !prev_sensitive_key && is_sensitive_param_name(trimmed) {
+            prev_standalone_sensitive_key = true;
+        }
     }
 
     // Caller-supplied private holding symbols or sensitive strings.

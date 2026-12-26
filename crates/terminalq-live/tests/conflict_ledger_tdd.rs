@@ -925,10 +925,12 @@ fn review_regressions_redaction_probe_outage_whitespace_id_multibyte_and_benign_
     let checked_at = utc("2026-12-20T22:05:00Z");
     let fresh_obs = utc("2026-12-20T22:04:00Z");
 
-    // F001: colon-delimited credentials (inline and whitespace-separated) must be redacted.
-    // F002: secondary URL userinfo after a clean primary URL must be redacted.
+    // F001: colon-delimited and spaced-delimiter credentials must never reach the wire.
+    // F002: secondary URL userinfo after a clean primary URL must never reach the wire.
     let redaction_cases = vec![
         ("colon_space_pwd", "Upstream auth failed: password: short"),
+        ("spaced_eq_pwd", "Upstream auth failed: password = short"),
+        ("spaced_colon_tok", "Upstream rejected token : abc123"),
         ("colon_inline_tok", "Upstream rejected token:abc123"),
         ("colon_space_key", "Rejected api_key: tiny"),
         (
@@ -1065,6 +1067,41 @@ fn review_regressions_consensus_recomputed_age_custom_threshold_macro_overlap_an
         EvidenceFreshnessStatus::Fresh,
     ));
 
+    // F004 & F014: default 30-day threshold MUST catch expiry that happened after retrieval
+    // (29d at retrieved_at -> 32d at aggregation now).
+    let default_report = aggregate_conflict_ledger(&batch, &ConflictLedgerConfig::default(), now)
+        .expect("recomputes age against now under default 30d window");
+    assert_eq!(default_report.ledger.provenance_entries.len(), 1);
+    assert_eq!(
+        default_report.ledger.provenance_entries[0].status,
+        ProvenanceStatus::Warn
+    );
+    assert!(
+        default_report.ledger.provenance_entries[0]
+            .text
+            .contains("32d > 30d window"),
+        "expected 32d > 30d window, got: {}",
+        default_report.ledger.provenance_entries[0].text
+    );
+
+    // F008: sub-day overrun (30d + 1h = 2,595,600s > 2,592,000s) must never render `30d > 30d window`.
+    let just_over_30d_now = utc("2026-12-18T23:00:00Z"); // 30d + 1h after 2026-11-18T22:00:00Z
+    let subday_report =
+        aggregate_conflict_ledger(&batch, &ConflictLedgerConfig::default(), just_over_30d_now)
+            .expect("sub-day overrun formats strictly");
+    assert_eq!(
+        subday_report.ledger.provenance_entries[0].status,
+        ProvenanceStatus::Warn
+    );
+    assert!(
+        subday_report.ledger.provenance_entries[0]
+            .text
+            .contains("721h > 720h window"),
+        "expected strict hour comparison, got: {}",
+        subday_report.ledger.provenance_entries[0].text
+    );
+
+    // Custom 7-day threshold prints actual custom threshold, not hardcoded 30d.
     let custom_cfg = ConflictLedgerConfig {
         consensus_staleness_threshold: Duration::from_secs(7 * 86_400),
         ..Default::default()
@@ -1117,6 +1154,105 @@ fn review_regressions_consensus_recomputed_age_custom_threshold_macro_overlap_an
         non_overlap.ledger.provenance_entries[0]
             .text
             .contains("non-overlapping")
+    );
+
+    // F013: disjoint macro dates + simultaneous third unavailable provider must report
+    // BOTH non-overlapping dates AND partial availability.
+    macro_batch.macro_series.push(EvidenceEnvelope {
+        evidence_id: "ev_fred_unavail_3".to_string(),
+        provider_id: "fred_tertiary".to_string(),
+        provider_kind: LiveProviderKind::MacroFred,
+        source_name: "FRED Tertiary".to_string(),
+        source_kind: EvidenceSourceKind::MarketData,
+        locator: "https://macro3.example.test/fred/series/observations".to_string(),
+        query: "series_id=DGS10".to_string(),
+        observation_time: None,
+        retrieved_at: now,
+        freshness_status: EvidenceFreshnessStatus::Unavailable,
+        cache_status: EvidenceCacheStatus::LiveFetch,
+        staleness_seconds: None,
+        diagnostic_code: Some("upstream_503".to_string()),
+        diagnostic_summary: Some("Upstream 503.".to_string()),
+        payload: None,
+    });
+    let non_overlap_partial =
+        aggregate_conflict_ledger(&macro_batch, &ConflictLedgerConfig::default(), now)
+            .expect("disjoint + unavailable warns with partial availability");
+    assert_eq!(non_overlap_partial.ledger.conflict_count, 0);
+    assert_eq!(
+        non_overlap_partial.ledger.provenance_entries[0].status,
+        ProvenanceStatus::Warn
+    );
+    assert!(
+        non_overlap_partial.ledger.provenance_entries[0]
+            .text
+            .contains("non-overlapping")
+            && non_overlap_partial.ledger.provenance_entries[0]
+                .text
+                .contains("partial availability")
+    );
+
+    // F012: disagreement on an earlier overlapping date MUST still flag even when the
+    // latest overlapping date agrees.
+    let mut earlier_conflict_batch = LiveObservationBatch::new();
+    let mut p1 = fred_envelope(
+        "ev_fred_hist_1",
+        "fred_primary",
+        "DGS10",
+        4.10,
+        utc("2026-12-20T21:00:00Z"),
+        now,
+        EvidenceFreshnessStatus::Fresh,
+    );
+    p1.payload.as_mut().unwrap().observations = vec![
+        FredObservation {
+            date: utc("2026-12-19T21:00:00Z").date_naive(),
+            value: 4.00,
+            realtime_start: None,
+            realtime_end: None,
+        },
+        FredObservation {
+            date: utc("2026-12-20T21:00:00Z").date_naive(),
+            value: 4.10,
+            realtime_start: None,
+            realtime_end: None,
+        },
+    ];
+    let mut p2 = fred_envelope(
+        "ev_fred_hist_2",
+        "fred_secondary",
+        "DGS10",
+        4.10,
+        utc("2026-12-20T21:00:00Z"),
+        now,
+        EvidenceFreshnessStatus::Fresh,
+    );
+    p2.payload.as_mut().unwrap().observations = vec![
+        FredObservation {
+            date: utc("2026-12-19T21:00:00Z").date_naive(),
+            value: 4.25,
+            realtime_start: None,
+            realtime_end: None,
+        },
+        FredObservation {
+            date: utc("2026-12-20T21:00:00Z").date_naive(),
+            value: 4.10,
+            realtime_start: None,
+            realtime_end: None,
+        },
+    ];
+    earlier_conflict_batch.macro_series.push(p1);
+    earlier_conflict_batch.macro_series.push(p2);
+    let earlier_conflict = aggregate_conflict_ledger(
+        &earlier_conflict_batch,
+        &ConflictLedgerConfig::default(),
+        now,
+    )
+    .expect("earlier overlapping disagreement flags");
+    assert_eq!(earlier_conflict.ledger.conflict_count, 1);
+    assert_eq!(
+        earlier_conflict.conflicts[0].kind,
+        ConflictKind::MacroSeriesDiscrepancy
     );
 
     // Same date disagreement -> Flag.

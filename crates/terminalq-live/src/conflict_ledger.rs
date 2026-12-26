@@ -593,15 +593,7 @@ fn process_consensus_estimates(
                 used_entry_ids,
             );
             let stale_detail = if exceeded_threshold {
-                let threshold_secs = config.consensus_staleness_threshold.as_secs();
-                if threshold_secs >= 86_400 {
-                    format!(
-                        "stale ({max_age_days}d > {}d window)",
-                        threshold_secs / 86_400
-                    )
-                } else {
-                    format!("stale ({max_age_secs}s > {threshold_secs}s window)")
-                }
+                format_exceeded_window(max_age_secs, config.consensus_staleness_threshold.as_secs())
             } else {
                 "stale per provider".to_string()
             };
@@ -968,17 +960,38 @@ fn process_macro_series(
         }
 
         let display_val = latest_overall.map(|(_, v)| v).unwrap_or(0.0);
+        let partial_outage = valid_envs.len() < envs.len();
         let metadata_mismatch =
             valid_providers.len() >= 2 && (units_set.len() > 1 || freq_set.len() > 1);
-        let latest_overlap = if valid_providers.len() >= 2 {
-            by_date
-                .iter()
-                .rev()
-                .find(|(_, prov_vals)| prov_vals.len() >= 2)
-                .map(|(date, prov_vals)| (*date, prov_vals))
-        } else {
-            None
-        };
+
+        let mut any_overlap = false;
+        let mut worst_conflict: Option<(chrono::NaiveDate, f64, f64, f64)> = None;
+        let mut conflicting_date_count: usize = 0;
+        let mut conflicting_providers_set: BTreeSet<String> = BTreeSet::new();
+
+        if valid_providers.len() >= 2 {
+            for (date, prov_vals) in by_date.iter().rev() {
+                if prov_vals.len() < 2 {
+                    continue;
+                }
+                any_overlap = true;
+                let min_val = prov_vals.values().copied().fold(f64::INFINITY, f64::min);
+                let max_val = prov_vals
+                    .values()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let spread = (max_val - min_val).max(0.0);
+                if spread > config.macro_conflict_tolerance + FLOAT_EPSILON {
+                    conflicting_date_count += 1;
+                    for prov in prov_vals.keys() {
+                        conflicting_providers_set.insert((*prov).to_string());
+                    }
+                    if worst_conflict.is_none_or(|(_, best_spread, _, _)| spread > best_spread) {
+                        worst_conflict = Some((*date, spread, min_val, max_val));
+                    }
+                }
+            }
+        }
 
         if metadata_mismatch {
             let entry_id = make_unique_entry_id(
@@ -1008,97 +1021,69 @@ fn process_macro_series(
                 recorded_at: latest_recorded,
                 evidence_ids,
             });
-        } else if let Some((overlap_date, prov_vals)) = latest_overlap {
-            let min_val = prov_vals.values().copied().fold(f64::INFINITY, f64::min);
-            let max_val = prov_vals
-                .values()
-                .copied()
-                .fold(f64::NEG_INFINITY, f64::max);
-            let spread = (max_val - min_val).max(0.0);
-            if spread > config.macro_conflict_tolerance + FLOAT_EPSILON {
-                let entry_id = make_unique_entry_id(
-                    &format!("prov_fred_conflict_{}", slugify(&series_id)),
-                    used_entry_ids,
-                );
-                let text = format!(
-                    "{series_id} ({overlap_date}) macro differs by {spread:.3} ({min_val:.3} vs {max_val:.3})"
-                );
-                let conflicting_providers: Vec<String> =
-                    prov_vals.keys().map(|p| (*p).to_string()).collect();
-                record_provider_conflicts(provider_conflict_counts, &conflicting_providers);
-                conflicts.push(DetectedConflict {
-                    conflict_id: entry_id.clone(),
-                    kind: ConflictKind::MacroSeriesDiscrepancy,
-                    subject: series_id,
-                    providers: conflicting_providers,
-                    evidence_ids: evidence_ids.clone(),
-                    spread: Some(spread),
-                    relative_bps: None,
-                    summary: text.clone(),
-                });
-                flagged_rows.push(ProvenanceLedgerEntry {
-                    entry_id,
-                    tag: "FRED".to_string(),
-                    text,
-                    status: ProvenanceStatus::Flag,
-                    recorded_at: latest_recorded,
-                    evidence_ids,
-                });
-            } else if any_stale || valid_envs.len() < envs.len() {
-                let entry_id = make_unique_entry_id(
-                    &format!("prov_fred_warn_{}", slugify(&series_id)),
-                    used_entry_ids,
-                );
-                let status_note =
-                    availability_status_note(any_stale, valid_envs.len() < envs.len());
-                warn_rows.push(ProvenanceLedgerEntry {
-                    entry_id,
-                    tag: "FRED".to_string(),
-                    text: format!("{series_id} {display_val:.3} · {status_note}"),
-                    status: ProvenanceStatus::Warn,
-                    recorded_at: latest_recorded,
-                    evidence_ids,
-                });
+        } else if let Some((conflict_date, spread, min_val, max_val)) = worst_conflict {
+            let entry_id = make_unique_entry_id(
+                &format!("prov_fred_conflict_{}", slugify(&series_id)),
+                used_entry_ids,
+            );
+            let multi_suffix = if conflicting_date_count > 1 {
+                format!(" ({conflicting_date_count} overlapping dates)")
             } else {
-                let entry_id = make_unique_entry_id(
-                    &format!("prov_fred_ok_{}", slugify(&series_id)),
-                    used_entry_ids,
-                );
-                ok_rows.push(ProvenanceLedgerEntry {
-                    entry_id,
-                    tag: "FRED".to_string(),
-                    text: format!("{series_id} {display_val:.3} · fresh"),
-                    status: ProvenanceStatus::Ok,
-                    recorded_at: latest_recorded,
-                    evidence_ids,
-                });
-            }
-        } else if valid_providers.len() >= 2 {
+                String::new()
+            };
+            let text = format!(
+                "{series_id} ({conflict_date}) macro differs by {spread:.3} ({min_val:.3} vs {max_val:.3}){multi_suffix}"
+            );
+            let conflicting_providers: Vec<String> =
+                conflicting_providers_set.into_iter().collect();
+            record_provider_conflicts(provider_conflict_counts, &conflicting_providers);
+            conflicts.push(DetectedConflict {
+                conflict_id: entry_id.clone(),
+                kind: ConflictKind::MacroSeriesDiscrepancy,
+                subject: series_id,
+                providers: conflicting_providers,
+                evidence_ids: evidence_ids.clone(),
+                spread: Some(spread),
+                relative_bps: None,
+                summary: text.clone(),
+            });
+            flagged_rows.push(ProvenanceLedgerEntry {
+                entry_id,
+                tag: "FRED".to_string(),
+                text,
+                status: ProvenanceStatus::Flag,
+                recorded_at: latest_recorded,
+                evidence_ids,
+            });
+        } else if valid_providers.len() >= 2 && !any_overlap {
             // Multiple providers returned observations for disjoint dates; report
-            // a coverage warning instead of a false cross-provider conflict.
+            // a coverage warning instead of a false cross-provider conflict,
+            // preserving any staleness or partial-availability qualifiers.
             let entry_id = make_unique_entry_id(
                 &format!("prov_fred_warn_{}", slugify(&series_id)),
                 used_entry_ids,
             );
-            let suffix = if any_stale {
-                "non-overlapping dates, stale"
-            } else {
-                "non-overlapping observation dates"
-            };
+            let mut qualifiers = vec!["non-overlapping observation dates"];
+            if any_stale {
+                qualifiers.push("stale");
+            }
+            if partial_outage {
+                qualifiers.push("partial availability");
+            }
             warn_rows.push(ProvenanceLedgerEntry {
                 entry_id,
                 tag: "FRED".to_string(),
-                text: format!("{series_id} {display_val:.3} · {suffix}"),
+                text: format!("{series_id} {display_val:.3} · {}", qualifiers.join(", ")),
                 status: ProvenanceStatus::Warn,
                 recorded_at: latest_recorded,
                 evidence_ids,
             });
-        } else if any_stale || valid_envs.len() < envs.len() {
+        } else if any_stale || partial_outage {
             let entry_id = make_unique_entry_id(
                 &format!("prov_fred_warn_{}", slugify(&series_id)),
                 used_entry_ids,
             );
-            let status_note = availability_status_note(any_stale, valid_envs.len() < envs.len());
+            let status_note = availability_status_note(any_stale, partial_outage);
             warn_rows.push(ProvenanceLedgerEntry {
                 entry_id,
                 tag: "FRED".to_string(),
@@ -1409,6 +1394,30 @@ fn compact_flagged_rows(
         evidence_ids: merged_evidence_ids.into_iter().collect(),
     });
     flagged
+}
+
+fn format_exceeded_window(age_secs: u64, threshold_secs: u64) -> String {
+    if threshold_secs >= 86_400
+        && threshold_secs % 86_400 == 0
+        && age_secs / 86_400 > threshold_secs / 86_400
+    {
+        return format!(
+            "stale ({}d > {}d window)",
+            age_secs / 86_400,
+            threshold_secs / 86_400
+        );
+    }
+    if threshold_secs >= 3_600
+        && threshold_secs % 3_600 == 0
+        && age_secs / 3_600 > threshold_secs / 3_600
+    {
+        return format!(
+            "stale ({}h > {}h window)",
+            age_secs / 3_600,
+            threshold_secs / 3_600
+        );
+    }
+    format!("stale ({age_secs}s > {threshold_secs}s window)")
 }
 
 fn availability_status_note(any_stale: bool, partial_outage: bool) -> &'static str {
