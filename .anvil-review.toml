@@ -11,30 +11,31 @@ light_max_files = 5
 always_include = ["AGENTS.md"]
 
 [defaults]
-harness = "agy"
-model = "gemini-helium-high"
-effort = "high"
+harness = "pi"
+model = "anvil/llm.primary"
+effort = "medium"
+no_tools = true
 concurrency_preset = "parallel"
-timeout = 600
+timeout = 420
 tier = "auto"
 max_cost_usd = 0.50
+fallback_harness = "codex"
+fallback_model = "gpt-6.3-astra"
+fallback_effort = "medium"
 adjudicator_harness = "agy"
 adjudicator_model = "gemini-4-neon-medium"
 adjudicator_effort = "medium"
 adjudicator_fallback_harness = "codex"
 adjudicator_fallback_model = "gpt-6.3-astra"
 adjudicator_fallback_effort = "medium"
-fallback_harness = "pi"
-fallback_model = "anvil/llm.primary"
-fallback_effort = "low"
 
 [defaults.tiers.light]
-effort = "high"
+effort = "medium"
 
 [defaults.tiers.standard]
-effort = "high"
+effort = "medium"
 
 [defaults.tiers.deep]
-effort = "high"
+effort = "medium"
 max_cost_usd = 1.00
 timeout = 900
