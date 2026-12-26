@@ -1065,6 +1065,41 @@ fn sec_edgar_closed_schema_parser_rejects_drift_and_credentialed_locators() {
         SecEdgarParseError::SchemaDrift { .. }
     ));
 
+    // Percent-encoded credentials, alternate delimiters (';'), multiple '=' pairs,
+    // and malformed percent-encodings rejected across relative and absolute locators.
+    for bad_locator in [
+        "/Archives/edgar/%73%6b-live123456",
+        "/Archives/aapl.htm%3Fapi_key=secret123",
+        "/Archives/aapl.htm#page=1;token=xyz987",
+        "/Archives/aapl%ZZ.htm",
+        "https://www.sec.gov/Archives/aapl.htm#section=7;api_key=secret123",
+        "https://www.sec.gov/Archives/aapl.htm#a=b=token=xyz",
+        "https://www.sec.gov/Archives/edgar/%73%6b-live123456",
+    ] {
+        let payload = format!(
+            r#"{{
+                "symbol": "AAPL",
+                "cik": "320193",
+                "observation_time": "2026-12-20T21:30:00Z",
+                "filings": [
+                    {{
+                        "accession_number": "0000320193-25-000121",
+                        "form_type": "10-K",
+                        "filing_date": "2026-11-01",
+                        "document_locator": "{bad_locator}",
+                        "sections": []
+                    }}
+                ]
+            }}"#
+        );
+        let err = parse_sec_filings_json(&payload, "AAPL", &SecFormType::ALL, now)
+            .expect_err("encoded or alternate-delimiter credential locator must be rejected");
+        assert!(
+            matches!(err, SecEdgarParseError::SchemaDrift { .. }),
+            "unexpected error for {bad_locator}: {err:?}"
+        );
+    }
+
     // Unsupported form type rejected.
     let err_form = parse_sec_filings_json(
         r#"{

@@ -686,7 +686,16 @@ fn validate_safe_filing_locator(raw: &str) -> Result<String, SecEdgarParseError>
                 reason: "relative filing locator must be a root-relative path without network-path prefix or backslashes",
             });
         }
-        if trimmed.contains('?') || trimmed.contains('@') || path_or_fragment_has_secret(trimmed) {
+        let decoded = percent_decode_strict(trimmed)?;
+        if trimmed.contains('?')
+            || trimmed.contains('@')
+            || decoded.starts_with("//")
+            || decoded.contains('\\')
+            || decoded.contains('?')
+            || decoded.contains('@')
+            || component_has_secret(trimmed)
+            || component_has_secret(&decoded)
+        {
             return Err(SecEdgarParseError::SchemaDrift {
                 reason: "relative filing locator must not contain query parameters or credentials",
             });
@@ -706,6 +715,14 @@ fn validate_safe_filing_locator(raw: &str) -> Result<String, SecEdgarParseError>
             reason: "filing locator must not contain credentials or userinfo",
         });
     }
+    if let Some(raw_query) = parsed.query() {
+        let decoded_query = percent_decode_strict(raw_query)?;
+        if component_has_secret(raw_query) || component_has_secret(&decoded_query) {
+            return Err(SecEdgarParseError::SchemaDrift {
+                reason: "filing locator must not contain credential query parameters",
+            });
+        }
+    }
     for (k, v) in parsed.query_pairs() {
         if is_sensitive_param_name(&k) || looks_like_secret_value(&v) {
             return Err(SecEdgarParseError::SchemaDrift {
@@ -713,29 +730,94 @@ fn validate_safe_filing_locator(raw: &str) -> Result<String, SecEdgarParseError>
             });
         }
     }
-    if path_or_fragment_has_secret(parsed.path())
-        || parsed.fragment().is_some_and(path_or_fragment_has_secret)
+    let decoded_path = percent_decode_strict(parsed.path())?;
+    if decoded_path.contains('\\')
+        || decoded_path.contains('@')
+        || component_has_secret(parsed.path())
+        || component_has_secret(&decoded_path)
     {
         return Err(SecEdgarParseError::SchemaDrift {
-            reason: "filing locator path or fragment must not contain credential tokens",
+            reason: "filing locator path must not contain credential tokens",
         });
+    }
+    if let Some(fragment) = parsed.fragment() {
+        let decoded_fragment = percent_decode_strict(fragment)?;
+        if component_has_secret(fragment) || component_has_secret(&decoded_fragment) {
+            return Err(SecEdgarParseError::SchemaDrift {
+                reason: "filing locator fragment must not contain credential tokens",
+            });
+        }
     }
     Ok(trimmed.to_string())
 }
 
-/// Checks path segments and fragment components for credential-shaped tokens
-/// or sensitive `key=value` pairs.
-fn path_or_fragment_has_secret(value: &str) -> bool {
-    for segment in value.split(['/', '#', '&']) {
+/// Strictly percent-decodes a locator component, rejecting malformed `%`
+/// sequences, non-UTF-8 byte sequences, control characters, and nested
+/// double-encoding.
+fn percent_decode_strict(input: &str) -> Result<String, SecEdgarParseError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(SecEdgarParseError::SchemaDrift {
+                    reason: "filing locator contains truncated percent-encoding",
+                });
+            }
+            let hi = hex_nibble(bytes[i + 1]).ok_or(SecEdgarParseError::SchemaDrift {
+                reason: "filing locator contains malformed percent-encoding",
+            })?;
+            let lo = hex_nibble(bytes[i + 2]).ok_or(SecEdgarParseError::SchemaDrift {
+                reason: "filing locator contains malformed percent-encoding",
+            })?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).map_err(|_| SecEdgarParseError::SchemaDrift {
+        reason: "filing locator percent-decoding yielded invalid UTF-8",
+    })?;
+    if decoded.chars().any(|c| c.is_control()) || decoded.contains('%') {
+        return Err(SecEdgarParseError::SchemaDrift {
+            reason: "filing locator decoded into control characters or nested percent-encoding",
+        });
+    }
+    Ok(decoded)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Checks path, query, or fragment components across standard and alternate
+/// parameter delimiters (`/`, `#`, `&`, `;`, `?`, `,`) and all `=`-separated
+/// key/value tokens for credential-shaped names or values.
+fn component_has_secret(value: &str) -> bool {
+    for segment in value.split(['/', '#', '&', ';', '?', ',']) {
         if segment.is_empty() {
             continue;
         }
         if looks_like_secret_value(segment) {
             return true;
         }
-        if let Some((k, v)) = segment.split_once('=') {
-            if is_sensitive_param_name(k) || looks_like_secret_value(v) {
-                return true;
+        if segment.contains('=') {
+            let parts: Vec<&str> = segment.split('=').collect();
+            for (idx, part) in parts.iter().enumerate() {
+                if looks_like_secret_value(part) {
+                    return true;
+                }
+                if idx + 1 < parts.len() && is_sensitive_param_name(part) {
+                    return true;
+                }
             }
         }
     }
