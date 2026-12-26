@@ -285,7 +285,7 @@ fn insert_approved_request(
 }
 
 #[test]
-fn canonical_args_normalizes_key_order_negative_zero_validates_schema_and_sanitizes_summary() {
+fn canonical_args_sorts_keys_matches_harness_digest_validates_schema_and_sanitizes_summary() {
     let fx = build_fixture();
     let manifest = portfolio_manifest(&fx.registry);
 
@@ -1014,6 +1014,43 @@ fn pre_disclosure_recheck_blocks_private_read_from_room_without_separate_disclos
         .unwrap_err()
         .reason,
         DisclosureDenialReason::DisclosureApprovalMustBeSeparate
+    );
+
+    // Disclosure approval carrying explicit granted_scopes that omit required
+    // portfolio.read must fail closed WITHOUT consuming its single-use allowance.
+    let narrow_disc_approval_id = insert_approved_request(
+        &fx.verifier,
+        ApprovedRequestInput {
+            approval_id: "apr_disclose_narrow_scope",
+            run_id: &fx.run_id,
+            tool: TOOL_ID_PORTFOLIO_INSPECT,
+            digest: canon.digest(),
+            target: &fx.target,
+            authorizer: &fx.owner,
+            acting_principal: fx.owner.id(),
+            audience: DisclosureAudience::Room(fx.room_id.clone()),
+            policy_rev: rev(1),
+            granted_scopes: Some(BTreeSet::from([scope("watchlist.read")])),
+        },
+    );
+    assert_eq!(
+        eval_disclosure(
+            &room_audience,
+            Some(&narrow_disc_approval_id),
+            EvidenceVisibility::PrivateOwner,
+            false,
+            &fx.snapshot,
+        )
+        .unwrap_err()
+        .reason,
+        DisclosureDenialReason::AuthorityChanged(AuthorityDenialReason::ApprovalScopeDenied)
+    );
+    assert_eq!(
+        fx.verifier
+            .inspect_status(&narrow_disc_approval_id)
+            .unwrap(),
+        Some((ApprovalStatus::Approved, 0)),
+        "scope-mismatched disclosure approval must not be burned"
     );
 
     // Separate single-use disclosure approval bound to DisclosureAudience::Room succeeds once.

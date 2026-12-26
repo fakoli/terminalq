@@ -1470,17 +1470,15 @@ fn spoofed_room_input_visibility_on_derived_calculation_cannot_bypass_private_di
     let resolver = Arc::new(InMemoryEvidenceStatusResolver::new());
     resolver.set_status(
         EvidenceId::parse("ev_pf_priv").unwrap(),
-        EvidenceRecordStatus {
-            visibility: EvidenceVisibility::PrivateOwner,
-            revoked: false,
-        },
+        EvidenceRecordStatus::private_owner(h.owner.id().clone()),
     );
     resolver.set_status(
         EvidenceId::parse("ev_room_verified").unwrap(),
-        EvidenceRecordStatus {
-            visibility: EvidenceVisibility::Room,
-            revoked: false,
-        },
+        EvidenceRecordStatus::room(h.room_id.clone()),
+    );
+    resolver.set_status(
+        EvidenceId::parse("ev_revoked_input").unwrap(),
+        EvidenceRecordStatus::revoked(),
     );
 
     // 1. Default FailClosedEvidenceStatusResolver clamps spoofed input_visibility="room"
@@ -1622,6 +1620,160 @@ fn spoofed_room_input_visibility_on_derived_calculation_cannot_bypass_private_di
             panic!("authoritatively verified Room inputs should disclose cleanly: {d}")
         }
     }
+
+    // 3. Two-room isolation over a single shared resolver: ev_room_verified is
+    //    bound to room A (rm_desk). A derived calculation in room B (rm_other)
+    //    referencing ev_room_verified with input_visibility="room" MUST clamp
+    //    fail-closed to PrivateOwner and cannot auto-publish into room B.
+    let room_b_id = RoomId::parse("rm_other").unwrap();
+    let mut snap_b = h.snapshot.clone();
+    snap_b.delegation = InitiatingDelegation::new(InitiatingDelegationSpec {
+        acting_bot_principal: h.bot_p.clone(),
+        acting_bot_id: BotId::parse("bot_wire").unwrap(),
+        acting_bot_version: BotVersion::initial(),
+        initiating_user: h.owner.clone(),
+        initiating_session_id: "sess_owner_b".to_owned(),
+        initiating_role: PrincipalRole::Owner,
+        room_id: room_b_id.clone(),
+        turn_id: TurnId::parse("trn_b").unwrap(),
+        run_id: BotRunId::parse("run_b").unwrap(),
+        execution_generation: ExecutionGeneration::initial(),
+        delegated_capabilities: h.snapshot.delegation.delegated_capabilities().clone(),
+        delegated_tools: h.snapshot.delegation.delegated_tools().clone(),
+        delegated_scopes: h.snapshot.delegation.delegated_scopes().clone(),
+        processing_policy: ProcessingPolicy::local_default(),
+        allow_room_disclosure: false,
+        active: true,
+    })
+    .unwrap();
+    snap_b.room.room = Room::new(
+        room_b_id.clone(),
+        &h.owner,
+        vec![h.owner.id().clone(), h.bot_p.id().clone()],
+    )
+    .unwrap();
+    snap_b.bot.room_grants = RoomBotGrants::new(
+        room_b_id.clone(),
+        rev(1),
+        h.snapshot.bot.room_grants.allowed_capabilities().clone(),
+        h.snapshot.bot.room_grants.allowed_tools().clone(),
+        h.snapshot.bot.room_grants.allowed_output_types().clone(),
+        ProcessingPolicy::local_default(),
+    );
+    let cross_room_prop = ProposedToolInvocation {
+        call_id: ToolCallId::parse("tc_cross_room_calc").unwrap(),
+        evidence_id: EvidenceId::parse("ev_cross_room_calc").unwrap(),
+        tool_id: tool_id(TOOL_ID_DETERMINISTIC_CALCULATE),
+        tool_version: tool_ver(INITIAL_READONLY_TOOL_VERSION),
+        target_resource_id: ResourceId::parse("res_calc_room_b").unwrap(),
+        raw_args: json!({
+            "operation": "move_approximation",
+            "input_evidence_ids": ["ev_room_verified"],
+            "as_of": "2026-01-10T08:30:00Z",
+            "input_visibility": "room",
+            "pts_tenths": 15,
+            "total_value_cents": 10_000_000
+        }),
+        execution_mode: ExecutionMode::Synthetic,
+        requested_destination: ProcessingDestination::local_default(),
+        execution_disclosure_audience: DisclosureAudience::Room(room_b_id.clone()),
+        execution_approval_id: None,
+        require_approval: false,
+        additional_required_capabilities: BTreeSet::new(),
+        requested_at: T0_RFC3339.to_owned(),
+        requested_at_epoch_ms: T0_MS,
+    };
+    let queued_b = match resolved_broker.queue_invocation(cross_room_prop, &snap_b) {
+        QueueOutcome::Queued(q) => *q,
+        QueueOutcome::Denied(d) => panic!("queueing in room B failed: {d}"),
+    };
+    let exec_b = match resolved_broker.dispatch_queued(queued_b, &snap_b, T1_RFC3339, T1_MS) {
+        DispatchOutcome::Executed(e) => *e,
+        other => panic!("expected room B execution, got {other:?}"),
+    };
+    assert_eq!(
+        exec_b.visibility(),
+        EvidenceVisibility::PrivateOwner,
+        "room A evidence must not inherit Room visibility inside room B"
+    );
+    match resolved_broker.authorize_disclosure(
+        &exec_b,
+        DisclosureAudience::Room(room_b_id),
+        None,
+        &snap_b,
+        T2_RFC3339,
+        T2_MS,
+    ) {
+        DisclosureOutcome::Denied(d) => {
+            assert_eq!(d.phase, BrokerCheckPhase::PreDisclosureRecheck);
+            assert!(d.receipt.is_sanitized());
+        }
+        DisclosureOutcome::Disclosed(_) => {
+            panic!("room A evidence must not auto-publish into room B without separate disclosure")
+        }
+    }
+
+    // 4. Derived calculation referencing a revoked input redacts output at
+    //    dispatch via EvidenceEnvelope::redact_after_revocation and blocks disclosure.
+    let revoked_input_prop = ProposedToolInvocation {
+        call_id: ToolCallId::parse("tc_revoked_calc").unwrap(),
+        evidence_id: EvidenceId::parse("ev_revoked_calc").unwrap(),
+        tool_id: tool_id(TOOL_ID_DETERMINISTIC_CALCULATE),
+        tool_version: tool_ver(INITIAL_READONLY_TOOL_VERSION),
+        target_resource_id: ResourceId::parse("res_calc_revoked").unwrap(),
+        raw_args: json!({
+            "operation": "move_approximation",
+            "input_evidence_ids": ["ev_revoked_input"],
+            "as_of": "2026-01-10T08:30:00Z",
+            "input_visibility": "room",
+            "pts_tenths": 15,
+            "total_value_cents": 10_000_000
+        }),
+        execution_mode: ExecutionMode::Synthetic,
+        requested_destination: ProcessingDestination::local_default(),
+        execution_disclosure_audience: DisclosureAudience::Room(h.room_id.clone()),
+        execution_approval_id: None,
+        require_approval: false,
+        additional_required_capabilities: BTreeSet::new(),
+        requested_at: T0_RFC3339.to_owned(),
+        requested_at_epoch_ms: T0_MS,
+    };
+    let queued_rev = match resolved_broker.queue_invocation(revoked_input_prop, &h.snapshot) {
+        QueueOutcome::Queued(q) => *q,
+        QueueOutcome::Denied(d) => panic!("queueing failed: {d}"),
+    };
+    let exec_rev = match resolved_broker.dispatch_queued(queued_rev, &h.snapshot, T1_RFC3339, T1_MS)
+    {
+        DispatchOutcome::Executed(e) => *e,
+        other => panic!("expected execution, got {other:?}"),
+    };
+    assert!(exec_rev.is_revoked());
+    assert_eq!(
+        exec_rev.visibility(),
+        EvidenceVisibility::RedactedAfterRevocation
+    );
+    let debug_dump = format!("{exec_rev:?}");
+    assert!(
+        debug_dump.contains("\"redacted\""),
+        "revoked envelope must replace retained output via redact_after_revocation"
+    );
+    assert!(!debug_dump.contains("move_approximation") || !debug_dump.contains("\"result\""));
+    match resolved_broker.authorize_disclosure(
+        &exec_rev,
+        DisclosureAudience::PrivateOwner(h.owner.id().clone()),
+        None,
+        &h.snapshot,
+        T2_RFC3339,
+        T2_MS,
+    ) {
+        DisclosureOutcome::Denied(d) => {
+            assert_eq!(
+                d.kind.code(),
+                DisclosureDenialReason::EvidenceRevoked.as_str()
+            );
+        }
+        DisclosureOutcome::Disclosed(_) => panic!("revoked derived evidence must not disclose"),
+    }
 }
 
 #[test]
@@ -1723,10 +1875,7 @@ fn authorize_disclosure_rechecks_manifest_disablement_tool_grants_and_post_dispa
     // Clear revocation, then disable the manifest before disclosure -> denied!
     resolver.set_status(
         executed.evidence_id().clone(),
-        EvidenceRecordStatus {
-            visibility: EvidenceVisibility::Room,
-            revoked: false,
-        },
+        EvidenceRecordStatus::room(h.room_id.clone()),
     );
     let doc_key =
         ToolManifestKey::parse(TOOL_ID_DOCUMENT_RETRIEVE, INITIAL_READONLY_TOOL_VERSION).unwrap();

@@ -535,31 +535,71 @@ impl ToolBroker {
     }
 
     /// Resolves effective `(visibility, revoked)` fail-closed against the
-    /// authoritative [`EvidenceStatusResolver`].
+    /// authoritative [`EvidenceStatusResolver`] bound to `target_room_id` and
+    /// `initiating_user_id`.
     ///
     /// For derived calculations (`ToolEffectClass::DerivedCalculation` or any
     /// envelope carrying `calculation_lineage`), every `input_evidence_id` must
-    /// be authoritatively proven non-revoked and `Room`-visible before the
-    /// result may retain `Room` visibility; unverified inputs default fail-closed
-    /// to `PrivateOwner`, and any revoked evidence forces
+    /// be authoritatively proven non-revoked, `Room`-visible, and owned by
+    /// `target_room_id` before the result may retain `Room` visibility;
+    /// unverified or cross-room inputs default fail-closed to `PrivateOwner`,
+    /// cross-owner private inputs or revoked evidence force
     /// `RedactedAfterRevocation`.
     fn resolve_effective_evidence_state(
         &self,
         envelope: &EvidenceEnvelope,
         is_derived_calculation: bool,
+        target_room_id: &RoomId,
+        initiating_user_id: &PrincipalId,
     ) -> (EvidenceVisibility, bool) {
         let mut visibility = envelope.visibility;
         let mut revoked =
             envelope.revoked || visibility == EvidenceVisibility::RedactedAfterRevocation;
 
+        let apply_record_status = |status: &crate::tools::authority::EvidenceRecordStatus,
+                                   visibility: &mut EvidenceVisibility,
+                                   revoked: &mut bool| {
+            if status.revoked || status.visibility == EvidenceVisibility::RedactedAfterRevocation {
+                *revoked = true;
+                *visibility = EvidenceVisibility::RedactedAfterRevocation;
+                return;
+            }
+            if let Some(owner) = &status.owner_principal_id {
+                if owner != initiating_user_id {
+                    *revoked = true;
+                    *visibility = EvidenceVisibility::RedactedAfterRevocation;
+                    return;
+                }
+            }
+            match status.visibility {
+                EvidenceVisibility::Room => {
+                    if status.room_id.as_ref() == Some(target_room_id) {
+                        *visibility = visibility.most_restrictive(EvidenceVisibility::Room);
+                    } else {
+                        // Room-scoped evidence from another room (or missing
+                        // originating room identity) never inherits Room
+                        // visibility in `target_room_id`.
+                        *visibility = visibility.most_restrictive(EvidenceVisibility::PrivateOwner);
+                    }
+                }
+                EvidenceVisibility::PrivateOwner => {
+                    *visibility = visibility.most_restrictive(EvidenceVisibility::PrivateOwner);
+                }
+                EvidenceVisibility::RedactedAfterRevocation => {
+                    *revoked = true;
+                    *visibility = EvidenceVisibility::RedactedAfterRevocation;
+                }
+            }
+        };
+
         if let Some(status) = self
             .evidence_status_resolver
             .status_for(&envelope.evidence_id)
         {
-            if status.revoked || status.visibility == EvidenceVisibility::RedactedAfterRevocation {
+            apply_record_status(&status, &mut visibility, &mut revoked);
+            if revoked {
                 return (EvidenceVisibility::RedactedAfterRevocation, true);
             }
-            visibility = visibility.most_restrictive(status.visibility);
         }
 
         if is_derived_calculation || envelope.calculation_lineage.is_some() {
@@ -575,15 +615,10 @@ impl ToolBroker {
                                     visibility.most_restrictive(EvidenceVisibility::PrivateOwner);
                             }
                             Some(status) => {
-                                if status.revoked
-                                    || status.visibility
-                                        == EvidenceVisibility::RedactedAfterRevocation
-                                {
-                                    revoked = true;
-                                    visibility = EvidenceVisibility::RedactedAfterRevocation;
+                                apply_record_status(&status, &mut visibility, &mut revoked);
+                                if revoked {
                                     break;
                                 }
-                                visibility = visibility.most_restrictive(status.visibility);
                             }
                         }
                     }
@@ -951,17 +986,63 @@ impl ToolBroker {
 
         // Authoritatively clamp envelope visibility against the evidence status
         // resolver so caller-supplied input_visibility="room" on derived
-        // calculations can never downgrade private or unverified inputs.
+        // calculations can never downgrade private, cross-room, or unverified
+        // inputs. When revoked, redact the retained payload immediately via
+        // EvidenceEnvelope::redact_after_revocation.
         let is_derived_calculation = manifest.effect_class().is_derived_calculation();
-        let (effective_visibility, effective_revoked) =
-            self.resolve_effective_evidence_state(&envelope, is_derived_calculation);
-        envelope.visibility = effective_visibility;
+        let (effective_visibility, effective_revoked) = self.resolve_effective_evidence_state(
+            &envelope,
+            is_derived_calculation,
+            &live_authority.room_id,
+            &live_authority.initiating_user_id,
+        );
         if effective_revoked {
-            envelope.revoked = true;
-            if envelope.redacted_reason.is_none() {
-                envelope.redacted_reason =
-                    Some("source evidence revoked before publication".to_owned());
+            if let Err(err) =
+                envelope.redact_after_revocation("source evidence revoked before publication")
+            {
+                let error = ToolExecutionError::EnvelopeInvalid {
+                    key: manifest.key(),
+                    reason: err.to_string(),
+                };
+                let failure_code = worker_error_code(&error);
+                let receipt = SanitizedToolCallReceipt {
+                    tool_call_id: queued.proposal.call_id.clone(),
+                    run_id: queued.receipt.run_id.clone(),
+                    turn_id: queued.receipt.turn_id.clone(),
+                    room_id: live_authority.room_id.clone(),
+                    bot_id: live_authority.acting_bot_id.clone(),
+                    bot_version: live_authority.acting_bot_version,
+                    tool_id: queued.manifest_key.tool_id.clone(),
+                    tool_version: queued.manifest_key.version.clone(),
+                    status: ToolCallStatus::Failed,
+                    revision: next_revision(queued.receipt.revision)
+                        .unwrap_or(queued.receipt.revision),
+                    execution_generation: queued.receipt.execution_generation,
+                    execution_mode: queued.proposal.execution_mode,
+                    canonical_args_digest: queued.canonical_args.digest().clone(),
+                    safe_input_summary: queued.canonical_args.safe_input_summary().to_owned(),
+                    outcome_summary: Some(format!(
+                        "worker output redaction failed at {}: {failure_code}",
+                        BrokerCheckPhase::WorkerExecution.as_str()
+                    )),
+                    approval_id: queued.proposal.execution_approval_id.clone(),
+                    approval_status,
+                    disclosure_approval_id: None,
+                    denial_phase: None,
+                    denial_code: None,
+                    evidence_ids: Vec::new(),
+                    warnings: Vec::new(),
+                    requested_at: queued.proposal.requested_at.clone(),
+                    started_at: Some(now_rfc3339.to_owned()),
+                    completed_at: Some(now_rfc3339.to_owned()),
+                };
+                return DispatchOutcome::WorkerFailed {
+                    receipt: Box::new(receipt),
+                    error: Box::new(error),
+                };
             }
+        } else {
+            envelope.visibility = effective_visibility;
         }
 
         let safe_warnings: Vec<String> = envelope
@@ -1078,9 +1159,18 @@ impl ToolBroker {
             )));
         }
 
-        // Re-query authoritative evidence visibility and post-dispatch revocation.
-        let (effective_visibility, effective_revoked) = self
-            .resolve_effective_evidence_state(&executed.envelope, executed.is_derived_calculation);
+        // Re-query authoritative evidence visibility and post-dispatch revocation
+        // bound to the target room and initiating owner.
+        let effective_room_id = match &target_audience {
+            DisclosureAudience::Room(room_id) => room_id,
+            DisclosureAudience::PrivateOwner(_) => &executed.room_id,
+        };
+        let (effective_visibility, effective_revoked) = self.resolve_effective_evidence_state(
+            &executed.envelope,
+            executed.is_derived_calculation,
+            effective_room_id,
+            &executed.initiating_user_id,
+        );
 
         let check = DisclosureAuthorityCheck {
             run_id: &executed.run_id,

@@ -1347,11 +1347,50 @@ fn map_approval_verification_error(err: ApprovalVerificationError) -> AuthorityD
 // Authoritative evidence visibility & post-dispatch revocation lookup seam
 // ---------------------------------------------------------------------------
 
-/// Authoritative visibility and revocation status of an evidence item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Authoritative visibility, revocation and audience binding of an evidence item.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvidenceRecordStatus {
     pub visibility: EvidenceVisibility,
     pub revoked: bool,
+    /// Originating room for `EvidenceVisibility::Room` records; required so a
+    /// shared resolver cannot carry room visibility across different rooms.
+    pub room_id: Option<RoomId>,
+    /// Owning human principal for `EvidenceVisibility::PrivateOwner` records.
+    pub owner_principal_id: Option<PrincipalId>,
+}
+
+impl EvidenceRecordStatus {
+    /// Convenience constructor for a non-revoked room-scoped evidence item
+    /// bound to its originating `room_id`.
+    pub const fn room(room_id: RoomId) -> Self {
+        Self {
+            visibility: EvidenceVisibility::Room,
+            revoked: false,
+            room_id: Some(room_id),
+            owner_principal_id: None,
+        }
+    }
+
+    /// Convenience constructor for a non-revoked private evidence item bound
+    /// to its human `owner_principal_id`.
+    pub const fn private_owner(owner_principal_id: PrincipalId) -> Self {
+        Self {
+            visibility: EvidenceVisibility::PrivateOwner,
+            revoked: false,
+            room_id: None,
+            owner_principal_id: Some(owner_principal_id),
+        }
+    }
+
+    /// Convenience constructor for a revoked evidence item.
+    pub const fn revoked() -> Self {
+        Self {
+            visibility: EvidenceVisibility::RedactedAfterRevocation,
+            revoked: true,
+            room_id: None,
+            owner_principal_id: None,
+        }
+    }
 }
 
 /// Injectable authoritative evidence visibility and revocation lookup seam.
@@ -1400,13 +1439,7 @@ impl InMemoryEvidenceStatusResolver {
     /// Marks an evidence item revoked so pre-disclosure checks withhold it.
     pub fn revoke(&self, evidence_id: &EvidenceId) {
         if let Ok(mut guard) = self.records.lock() {
-            guard.insert(
-                evidence_id.clone(),
-                EvidenceRecordStatus {
-                    visibility: EvidenceVisibility::RedactedAfterRevocation,
-                    revoked: true,
-                },
-            );
+            guard.insert(evidence_id.clone(), EvidenceRecordStatus::revoked());
         }
     }
 }
@@ -1414,11 +1447,8 @@ impl InMemoryEvidenceStatusResolver {
 impl EvidenceStatusResolver for InMemoryEvidenceStatusResolver {
     fn status_for(&self, evidence_id: &EvidenceId) -> Option<EvidenceRecordStatus> {
         match self.records.lock() {
-            Ok(guard) => guard.get(evidence_id).copied(),
-            Err(_) => Some(EvidenceRecordStatus {
-                visibility: EvidenceVisibility::RedactedAfterRevocation,
-                revoked: true,
-            }),
+            Ok(guard) => guard.get(evidence_id).cloned(),
+            Err(_) => Some(EvidenceRecordStatus::revoked()),
         }
     }
 }
@@ -1903,24 +1933,55 @@ pub fn evaluate_disclosure_authority(
                 policy_revision: room.policy_revision,
             };
 
+            let map_disclosure_approval_err = |err: ApprovalVerificationError| match err {
+                ApprovalVerificationError::VerifierUnavailable { .. } => {
+                    DisclosureDenial::with_detail(
+                        DisclosureDenialReason::DisclosureVerifierUnavailable,
+                        err.reason_code(),
+                    )
+                }
+                other => DisclosureDenial::with_detail(
+                    DisclosureDenialReason::DisclosureApprovalInvalid,
+                    other.reason_code(),
+                ),
+            };
+
+            // Preview non-destructively first so explicit scope restrictions
+            // that omit required scopes fail closed without burning the
+            // single-use disclosure approval.
+            let preview = approval_verifier
+                .verify_approval(
+                    disclosure_approval_id,
+                    &disclosure_invocation,
+                    check.initiating_user_id,
+                )
+                .map_err(map_disclosure_approval_err)?;
+            if let Some(approval_scopes) = &preview.granted_scopes {
+                if !check.required_scopes.is_subset(approval_scopes) {
+                    return Err(DisclosureDenial::new(
+                        DisclosureDenialReason::AuthorityChanged(
+                            AuthorityDenialReason::ApprovalScopeDenied,
+                        ),
+                    ));
+                }
+            }
+
             let verified = approval_verifier
                 .verify_and_consume_approval(
                     disclosure_approval_id,
                     &disclosure_invocation,
                     check.initiating_user_id,
                 )
-                .map_err(|err| match err {
-                    ApprovalVerificationError::VerifierUnavailable { .. } => {
-                        DisclosureDenial::with_detail(
-                            DisclosureDenialReason::DisclosureVerifierUnavailable,
-                            err.reason_code(),
-                        )
-                    }
-                    other => DisclosureDenial::with_detail(
-                        DisclosureDenialReason::DisclosureApprovalInvalid,
-                        other.reason_code(),
-                    ),
-                })?;
+                .map_err(map_disclosure_approval_err)?;
+            if let Some(approval_scopes) = &verified.granted_scopes {
+                if !check.required_scopes.is_subset(approval_scopes) {
+                    return Err(DisclosureDenial::new(
+                        DisclosureDenialReason::AuthorityChanged(
+                            AuthorityDenialReason::ApprovalScopeDenied,
+                        ),
+                    ));
+                }
+            }
 
             Ok(VerifiedDisclosure {
                 target_audience: check.target_audience.clone(),
