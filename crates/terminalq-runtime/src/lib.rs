@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adapters;
+pub mod auth_cache;
 pub mod clock;
 pub mod credential_broker;
 pub mod fixture;
@@ -16,6 +17,7 @@ pub mod night_wire;
 pub mod night_wire_desk;
 pub mod night_wire_mandate;
 pub mod os_keyring;
+pub mod revocation_bus;
 pub mod submission;
 pub mod synthetic;
 pub mod synthetic_vault;
