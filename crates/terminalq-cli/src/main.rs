@@ -41,6 +41,8 @@ fn main() {
     {
         if command == "portfolio" {
             println!("{}", terminalq_cli::portfolio_import::USAGE);
+        } else if command == "admin" {
+            println!("{}", terminalq_cli::privacy_admin::USAGE);
         } else {
             print_usage();
         }
@@ -48,6 +50,13 @@ fn main() {
     }
     if command == "portfolio" {
         let exit_code = terminalq_cli::portfolio_import::run_cli(&args[1..]);
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return;
+    }
+    if command == "admin" {
+        let exit_code = terminalq_cli::privacy_admin::run_cli(&args[1..]);
         if exit_code != 0 {
             std::process::exit(exit_code);
         }
@@ -142,7 +151,9 @@ fn main() {
             }
         }
         other => {
-            eprintln!("unknown command {other:?}; usage: tq <setup|start|diagnose|portfolio>");
+            eprintln!(
+                "unknown command {other:?}; usage: tq <setup|start|diagnose|portfolio|admin>"
+            );
             std::process::exit(2);
         }
     }
@@ -150,7 +161,7 @@ fn main() {
 
 fn print_usage() {
     println!(
-        "TerminalQ local lifecycle\n\nUsage:\n  tq setup [--home PATH] [--mode synthetic|live]\n  tq start [--home PATH] [--mode synthetic|live] [--port N]\n  tq diagnose [--home PATH] [--mode synthetic|live] [--port N]\n  tq portfolio import --file PATH [--targets PATH] [--watchlist PATH] [--home PATH] [--mode live] [--idempotency-key KEY] [--vault-ref REF] [--json]\n  tq --help\n\nDefaults:\n  mode: synthetic (deterministic, no external network; portfolio import requires live)\n  port: 7313 on 127.0.0.1 (use 0 for an ephemeral local port)\n  home: $TERMINALQ_HOME or ~/.terminalq-standalone\n\nEnvironment overrides: TERMINALQ_HOME, TERMINALQ_MODE, TERMINALQ_PORT,\nTERMINALQ_BROWSER (browser launcher executable), TERMINALQ_LIVE_OPT_IN,\nTERMINALQ_LIVE_ENDPOINT. Explicit --mode overrides TERMINALQ_MODE. Synthetic and\nlive state live under separate home subdirectories."
+        "TerminalQ local lifecycle\n\nUsage:\n  tq setup [--home PATH] [--mode synthetic|live]\n  tq start [--home PATH] [--mode synthetic|live] [--port N]\n  tq diagnose [--home PATH] [--mode synthetic|live] [--port N]\n  tq portfolio import --file PATH [--targets PATH] [--watchlist PATH] [--home PATH] [--mode live] [--idempotency-key KEY] [--vault-ref REF] [--json]\n  tq admin migrate [--home PATH] [--mode synthetic|live] [--store PATH] [--check-only] [--json]\n  tq admin backup <create|verify|prune> [OPTIONS]\n  tq admin restore --backup PATH [--home PATH] [--mode synthetic|live] [--store PATH] [--journal PATH] [KEY_SOURCE] [--json]\n  tq --help\n\nDefaults:\n  mode: synthetic (deterministic, no external network; portfolio import requires live)\n  port: 7313 on 127.0.0.1 (use 0 for an ephemeral local port)\n  home: $TERMINALQ_HOME or ~/.terminalq-standalone\n\nEnvironment overrides: TERMINALQ_HOME, TERMINALQ_MODE, TERMINALQ_PORT,\nTERMINALQ_BROWSER (browser launcher executable), TERMINALQ_LIVE_OPT_IN,\nTERMINALQ_LIVE_ENDPOINT. Explicit --mode overrides TERMINALQ_MODE. Synthetic and\nlive state live under separate home subdirectories."
     );
 }
 
