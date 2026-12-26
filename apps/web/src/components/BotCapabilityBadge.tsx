@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 
 export type BadgeBotCapability =
@@ -97,6 +97,7 @@ export interface BotCapabilityBadgeProps {
   readonly cancelConflictByRunId?: Readonly<Record<string, BadgeCancelConflictNotice>>;
   readonly defaultExpanded?: boolean;
   readonly onCancelRun?: (runId: string, expectedRevision?: number) => Promise<unknown> | void;
+  readonly onRefreshState?: () => Promise<unknown> | void;
 }
 
 const CAPABILITY_LABELS: Readonly<Record<BadgeBotCapability, string>> = {
@@ -233,6 +234,8 @@ interface BotCapabilityBadgeViewProps {
   readonly detailsId: string;
   readonly onToggleExpanded: () => void;
   readonly onCancelRun?: (runId: string, expectedRevision?: number) => Promise<unknown> | void;
+  readonly onRefreshState?: () => Promise<unknown> | void;
+  readonly onRefreshButtonElement?: (node: HTMLButtonElement | null) => void;
 }
 
 function BotCapabilityBadgeView({
@@ -245,6 +248,8 @@ function BotCapabilityBadgeView({
   detailsId,
   onToggleExpanded,
   onCancelRun,
+  onRefreshState,
+  onRefreshButtonElement,
 }: BotCapabilityBadgeViewProps) {
   const effective = bot.effective_permissions ?? null;
   const declaredDestination = formatDestination(bot.definition.processing_policy.default_destination);
@@ -467,6 +472,7 @@ function BotCapabilityBadgeView({
           {cancellableRuns.map((run) => {
             const isBusy = busyRunIds?.has(run.run_id) ?? false;
             const conflict = cancelConflictByRunId?.[run.run_id] ?? null;
+            const cancelDisabled = isBusy || Boolean(conflict?.requiresRefresh);
             return (
               <div key={run.run_id} data-run-id={run.run_id} style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                 <div style={RUN_ROW_STYLE}>
@@ -477,14 +483,14 @@ function BotCapabilityBadgeView({
                   {onCancelRun ? (
                     <button
                       type="button"
-                      disabled={isBusy}
+                      disabled={cancelDisabled}
                       aria-busy={isBusy || undefined}
                       aria-label={`Cancel run ${run.run_id} for ${bot.definition.display_name}`}
                       onClick={() => void onCancelRun(run.run_id, run.revision)}
                       style={{
                         ...CANCEL_BUTTON_STYLE,
-                        opacity: isBusy ? 0.55 : 1,
-                        cursor: isBusy ? "not-allowed" : "pointer",
+                        opacity: cancelDisabled ? 0.55 : 1,
+                        cursor: cancelDisabled ? "not-allowed" : "pointer",
                       }}
                     >
                       {isBusy ? "Cancelling…" : "Cancel run"}
@@ -492,7 +498,7 @@ function BotCapabilityBadgeView({
                   ) : null}
                 </div>
                 {conflict ? (
-                  <p
+                  <div
                     role="alert"
                     style={{
                       margin: 0,
@@ -501,10 +507,26 @@ function BotCapabilityBadgeView({
                       border: "1px solid var(--nw-dissent-red)",
                       color: "var(--nw-dissent-ink)",
                       fontSize: "var(--nw-size-note)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "6px",
                     }}
                   >
-                    Conflict ({conflict.code}): {conflict.detail}
-                  </p>
+                    <span>
+                      Conflict ({conflict.code}): {conflict.detail}
+                    </span>
+                    {onRefreshState ? (
+                      <button
+                        ref={onRefreshButtonElement}
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void onRefreshState()}
+                        style={{ ...TOGGLE_BUTTON_STYLE, alignSelf: "flex-start" }}
+                      >
+                        Refresh runtime state
+                      </button>
+                    ) : null}
+                  </div>
                 ) : null}
               </div>
             );
@@ -522,10 +544,25 @@ export function BotCapabilityBadge({
   cancelConflictByRunId,
   defaultExpanded = true,
   onCancelRun,
+  onRefreshState,
 }: BotCapabilityBadgeProps) {
   const [expanded, setExpanded] = useState<boolean>(defaultExpanded);
   const headingId = useId();
   const detailsId = useId();
+  const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  const hasCancelConflict = activeRuns.some(
+    (run) =>
+      run.bot_id === bot.bot_id &&
+      CANCELLABLE_RUN_STATUSES.has(run.status) &&
+      Boolean(cancelConflictByRunId?.[run.run_id]?.requiresRefresh),
+  );
+
+  useEffect(() => {
+    if (hasCancelConflict) {
+      refreshButtonRef.current?.focus();
+    }
+  }, [hasCancelConflict]);
 
   return (
     <BotCapabilityBadgeView
@@ -538,6 +575,10 @@ export function BotCapabilityBadge({
       detailsId={detailsId}
       onToggleExpanded={() => setExpanded((current) => !current)}
       onCancelRun={onCancelRun}
+      onRefreshState={onRefreshState}
+      onRefreshButtonElement={(node) => {
+        refreshButtonRef.current = node;
+      }}
     />
   );
 }

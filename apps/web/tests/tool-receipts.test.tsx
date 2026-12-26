@@ -280,6 +280,15 @@ describe("ToolReceiptCard", () => {
     expect(text).not.toContain("LEAKED_SYSTEM_PROMPT");
     expect(text).not.toContain("LEAKED_CHAIN_OF_THOUGHT");
   });
+
+  it("renders static non-interactive evidence and calculation badges when selection callbacks are omitted", () => {
+    render(<ToolReceiptCard receipt={makeReceipt()} defaultExpanded />);
+
+    expect(screen.queryByRole("button", { name: "ev_portfolio_01" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Calculation calc_conc_01" })).toBeNull();
+    expect(screen.getByText("ev_portfolio_01")).toBeTruthy();
+    expect(screen.getByText("Calculation calc_conc_01")).toBeTruthy();
+  });
 });
 
 describe("BotCapabilityBadge & run cancellation", () => {
@@ -411,6 +420,35 @@ describe("BotCapabilityBadge & run cancellation", () => {
       screen.queryByRole("button", { name: "Cancel run run_demo_01 for Risk Desk Analyst" }),
     ).toBeNull();
   });
+
+  it("disables Cancel run on 409 conflict and exposes a focused Refresh runtime state recovery button", () => {
+    const onRefreshState = vi.fn();
+    render(
+      <BotCapabilityBadge
+        bot={makeBot()}
+        activeRuns={[makeRun()]}
+        cancelConflictByRunId={{
+          run_demo_01: {
+            code: "stale_revision",
+            detail: "Run state changed while cancelling. Refresh runtime state to see the latest status.",
+            requiresRefresh: true,
+          },
+        }}
+        onCancelRun={vi.fn()}
+        onRefreshState={onRefreshState}
+      />,
+    );
+
+    const cancelButton = screen.getByRole("button", {
+      name: "Cancel run run_demo_01 for Risk Desk Analyst",
+    }) as HTMLButtonElement;
+    expect(cancelButton.disabled).toBe(true);
+
+    const refreshButton = screen.getByRole("button", { name: "Refresh runtime state" });
+    expect(document.activeElement).toBe(refreshButton);
+    fireEvent.click(refreshButton);
+    expect(onRefreshState).toHaveBeenCalledOnce();
+  });
 });
 
 describe("useRuntimeControls SSE reconnect deduplication", () => {
@@ -520,5 +558,92 @@ describe("useRuntimeControls SSE reconnect deduplication", () => {
       expect(source).not.toMatch(/\bfetch\s*\(/);
       expect(source).not.toMatch(/\bEventSource\b/);
     }
+  });
+
+  it("ignores malformed SSE frames and reconnects with updated cursor after reset/EOF", async () => {
+    let streamCalls = 0;
+    const seenLastEventIds: Array<string | null> = [];
+
+    const makeSseBody = (chunks: string[]) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          const encoder = new TextEncoder();
+          for (const chunk of chunks) {
+            controller.enqueue(encoder.encode(chunk));
+          }
+          controller.close();
+        },
+      });
+
+    const fetchMock = vi.fn<FetchImplementation>(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/bots?room_id=room_night_wire")) {
+        return jsonResponse({ items: [], room_id: "room_night_wire", total: 0 });
+      }
+      if (url.endsWith("/rooms/room_night_wire/runs")) {
+        return jsonResponse({
+          room_id: "room_night_wire",
+          items: [],
+          total: 0,
+          watermark: { event_seq: 42, captured_at: "2026-12-26T09:20:00Z" },
+        } satisfies RuntimeBotRunList);
+      }
+      if (url.endsWith("/me/approvals?room_id=room_night_wire")) {
+        return jsonResponse({
+          principal_id: "prn_owner_demo",
+          items: [],
+          pending_count: 0,
+          total: 0,
+        });
+      }
+      if (url.endsWith("/rooms/room_night_wire/events")) {
+        streamCalls += 1;
+        const headers = init?.headers as Record<string, string> | undefined;
+        seenLastEventIds.push(headers?.["Last-Event-ID"] ?? null);
+        if (streamCalls === 1) {
+          const malformedFrame =
+            `event: toolcall.status\n` +
+            `data: ${JSON.stringify({
+              event_id: "evt_bad_1",
+              room_id: "room_night_wire",
+              room_seq: 40,
+              event_type: "toolcall.status",
+              entity_id: "tcall_bad_1",
+              entity_revision: 1,
+              occurred_at: "2026-12-26T09:19:00Z",
+              payload: { tool_call_id: "tcall_bad_1", status: "not_a_real_status" },
+            })}\n\n`;
+          const resetFrame = `event: reset\ndata: {"reason":"sequence_gap"}\n\n`;
+          return new Response(makeSseBody([malformedFrame, resetFrame]), {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+        return new Response(makeSseBody([]), {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    function FetchStreamProbe() {
+      const controls = useRuntimeControls({
+        roomId: "room_night_wire",
+        baseUrl: "http://127.0.0.1:8000/api/v1",
+        fetchImplementation: fetchMock,
+        autoLoad: false,
+        autoConnectStream: true,
+      });
+      return <span data-testid="receipt-count">{controls.receipts.length}</span>;
+    }
+
+    render(<FetchStreamProbe />);
+
+    await waitFor(() => {
+      expect(streamCalls).toBeGreaterThanOrEqual(2);
+    });
+    expect(screen.getByTestId("receipt-count").textContent).toBe("0");
+    expect(seenLastEventIds[1]).toBe("42");
   });
 });

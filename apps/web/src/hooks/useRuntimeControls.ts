@@ -146,6 +146,7 @@ export interface RuntimeStreamHandlers {
   readonly onOpen: () => void;
   readonly onEvent: (event: RuntimeSseEvent) => void;
   readonly onReset?: (reason: string) => void;
+  readonly onClose?: () => void;
   readonly onError: (error: Error) => void;
 }
 
@@ -757,6 +758,113 @@ function createPlaceholderReceiptFromEvent(
   };
 }
 
+const RESOLVED_APPROVAL_STATUSES: ReadonlySet<string> = new Set([
+  "approved",
+  "denied",
+  "cancelled",
+  "expired",
+  "consumed",
+]);
+
+function isOptionalIdentifierOrNull(value: unknown): boolean {
+  return value === undefined || value === null || isIdentifier(value);
+}
+
+function isValidRuntimeEventPayload(eventName: string, payload: Record<string, unknown>): boolean {
+  if (eventName === "botrun.status") {
+    return (
+      isIdentifier(payload.run_id) &&
+      isIdentifier(payload.turn_id) &&
+      isIdentifier(payload.bot_id) &&
+      isSafeIntegerAtLeast(payload.bot_version, 1) &&
+      typeof payload.status === "string" &&
+      BOT_RUN_STATUSES.has(payload.status) &&
+      isSafeIntegerAtLeast(payload.revision, 1) &&
+      isSafeIntegerAtLeast(payload.execution_generation, 1) &&
+      (payload.execution_mode === "synthetic" || payload.execution_mode === "live") &&
+      (payload.has_uncertain_external_effect === undefined ||
+        typeof payload.has_uncertain_external_effect === "boolean") &&
+      isOptionalIdentifierOrNull(payload.contribution_id) &&
+      (payload.failure_code === undefined ||
+        payload.failure_code === null ||
+        typeof payload.failure_code === "string")
+    );
+  }
+  if (eventName === "toolcall.status") {
+    return (
+      isIdentifier(payload.tool_call_id) &&
+      isIdentifier(payload.run_id) &&
+      isIdentifier(payload.turn_id) &&
+      isIdentifier(payload.bot_id) &&
+      typeof payload.tool_id === "string" &&
+      RUNTIME_SLUG_PATTERN.test(payload.tool_id) &&
+      typeof payload.tool_version === "string" &&
+      payload.tool_version.length > 0 &&
+      typeof payload.status === "string" &&
+      TOOL_CALL_STATUSES.has(payload.status) &&
+      isSafeIntegerAtLeast(payload.revision, 1) &&
+      isSafeIntegerAtLeast(payload.execution_generation, 1) &&
+      (payload.execution_mode === "synthetic" || payload.execution_mode === "live") &&
+      isOptionalIdentifierOrNull(payload.approval_id) &&
+      (payload.evidence_ids === undefined ||
+        (Array.isArray(payload.evidence_ids) && payload.evidence_ids.every(isIdentifier))) &&
+      (payload.safe_input_summary === undefined ||
+        typeof payload.safe_input_summary === "string") &&
+      (payload.outcome_summary === undefined ||
+        payload.outcome_summary === null ||
+        typeof payload.outcome_summary === "string")
+    );
+  }
+  if (eventName === "approval.requested") {
+    return (
+      isIdentifier(payload.approval_id) &&
+      isIdentifier(payload.run_id) &&
+      isIdentifier(payload.tool_call_id) &&
+      isIdentifier(payload.requester_bot_id) &&
+      isIdentifier(payload.owner_principal_id) &&
+      typeof payload.tool_id === "string" &&
+      RUNTIME_SLUG_PATTERN.test(payload.tool_id) &&
+      typeof payload.tool_version === "string" &&
+      payload.tool_version.length > 0 &&
+      typeof payload.canonical_args_digest === "string" &&
+      SHA256_HEX_PATTERN.test(payload.canonical_args_digest) &&
+      isIdentifier(payload.target_resource_id) &&
+      (payload.disclosure_audience_kind === "private_owner" ||
+        payload.disclosure_audience_kind === "room") &&
+      (payload.destination_kind === "local" ||
+        payload.destination_kind === "external" ||
+        payload.destination_kind === "paid_api") &&
+      isSafeIntegerAtLeast(payload.policy_revision, 0) &&
+      payload.max_uses === 1 &&
+      typeof payload.expires_at === "string" &&
+      isUtcTimestamp(payload.expires_at) &&
+      isSafeIntegerAtLeast(payload.revision, 1) &&
+      (payload.purpose === undefined || typeof payload.purpose === "string")
+    );
+  }
+  if (eventName === "approval.resolved") {
+    return (
+      isIdentifier(payload.approval_id) &&
+      isIdentifier(payload.run_id) &&
+      isIdentifier(payload.tool_call_id) &&
+      typeof payload.status === "string" &&
+      RESOLVED_APPROVAL_STATUSES.has(payload.status) &&
+      isSafeIntegerAtLeast(payload.revision, 1) &&
+      isSafeIntegerAtLeast(payload.policy_revision, 0) &&
+      isSafeIntegerAtLeast(payload.uses_consumed, 0) &&
+      payload.uses_consumed <= 1 &&
+      isOptionalIdentifierOrNull(payload.authorizer_principal_id) &&
+      (payload.decision === undefined ||
+        payload.decision === null ||
+        payload.decision === "approve" ||
+        payload.decision === "deny") &&
+      (payload.resolved_at === undefined ||
+        (typeof payload.resolved_at === "string" && isUtcTimestamp(payload.resolved_at)))
+    );
+  }
+  return false;
+}
+
 function parseRuntimeSseEventFrame(eventName: string, data: string): RuntimeSseEvent | null {
   if (
     eventName !== "botrun.status" &&
@@ -782,7 +890,8 @@ function parseRuntimeSseEventFrame(eventName: string, data: string): RuntimeSseE
     !isSafeIntegerAtLeast(parsed.entity_revision, 1) ||
     typeof parsed.occurred_at !== "string" ||
     !isUtcTimestamp(parsed.occurred_at) ||
-    !isRecord(parsed.payload)
+    !isRecord(parsed.payload) ||
+    !isValidRuntimeEventPayload(eventName, parsed.payload)
   ) {
     return null;
   }
@@ -860,6 +969,9 @@ function createFetchRuntimeStreamTransport(
               }
             }
           }
+          if (!closed) {
+            handlers.onClose?.();
+          }
         } catch (error) {
           if (!closed && !isAbortError(error)) {
             handlers.onError(
@@ -932,6 +1044,7 @@ export function useRuntimeControls(
   >({});
   const [lastCancelResult, setLastCancelResult] = useState<BotRunCancelResult | null>(null);
   const [announcement, setAnnouncement] = useState<string | null>(null);
+  const [streamReconnectNonce, setStreamReconnectNonce] = useState<number>(0);
 
   const mountedRef = useRef(true);
   const activeRoomRef = useRef<Identifier | null>(roomId);
@@ -961,11 +1074,14 @@ export function useRuntimeControls(
       setRuns([]);
       setReceipts([]);
       setApprovals([]);
+      setBusyApprovalIds(new Set());
+      setBusyRunIds(new Set());
       setConflictByApprovalId({});
       setConflictByRunId({});
       setError(null);
       setLastCancelResult(null);
       setAnnouncement(null);
+      setStreamReconnectNonce(0);
     }
   }, [roomId]);
 
@@ -1185,6 +1301,14 @@ export function useRuntimeControls(
         return;
       }
 
+      if (
+        isRecord(runList.watermark) &&
+        isSafeIntegerAtLeast(runList.watermark.event_seq, 0) &&
+        (lastRoomSeqRef.current === null || runList.watermark.event_seq > lastRoomSeqRef.current)
+      ) {
+        lastRoomSeqRef.current = runList.watermark.event_seq;
+      }
+
       setBots((current) =>
         mergeListMonotonic(
           current,
@@ -1236,6 +1360,10 @@ export function useRuntimeControls(
       approvalId: Identifier,
       request: DecideApprovalInput,
     ): Promise<ApprovalDecisionResult | null> => {
+      const targetRoomId = activeRoomRef.current;
+      if (!targetRoomId) {
+        return null;
+      }
       setBusyApprovalIds((current) => new Set(current).add(approvalId));
       setError(null);
 
@@ -1260,7 +1388,7 @@ export function useRuntimeControls(
             typeof value.idempotent_replay === "boolean",
         );
 
-        if (!mountedRef.current) {
+        if (!mountedRef.current || activeRoomRef.current !== targetRoomId) {
           return null;
         }
 
@@ -1298,7 +1426,7 @@ export function useRuntimeControls(
         );
         return result;
       } catch (err) {
-        if (!isAbortError(err) && mountedRef.current) {
+        if (!isAbortError(err) && mountedRef.current && activeRoomRef.current === targetRoomId) {
           if (err instanceof RuntimeConflictError) {
             const detail = describeApprovalConflict(err.code, err.detail);
             setConflictByApprovalId((current) => ({
@@ -1316,7 +1444,7 @@ export function useRuntimeControls(
         }
         return null;
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && activeRoomRef.current === targetRoomId) {
           setBusyApprovalIds((current) => {
             const next = new Set(current);
             next.delete(approvalId);
@@ -1395,7 +1523,7 @@ export function useRuntimeControls(
         );
         return result;
       } catch (err) {
-        if (!isAbortError(err) && mountedRef.current) {
+        if (!isAbortError(err) && mountedRef.current && activeRoomRef.current === targetRoomId) {
           if (err instanceof RuntimeConflictError) {
             const detail = describeRunCancelConflict(err.code, err.detail);
             setConflictByRunId((current) => ({
@@ -1413,7 +1541,7 @@ export function useRuntimeControls(
         }
         return null;
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && activeRoomRef.current === targetRoomId) {
           setBusyRunIds((current) => {
             const next = new Set(current);
             next.delete(runId);
@@ -1637,6 +1765,22 @@ export function useRuntimeControls(
       return;
     }
 
+    let cancelled = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let resetHandled = false;
+
+    const scheduleReconnect = (delayMs: number) => {
+      if (cancelled || !mountedRef.current || activeRoomRef.current !== roomId) {
+        return;
+      }
+      setStreamStatus("connecting");
+      reconnectTimer = setTimeout(() => {
+        if (!cancelled && mountedRef.current && activeRoomRef.current === roomId) {
+          setStreamReconnectNonce((value) => value + 1);
+        }
+      }, delayMs);
+    };
+
     const transport =
       streamTransport ?? createFetchRuntimeStreamTransport(normalizedBaseUrl, resolvedFetch);
     setStreamStatus("connecting");
@@ -1645,20 +1789,33 @@ export function useRuntimeControls(
       roomId,
       {
         onOpen() {
-          if (mountedRef.current && activeRoomRef.current === roomId) {
+          if (!cancelled && mountedRef.current && activeRoomRef.current === roomId) {
             setStreamStatus("open");
           }
         },
         onEvent(event) {
-          applyRuntimeEvent(event);
-        },
-        onReset() {
-          if (mountedRef.current && activeRoomRef.current === roomId) {
-            void refresh();
+          if (!cancelled) {
+            applyRuntimeEvent(event);
           }
         },
+        onReset() {
+          if (cancelled || !mountedRef.current || activeRoomRef.current !== roomId) {
+            return;
+          }
+          resetHandled = true;
+          setStreamStatus("connecting");
+          void refresh().finally(() => {
+            scheduleReconnect(50);
+          });
+        },
+        onClose() {
+          if (cancelled || resetHandled) {
+            return;
+          }
+          scheduleReconnect(250);
+        },
         onError(streamError) {
-          if (mountedRef.current && activeRoomRef.current === roomId) {
+          if (!cancelled && mountedRef.current && activeRoomRef.current === roomId) {
             setStreamStatus("error");
             setError({
               status: null,
@@ -1672,6 +1829,10 @@ export function useRuntimeControls(
     );
 
     return () => {
+      cancelled = true;
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+      }
       subscription.close();
     };
   }, [
@@ -1682,6 +1843,7 @@ export function useRuntimeControls(
     resolvedFetch,
     applyRuntimeEvent,
     refresh,
+    streamReconnectNonce,
   ]);
 
   const pendingApprovalCount = useMemo(

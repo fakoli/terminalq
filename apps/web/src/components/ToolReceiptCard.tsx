@@ -357,6 +357,17 @@ const EVIDENCE_BUTTON_STYLE: CSSProperties = {
   cursor: "pointer",
 };
 
+const EVIDENCE_STATIC_BADGE_STYLE: CSSProperties = {
+  backgroundColor: "var(--nw-rail-bg)",
+  color: "var(--nw-dim)",
+  border: "1px solid var(--nw-hairline)",
+  borderRadius: "var(--nw-radius)",
+  padding: "4px 8px",
+  fontFamily: "var(--nw-font-mono)",
+  fontSize: "var(--nw-size-label)",
+  display: "inline-block",
+};
+
 const NOTICE_STYLE: CSSProperties = {
   margin: 0,
   padding: "var(--nw-space-sm) var(--nw-space-md)",
@@ -558,13 +569,17 @@ function ToolReceiptCardView({
               <ul style={LINK_LIST_STYLE} aria-label="Linked evidence">
                 {receipt.evidence_ids.map((evidenceId) => (
                   <li key={evidenceId}>
-                    <button
-                      type="button"
-                      onClick={() => onSelectEvidence?.(evidenceId)}
-                      style={EVIDENCE_BUTTON_STYLE}
-                    >
-                      {evidenceId}
-                    </button>
+                    {onSelectEvidence ? (
+                      <button
+                        type="button"
+                        onClick={() => onSelectEvidence(evidenceId)}
+                        style={EVIDENCE_BUTTON_STYLE}
+                      >
+                        {evidenceId}
+                      </button>
+                    ) : (
+                      <code style={EVIDENCE_STATIC_BADGE_STYLE}>{evidenceId}</code>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -583,23 +598,35 @@ function ToolReceiptCardView({
                 {calculationLineage.formula_summary}
               </p>
               <div style={LINK_LIST_STYLE}>
-                <button
-                  type="button"
-                  onClick={() => onSelectCalculation?.(calculationLineage.calculation_id)}
-                  style={EVIDENCE_BUTTON_STYLE}
-                >
-                  Calculation {calculationLineage.calculation_id}
-                </button>
-                {calculationLineage.input_evidence_ids.map((inputId) => (
+                {onSelectCalculation ? (
                   <button
-                    key={inputId}
                     type="button"
-                    onClick={() => onSelectEvidence?.(inputId)}
+                    onClick={() => onSelectCalculation(calculationLineage.calculation_id)}
                     style={EVIDENCE_BUTTON_STYLE}
                   >
-                    Input {inputId}
+                    Calculation {calculationLineage.calculation_id}
                   </button>
-                ))}
+                ) : (
+                  <code style={EVIDENCE_STATIC_BADGE_STYLE}>
+                    Calculation {calculationLineage.calculation_id}
+                  </code>
+                )}
+                {calculationLineage.input_evidence_ids.map((inputId) =>
+                  onSelectEvidence ? (
+                    <button
+                      key={inputId}
+                      type="button"
+                      onClick={() => onSelectEvidence(inputId)}
+                      style={EVIDENCE_BUTTON_STYLE}
+                    >
+                      Input {inputId}
+                    </button>
+                  ) : (
+                    <code key={inputId} style={EVIDENCE_STATIC_BADGE_STYLE}>
+                      Input {inputId}
+                    </code>
+                  ),
+                )}
               </div>
             </section>
           ) : null}
