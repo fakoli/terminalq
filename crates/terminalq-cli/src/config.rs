@@ -4,6 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 use terminalq_api::config::{AppConfig, ConfigError, Mode};
 use terminalq_api::health::LiveDependencies;
+use terminalq_api::policy_guard::AllowedOrigin;
 
 /// Default loopback port reserved for TerminalQ.
 pub const DEFAULT_PORT: u16 = 7313;
@@ -13,6 +14,7 @@ pub const DEFAULT_PORT: u16 = 7313;
 pub enum CliConfigError {
     Config(ConfigError),
     Port(String),
+    AllowedOrigin { value: String, reason: String },
 }
 
 impl fmt::Display for CliConfigError {
@@ -21,6 +23,12 @@ impl fmt::Display for CliConfigError {
             CliConfigError::Config(error) => error.fmt(f),
             CliConfigError::Port(value) => {
                 write!(f, "invalid port {value:?}; use an integer from 0 to 65535")
+            }
+            CliConfigError::AllowedOrigin { value, reason } => {
+                write!(
+                    f,
+                    "invalid allowed origin {value:?}: {reason} (use an https://<hostname>[:port] origin without path, query, fragment, credentials, IP literal, or localhost)"
+                )
             }
         }
     }
@@ -38,6 +46,7 @@ pub struct CliConfig {
     pub app: AppConfig,
     pub port: u16,
     pub live: LiveDependencies,
+    pub allowed_origin: Option<AllowedOrigin>,
 }
 
 impl CliConfig {
@@ -79,6 +88,7 @@ impl CliConfig {
             app,
             port: DEFAULT_PORT,
             live,
+            allowed_origin: None,
         })
     }
 
@@ -96,7 +106,39 @@ impl CliConfig {
                 _ => DEFAULT_PORT,
             },
         };
-        Ok(Self { app, port, live })
+        Ok(Self {
+            app,
+            port,
+            live,
+            allowed_origin: None,
+        })
+    }
+
+    /// Resolves `tq start` configuration including opt-in `--allowed-origin` / `TERMINALQ_ALLOWED_ORIGIN`.
+    pub fn resolve_start(
+        home: Option<PathBuf>,
+        mode: Option<&str>,
+        port: Option<&str>,
+        allowed_origin: Option<&str>,
+    ) -> Result<Self, CliConfigError> {
+        let mut config = Self::resolve(home, mode, port)?;
+        let raw_origin = match allowed_origin {
+            Some(value) => Some(value.to_owned()),
+            None => match std::env::var("TERMINALQ_ALLOWED_ORIGIN") {
+                Ok(value) if !value.trim().is_empty() => Some(value),
+                _ => None,
+            },
+        };
+        config.allowed_origin = match raw_origin {
+            Some(value) => Some(AllowedOrigin::parse(&value).map_err(|error| {
+                CliConfigError::AllowedOrigin {
+                    value,
+                    reason: error.to_string(),
+                }
+            })?),
+            None => None,
+        };
+        Ok(config)
     }
 }
 

@@ -29,7 +29,7 @@ use crate::errors::{
 use crate::health::LiveDependencies;
 use crate::policy_guard::{
     apply_no_store_headers, extract_client_supplied_principals, policy_denial_to_response,
-    validate_loopback_host_and_origin,
+    validate_request_host_and_origin,
 };
 use crate::routes;
 use crate::submission::{
@@ -1818,7 +1818,7 @@ pub(crate) fn resolve_live_caller(
     method: &Method,
     instance: &str,
 ) -> Result<(Session, ResolvedCaller), Response> {
-    if let Err(code) = validate_loopback_host_and_origin(headers, method) {
+    if let Err(code) = validate_request_host_and_origin(headers, method, auth.allowed_origin()) {
         let mut resp = ProblemDetails::forbidden(code, instance).into_response();
         apply_no_store_headers(&mut resp);
         return Err(resp);

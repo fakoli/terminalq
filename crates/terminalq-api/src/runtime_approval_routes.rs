@@ -19,7 +19,9 @@ use crate::auth::AuthState;
 use crate::errors::{
     ForbiddenCode, NotFoundCode, ProblemDetails, ProblemFieldError, sanitize_problem_instance,
 };
-use crate::policy_guard::{apply_no_store_headers, validate_loopback_host_and_origin};
+use crate::policy_guard::{
+    AllowedOrigin, apply_no_store_headers, validate_request_host_and_origin,
+};
 use crate::routes;
 use crate::runtime_routes::{
     authenticate_runtime_caller, forbidden_response, internal_with_headers, is_contract_identifier,
@@ -100,7 +102,10 @@ pub fn router(state: RuntimeApprovalRoutesState) -> Router {
 
 async fn enforce_approval_request_safety(request: Request, next: Next) -> Response {
     let instance = safe_approval_instance(request.uri().path());
-    if let Err(code) = validate_loopback_host_and_origin(request.headers(), request.method()) {
+    let allowed_origin = request.extensions().get::<AllowedOrigin>();
+    if let Err(code) =
+        validate_request_host_and_origin(request.headers(), request.method(), allowed_origin)
+    {
         let mut response = ProblemDetails::forbidden(code, &instance).into_response();
         apply_no_store_headers(&mut response);
         return response;

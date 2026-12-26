@@ -9,9 +9,12 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use terminalq_api::auth::{AuthState, BOOTSTRAP_LIFETIME, BootstrapSecret};
+use terminalq_api::auth::{
+    AuthState, BOOTSTRAP_LIFETIME, BootstrapSecret, REMOTE_BOOTSTRAP_LIFETIME,
+};
 use terminalq_api::config::AppConfig;
 use terminalq_api::health::{HealthReport, HealthStatus, LiveDependencies};
+use terminalq_api::policy_guard::AllowedOrigin;
 use terminalq_api::server::{
     ServerError, bind, initialize_services_with_ownership_and_preferences,
     serve_on_with_auth_and_services,
@@ -85,6 +88,70 @@ impl Drop for BrowserHandoff {
     }
 }
 
+struct RemoteBootstrapHandoff {
+    path: PathBuf,
+}
+
+impl RemoteBootstrapHandoff {
+    fn create(
+        config: &AppConfig,
+        allowed_origin: &AllowedOrigin,
+        secret: &BootstrapSecret,
+    ) -> Result<Self, String> {
+        let runtime_dir = config.runtime_dir();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let origin = allowed_origin.origin();
+        let expires_in_seconds = REMOTE_BOOTSTRAP_LIFETIME.as_secs();
+
+        for _ in 0..16 {
+            let sequence = HANDOFF_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = runtime_dir.join(format!(
+                ".remote-bootstrap-{}-{nonce}-{sequence}.txt",
+                std::process::id()
+            ));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(mut file) => {
+                    let prefix = format!("origin={origin}\nbootstrap_secret=");
+                    let suffix = format!("\nexpires_in_seconds={expires_in_seconds}\n");
+                    let exposed = secret.expose_for_launcher().as_bytes();
+                    let write_result = file
+                        .write_all(prefix.as_bytes())
+                        .and_then(|()| file.write_all(exposed))
+                        .and_then(|()| file.write_all(suffix.as_bytes()))
+                        .and_then(|()| file.sync_all());
+                    if let Err(error) = write_result {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(format!("cannot create private remote handoff: {error}"));
+                    }
+                    return Ok(Self { path });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(format!("cannot create private remote handoff: {error}"));
+                }
+            }
+        }
+        Err("cannot allocate private remote handoff".to_owned())
+    }
+}
+
+impl Drop for RemoteBootstrapHandoff {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 fn launch_browser(handoff: &Path) -> Result<(), String> {
     let program = std::env::var_os("TERMINALQ_BROWSER").unwrap_or_else(default_browser_launcher);
     if program.is_empty() {
@@ -122,14 +189,23 @@ fn write_readiness(
     config: &AppConfig,
     live: &LiveDependencies,
     local: SocketAddr,
+    remote: Option<(&AllowedOrigin, &Path)>,
 ) -> Result<(), String> {
     let mut stdout = io::stdout().lock();
     let report = HealthReport::for_config(config, live);
+    let remote_suffix = match remote {
+        Some((origin, handoff_path)) => format!(
+            " allowed_origin={} remote_handoff={:?}",
+            origin.origin(),
+            handoff_path
+        ),
+        None => String::new(),
+    };
     match report.status {
         HealthStatus::Ready => {
             writeln!(
                 stdout,
-                "TerminalQ ready: http://{local} mode={} status=ready",
+                "TerminalQ ready: http://{local} mode={} status=ready{remote_suffix}",
                 config.mode.as_str()
             )
             .map_err(|error| format!("cannot write readiness: {error}"))?;
@@ -137,7 +213,7 @@ fn write_readiness(
         HealthStatus::Unconfigured => {
             writeln!(
                 stdout,
-                "TerminalQ unconfigured: http://{local} mode={} status=unconfigured remediation={}",
+                "TerminalQ unconfigured: http://{local} mode={} status=unconfigured remediation={}{remote_suffix}",
                 config.mode.as_str(),
                 report.remediation.as_deref().unwrap_or("none")
             )
@@ -149,8 +225,33 @@ fn write_readiness(
         .map_err(|error| format!("cannot flush readiness: {error}"))
 }
 
+enum ActiveHandoff {
+    LocalBrowser(BrowserHandoff),
+    RemoteOrigin(RemoteBootstrapHandoff),
+}
+
+impl ActiveHandoff {
+    fn path(&self) -> &Path {
+        match self {
+            Self::LocalBrowser(handoff) => &handoff.path,
+            Self::RemoteOrigin(handoff) => &handoff.path,
+        }
+    }
+}
+
 /// Starts the local application, launches its private browser handoff and reports readiness.
 pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> Result<(), String> {
+    run_blocking_with_allowed_origin(config, live, port, None)
+}
+
+/// Starts the local application on loopback, optionally enabling one opt-in HTTPS
+/// origin with a private one-time remote bootstrap handoff file instead of launching a local browser.
+pub fn run_blocking_with_allowed_origin(
+    config: &AppConfig,
+    live: &LiveDependencies,
+    port: u16,
+    allowed_origin: Option<AllowedOrigin>,
+) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -186,18 +287,32 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
             )
             .await
             .map_err(|error| error.to_string())?;
-            let (auth, bootstrap) = AuthState::generate_for_launcher(config.mode)
-                .map_err(|error| format!("cannot initialize local authentication: {error}"))?;
+            let (auth, bootstrap) = match allowed_origin.as_ref() {
+                Some(origin) => AuthState::generate_for_remote_origin(config.mode, origin.clone()),
+                None => AuthState::generate_for_launcher(config.mode),
+            }
+            .map_err(|error| format!("cannot initialize local authentication: {error}"))?;
             let (listener, local) = bind(port)
                 .await
                 .map_err(|error: ServerError| error.to_string())?;
             let services = prepared.start_dispatcher();
-            let handoff = BrowserHandoff::create(config, local, &bootstrap)?;
+            let (handoff, handoff_lifetime) = match allowed_origin.as_ref() {
+                Some(origin) => (
+                    ActiveHandoff::RemoteOrigin(RemoteBootstrapHandoff::create(
+                        config, origin, &bootstrap,
+                    )?),
+                    REMOTE_BOOTSTRAP_LIFETIME,
+                ),
+                None => (
+                    ActiveHandoff::LocalBrowser(BrowserHandoff::create(config, local, &bootstrap)?),
+                    HANDOFF_FILE_LIFETIME,
+                ),
+            };
             drop(bootstrap);
-            let cleanup_path = handoff.path.clone();
+            let cleanup_path = handoff.path().to_path_buf();
             let cleanup_auth = auth.clone();
             let cleanup = tokio::spawn(async move {
-                let deadline = tokio::time::Instant::now() + HANDOFF_FILE_LIFETIME;
+                let deadline = tokio::time::Instant::now() + handoff_lifetime;
                 while cleanup_auth.bootstrap_pending()
                     && tokio::time::Instant::now() < deadline
                 {
@@ -213,13 +328,18 @@ pub fn run_blocking(config: &AppConfig, live: &LiveDependencies, port: u16) -> R
                 auth,
                 services,
             ));
-            if let Err(error) = launch_browser(&handoff.path) {
-                cleanup.abort();
-                server.abort();
-                let _ = server.await;
-                return Err(error);
+            if allowed_origin.is_none() {
+                if let Err(error) = launch_browser(handoff.path()) {
+                    cleanup.abort();
+                    server.abort();
+                    let _ = server.await;
+                    return Err(error);
+                }
             }
-            if let Err(error) = write_readiness(config, live, local) {
+            let remote_meta = allowed_origin
+                .as_ref()
+                .map(|origin| (origin, handoff.path()));
+            if let Err(error) = write_readiness(config, live, local, remote_meta) {
                 cleanup.abort();
                 server.abort();
                 let _ = server.await;

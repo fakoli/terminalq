@@ -1,6 +1,7 @@
 //! One-time local browser bootstrap and opaque server-side sessions.
 
 use crate::config::Mode;
+use crate::policy_guard::AllowedOrigin;
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -10,6 +11,8 @@ use std::time::{Instant, SystemTime};
 
 /// Lifetime shared by the server-side bootstrap capability and launcher handoff.
 pub const BOOTSTRAP_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60);
+/// Lifetime shared by opt-in remote-origin bootstrap codes and private handoff files.
+pub const REMOTE_BOOTSTRAP_LIFETIME: std::time::Duration = std::time::Duration::from_secs(600);
 const SESSION_LIFETIME_HOURS: i64 = 8;
 const TOKEN_BYTES: usize = 32;
 const SESSION_ID_BYTES: usize = 16;
@@ -92,6 +95,7 @@ pub struct AuthState {
     inner: Arc<Mutex<AuthInner>>,
     mode: Mode,
     principal: SessionPrincipal,
+    allowed_origin: Option<AllowedOrigin>,
 }
 
 /// Non-debuggable one-time value handed directly from `tq start` to its browser launcher.
@@ -128,6 +132,33 @@ impl AuthState {
             default_principal(),
         );
         Ok((state, secret))
+    }
+
+    /// Creates state for an opt-in HTTPS remote origin with a 10-minute one-time bootstrap secret.
+    pub fn generate_for_remote_origin(
+        mode: Mode,
+        allowed_origin: AllowedOrigin,
+    ) -> Result<(Self, BootstrapSecret), AuthError> {
+        let secret = BootstrapSecret(random_token(TOKEN_BYTES)?.into_bytes());
+        let state = Self::from_bootstrap_digest(
+            digest(&secret.0),
+            mode,
+            REMOTE_BOOTSTRAP_LIFETIME,
+            default_principal(),
+        )
+        .with_allowed_origin(Some(allowed_origin));
+        Ok((state, secret))
+    }
+
+    /// Attaches or clears the opt-in HTTPS origin permitted alongside loopback.
+    pub fn with_allowed_origin(mut self, allowed_origin: Option<AllowedOrigin>) -> Self {
+        self.allowed_origin = allowed_origin;
+        self
+    }
+
+    /// Returns the configured opt-in HTTPS origin, if any.
+    pub fn allowed_origin(&self) -> Option<&AllowedOrigin> {
+        self.allowed_origin.as_ref()
     }
 
     /// Creates state from a caller-supplied bootstrap value.
@@ -180,6 +211,7 @@ impl AuthState {
             })),
             mode,
             principal,
+            allowed_origin: None,
         }
     }
 
@@ -192,6 +224,7 @@ impl AuthState {
             })),
             mode,
             principal: default_principal(),
+            allowed_origin: None,
         }
     }
 

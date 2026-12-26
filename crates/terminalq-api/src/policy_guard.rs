@@ -133,6 +133,118 @@ pub fn validate_loopback_bind_addr(addr: SocketAddr) -> Result<(), ForbiddenCode
     }
 }
 
+/// Error returned when parsing an opt-in HTTPS [`AllowedOrigin`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowedOriginError(String);
+
+impl std::fmt::Display for AllowedOriginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AllowedOriginError {}
+
+/// Canonical opt-in HTTPS origin permitted alongside loopback when running
+/// behind a TLS-terminating reverse proxy (for example, tailnet-only serving).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowedOrigin {
+    origin: String,
+    authority: String,
+}
+
+impl AllowedOrigin {
+    /// Parses a strict `https://<hostname>[:port]` origin.
+    ///
+    /// Rejects non-HTTPS schemes, paths/queries/fragments/credentials/wildcards,
+    /// raw IP literals, `localhost`/`*.localhost`, and invalid/zero/leading-zero ports.
+    /// Explicit `:443` is canonicalized away to match browser `Origin` headers.
+    pub fn parse(raw: &str) -> Result<Self, AllowedOriginError> {
+        let invalid = |msg: &str| Err(AllowedOriginError(msg.to_owned()));
+        if raw.is_empty()
+            || raw
+                .bytes()
+                .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        {
+            return invalid("origin must be non-empty without whitespace or control characters");
+        }
+        let authority_raw = raw
+            .strip_prefix("https://")
+            .ok_or_else(|| AllowedOriginError("origin must use the https:// scheme".to_owned()))?;
+        if authority_raw.is_empty()
+            || authority_raw.contains(['/', '?', '#', '@', '*', '\\', '[', ']'])
+        {
+            return invalid(
+                "origin must not contain path, query, fragment, userinfo, wildcard or bracket characters",
+            );
+        }
+        let (host_raw, port) = match authority_raw.rsplit_once(':') {
+            Some((host, port_raw)) => {
+                if host.contains(':') {
+                    return invalid("origin must not contain multiple colons");
+                }
+                if port_raw.is_empty()
+                    || port_raw.starts_with('0')
+                    || !port_raw.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    return invalid("origin port must be a canonical integer in 1..=65535");
+                }
+                let parsed = port_raw.parse::<u16>().map_err(|_| {
+                    AllowedOriginError("origin port must be in 1..=65535".to_owned())
+                })?;
+                let canonical_port = if parsed == 443 { None } else { Some(parsed) };
+                (host, canonical_port)
+            }
+            None => (authority_raw, None),
+        };
+        let host = host_raw.to_ascii_lowercase();
+        if host.is_empty() || host.len() > 253 || host.ends_with('.') {
+            return invalid("origin hostname length or format is invalid");
+        }
+        let labels: Vec<&str> = host.split('.').collect();
+        if labels.len() < 2 {
+            return invalid("origin hostname must contain at least two labels");
+        }
+        for label in &labels {
+            if label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                return invalid("origin hostname contains an invalid DNS label");
+            }
+        }
+        let last_label = labels[labels.len() - 1];
+        if last_label.bytes().all(|b| b.is_ascii_digit()) || last_label == "localhost" {
+            return invalid("origin hostname must not be a raw IP literal or localhost");
+        }
+        let authority = match port {
+            Some(port) => format!("{host}:{port}"),
+            None => host,
+        };
+        let origin = format!("https://{authority}");
+        Ok(Self { origin, authority })
+    }
+
+    /// Canonical `https://<host>[:port]` origin string.
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// Canonical `<host>[:port]` authority string.
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+}
+
+enum HostKind {
+    Loopback(String),
+    AllowedRemote,
+}
+
 /// Validates loopback `Host` and browser `Origin` headers (R018).
 ///
 /// Accepts `127.0.0.1[:port]`, `localhost[:port]` and bracketed IPv6 loopback
@@ -143,17 +255,39 @@ pub fn validate_loopback_host_and_origin(
     headers: &HeaderMap,
     method: &Method,
 ) -> Result<(), ForbiddenCode> {
+    validate_request_host_and_origin(headers, method, None)
+}
+
+/// Validates `Host` and `Origin` headers against loopback and an optional
+/// opt-in HTTPS [`AllowedOrigin`].
+pub fn validate_request_host_and_origin(
+    headers: &HeaderMap,
+    method: &Method,
+    allowed_origin: Option<&AllowedOrigin>,
+) -> Result<(), ForbiddenCode> {
     let require_origin = !matches!(*method, Method::GET | Method::HEAD);
 
     let mut hosts = headers.get_all(HOST).iter();
-    let host = hosts
+    let raw_host = hosts
         .next()
         .and_then(|value| value.to_str().ok())
-        .and_then(normalize_loopback_authority)
         .ok_or(ForbiddenCode::ForbiddenHost)?;
     if hosts.next().is_some() {
         return Err(ForbiddenCode::ForbiddenHost);
     }
+
+    let host_kind = if let Some(loopback_auth) = normalize_loopback_authority(raw_host) {
+        HostKind::Loopback(loopback_auth)
+    } else if allowed_origin.is_some_and(|allowed| {
+        AllowedOrigin::parse(&format!("https://{raw_host}"))
+            .ok()
+            .as_ref()
+            == Some(allowed)
+    }) {
+        HostKind::AllowedRemote
+    } else {
+        return Err(ForbiddenCode::ForbiddenHost);
+    };
 
     let mut origins = headers.get_all(ORIGIN).iter();
     let origin = origins.next();
@@ -164,12 +298,25 @@ pub fn validate_loopback_host_and_origin(
     match origin {
         Some(value) => {
             let value = value.to_str().map_err(|_| ForbiddenCode::ForbiddenOrigin)?;
-            let authority = value
-                .strip_prefix("http://")
-                .and_then(normalize_loopback_authority)
-                .ok_or(ForbiddenCode::ForbiddenOrigin)?;
-            if authority != host {
-                return Err(ForbiddenCode::ForbiddenOrigin);
+            let matches_allowed_remote = allowed_origin.is_some_and(|allowed| {
+                AllowedOrigin::parse(value).ok().as_ref() == Some(allowed)
+            });
+            match host_kind {
+                HostKind::Loopback(loopback_auth) => {
+                    let matches_loopback = value
+                        .strip_prefix("http://")
+                        .and_then(normalize_loopback_authority)
+                        .as_deref()
+                        == Some(loopback_auth.as_str());
+                    if !matches_loopback && !matches_allowed_remote {
+                        return Err(ForbiddenCode::ForbiddenOrigin);
+                    }
+                }
+                HostKind::AllowedRemote => {
+                    if !matches_allowed_remote {
+                        return Err(ForbiddenCode::ForbiddenOrigin);
+                    }
+                }
             }
         }
         None if require_origin => return Err(ForbiddenCode::ForbiddenOrigin),
@@ -191,11 +338,15 @@ pub fn extract_client_supplied_principals(headers: &HeaderMap) -> Vec<&str> {
     supplied
 }
 
-/// Axum middleware enforcing loopback Host/Origin checks and `Cache-Control: no-store`
-/// plus `X-Content-Type-Options: nosniff` on every response (R018).
+/// Axum middleware enforcing loopback (plus optional allowed HTTPS origin)
+/// Host/Origin checks and `Cache-Control: no-store` plus
+/// `X-Content-Type-Options: nosniff` on every response (R018).
 pub async fn enforce_request_safety(request: Request, next: Next) -> Response {
     let instance = safe_known_instance(request.uri().path());
-    if let Err(code) = validate_loopback_host_and_origin(request.headers(), request.method()) {
+    let allowed_origin = request.extensions().get::<AllowedOrigin>();
+    if let Err(code) =
+        validate_request_host_and_origin(request.headers(), request.method(), allowed_origin)
+    {
         return finalized_forbidden(code, instance);
     }
     let mut response = next.run(request).await;
@@ -203,9 +354,10 @@ pub async fn enforce_request_safety(request: Request, next: Next) -> Response {
     response
 }
 
-/// Axum middleware enforcing loopback Host/Origin checks, server-side
-/// `tq_session` authentication via [`PolicyService::resolve_caller`] (never
-/// trusting client-supplied user headers), and `Cache-Control: no-store` plus
+/// Axum middleware enforcing loopback (plus optional allowed HTTPS origin)
+/// Host/Origin checks, server-side `tq_session` authentication via
+/// [`PolicyService::resolve_caller`] (never trusting client-supplied user
+/// headers), and `Cache-Control: no-store` plus
 /// `X-Content-Type-Options: nosniff` on every response (R001, R002, R018).
 pub async fn enforce_authenticated_policy_guard(
     State(state): State<PolicyGuardState>,
@@ -213,7 +365,13 @@ pub async fn enforce_authenticated_policy_guard(
     next: Next,
 ) -> Response {
     let instance = safe_known_instance(request.uri().path());
-    if let Err(code) = validate_loopback_host_and_origin(request.headers(), request.method()) {
+    let allowed_origin = request
+        .extensions()
+        .get::<AllowedOrigin>()
+        .or_else(|| state.auth.allowed_origin());
+    if let Err(code) =
+        validate_request_host_and_origin(request.headers(), request.method(), allowed_origin)
+    {
         return finalized_forbidden(code, instance);
     }
 
@@ -494,7 +652,7 @@ fn session_to_caller_identity(session: &Session) -> Option<CallerIdentity> {
     CallerIdentity::authenticated_human(principal, session.session_id.clone(), role).ok()
 }
 
-fn normalize_loopback_authority(value: &str) -> Option<String> {
+pub(crate) fn normalize_loopback_authority(value: &str) -> Option<String> {
     if value.is_empty()
         || value.bytes().any(|byte| byte.is_ascii_whitespace())
         || value.contains(['/', '?', '#', '@'])

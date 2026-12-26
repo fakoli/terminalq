@@ -98,6 +98,93 @@ const BOOTSTRAP_RELAY_SCRIPT: &str = r#"<script>
 })();
 </script>"#;
 
+const REMOTE_BOOTSTRAP_SCRIPT: &str = r#"<script>
+(() => {
+  const SECRET_RE = /^[0-9a-f]{64}$/;
+  const cleanUrl = () => `${location.pathname}${location.search}`;
+  const exchange = async (secret) => {
+    const response = await fetch("/api/v1/session/bootstrap", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({secret}),
+      credentials: "same-origin"
+    });
+    return response.ok;
+  };
+  const mountPanel = (initialMessage) => {
+    if (document.getElementById("terminalq-remote-bootstrap")) return;
+    const overlay = document.createElement("div");
+    overlay.id = "terminalq-remote-bootstrap";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-labelledby", "terminalq-remote-bootstrap-title");
+    overlay.style.cssText = "position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(14,12,9,0.92);font-family:inherit;color:#efe9dc;";
+    const card = document.createElement("form");
+    card.style.cssText = "width:100%;max-width:440px;padding:28px;border:1px solid #3c3428;border-radius:10px;background:#17130e;box-shadow:0 24px 64px rgba(0,0,0,0.55);display:grid;gap:14px;";
+    const eyebrow = document.createElement("span");
+    eyebrow.textContent = "ONE-TIME SESSION SIGN-IN";
+    eyebrow.style.cssText = "font-size:11px;letter-spacing:0.14em;color:#d8a35d;";
+    const title = document.createElement("h2");
+    title.id = "terminalq-remote-bootstrap-title";
+    title.textContent = "Unlock TerminalQ session";
+    title.style.cssText = "margin:0;font-size:20px;font-weight:600;color:#f5efe2;";
+    const copy = document.createElement("p");
+    copy.textContent = "Paste the 64-character one-time bootstrap code from the private handoff file written by tq start.";
+    copy.style.cssText = "margin:0;font-size:14px;line-height:1.55;color:#bfb5a3;";
+    const input = document.createElement("input");
+    input.type = "password";
+    input.autocomplete = "one-time-code";
+    input.placeholder = "64-character hex bootstrap code";
+    input.setAttribute("aria-label", "One-time bootstrap code");
+    input.style.cssText = "width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #4c4233;border-radius:6px;background:#0e0c09;color:#f5efe2;font-family:monospace;font-size:13px;";
+    const button = document.createElement("button");
+    button.type = "submit";
+    button.textContent = "Sign in";
+    button.style.cssText = "padding:10px 16px;border:1px solid #d8a35d;border-radius:6px;background:#d8a35d;color:#14100b;font-weight:600;font-size:14px;cursor:pointer;";
+    const status = document.createElement("p");
+    status.setAttribute("role", "alert");
+    status.style.cssText = "margin:0;min-height:1.25em;font-size:13px;color:#f08a6c;";
+    if (initialMessage) status.textContent = initialMessage;
+    card.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const secret = input.value.trim();
+      input.value = "";
+      if (!SECRET_RE.test(secret)) {
+        status.textContent = "Enter the 64-character hexadecimal one-time code from tq start.";
+        return;
+      }
+      button.disabled = true;
+      status.textContent = "";
+      try {
+        if (await exchange(secret)) {
+          location.replace(cleanUrl());
+          return;
+        }
+        status.textContent = "One-time sign-in code expired or was already used.";
+      } catch {
+        status.textContent = "Could not reach the session endpoint. Retry in a moment.";
+      } finally {
+        button.disabled = false;
+      }
+    });
+    card.append(eyebrow, title, copy, input, button, status);
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+  };
+  const run = async () => {
+    try {
+      const response = await fetch("/api/v1/session", {credentials: "same-origin"});
+      if (response.status === 401) mountPanel("");
+    } catch {}
+  };
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", run, {once: true});
+  } else {
+    run();
+  }
+})();
+</script>"#;
+
 /// Error returned when the local listener cannot start or serve.
 #[derive(Debug)]
 pub enum ServerError {
@@ -430,7 +517,11 @@ fn escape_html(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-async fn web_index(config: AppConfig, live: LiveDependencies) -> impl IntoResponse {
+async fn web_index(
+    config: AppConfig,
+    live: LiveDependencies,
+    remote_bootstrap_enabled: bool,
+) -> impl IntoResponse {
     let report = compute_report(config, live).await;
     let mode = report.mode.as_str();
     let status = report.status.as_str();
@@ -442,13 +533,18 @@ async fn web_index(config: AppConfig, live: LiveDependencies) -> impl IntoRespon
     let runtime_status = format!(
         "<aside id=\"terminalq-runtime-status\" data-mode=\"{mode}\" data-status=\"{status}\" aria-live=\"polite\"><p>Mode: {mode}</p><p>Status: {status}</p>{remediation}</aside>"
     );
+    let scripts = if remote_bootstrap_enabled {
+        format!("{BOOTSTRAP_RELAY_SCRIPT}{REMOTE_BOOTSTRAP_SCRIPT}")
+    } else {
+        BOOTSTRAP_RELAY_SCRIPT.to_owned()
+    };
     let body = WEB_INDEX_HTML
         .replacen(
             "<div id=\"root\"></div>",
             &format!("{runtime_status}<div id=\"root\"></div>"),
             1,
         )
-        .replacen("</body>", &format!("{BOOTSTRAP_RELAY_SCRIPT}</body>"), 1);
+        .replacen("</body>", &format!("{scripts}</body>"), 1);
     (
         [
             (CONTENT_TYPE, "text/html; charset=utf-8"),
@@ -769,13 +865,15 @@ fn router_with_components(
         crate::config::Mode::Synthetic => PolicyMode::Synthetic,
         crate::config::Mode::Live => PolicyMode::Live,
     };
+    let allowed_origin = auth.allowed_origin().cloned();
+    let remote_bootstrap_enabled = allowed_origin.is_some();
     let default_journal_path = default_journal_path_for_store(&config.store_path());
     let index_config = config.clone();
     let index_live = live.clone();
     let index = move || {
         let config = index_config.clone();
         let live = index_live.clone();
-        async move { web_index(config, live).await }
+        async move { web_index(config, live, remote_bootstrap_enabled).await }
     };
 
     let health_config = config.clone();
@@ -980,10 +1078,16 @@ fn router_with_components(
     if let Some(cancel_router) = run_cancel_fallback {
         app = app.fallback_service(cancel_router);
     }
-    app.layer(Extension(runtime_cancel_hook))
+    let app = app
+        .layer(Extension(runtime_cancel_hook))
         .layer(middleware::from_fn(
             crate::policy_guard::enforce_request_safety,
-        ))
+        ));
+    if let Some(allowed_origin) = allowed_origin {
+        app.layer(Extension(allowed_origin))
+    } else {
+        app
+    }
 }
 
 async fn wake_event_dispatcher_on_mutation(

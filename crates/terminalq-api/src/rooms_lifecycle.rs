@@ -15,7 +15,8 @@ use crate::errors::{
     ProblemFieldError, sanitize_problem_instance,
 };
 use crate::policy_guard::{
-    apply_no_store_headers, extract_client_supplied_principals, validate_loopback_host_and_origin,
+    AllowedOrigin, apply_no_store_headers, extract_client_supplied_principals,
+    validate_request_host_and_origin,
 };
 use crate::routes;
 use crate::submission::{ExpectedRevision, INVALID_REVISION_MARKER, deserialize_non_null_revision};
@@ -423,7 +424,10 @@ pub struct RoomPromoteRequest {
 
 async fn enforce_rooms_request_safety(request: Request, next: Next) -> Response {
     let instance = safe_rooms_request_instance(request.uri().path());
-    if let Err(code) = validate_loopback_host_and_origin(request.headers(), request.method()) {
+    let allowed_origin = request.extensions().get::<AllowedOrigin>();
+    if let Err(code) =
+        validate_request_host_and_origin(request.headers(), request.method(), allowed_origin)
+    {
         let mut response = ProblemDetails::forbidden(code, &instance).into_response();
         apply_no_store_headers(&mut response);
         return response;

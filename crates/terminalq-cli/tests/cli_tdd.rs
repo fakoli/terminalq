@@ -1834,3 +1834,151 @@ fn concurrent_setup_and_start_serialize_without_store_corruption() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[cfg(unix)]
+#[test]
+fn start_with_allowed_origin_creates_private_remote_handoff_and_accepts_https_origin() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const ALLOWED_ORIGIN: &str = "https://desk.example.test:7313";
+    let home = scratch_home("remote-origin");
+    let home_arg = home.to_string_lossy().to_string();
+
+    let bad_scheme = run_tq(&[
+        "start",
+        "--home",
+        &home_arg,
+        "--mode",
+        "synthetic",
+        "--port",
+        "0",
+        "--allowed-origin",
+        "http://desk.example.test:7313",
+    ]);
+    assert_eq!(bad_scheme.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_scheme.stderr).contains("invalid allowed origin"));
+
+    let setup_with_origin = run_tq(&[
+        "setup",
+        "--home",
+        &home_arg,
+        "--mode",
+        "synthetic",
+        "--allowed-origin",
+        ALLOWED_ORIGIN,
+    ]);
+    assert_eq!(setup_with_origin.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&setup_with_origin.stderr)
+            .contains("--allowed-origin is only valid for start")
+    );
+
+    let mut child_process = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "start",
+            "--home",
+            &home_arg,
+            "--mode",
+            "synthetic",
+            "--port",
+            "0",
+            "--allowed-origin",
+            ALLOWED_ORIGIN,
+        ])
+        .env_remove("TERMINALQ_MODE")
+        .env_remove("TERMINALQ_HOME")
+        .env_remove("TERMINALQ_PORT")
+        .env_remove("TERMINALQ_ALLOWED_ORIGIN")
+        .env("TERMINALQ_BROWSER", "")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tq start --allowed-origin");
+    let stdout = child_process.stdout.take().expect("stdout pipe");
+    let _child_guard = ChildGuard(child_process);
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    reader.read_line(&mut ready_line).expect("read readiness");
+    assert!(ready_line.starts_with("TerminalQ ready: http://127.0.0.1:"));
+    assert!(ready_line.contains(&format!("allowed_origin={ALLOWED_ORIGIN}")));
+    let url = ready_line
+        .split_whitespace()
+        .find(|part| part.starts_with("http://127.0.0.1:"))
+        .expect("ready URL");
+    let address = url.strip_prefix("http://").expect("http URL");
+    let handoff_path_raw = ready_line
+        .trim_end()
+        .split_once(" remote_handoff=")
+        .map(|(_, path)| path)
+        .expect("remote_handoff path");
+    let handoff_path = PathBuf::from(
+        handoff_path_raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .expect("quoted remote_handoff path"),
+    );
+    assert_eq!(
+        handoff_path.parent(),
+        Some(home.join("synthetic/runtime").as_path())
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&handoff_path)
+            .expect("remote handoff metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    let handoff_text = std::fs::read_to_string(&handoff_path).expect("read remote handoff");
+    let mut origin_line = None;
+    let mut secret_line = None;
+    let mut expires_line = None;
+    for line in handoff_text.lines() {
+        if let Some(v) = line.strip_prefix("origin=") {
+            origin_line = Some(v);
+        } else if let Some(v) = line.strip_prefix("bootstrap_secret=") {
+            secret_line = Some(v);
+        } else if let Some(v) = line.strip_prefix("expires_in_seconds=") {
+            expires_line = Some(v);
+        }
+    }
+    let secret = secret_line.expect("bootstrap_secret line");
+    assert_eq!(origin_line, Some(ALLOWED_ORIGIN));
+    assert!(
+        !handoff_text.contains("bootstrap_url="),
+        "remote handoff must never embed bootstrap secret in a URL"
+    );
+    assert_eq!(expires_line, Some("600"));
+    assert_eq!(secret.len(), 64);
+    assert!(!ready_line.contains(secret));
+    assert!(!handoff_path.to_string_lossy().contains(secret));
+
+    let body = format!(r#"{{"secret":"{secret}"}}"#);
+    let bootstrap_request = format!(
+        "POST /api/v1/session/bootstrap HTTP/1.1\r\nHost: {address}\r\nOrigin: {ALLOWED_ORIGIN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let established = http_request(address, &bootstrap_request);
+    assert!(established.starts_with("HTTP/1.1 200"));
+    let session_cookies = header_values(&established, "set-cookie");
+    assert_eq!(session_cookies.len(), 1);
+    let cookie_attrs = session_cookies[0]
+        .split_once(';')
+        .map_or("", |(_, attrs)| attrs);
+    assert!(
+        session_cookies[0].ends_with("; HttpOnly; Secure; SameSite=Strict; Path=/api/v1"),
+        "expected Secure session cookie suffix, got attributes: ;{cookie_attrs}"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while handoff_path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        !handoff_path.exists(),
+        "remote handoff file must be deleted after bootstrap exchange"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}

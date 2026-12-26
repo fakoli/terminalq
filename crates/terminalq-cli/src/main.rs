@@ -63,7 +63,7 @@ fn main() {
         return;
     }
     let flags = parse_flags(&args[1..]);
-    let (home, mode, port) = match flags {
+    let (home, mode, port, allowed_origin) = match flags {
         Ok(parsed) => parsed,
         Err(message) => {
             eprintln!("error: {message}");
@@ -72,6 +72,10 @@ fn main() {
     };
     if command == "setup" && port.is_some() {
         eprintln!("error: --port is only valid for start or diagnose");
+        std::process::exit(2);
+    }
+    if command != "start" && allowed_origin.is_some() {
+        eprintln!("error: --allowed-origin is only valid for start");
         std::process::exit(2);
     }
     match command {
@@ -115,10 +119,11 @@ fn main() {
             }
         }
         "start" => {
-            let config = match terminalq_cli::config::CliConfig::resolve(
+            let config = match terminalq_cli::config::CliConfig::resolve_start(
                 home,
                 mode.as_deref(),
                 port.as_deref(),
+                allowed_origin.as_deref(),
             ) {
                 Ok(config) => config,
                 Err(error) => {
@@ -126,9 +131,12 @@ fn main() {
                     std::process::exit(2);
                 }
             };
-            if let Err(error) =
-                terminalq_cli::start::run_blocking(&config.app, &config.live, config.port)
-            {
+            if let Err(error) = terminalq_cli::start::run_blocking_with_allowed_origin(
+                &config.app,
+                &config.live,
+                config.port,
+                config.allowed_origin,
+            ) {
                 eprintln!("error: {error}");
                 std::process::exit(1);
             }
@@ -161,21 +169,27 @@ fn main() {
 
 fn print_usage() {
     println!(
-        "TerminalQ local lifecycle\n\nUsage:\n  tq setup [--home PATH] [--mode synthetic|live]\n  tq start [--home PATH] [--mode synthetic|live] [--port N]\n  tq diagnose [--home PATH] [--mode synthetic|live] [--port N]\n  tq portfolio import --file PATH [--targets PATH] [--watchlist PATH] [--home PATH] [--mode live] [--idempotency-key KEY] [--vault-ref REF] [--json]\n  tq admin migrate [--home PATH] [--mode synthetic|live] [--store PATH] [--check-only] [--json]\n  tq admin backup <create|verify|prune> [OPTIONS]\n  tq admin restore --backup PATH [--home PATH] [--mode synthetic|live] [--store PATH] [--journal PATH] [KEY_SOURCE] [--json]\n  tq --help\n\nDefaults:\n  mode: synthetic (deterministic, no external network; portfolio import requires live)\n  port: 7313 on 127.0.0.1 (use 0 for an ephemeral local port)\n  home: $TERMINALQ_HOME or ~/.terminalq-standalone\n\nEnvironment overrides: TERMINALQ_HOME, TERMINALQ_MODE, TERMINALQ_PORT,\nTERMINALQ_BROWSER (browser launcher executable), TERMINALQ_LIVE_OPT_IN,\nTERMINALQ_LIVE_ENDPOINT. Explicit --mode overrides TERMINALQ_MODE. Synthetic and\nlive state live under separate home subdirectories."
+        "TerminalQ local lifecycle\n\nUsage:\n  tq setup [--home PATH] [--mode synthetic|live]\n  tq start [--home PATH] [--mode synthetic|live] [--port N] [--allowed-origin HTTPS_ORIGIN]\n  tq diagnose [--home PATH] [--mode synthetic|live] [--port N]\n  tq portfolio import --file PATH [--targets PATH] [--watchlist PATH] [--home PATH] [--mode live] [--idempotency-key KEY] [--vault-ref REF] [--json]\n  tq admin migrate [--home PATH] [--mode synthetic|live] [--store PATH] [--check-only] [--json]\n  tq admin backup <create|verify|prune> [OPTIONS]\n  tq admin restore --backup PATH [--home PATH] [--mode synthetic|live] [--store PATH] [--journal PATH] [KEY_SOURCE] [--json]\n  tq --help\n\nDefaults:\n  mode: synthetic (deterministic, no external network; portfolio import requires live)\n  port: 7313 on 127.0.0.1 (use 0 for an ephemeral local port)\n  home: $TERMINALQ_HOME or ~/.terminalq-standalone\n\nEnvironment overrides: TERMINALQ_HOME, TERMINALQ_MODE, TERMINALQ_PORT,\nTERMINALQ_ALLOWED_ORIGIN, TERMINALQ_BROWSER (browser launcher executable),\nTERMINALQ_LIVE_OPT_IN, TERMINALQ_LIVE_ENDPOINT. Explicit --mode overrides\nTERMINALQ_MODE. Synthetic and live state live under separate home subdirectories."
     );
 }
 
-type ParsedFlags = (Option<std::path::PathBuf>, Option<String>, Option<String>);
+type ParsedFlags = (
+    Option<std::path::PathBuf>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
 
 fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
     let mut home = None;
     let mut mode = None;
     let mut port = None;
+    let mut allowed_origin = None;
     let mut index = 0;
     while index < args.len() {
         let flag = args[index].as_str();
         match flag {
-            "--home" | "--mode" | "--port" => {
+            "--home" | "--mode" | "--port" | "--allowed-origin" => {
                 let value = args.get(index + 1).cloned();
                 let Some(value) = value else {
                     return Err(format!("missing value for {flag}"));
@@ -189,6 +203,12 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
                     }
                     "--mode" => mode = Some(value),
                     "--port" => port = Some(value),
+                    "--allowed-origin" => {
+                        if value.trim().is_empty() {
+                            return Err("empty value for --allowed-origin".to_owned());
+                        }
+                        allowed_origin = Some(value);
+                    }
                     _ => {}
                 }
             }
@@ -196,7 +216,7 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
         }
         index += 2;
     }
-    Ok((home, mode, port))
+    Ok((home, mode, port, allowed_origin))
 }
 
 #[cfg(test)]

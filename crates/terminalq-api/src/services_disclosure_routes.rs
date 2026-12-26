@@ -33,7 +33,8 @@ use crate::errors::{
     ProblemFieldError, sanitize_problem_instance,
 };
 use crate::policy_guard::{
-    apply_no_store_headers, extract_client_supplied_principals, validate_loopback_host_and_origin,
+    AllowedOrigin, apply_no_store_headers, extract_client_supplied_principals,
+    validate_request_host_and_origin,
 };
 use crate::rooms_lifecycle::{
     RoomPromotionHookContext, RoomPromotionPrivacyHook, RoomsLifecycleState,
@@ -1266,7 +1267,10 @@ pub fn compose_privacy_router(
 
 async fn enforce_privacy_request_safety(request: Request, next: Next) -> Response {
     let instance = safe_privacy_request_instance(request.uri().path());
-    if let Err(code) = validate_loopback_host_and_origin(request.headers(), request.method()) {
+    let allowed_origin = request.extensions().get::<AllowedOrigin>();
+    if let Err(code) =
+        validate_request_host_and_origin(request.headers(), request.method(), allowed_origin)
+    {
         let mut response = ProblemDetails::forbidden(code, &instance).into_response();
         apply_no_store_headers(&mut response);
         return response;

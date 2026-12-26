@@ -5,9 +5,10 @@ use crate::errors::{
     BootstrapUnauthorizedCode, ForbiddenCode, NotFoundCode, ProblemDetails, safe_known_instance,
     sanitize_problem_instance,
 };
+use crate::policy_guard::{AllowedOrigin, validate_request_host_and_origin};
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, Request, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -27,6 +28,7 @@ const ROOM_SNAPSHOT_PATH: &str = "/api/v1/rooms/{room_id}/snapshot";
 const UNKNOWN_PATH: &str = "/unknown";
 const COOKIE_NAME: &str = "tq_session";
 const COOKIE_SUFFIX: &str = "; HttpOnly; SameSite=Strict; Path=/api/v1";
+const SECURE_COOKIE_SUFFIX: &str = "; HttpOnly; Secure; SameSite=Strict; Path=/api/v1";
 
 #[derive(Clone)]
 struct RouteState {
@@ -137,8 +139,11 @@ fn build_router(state: RouteState, include_snapshot: bool) -> Router {
 /// Rejects DNS-rebinding and cross-origin requests before any route reads a body.
 pub async fn enforce_local_request(request: Request, next: Next) -> Response {
     let instance = safe_known_instance(request.uri().path());
-    if let Err(code) = trusted_request(request.headers(), request.method().as_str() != "GET") {
-        return forbidden(code, instance);
+    let allowed_origin = request.extensions().get::<AllowedOrigin>();
+    if let Err(code) =
+        validate_request_host_and_origin(request.headers(), request.method(), allowed_origin)
+    {
+        return ProblemDetails::forbidden(code, instance).into_response();
     }
     next.run(request).await
 }
@@ -183,8 +188,17 @@ async fn bootstrap(
         );
     }
 
+    let secure_cookie = state.auth.allowed_origin().is_some_and(|allowed| {
+        headers
+            .get(ORIGIN)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|origin| AllowedOrigin::parse(origin).ok())
+            .is_some_and(|origin| &origin == allowed)
+    });
     match state.auth.exchange(&payload.secret) {
-        Ok(established) => bootstrap_success(established.session, &established.credential),
+        Ok(established) => {
+            bootstrap_success(established.session, &established.credential, secure_cookie)
+        }
         Err(AuthError::InvalidBootstrapSecret) => ProblemDetails::bootstrap_unauthorized(
             BootstrapUnauthorizedCode::InvalidBootstrapSecret,
             uri.path(),
@@ -408,9 +422,14 @@ fn preference_error(error: PreferenceError, instance: &'static str) -> Response 
     }
 }
 
-fn bootstrap_success(session: Session, credential: &str) -> Response {
+fn bootstrap_success(session: Session, credential: &str, secure_cookie: bool) -> Response {
     let mut response = json_response(StatusCode::OK, session);
-    let cookie = format!("{COOKIE_NAME}={credential}{COOKIE_SUFFIX}");
+    let suffix = if secure_cookie {
+        SECURE_COOKIE_SUFFIX
+    } else {
+        COOKIE_SUFFIX
+    };
+    let cookie = format!("{COOKIE_NAME}={credential}{suffix}");
     let Ok(value) = HeaderValue::from_str(&cookie) else {
         return internal_problem(BOOTSTRAP_PATH);
     };
@@ -487,69 +506,6 @@ pub(crate) fn is_application_json(headers: &HeaderMap) -> bool {
             .eq_ignore_ascii_case("application/json")
 }
 
-fn trusted_request(headers: &HeaderMap, require_origin: bool) -> Result<(), &'static str> {
-    let mut hosts = headers.get_all(HOST).iter();
-    let host = hosts
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .and_then(normalize_authority)
-        .ok_or("forbidden_host")?;
-    if hosts.next().is_some() {
-        return Err("forbidden_host");
-    }
-
-    let mut origins = headers.get_all(ORIGIN).iter();
-    let origin = origins.next();
-    if origins.next().is_some() {
-        return Err("forbidden_origin");
-    }
-    match origin {
-        Some(value) => {
-            let value = value.to_str().map_err(|_| "forbidden_origin")?;
-            let authority = value
-                .strip_prefix("http://")
-                .and_then(normalize_authority)
-                .ok_or("forbidden_origin")?;
-            if authority != host {
-                return Err("forbidden_origin");
-            }
-        }
-        None if require_origin => return Err("forbidden_origin"),
-        None => {}
-    }
-    Ok(())
-}
-
-fn normalize_authority(value: &str) -> Option<String> {
-    if value.is_empty()
-        || value.bytes().any(|byte| byte.is_ascii_whitespace())
-        || value.contains(['/', '?', '#', '@'])
-    {
-        return None;
-    }
-    let (host, port) = match value.rsplit_once(':') {
-        Some((host, port)) if !host.contains(':') => {
-            if port.is_empty()
-                || !port.bytes().all(|byte| byte.is_ascii_digit())
-                || port.parse::<u16>().ok()? == 0
-            {
-                return None;
-            }
-            (host, Some(port))
-        }
-        Some(_) => return None,
-        None => (value, None),
-    };
-    let host = host.to_ascii_lowercase();
-    if host != "127.0.0.1" && host != "localhost" {
-        return None;
-    }
-    Some(match port {
-        Some(port) => format!("{host}:{port}"),
-        None => host,
-    })
-}
-
 pub(crate) fn session_cookie(headers: &HeaderMap) -> Option<&str> {
     named_cookie(headers, COOKIE_NAME)
 }
@@ -599,12 +555,13 @@ mod tests {
 
     #[test]
     fn authority_parser_accepts_only_explicit_loopback_names() {
+        use crate::policy_guard::normalize_loopback_authority;
         assert_eq!(
-            normalize_authority("127.0.0.1:7313").as_deref(),
+            normalize_loopback_authority("127.0.0.1:7313").as_deref(),
             Some("127.0.0.1:7313")
         );
         assert_eq!(
-            normalize_authority("LOCALHOST:7313").as_deref(),
+            normalize_loopback_authority("LOCALHOST:7313").as_deref(),
             Some("localhost:7313")
         );
         for rejected in [
@@ -616,7 +573,7 @@ mod tests {
             "user@localhost:7313",
         ] {
             assert!(
-                normalize_authority(rejected).is_none(),
+                normalize_loopback_authority(rejected).is_none(),
                 "accepted {rejected}"
             );
         }
