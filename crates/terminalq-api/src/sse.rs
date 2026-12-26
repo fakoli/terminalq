@@ -631,24 +631,7 @@ impl EventHub {
         let Ok(mut inner) = self.inner.lock() else {
             return 0;
         };
-        let room_id = room_id.as_str();
-        inner
-            .pending_overflow
-            .retain(|key, _| key.room_id != room_id);
-        let mut reset_count = 0;
-        inner.subscribers.retain(|_, subscriber| {
-            if subscriber.key.room_id == room_id {
-                subscriber.reset_signal.store(
-                    ResetReason::AuthorizationChanged.signal_code(),
-                    Ordering::Release,
-                );
-                reset_count += 1;
-                false
-            } else {
-                true
-            }
-        });
-        reset_count
+        authorization_changed_room_locked(&mut inner, room_id.as_str())
     }
 
     fn reset_room(&self, room_id: &RoomId, reason: ResetReason) -> PublishDisposition {
@@ -681,23 +664,7 @@ impl EventHub {
         };
         let room_id = event.room_id().as_str();
         if event.event_type() == "room.expired" {
-            inner
-                .pending_overflow
-                .retain(|key, _| key.room_id != room_id);
-            let mut reset = false;
-            inner.subscribers.retain(|_, subscriber| {
-                if subscriber.key.room_id == room_id {
-                    subscriber.reset_signal.store(
-                        ResetReason::AuthorizationChanged.signal_code(),
-                        Ordering::Release,
-                    );
-                    reset = true;
-                    false
-                } else {
-                    true
-                }
-            });
-            return if reset {
+            return if authorization_changed_room_locked(&mut inner, room_id) > 0 {
                 PublishDisposition::Delivered
             } else {
                 PublishDisposition::NoSubscribers
@@ -803,6 +770,26 @@ impl EventHub {
             PublishDisposition::NoSubscribers
         }
     }
+}
+
+fn authorization_changed_room_locked(inner: &mut HubInner, room_id: &str) -> usize {
+    inner
+        .pending_overflow
+        .retain(|key, _| key.room_id != room_id);
+    let mut reset_count = 0;
+    inner.subscribers.retain(|_, subscriber| {
+        if subscriber.key.room_id == room_id {
+            subscriber.reset_signal.store(
+                ResetReason::AuthorizationChanged.signal_code(),
+                Ordering::Release,
+            );
+            reset_count += 1;
+            false
+        } else {
+            true
+        }
+    });
+    reset_count
 }
 
 fn remove_pending_overflow(inner: &mut HubInner, key: &SubscriptionKey, generation: u64) {
@@ -1305,7 +1292,10 @@ impl RoomEventStream {
 
             let next_wake = match self.expires_at {
                 Some(exp) => {
-                    let remaining = (exp - self.clock.now()).to_std().unwrap_or(Duration::ZERO);
+                    let remaining = (exp - self.clock.now())
+                        .to_std()
+                        .unwrap_or(Duration::ZERO)
+                        .max(Duration::from_millis(1));
                     self.next_heartbeat.min(Instant::now() + remaining)
                 }
                 None => self.next_heartbeat,
@@ -1314,47 +1304,6 @@ impl RoomEventStream {
             tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(next_wake) => {
-                    if let Some(exp) = self.expires_at
-                        && self.clock.now() >= exp
-                    {
-                        match self
-                            .store
-                            .authorize_room_with_boundary_at(
-                                &self.principal_id,
-                                &self.room_id,
-                                self.clock.now(),
-                            )
-                            .await
-                        {
-                            Ok(boundary) => {
-                                self.expires_at = boundary.expires_at;
-                                self.history_visible_from_seq = boundary.history_visible_from_seq;
-                            }
-                            Err(EventStoreError::Unauthorized | EventStoreError::RoomNotFound) => {
-                                return Some(
-                                    self.close_with_reset(ResetReason::AuthorizationChanged),
-                                );
-                            }
-                            Err(_) => {
-                                self.close();
-                                return None;
-                            }
-                        }
-                    }
-                    if Instant::now() >= self.next_heartbeat {
-                        if let Err(EventStoreError::Unauthorized | EventStoreError::RoomNotFound) =
-                            self.store
-                                .authorize_room_with_boundary_at(
-                                    &self.principal_id,
-                                    &self.room_id,
-                                    self.clock.now(),
-                                )
-                                .await
-                        {
-                            return Some(self.close_with_reset(ResetReason::AuthorizationChanged));
-                        }
-                        return Some(self.heartbeat_frame());
-                    }
                     continue;
                 }
                 maybe_event = self.receiver.recv() => {

@@ -114,6 +114,8 @@ pub struct RoomsTurnsState {
     turn_store: TurnStore,
     handoffs: Arc<HandoffCoordinator>,
     rebrief: Arc<MandateRebriefEngine>,
+    custom_handoffs: bool,
+    custom_rebrief: bool,
     runtime_cancellation_hook: Option<RuntimeCancellationHook>,
     dispatcher: Option<EventDispatchHandle>,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
@@ -142,6 +144,8 @@ impl RoomsTurnsState {
             turn_store,
             handoffs,
             rebrief,
+            custom_handoffs: false,
+            custom_rebrief: false,
             runtime_cancellation_hook: None,
             dispatcher: None,
             clock: Arc::new(|| DateTime::<Utc>::from(std::time::SystemTime::now())),
@@ -155,25 +159,35 @@ impl RoomsTurnsState {
     }
 
     /// Overrides the wall clock for deterministic expiry, budget and timestamp tests.
+    ///
+    /// Rebuilds the default `HandoffCoordinator` and `MandateRebriefEngine` with
+    /// the injected clock unless custom instances were explicitly attached via
+    /// [`Self::with_handoffs`] or [`Self::with_rebrief`]. Call `with_clock`
+    /// before attaching custom coordinators if they should share the default
+    /// coordinator wiring.
     pub fn with_clock(mut self, clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static) -> Self {
         let shared: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> = Arc::new(clock);
         let scheduler_clock: Arc<dyn SchedulerClock> = Arc::new(ClosureSchedulerClock {
             clock: Arc::clone(&shared),
         });
-        self.handoffs = Arc::new(
-            HandoffCoordinator::new()
-                .with_clock(Arc::clone(&scheduler_clock))
-                .with_turn_store(self.turn_store.clone())
-                .with_bot_run_store(BotRunStore::new(self.pool.clone()))
-                .with_approval_store(ApprovalStore::new(self.pool.clone()))
-                .with_tool_call_store(ToolCallStore::new(self.pool.clone())),
-        );
-        self.rebrief = Arc::new(
-            MandateRebriefEngine::new(AtomicMutationStore::new(self.pool.clone()))
-                .with_lifecycle_store(self.lifecycle_store.clone())
-                .with_turn_store(self.turn_store.clone())
-                .with_clock(scheduler_clock),
-        );
+        if !self.custom_handoffs {
+            self.handoffs = Arc::new(
+                HandoffCoordinator::new()
+                    .with_clock(Arc::clone(&scheduler_clock))
+                    .with_turn_store(self.turn_store.clone())
+                    .with_bot_run_store(BotRunStore::new(self.pool.clone()))
+                    .with_approval_store(ApprovalStore::new(self.pool.clone()))
+                    .with_tool_call_store(ToolCallStore::new(self.pool.clone())),
+            );
+        }
+        if !self.custom_rebrief {
+            self.rebrief = Arc::new(
+                MandateRebriefEngine::new(AtomicMutationStore::new(self.pool.clone()))
+                    .with_lifecycle_store(self.lifecycle_store.clone())
+                    .with_turn_store(self.turn_store.clone())
+                    .with_clock(scheduler_clock),
+            );
+        }
         self.clock = shared;
         self
     }
@@ -197,6 +211,7 @@ impl RoomsTurnsState {
     /// pre-populated runtime coordinator).
     pub fn with_handoffs(mut self, handoffs: Arc<HandoffCoordinator>) -> Self {
         self.handoffs = handoffs;
+        self.custom_handoffs = true;
         self
     }
 
@@ -204,6 +219,7 @@ impl RoomsTurnsState {
     /// a seeded mandate coordinator).
     pub fn with_rebrief(mut self, rebrief: Arc<MandateRebriefEngine>) -> Self {
         self.rebrief = rebrief;
+        self.custom_rebrief = true;
         self
     }
 
@@ -377,27 +393,39 @@ async fn list_turns(
         .await
     {
         Ok(mut record) => {
-            let visible_from =
-                load_caller_history_visible_from_seq(&state.pool, &room_id, &actor).await;
-            let max_items = usize::try_from(limit.unwrap_or(50)).unwrap_or(50);
-            let existing_ids: HashSet<String> =
-                record.turns.iter().map(|t| t.turn_id.clone()).collect();
-            for rebrief_turn in state.rebrief.list_rebrief_turns(&room_id) {
-                if record.turns.len() >= max_items {
-                    break;
-                }
-                if existing_ids.contains(&rebrief_turn.turn_id) {
-                    continue;
-                }
-                if rebrief_turn.input_cutoff_seq < visible_from {
-                    continue;
-                }
-                if let Some(filter) = status_filter
-                    && rebrief_turn.status != filter.as_str()
+            let rebrief_turns = state.rebrief.list_rebrief_turns(&room_id);
+            if !rebrief_turns.is_empty() {
+                let visible_from = match load_caller_history_visible_from_seq(
+                    &state.pool,
+                    &room_id,
+                    &actor,
+                    &instance,
+                )
+                .await
                 {
-                    continue;
+                    Ok(seq) => seq,
+                    Err(response) => return response,
+                };
+                let max_items = usize::try_from(limit.unwrap_or(50)).unwrap_or(50);
+                let existing_ids: HashSet<String> =
+                    record.turns.iter().map(|t| t.turn_id.clone()).collect();
+                for rebrief_turn in rebrief_turns {
+                    if record.turns.len() >= max_items {
+                        break;
+                    }
+                    if existing_ids.contains(&rebrief_turn.turn_id) {
+                        continue;
+                    }
+                    if rebrief_turn.input_cutoff_seq < visible_from {
+                        continue;
+                    }
+                    if let Some(filter) = status_filter
+                        && rebrief_turn.status != filter.as_str()
+                    {
+                        continue;
+                    }
+                    record.turns.push(rebrief_turn);
                 }
-                record.turns.push(rebrief_turn);
             }
             json_no_store(StatusCode::OK, record)
         }
@@ -444,8 +472,17 @@ async fn get_turn(
             {
                 return lifecycle_error_response(&instance, err, false);
             }
-            let visible_from =
-                load_caller_history_visible_from_seq(&state.pool, &room_id, &actor).await;
+            let visible_from = match load_caller_history_visible_from_seq(
+                &state.pool,
+                &room_id,
+                &actor,
+                &instance,
+            )
+            .await
+            {
+                Ok(seq) => seq,
+                Err(response) => return response,
+            };
             if let Some(turn) = state
                 .rebrief
                 .list_rebrief_turns(&room_id)
@@ -751,19 +788,24 @@ async fn create_handoff(
         idempotency_key,
     }) {
         Ok(result) => {
-            let committed_revision = if !result.idempotent_replay {
-                match persist_accepted_handoff(&state.pool, &room_id, &actor, &result, &now).await {
-                    Ok(rev) => {
-                        state.wake_dispatcher();
-                        rev
-                    }
-                    Err(_) => return ProblemDetails::unavailable(&instance).into_response(),
-                }
-            } else {
-                load_room_revision(&state.pool, &room_id)
-                    .await
-                    .unwrap_or(result.room_revision)
+            // Ensure durable SQL persistence and event emission on both fresh
+            // commits and idempotent retries after a prior transient SQL failure
+            // (avoiding lost durable writes on retry while staying idempotent).
+            let (committed_revision, did_persist) = match ensure_accepted_handoff_persisted(
+                &state.pool,
+                &room_id,
+                &actor,
+                &result,
+                &now,
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(_) => return ProblemDetails::unavailable(&instance).into_response(),
             };
+            if did_persist {
+                state.wake_dispatcher();
+            }
             json_no_store(
                 StatusCode::CREATED,
                 RoomHandoffResponse {
@@ -776,9 +818,12 @@ async fn create_handoff(
         }
         Err(error) => {
             if let Some(rejected) = error.visible_rejected_handoff() {
-                let _ =
-                    persist_rejected_handoff(&state.pool, &room_id, &actor, rejected, &now).await;
-                state.wake_dispatcher();
+                match persist_rejected_handoff(&state.pool, &room_id, &actor, rejected, &now).await
+                {
+                    Ok(true) => state.wake_dispatcher(),
+                    Ok(false) => {}
+                    Err(_) => return ProblemDetails::unavailable(&instance).into_response(),
+                }
             }
             handoff_error_response(&instance, error)
         }
@@ -920,17 +965,24 @@ async fn rebrief_briefing(
         .await
     {
         Ok(result) => {
-            let room_revision = if !result.idempotent_replay {
-                let rev = persist_rebrief_turn_event(&state.pool, &room_id, &actor, &result, &now)
-                    .await
-                    .unwrap_or(result.room_revision);
-                state.wake_dispatcher();
-                rev
-            } else {
-                load_room_revision(&state.pool, &room_id)
-                    .await
-                    .unwrap_or(result.room_revision)
+            // Ensure the durable `turn.updated` event is persisted atomically
+            // on both fresh commits and idempotent retries after a prior SQL
+            // failure; never swallow persistence errors or emit duplicates.
+            let (room_revision, did_persist) = match ensure_rebrief_turn_event_persisted(
+                &state.pool,
+                &room_id,
+                &actor,
+                &result,
+                &now,
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(_) => return ProblemDetails::unavailable(&instance).into_response(),
             };
+            if did_persist {
+                state.wake_dispatcher();
+            }
             json_no_store(
                 StatusCode::CREATED,
                 RoomRebriefResponse {
@@ -1156,19 +1208,43 @@ async fn load_caller_history_visible_from_seq(
     pool: &SqlitePool,
     room_id: &RoomId,
     actor: &PrincipalId,
-) -> u64 {
-    sqlx::query_scalar::<_, i64>(
-        "SELECT history_visible_from_seq FROM room_member_details \
+    instance: &str,
+) -> Result<u64, Response> {
+    let detail: Option<(String, i64)> = sqlx::query_as(
+        "SELECT status, history_visible_from_seq FROM room_member_details \
          WHERE room_id = ? AND principal_id = ?",
     )
     .bind(room_id.as_str())
     .bind(actor.as_str())
     .fetch_optional(pool)
     .await
-    .ok()
-    .flatten()
-    .and_then(|v| u64::try_from(v).ok())
-    .unwrap_or(0)
+    .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
+
+    if let Some((status, visible_from)) = detail {
+        if status != "active" {
+            return Err(
+                ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response(),
+            );
+        }
+        return u64::try_from(visible_from)
+            .map_err(|_| ProblemDetails::unavailable(instance).into_response());
+    }
+
+    // Legacy seeded rooms (e.g. `room_night_wire`) may carry membership solely in
+    // `room_members` with an implicit boundary of 0; fail closed if absent.
+    let is_member: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM room_members WHERE room_id = ? AND principal_id = ?)",
+    )
+    .bind(room_id.as_str())
+    .bind(actor.as_str())
+    .fetch_one(pool)
+    .await
+    .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
+    if is_member {
+        Ok(0)
+    } else {
+        Err(ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response())
+    }
 }
 
 async fn load_room_revision(pool: &SqlitePool, room_id: &RoomId) -> Option<u64> {
@@ -1181,18 +1257,39 @@ async fn load_room_revision(pool: &SqlitePool, room_id: &RoomId) -> Option<u64> 
         .and_then(|v| u64::try_from(v).ok())
 }
 
-async fn persist_accepted_handoff(
+async fn ensure_accepted_handoff_persisted(
     pool: &SqlitePool,
     room_id: &RoomId,
     actor: &PrincipalId,
     result: &RoomHandoffResult,
     now: &str,
-) -> Result<u64, sqlx::Error> {
+) -> Result<(u64, bool), sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let already_persisted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM room_handoffs WHERE room_id = ? AND handoff_id = ?)",
+    )
+    .bind(room_id.as_str())
+    .bind(&result.handoff.handoff_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if already_persisted {
+        let rev: Option<i64> =
+            sqlx::query_scalar("SELECT revision FROM room_mutation_heads WHERE room_id = ?")
+                .bind(room_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        return Ok((
+            rev.and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(result.room_revision),
+            false,
+        ));
+    }
+
     let planned_json = serde_json::to_string(&result.turn.planned_bot_principal_ids)
         .unwrap_or_else(|_| "[]".to_owned());
 
-    sqlx::query(
+    let turn_updated = sqlx::query(
         "UPDATE room_turns SET \
              revision = ?, \
              planned_bot_principal_ids_json = ?, \
@@ -1212,10 +1309,13 @@ async fn persist_accepted_handoff(
     .bind(&result.turn.turn_id)
     .execute(&mut *tx)
     .await?;
+    if turn_updated.rows_affected() != 1 {
+        return Err(sqlx::Error::RowNotFound);
+    }
 
     let child = &result.child_run;
-    sqlx::query(
-        "INSERT OR IGNORE INTO room_bot_runs ( \
+    let run_inserted = sqlx::query(
+        "INSERT INTO room_bot_runs ( \
              run_id, turn_id, room_id, bot_principal_id, status, revision, \
              execution_generation, queue_position, parent_run_id, hop_depth, \
              input_cutoff_seq, contribution_id, failure_reason, tool_calls_used, \
@@ -1242,10 +1342,13 @@ async fn persist_accepted_handoff(
     .bind(&child.created_at)
     .execute(&mut *tx)
     .await?;
+    if run_inserted.rows_affected() != 1 {
+        return Err(sqlx::Error::RowNotFound);
+    }
 
     let h = &result.handoff;
-    sqlx::query(
-        "INSERT OR IGNORE INTO room_handoffs ( \
+    let handoff_inserted = sqlx::query(
+        "INSERT INTO room_handoffs ( \
              handoff_id, turn_id, room_id, requester_principal_id, target_principal_id, \
              task, parent_run_id, originating_message_id, child_run_id, \
              result_contribution_id, hop_depth, status, rejection_reason, created_at \
@@ -1267,6 +1370,9 @@ async fn persist_accepted_handoff(
     .bind(&h.created_at)
     .execute(&mut *tx)
     .await?;
+    if handoff_inserted.rows_affected() != 1 {
+        return Err(sqlx::Error::RowNotFound);
+    }
 
     // Emit durable events: `handoff.created`, `bot.run.updated`, `turn.updated`.
     let (room_rev, seq1) = advance_room_head_tx(&mut tx, room_id, true).await?;
@@ -1350,7 +1456,10 @@ async fn persist_accepted_handoff(
     .await?;
 
     tx.commit().await?;
-    Ok(u64::try_from(room_rev).unwrap_or(result.room_revision))
+    Ok((
+        u64::try_from(room_rev).unwrap_or(result.room_revision),
+        true,
+    ))
 }
 
 async fn persist_rejected_handoff(
@@ -1359,15 +1468,45 @@ async fn persist_rejected_handoff(
     actor: &PrincipalId,
     rejected: &HandoffSummaryRecord,
     now: &str,
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     if rejected.requester_principal_id == rejected.target_principal_id
         || !(1..=2).contains(&rejected.hop_depth)
     {
-        return Ok(());
+        return Ok(false);
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let already_persisted: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM room_handoffs WHERE room_id = ? AND handoff_id = ?)",
+    )
+    .bind(room_id.as_str())
+    .bind(&rejected.handoff_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if already_persisted {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let refs_exist: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM room_turns WHERE room_id = ? AND turn_id = ?) \
+             AND EXISTS(SELECT 1 FROM room_bot_runs WHERE room_id = ? AND turn_id = ? AND run_id = ?) \
+             AND EXISTS(SELECT 1 FROM room_messages WHERE room_id = ? AND contribution_id = ?)",
+    )
+    .bind(room_id.as_str())
+    .bind(&rejected.turn_id)
+    .bind(room_id.as_str())
+    .bind(&rejected.turn_id)
+    .bind(&rejected.parent_run_id)
+    .bind(room_id.as_str())
+    .bind(&rejected.originating_message_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !refs_exist {
+        tx.commit().await?;
+        return Ok(false);
+    }
+
     let inserted = sqlx::query(
-        "INSERT OR IGNORE INTO room_handoffs ( \
+        "INSERT INTO room_handoffs ( \
              handoff_id, turn_id, room_id, requester_principal_id, target_principal_id, \
              task, parent_run_id, originating_message_id, child_run_id, \
              result_contribution_id, hop_depth, status, rejection_reason, created_at \
@@ -1390,48 +1529,76 @@ async fn persist_rejected_handoff(
     )
     .bind(&rejected.created_at)
     .execute(&mut *tx)
-    .await;
-    if inserted.is_ok() {
-        let (_, seq) = advance_room_head_tx(&mut tx, room_id, true).await?;
-        ensure_room_resource_tx(&mut tx, room_id, &rejected.handoff_id, now).await?;
-        let payload = serde_json::json!({
-            "handoff_id": rejected.handoff_id,
-            "turn_id": rejected.turn_id,
-            "requester_principal_id": rejected.requester_principal_id,
-            "target_principal_id": rejected.target_principal_id,
-            "parent_run_id": rejected.parent_run_id,
-            "originating_message_id": rejected.originating_message_id,
-            "hop_depth": rejected.hop_depth,
-            "status": "rejected",
-            "child_run_id": serde_json::Value::Null,
-            "result_contribution_id": serde_json::Value::Null,
-        });
-        append_durable_event_tx(
-            &mut tx,
-            room_id,
-            seq,
-            "handoff.created",
-            &rejected.handoff_id,
-            1,
-            "mutation",
-            Some(actor),
-            now,
-            &payload,
-        )
-        .await?;
-        tx.commit().await?;
+    .await?;
+    if inserted.rows_affected() != 1 {
+        return Err(sqlx::Error::RowNotFound);
     }
-    Ok(())
+    let (_, seq) = advance_room_head_tx(&mut tx, room_id, true).await?;
+    ensure_room_resource_tx(&mut tx, room_id, &rejected.handoff_id, now).await?;
+    let payload = serde_json::json!({
+        "handoff_id": rejected.handoff_id,
+        "turn_id": rejected.turn_id,
+        "requester_principal_id": rejected.requester_principal_id,
+        "target_principal_id": rejected.target_principal_id,
+        "parent_run_id": rejected.parent_run_id,
+        "originating_message_id": rejected.originating_message_id,
+        "hop_depth": rejected.hop_depth,
+        "status": "rejected",
+        "child_run_id": serde_json::Value::Null,
+        "result_contribution_id": serde_json::Value::Null,
+    });
+    append_durable_event_tx(
+        &mut tx,
+        room_id,
+        seq,
+        "handoff.created",
+        &rejected.handoff_id,
+        1,
+        "mutation",
+        Some(actor),
+        now,
+        &payload,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
-async fn persist_rebrief_turn_event(
+async fn ensure_rebrief_turn_event_persisted(
     pool: &SqlitePool,
     room_id: &RoomId,
     actor: &PrincipalId,
     result: &RoomRebriefResult,
     now: &str,
-) -> Result<u64, sqlx::Error> {
+) -> Result<(u64, bool), sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let rev_i64 = i64::try_from(result.turn.revision).unwrap_or(1);
+    let already_persisted: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 FROM durable_events \
+             WHERE room_id = ? AND event_type = 'turn.updated' \
+               AND entity_id = ? AND entity_revision = ? \
+         )",
+    )
+    .bind(room_id.as_str())
+    .bind(&result.turn.turn_id)
+    .bind(rev_i64)
+    .fetch_one(&mut *tx)
+    .await?;
+    if already_persisted {
+        let rev: Option<i64> =
+            sqlx::query_scalar("SELECT revision FROM room_mutation_heads WHERE room_id = ?")
+                .bind(room_id.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        return Ok((
+            rev.and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(result.room_revision),
+            false,
+        ));
+    }
+
     let (room_rev, seq) = advance_room_head_tx(&mut tx, room_id, true).await?;
     ensure_room_resource_tx(&mut tx, room_id, &result.turn.turn_id, now).await?;
     let payload = serde_json::json!({
@@ -1449,7 +1616,7 @@ async fn persist_rebrief_turn_event(
         seq,
         "turn.updated",
         &result.turn.turn_id,
-        i64::try_from(result.turn.revision).unwrap_or(1),
+        rev_i64,
         "mutation",
         Some(actor),
         now,
@@ -1457,7 +1624,10 @@ async fn persist_rebrief_turn_event(
     )
     .await?;
     tx.commit().await?;
-    Ok(u64::try_from(room_rev).unwrap_or(result.room_revision))
+    Ok((
+        u64::try_from(room_rev).unwrap_or(result.room_revision),
+        true,
+    ))
 }
 
 async fn load_sql_mandate_versions(

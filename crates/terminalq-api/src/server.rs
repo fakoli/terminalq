@@ -163,7 +163,6 @@ impl PreparedServerServices {
             progress_schedule: None,
             runtime_cancellation: self.runtime_cancellation,
             promotion_privacy_hook: None,
-            additional_auth: Vec::new(),
         }
     }
 }
@@ -179,7 +178,6 @@ pub struct ServerServices {
     progress_schedule: Option<ProgressSchedule>,
     runtime_cancellation: RuntimeCancellationRegistry,
     promotion_privacy_hook: Option<Arc<dyn RoomPromotionPrivacyHook>>,
-    additional_auth: Vec<AuthState>,
 }
 
 impl std::fmt::Debug for ServerServices {
@@ -196,7 +194,6 @@ impl std::fmt::Debug for ServerServices {
                 "has_promotion_privacy_hook",
                 &self.promotion_privacy_hook.is_some(),
             )
-            .field("additional_auth_count", &self.additional_auth.len())
             .finish()
     }
 }
@@ -236,13 +233,6 @@ impl ServerServices {
     /// enforces atomic privacy confirmation without duplicating the route.
     pub fn with_promotion_privacy_hook(mut self, hook: Arc<dyn RoomPromotionPrivacyHook>) -> Self {
         self.promotion_privacy_hook = Some(hook);
-        self
-    }
-
-    /// Registers an additional cookie-auth principal state across mounted room
-    /// sub-routers and SSE delivery for multi-principal integration tests.
-    pub fn with_additional_auth(mut self, auth: AuthState) -> Self {
-        self.additional_auth.push(auth);
         self
     }
 }
@@ -482,7 +472,6 @@ pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthSta
         None,
         RuntimeCancellationRegistry::new(),
         None,
-        Vec::new(),
     )
 }
 
@@ -504,7 +493,6 @@ pub fn router_with_auth_and_preferences(
         None,
         RuntimeCancellationRegistry::new(),
         None,
-        Vec::new(),
     )
 }
 
@@ -529,7 +517,6 @@ pub fn router_with_auth_and_runtime(
         None,
         runtime_cancellation,
         None,
-        Vec::new(),
     )
 }
 
@@ -551,7 +538,6 @@ pub fn router_with_auth_and_sse(
         None,
         RuntimeCancellationRegistry::new(),
         None,
-        Vec::new(),
     )
 }
 
@@ -577,7 +563,6 @@ pub fn router_with_auth_and_live(
         RuntimeCancellationRegistry::new(),
         None,
         None,
-        Vec::new(),
     )
 }
 
@@ -598,7 +583,6 @@ pub fn router_with_auth_and_services(
         progress_schedule,
         runtime_cancellation,
         promotion_privacy_hook,
-        additional_auth,
     } = services;
     let submission_dispatcher = dispatcher.handle();
     router_with_optional_services(
@@ -612,7 +596,6 @@ pub fn router_with_auth_and_services(
         progress_schedule,
         runtime_cancellation,
         promotion_privacy_hook,
-        additional_auth,
     )
     .layer(Extension(mutations))
     .layer(Extension(dispatcher))
@@ -631,7 +614,6 @@ fn router_with_optional_services(
     progress_schedule: Option<ProgressSchedule>,
     runtime_cancellation: RuntimeCancellationRegistry,
     promotion_privacy_hook: Option<Arc<dyn RoomPromotionPrivacyHook>>,
-    additional_auth: Vec<AuthState>,
 ) -> Router {
     let event_dispatcher = submission_dispatcher.clone();
     let submission = match config.mode {
@@ -682,7 +664,6 @@ fn router_with_optional_services(
         runtime_cancellation,
         event_dispatcher,
         promotion_privacy_hook,
-        additional_auth,
     )
 }
 
@@ -707,7 +688,6 @@ fn router_with_components(
     runtime_cancellation: RuntimeCancellationRegistry,
     event_dispatcher: Option<EventDispatchHandle>,
     promotion_privacy_hook: Option<Arc<dyn RoomPromotionPrivacyHook>>,
-    additional_auth: Vec<AuthState>,
 ) -> Router {
     let index_config = config.clone();
     let index_live = live.clone();
@@ -826,25 +806,17 @@ fn router_with_components(
         if let Some(hook) = promotion_privacy_hook {
             lifecycle_state = lifecycle_state.with_promotion_privacy_hook(hook);
         }
-        let mut membership_state =
+        let membership_state =
             RoomsMembershipState::new(auth.clone(), MembershipStore::new(pool.clone()));
-        let mut messages_state =
-            RoomsMessagesState::new(auth.clone(), MessageStore::new(pool.clone()));
-        let mut search_pins_state =
+        let messages_state = RoomsMessagesState::new(auth.clone(), MessageStore::new(pool.clone()));
+        let search_pins_state =
             RoomsSearchPinsState::new(auth.clone(), SearchPinsStore::new(pool.clone()));
-        let mut rooms_state =
+        let rooms_state =
             RoomsStateRouterState::new(auth.clone(), UserRoomStateStore::new(pool.clone()));
         let mut turns_state = RoomsTurnsState::new(auth.clone(), pool)
             .with_runtime_cancellation_hook(runtime_cancel_hook.clone());
         if let Some(dispatcher) = event_dispatcher.as_ref() {
             turns_state = turns_state.with_dispatcher(dispatcher.clone());
-        }
-        for extra_auth in &additional_auth {
-            membership_state = membership_state.with_additional_auth(extra_auth.clone());
-            messages_state = messages_state.with_additional_auth(extra_auth.clone());
-            search_pins_state = search_pins_state.with_additional_auth(extra_auth.clone());
-            rooms_state = rooms_state.with_additional_auth(extra_auth.clone());
-            turns_state = turns_state.with_additional_auth(extra_auth.clone());
         }
 
         let mut room_routers = Router::new()
@@ -880,10 +852,7 @@ fn router_with_components(
             submission_preferences,
         ));
         if let Some(sse) = sse {
-            let mut sse_auth_states = Vec::with_capacity(1 + additional_auth.len());
-            sse_auth_states.push(auth);
-            sse_auth_states.extend(additional_auth);
-            app = app.merge(crate::sse::router_with_auth_states(sse_auth_states, sse));
+            app = app.merge(crate::sse::router(auth, sse));
         }
     }
     if let Some(cancel_router) = run_cancel_fallback {

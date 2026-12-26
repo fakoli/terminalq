@@ -636,6 +636,47 @@ async fn server_mounts_all_six_room_routers_enforces_guards_handoffs_and_runtime
     assert_eq!(handoff_body["handoff"]["hop_depth"], 1);
     assert_eq!(handoff_body["handoff"]["status"], "accepted");
 
+    // Idempotent handoff retry returns identical result with zero duplicate rows/events.
+    let seq_before_handoff_retry: i64 =
+        sqlx::query_scalar("SELECT last_event_sequence FROM room_mutation_heads WHERE room_id = ?")
+            .bind(&room_id)
+            .fetch_one(&pool)
+            .await
+            .expect("seq before handoff retry");
+    let (handoff_retry_status, _, handoff_retry_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/rooms/{room_id}/handoffs"),
+        Some(&cookie),
+        Some(
+            json!({
+                "turn_id": turn_id,
+                "parent_run_id": quill_run_id,
+                "target_principal_id": MARA_ID,
+                "task": "Cross-check macro sensitivity on Q4 margins",
+                "originating_message_id": trigger_id,
+                "idempotency_key": "idem-handoff-quill-mara-01"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(handoff_retry_status, StatusCode::CREATED);
+    assert_eq!(
+        handoff_retry_body["handoff"]["handoff_id"],
+        handoff_body["handoff"]["handoff_id"]
+    );
+    let seq_after_handoff_retry: i64 =
+        sqlx::query_scalar("SELECT last_event_sequence FROM room_mutation_heads WHERE room_id = ?")
+            .bind(&room_id)
+            .fetch_one(&pool)
+            .await
+            .expect("seq after handoff retry");
+    assert_eq!(
+        seq_after_handoff_retry, seq_before_handoff_retry,
+        "idempotent handoff retry must not append duplicate durable events"
+    );
+
     // Conflicting idempotency key returns 409 conflicting_idempotency_key.
     let (idem_conflict_status, idem_conflict_headers, idem_conflict_body) = send_json(
         &app,
@@ -1117,6 +1158,40 @@ async fn mandate_versions_and_briefing_rebrief_routes_preserve_history_and_emit_
         .expect("rebrief turn id")
         .to_owned();
 
+    // Idempotent re-brief retry returns identical turn without emitting duplicate durable events.
+    let seq_before_rebrief_retry: i64 = sqlx::query_scalar(
+        "SELECT last_event_sequence FROM room_mutation_heads WHERE room_id = 'room_night_wire'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("seq before rebrief retry");
+    let (rebrief_retry_status, _, rebrief_retry_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/rooms/room_night_wire/briefings/{v1_briefing_id}/rebrief"),
+        Some(&cookie),
+        Some(
+            json!({
+                "mandate_artifact_id": v2_mandate_id,
+                "idempotency_key": "idem-rebrief-v1-under-v2"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(rebrief_retry_status, StatusCode::CREATED);
+    assert_eq!(rebrief_retry_body["turn"]["turn_id"], rebrief_turn_id);
+    let seq_after_rebrief_retry: i64 = sqlx::query_scalar(
+        "SELECT last_event_sequence FROM room_mutation_heads WHERE room_id = 'room_night_wire'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("seq after rebrief retry");
+    assert_eq!(
+        seq_after_rebrief_retry, seq_before_rebrief_retry,
+        "idempotent rebrief retry must not emit duplicate turn.updated events"
+    );
+
     // Linked re-brief turn is readable via GET /turns/{turn_id}.
     let (get_turn_status, _, get_turn_body) = send_json(
         &app,
@@ -1156,18 +1231,17 @@ async fn sse_omits_events_below_history_boundary_and_immediately_resets_on_remov
             owner_principal_id: Some(OWNER_ID),
         },
     );
-    let viewer_cookie = obtain_cookie_direct(&viewer_auth, viewer_secret).await;
-
-    let services = prepared
-        .start_dispatcher()
-        .with_additional_auth(viewer_auth.clone());
+    let services = prepared.start_dispatcher();
     let app = router_with_auth_and_services(
-        config,
+        config.clone(),
         LiveDependencies::default(),
         owner_auth.clone(),
-        services,
+        services.clone(),
     );
+    let viewer_app =
+        router_with_auth_and_services(config, LiveDependencies::default(), viewer_auth, services);
     let owner_cookie = obtain_cookie(&app, owner_secret).await;
+    let viewer_cookie = obtain_cookie(&viewer_app, viewer_secret).await;
 
     // 1. Owner creates a persistent room and enables shared human rooms for testing multi-principal isolation.
     let (create_status, _, created) = send_json(
@@ -1274,7 +1348,7 @@ async fn sse_omits_events_below_history_boundary_and_immediately_resets_on_remov
         .to_owned();
 
     let (acc_status, _, acc_body) = send_json(
-        &app,
+        &viewer_app,
         Method::POST,
         &format!("/api/v1/invitations/{invitation_id}/accept"),
         Some(&viewer_cookie),
@@ -1297,6 +1371,17 @@ async fn sse_omits_events_below_history_boundary_and_immediately_resets_on_remov
         "future-only boundary ({viewer_boundary}) must be strictly above pre-join seq ({pre2_seq})"
     );
     let post_join_roster_rev = acc_body["roster_revision"].as_u64().expect("roster rev");
+
+    // Viewer can read room lifecycle detail before removal.
+    let (viewer_room_status, _, _) = send_json(
+        &viewer_app,
+        Method::GET,
+        &format!("/api/v1/rooms/{room_id}"),
+        Some(&viewer_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(viewer_room_status, StatusCode::OK);
 
     // 4. Owner posts one post-join message above viewer's history boundary.
     let (post_status, _, post_body) = send_json(
@@ -1324,8 +1409,13 @@ async fn sse_omits_events_below_history_boundary_and_immediately_resets_on_remov
 
     // 5. Viewer opens SSE with Last-Event-ID below boundary (e.g. `pre1_seq` and absent):
     //    MUST omit ALL events < history_visible_from_seq and deliver ONLY >= history_visible_from_seq!
-    let mut viewer_sse =
-        open_sse_response(&app, &room_id, &viewer_cookie, Some(&pre1_seq.to_string())).await;
+    let mut viewer_sse = open_sse_response(
+        &viewer_app,
+        &room_id,
+        &viewer_cookie,
+        Some(&pre1_seq.to_string()),
+    )
+    .await;
     assert_eq!(viewer_sse.status(), StatusCode::OK);
     let initial_frames =
         read_sse_frames_until(viewer_sse.body_mut(), 3, Duration::from_secs(2)).await;
@@ -1387,11 +1477,20 @@ async fn sse_omits_events_below_history_boundary_and_immediately_resets_on_remov
         .expect("stream must close promptly");
     assert!(trailing.is_none(), "SSE stream must terminate after reset");
 
-    // Subsequent SSE, message, turn, and read-state reads are ALL blocked!
-    let reconnect = open_sse_response(&app, &room_id, &viewer_cookie, None).await;
+    // Subsequent SSE, room lifecycle detail, message, and turn reads are ALL blocked!
+    let reconnect = open_sse_response(&viewer_app, &room_id, &viewer_cookie, None).await;
     assert_eq!(reconnect.status(), StatusCode::FORBIDDEN);
+    let (room_read_status, _, _) = send_json(
+        &viewer_app,
+        Method::GET,
+        &format!("/api/v1/rooms/{room_id}"),
+        Some(&viewer_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(room_read_status, StatusCode::FORBIDDEN);
     let (msg_read_status, _, _) = send_json(
-        &app,
+        &viewer_app,
         Method::GET,
         &format!("/api/v1/rooms/{room_id}/messages"),
         Some(&viewer_cookie),
@@ -1400,7 +1499,7 @@ async fn sse_omits_events_below_history_boundary_and_immediately_resets_on_remov
     .await;
     assert_eq!(msg_read_status, StatusCode::FORBIDDEN);
     let (turns_read_status, _, _) = send_json(
-        &app,
+        &viewer_app,
         Method::GET,
         &format!("/api/v1/rooms/{room_id}/turns"),
         Some(&viewer_cookie),
