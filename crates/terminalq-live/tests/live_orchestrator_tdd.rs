@@ -1631,6 +1631,39 @@ async fn live_versioned_mandate_rebriefing_reuses_fresh_cached_envelopes_and_pre
         "quote older than DEFAULT_QUOTE_CACHE_TTL (60s) must NOT be reported as CacheHit"
     );
 
+    // F05 brand-new v2 LiveFetch check: when v2 carries a freshly re-fetched quote
+    // (`retrieved_at == now_v2`, not matching v1's prior fetch), it MUST preserve
+    // `LiveFetch` provenance and NOT be reported as `CacheHit`!
+    let mut req_v2_fresh_fetch = default_request(now_v2, active);
+    req_v2_fresh_fetch.observations = sample_observations(now_v1);
+    req_v2_fresh_fetch.observations.quotes[0].retrieved_at = now_v2;
+    req_v2_fresh_fetch.turn_id = TurnId::parse("turn_live_02_fresh_fetch").unwrap();
+    let mut fresh_fetch_hist = LiveBriefingHistory::new(&room_id);
+    let _ = orchestrator
+        .rebrief_for_mandate(
+            &mut fresh_fetch_hist,
+            default_request(now_v1, balanced),
+            balanced,
+        )
+        .await
+        .expect("seed fresh_fetch_hist v1");
+    let res_fresh_fetch = orchestrator
+        .rebrief_for_mandate(&mut fresh_fetch_hist, req_v2_fresh_fetch, active)
+        .await
+        .expect("v2 with newly refetched quote succeeds");
+    assert!(
+        !res_fresh_fetch
+            .reused_cached_evidence_ids
+            .contains(&"ev_quote_aapl_primary".to_string()),
+        "brand-new v2 LiveFetch quote must NOT be promoted to CacheHit"
+    );
+    assert!(
+        res_fresh_fetch
+            .reused_cached_evidence_ids
+            .contains(&"ev_fred_dgs10".to_string()),
+        "genuinely prior-fetched FRED envelope from v1 IS reused as CacheHit"
+    );
+
     // History preserves v1 verbatim (Superseded) and links v2 -> supersedes v1!
     assert_eq!(history.all_versions().len(), 2);
     let v1 = history.version(1).expect("v1 preserved");
@@ -2383,7 +2416,7 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
     let partial_multi_rep = validate_lede_draft(
         &mixed_prose_lede,
         &auth,
-        &[vigil_dissent.clone(), mara_dissent],
+        &[vigil_dissent.clone(), mara_dissent.clone()],
     );
     assert!(partial_multi_rep.discrepancies.iter().any(|d| matches!(
         d,
@@ -2392,6 +2425,99 @@ async fn round2_regressions_summary_cap_recreated_barrier_lag_recovery_mid_consu
             ..
         }
     )));
+
+    // F08 Round 3 regressions:
+    // - Capitalized conjunction ("WHILE") splits cleanly so mixed prose passes.
+    // - Negated phrasing ("VIGIL does not dissent" / "no risk") fails SuppressedDissent.
+    // - Single-dissenter `dissent_summary` naming a DIFFERENT specialist ("MARA raised a risk note.")
+    //   fails SuppressedDissent for VIGIL.
+    // - F19: multiple `DISSENT:` lines on LedeDraft are joined instead of overwriting earlier ones.
+    let cap_while_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
+        &json!({
+            "summary": "AAPL is $200.00 and DGS10 is 4.32%.",
+            "observations": ["VIGIL dissents on concentration WHILE MARA concurs on rates."],
+            "interpretations": ["DISSENT: VIGIL dissents on concentration WHILE MARA concurs on rates."],
+            "citations": ["ev_quote_aapl_primary", "ev_fred_dgs10"]
+        }),
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(
+        validate_lede_draft(&cap_while_lede, &auth, std::slice::from_ref(&vigil_dissent)).passed
+    );
+
+    let negated_dissent_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
+        &json!({
+            "summary": "AAPL is $200.00.",
+            "observations": ["VIGIL does not dissent and sees no risk at $200.00."],
+            "interpretations": ["DISSENT: VIGIL does not dissent; zero objection noted."],
+            "citations": ["ev_quote_aapl_primary"]
+        }),
+        false,
+        None,
+    )
+    .unwrap();
+    let negated_rep = validate_lede_draft(
+        &negated_dissent_lede,
+        &auth,
+        std::slice::from_ref(&vigil_dissent),
+    );
+    assert!(negated_rep.discrepancies.iter().any(|d| matches!(
+        d,
+        GroundingDiscrepancy::SuppressedDissent {
+            dissenting_agent: NightWireAgent::Vigil,
+            ..
+        }
+    )));
+
+    let wrong_agent_dissent_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
+        &json!({
+            "summary": "AAPL is $200.00.",
+            "observations": ["AAPL is $200.00."],
+            "interpretations": ["DISSENT: MARA raised a risk note on rates."],
+            "citations": ["ev_quote_aapl_primary"]
+        }),
+        false,
+        None,
+    )
+    .unwrap();
+    let wrong_agent_rep = validate_lede_draft(
+        &wrong_agent_dissent_lede,
+        &auth,
+        std::slice::from_ref(&vigil_dissent),
+    );
+    assert!(wrong_agent_rep.discrepancies.iter().any(|d| matches!(
+        d,
+        GroundingDiscrepancy::SuppressedDissent {
+            dissenting_agent: NightWireAgent::Vigil,
+            ..
+        }
+    )));
+
+    let multi_dissent_lines_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
+        &json!({
+            "summary": "AAPL is $200.00 and DGS10 is 4.32%.",
+            "observations": ["AAPL is $200.00 and DGS10 is 4.32%."],
+            "interpretations": [
+                "DISSENT: VIGIL challenges single-name concentration.",
+                "DISSENT: MARA challenges rate duration risk."
+            ],
+            "citations": ["ev_quote_aapl_primary", "ev_fred_dgs10"]
+        }),
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(
+        validate_lede_draft(
+            &multi_dissent_lines_lede,
+            &auth,
+            &[vigil_dissent, mara_dissent]
+        )
+        .passed,
+        "multiple DISSENT: lines must be preserved so both VIGIL and MARA are acknowledged"
+    );
 
     // 7. F17: Mixed-case vault marker `VLT_Example_01` is redacted from repair prompts and recovers!
     let vault_server = LoopbackAnvilReplayServer::start(Arc::new(|agent, attempt, _req| {

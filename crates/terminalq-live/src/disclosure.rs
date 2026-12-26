@@ -9,12 +9,14 @@
 //!   the exact canonical published payload summary, SHA-256 content digest,
 //!   audience scope, destination room, source binding, source run, owner
 //!   principal, and active policy version.
-//! - [`SqliteDisclosureVerifier`] persists single-use approval consumption
-//!   durably in SQLite inside a transaction (`live_disclosure_consumptions`) so
-//!   replays fail closed across restarts and multiple verifier instances, and
-//!   enforces `service_bindings.status == 'connected'`, `privacy_policy_epochs`,
-//!   `service_binding_bot_grants`, `service_binding_room_grants`, and
-//!   `room_privacy_policies`.
+//! - [`SqliteDisclosureVerifier`] queries `store_pool` strictly read-only and
+//!   persists single-use approval consumption durably in a separate SQLite WAL
+//!   consumption ledger (`consumption_pool` / `live_disclosure_consumptions`)
+//!   so managed v6 store reopening (`open_local`) is never invalidated while
+//!   replays fail closed across restarts and multiple verifier instances; it
+//!   also enforces `service_bindings.status == 'connected'`,
+//!   `privacy_policy_epochs`, `service_binding_bot_grants`,
+//!   `service_binding_room_grants`, and `room_privacy_policies`.
 //! - Revoking a `ServiceBinding`, disconnecting an account, removing ANY room
 //!   member (owner or non-owner), revoking a principal, expiring a grant, or
 //!   advancing `policy_version` on `terminalq-runtime`'s [`RuntimeRevocationBus`]
@@ -58,7 +60,7 @@ use crate::cache::{
 use crate::portfolio_ingest::hex_lower;
 use crate::prompts::{DispatchDraft, LedeDraft};
 
-/// Maximum `disclosure_proposals.proposed_summary` byte/character length in v6 SQLite.
+/// Maximum `disclosure_proposals.proposed_summary` character length in v6 SQLite (`length()`).
 pub const MAX_DISCLOSURE_PROPOSED_SUMMARY_LEN: usize = 4000;
 
 /// Maximum future clock skew permitted when re-checking cached envelope freshness (5 min).
@@ -1014,7 +1016,7 @@ struct RoomMembershipTracker {
 }
 
 impl RoomMembershipTracker {
-    fn drain(&mut self, current_bus_epoch: u64) {
+    fn drain(&mut self, runtime_bus: &RuntimeRevocationBus) {
         loop {
             match self.rx.try_recv() {
                 Ok(RuntimeRevocationEvent::RoomMemberRemoved {
@@ -1035,7 +1037,11 @@ impl RoomMembershipTracker {
                 Ok(_) => {}
                 Err(broadcast::error::TryRecvError::Empty) => break,
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                    self.observed_since_epoch = self.observed_since_epoch.max(current_bus_epoch);
+                    // Sample the authoritative bus epoch *after* observing lag.
+                    // `RuntimeRevocationBus` advances `state.epoch` before `tx.send`,
+                    // guaranteeing `post_lag_epoch >=` every evicted event's epoch.
+                    let post_lag_epoch = runtime_bus.epoch();
+                    self.observed_since_epoch = self.observed_since_epoch.max(post_lag_epoch);
                 }
                 Err(broadcast::error::TryRecvError::Closed) => break,
             }
@@ -1132,12 +1138,12 @@ impl DisclosureBarrier {
         ctx: &LiveAccessContext,
         stage: ReauthorizationStage,
     ) -> Result<(), ReauthorizationDenied> {
-        let current_epoch = self.runtime_bus.epoch();
         let mut tracker = self
             .room_tracker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tracker.drain(current_epoch);
+        tracker.drain(&self.runtime_bus);
+        let current_epoch = self.runtime_bus.epoch();
         if let Some((removed_principal, removal_epoch)) =
             tracker.latest_removal_by_room.get(ctx.room_id.as_str())
         {
@@ -1256,7 +1262,10 @@ impl DisclosureBarrier {
     /// 3. `PrePersistence` revocation check (including `disclosure_id` on
     ///    `RuntimeRevocationBus` when registered + non-owner room removals).
     /// 4. Atomic [`DisclosureVerifier::verify_and_consume_approval`] only AFTER
-    ///    all revocation checks succeed!
+    ///    all pre-consumption revocation checks succeed.
+    /// 5. Final synchronous post-consumption `PrePersistence` revocation and
+    ///    room-audience membership check immediately after awaiting consumption,
+    ///    so revocations arriving during async consumption still block publication.
     #[allow(clippy::too_many_arguments)]
     pub async fn evaluate_publication(
         &self,
@@ -1507,6 +1516,8 @@ pub struct LiveBriefingVersion {
 pub struct LiveBriefingHistory {
     room_id: String,
     versions: Vec<LiveBriefingVersion>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    observed_fetches: HashMap<String, DateTime<Utc>>,
 }
 
 impl LiveBriefingHistory {
@@ -1515,6 +1526,27 @@ impl LiveBriefingHistory {
         Self {
             room_id: room_id.as_str().to_string(),
             versions: Vec::new(),
+            observed_fetches: HashMap::new(),
+        }
+    }
+
+    /// Returns the map of `evidence_id -> retrieved_at` timestamps observed in
+    /// prior completed versions of this briefing history, used to prove
+    /// positive prior-fetch provenance before promoting a reused envelope to
+    /// `CacheHit` during mandate re-briefing.
+    pub fn observed_fetches(&self) -> &HashMap<String, DateTime<Utc>> {
+        &self.observed_fetches
+    }
+
+    /// Records the `(evidence_id, retrieved_at)` timestamps of fresh envelopes
+    /// observed in a completed briefing version for subsequent re-briefing
+    /// provenance verification.
+    pub fn record_observed_fetches(
+        &mut self,
+        fetches: impl IntoIterator<Item = (String, DateTime<Utc>)>,
+    ) {
+        for (evidence_id, retrieved_at) in fetches {
+            self.observed_fetches.insert(evidence_id, retrieved_at);
         }
     }
 
@@ -1590,17 +1622,19 @@ impl LiveBriefingHistory {
 }
 
 /// Re-validates cached [`EvidenceEnvelope`] items against `ctx.now`, provider
-/// cache TTLs, provider freshness windows, and auth-partitioned cache revocation
-/// keys before reuse during live mandate re-briefing (PRD R011 / R012).
+/// cache TTLs, provider freshness windows, prior-fetch provenance, and
+/// auth-partitioned cache revocation keys before reuse during live mandate
+/// re-briefing (PRD R011 / R012).
 ///
-/// - When `allow_promote_prior_fetch_to_cache_hit` is `false` (initial v1 run
-///   with no prior briefing history), `LiveFetch` envelopes preserve `LiveFetch`
-///   provenance rather than being falsely relabeled as `CacheHit`.
-/// - When `allow_promote_prior_fetch_to_cache_hit` is `true` (v2+ mandate
-///   re-briefing over previously fetched envelopes), an envelope is marked
-///   `CacheHit` ONLY if its partition key is valid and non-revoked, its age
-///   since `retrieved_at` is within `cache_ttl`, and its observation age is
-///   within `freshness_window`.
+/// - Pre-existing `EvidenceCacheStatus::CacheHit` envelopes (e.g., served by
+///   `AuthPartitionedCache`) are verified against partition key validity,
+///   revocation state, `freshness_window`, and `cache_ttl`.
+/// - `EvidenceCacheStatus::LiveFetch` envelopes are promoted to `CacheHit` ONLY
+///   when `prior_observed_fetches` proves positive prior-fetch provenance: the
+///   exact `(evidence_id, retrieved_at)` was observed in a prior completed
+///   version of the briefing history AND `env.retrieved_at < ctx.now`. Brand-new
+///   `LiveFetch` envelopes (whether on v1 or newly refetched on v2+) preserve
+///   `LiveFetch` provenance and are never falsely reported as `CacheHit`.
 /// - Any envelope (including a pre-existing `CacheHit`) whose observation age
 ///   exceeds `freshness_window` or whose cache age exceeds `cache_ttl` is
 ///   downgraded (`Stale` / `StaleCache`) and excluded from fresh cache reuse.
@@ -1608,7 +1642,7 @@ pub fn validate_and_mark_reusable_envelopes<T>(
     envelopes: &mut [EvidenceEnvelope<T>],
     cache_ttl: Duration,
     freshness_window: Duration,
-    allow_promote_prior_fetch_to_cache_hit: bool,
+    prior_observed_fetches: Option<&HashMap<String, DateTime<Utc>>>,
     barrier: &DisclosureBarrier,
     ctx: &LiveAccessContext,
 ) -> Result<Vec<String>, ReauthorizationDenied> {
@@ -1697,9 +1731,14 @@ pub fn validate_and_mark_reusable_envelopes<T>(
 
         if env.cache_status == crate::adapters::EvidenceCacheStatus::CacheHit {
             reusable.push(env.evidence_id.clone());
-        } else if allow_promote_prior_fetch_to_cache_hit {
-            env.cache_status = crate::adapters::EvidenceCacheStatus::CacheHit;
-            reusable.push(env.evidence_id.clone());
+        } else if let Some(prior_fetches) = prior_observed_fetches {
+            let matches_prior_fetch = prior_fetches.get(&env.evidence_id).is_some_and(|prior_ts| {
+                *prior_ts == env.retrieved_at && env.retrieved_at < ctx.now
+            });
+            if matches_prior_fetch {
+                env.cache_status = crate::adapters::EvidenceCacheStatus::CacheHit;
+                reusable.push(env.evidence_id.clone());
+            }
         }
     }
 

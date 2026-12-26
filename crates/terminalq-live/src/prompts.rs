@@ -609,7 +609,15 @@ pub fn parse_lede_draft_from_contribution(
             }
         } else if let Some(rest) = strip_directive_prefix(&line, "DISSENT:") {
             if !is_absent_or_negated_dissent(rest) {
-                dissent_summary = Some(rest.to_string());
+                match &mut dissent_summary {
+                    Some(existing) => {
+                        existing.push_str("; ");
+                        existing.push_str(rest);
+                    }
+                    None => {
+                        dissent_summary = Some(rest.to_string());
+                    }
+                }
             }
         } else {
             interpretations.push(line);

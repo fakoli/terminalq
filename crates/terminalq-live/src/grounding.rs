@@ -1563,16 +1563,17 @@ fn is_fred_percent_series(series_id: &str, units: Option<&str>) -> bool {
 }
 
 fn split_dissent_clauses(text: &str) -> Vec<String> {
+    // Lowercase first so capitalized contrastive conjunctions ("While", "WHILE",
+    // "Whereas", "Although", "But", "However") split cleanly into clauses.
+    let lower = text.to_ascii_lowercase();
     let mut clauses = Vec::new();
-    for part in text.split([';', '\n']) {
-        // Split on sentence boundaries (". ") and contrastive conjunctions so
-        // mixed positions ("VIGIL dissents on caps while MARA concurs on rates")
-        // are evaluated independently per clause.
+    for part in lower.split([';', '\n']) {
         let normalized = part
             .replace(". ", "\x1f")
             .replace(" while ", "\x1f")
             .replace(" whereas ", "\x1f")
             .replace(" although ", "\x1f")
+            .replace(" however ", "\x1f")
             .replace(" but ", "\x1f");
         for sub in normalized.split('\x1f') {
             let trimmed = sub.trim();
@@ -1584,6 +1585,26 @@ fn split_dissent_clauses(text: &str) -> Vec<String> {
     clauses
 }
 
+fn contains_word_token(haystack_lower: &str, needle_lower: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let needle_bytes = needle_lower.as_bytes();
+    if needle_bytes.is_empty() || needle_bytes.len() > bytes.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack_lower[start..].find(needle_lower) {
+        let idx = start + rel;
+        let end = idx + needle_bytes.len();
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 fn clauses_acknowledge_dissenter(
     text: &str,
     agent: NightWireAgent,
@@ -1591,8 +1612,7 @@ fn clauses_acknowledge_dissenter(
     single_dissenter: bool,
 ) -> bool {
     let callsign = agent.callsign().to_ascii_lowercase();
-    for clause in split_dissent_clauses(text) {
-        let lower = clause.to_ascii_lowercase();
+    for lower in split_dissent_clauses(text) {
         let trimmed = lower.trim_end_matches('.');
         // Reject bare boolean or trivial single-word placeholders (e.g., "true", "yes", "ok").
         if trimmed.split_whitespace().count() < 2
@@ -1603,19 +1623,44 @@ fn clauses_acknowledge_dissenter(
         {
             continue;
         }
-        // Reject negated or unanimous assertions in this clause.
+        // Reject negated, withdrawn, or unanimous assertions in this clause.
         let clause_negated = lower.contains("no dissent")
             || lower.contains("without dissent")
+            || lower.contains("does not dissent")
+            || lower.contains("doesn't dissent")
+            || lower.contains("did not dissent")
+            || lower.contains("didn't dissent")
+            || lower.contains("not a dissent")
+            || lower.contains("not dissenting")
+            || lower.contains("withdrew")
+            || lower.contains("withdraws")
+            || lower.contains("retracted")
             || lower.contains("no objection")
+            || lower.contains("zero objection")
+            || lower.contains("no risk")
+            || lower.contains("zero risk")
+            || lower.contains("no breach")
+            || lower.contains("no warning")
             || lower.contains("unanimous")
             || lower.contains(&format!("{callsign} concurs"))
             || lower.contains(&format!("{callsign} agrees"))
+            || lower.contains(&format!("{callsign} supports"))
             || lower.contains("all specialists agree");
         if clause_negated {
             continue;
         }
 
-        let names_agent = lower.contains(&callsign);
+        let names_agent = contains_word_token(&lower, &callsign);
+        let names_other_specialist = [
+            NightWireAgent::Mara,
+            NightWireAgent::Vigil,
+            NightWireAgent::Quill,
+            NightWireAgent::Ledger,
+        ]
+        .into_iter()
+        .filter(|&other| other != agent)
+        .any(|other| contains_word_token(&lower, &other.callsign().to_ascii_lowercase()));
+
         let has_dissent_marker = lower.contains("dissent")
             || lower.contains("challenge")
             || lower.contains("objection")
@@ -1626,7 +1671,8 @@ fn clauses_acknowledge_dissenter(
             || lower.contains("trim");
 
         if is_dissent_field {
-            if (names_agent || single_dissenter) && has_dissent_marker {
+            if (names_agent || (single_dissenter && !names_other_specialist)) && has_dissent_marker
+            {
                 return true;
             }
         } else if names_agent && has_dissent_marker {
