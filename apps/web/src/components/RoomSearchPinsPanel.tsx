@@ -65,6 +65,8 @@ export interface RoomSearchPinsPanelProps {
   readonly historyVisibleFromSeq?: number;
   readonly availableBots?: readonly SearchBotOption[];
   readonly searchResult?: SearchPanelResult | null;
+  readonly initialSuccessfulQuery?: SearchPanelQuery | null;
+  readonly onSuccessfulQueryChange?: (query: SearchPanelQuery | null) => void;
   readonly searchLoading?: boolean;
   readonly searchError?: string | null;
   readonly onSearch?: (query: SearchPanelQuery) => Promise<void> | void;
@@ -771,12 +773,14 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
   const toUtcId = useId();
   const pinLabelId = useId();
 
-  const [queryText, setQueryText] = useState("");
-  const [botFilter, setBotFilter] = useState("");
-  const [fromUtc, setFromUtc] = useState("");
-  const [toUtc, setToUtc] = useState("");
+  const [queryText, setQueryText] = useState(props.initialSuccessfulQuery?.q ?? "");
+  const [botFilter, setBotFilter] = useState(props.initialSuccessfulQuery?.bot_name ?? "");
+  const [fromUtc, setFromUtc] = useState(props.initialSuccessfulQuery?.from_utc ?? "");
+  const [toUtc, setToUtc] = useState(props.initialSuccessfulQuery?.to_utc ?? "");
   const [customPinLabel, setCustomPinLabel] = useState("");
-  const [successfulQuery, setSuccessfulQuery] = useState<SearchPanelQuery | null>(null);
+  const [successfulQuery, setSuccessfulQuery] = useState<SearchPanelQuery | null>(
+    props.initialSuccessfulQuery ?? null,
+  );
   const [validationError, setValidationError] = useState<string | null>(null);
   const [localSearchPending, setLocalSearchPending] = useState(false);
   const [localSearchError, setLocalSearchError] = useState<string | null>(null);
@@ -810,6 +814,7 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
       setToUtc("");
       setCustomPinLabel("");
       setSuccessfulQuery(null);
+      props.onSuccessfulQueryChange?.(null);
       setValidationError(null);
       setLocalSearchPending(false);
       setLocalSearchError(null);
@@ -836,14 +841,16 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
     void (async () => {
       try {
         await props.onSearch?.(nextQuery);
-        // Only bind pagination to the new query after it actually succeeds (F09).
+        // Only bind pagination to the new query after it actually succeeds (F09, F31).
         if (searchEpochRef.current === opEpoch && recordAsBaseQuery) {
-          setSuccessfulQuery({
+          const baseQuery: SearchPanelQuery = {
             q: nextQuery.q,
             ...(nextQuery.bot_name ? { bot_name: nextQuery.bot_name } : {}),
             ...(nextQuery.from_utc ? { from_utc: nextQuery.from_utc } : {}),
             ...(nextQuery.to_utc ? { to_utc: nextQuery.to_utc } : {}),
-          });
+          };
+          setSuccessfulQuery(baseQuery);
+          props.onSuccessfulQueryChange?.(baseQuery);
         }
       } catch (error: unknown) {
         if (searchEpochRef.current === opEpoch) {
@@ -912,6 +919,7 @@ export function RoomSearchPinsPanel(props: RoomSearchPinsPanelProps) {
     setFromUtc("");
     setToUtc("");
     setSuccessfulQuery(null);
+    props.onSuccessfulQueryChange?.(null);
     setValidationError(null);
     setLocalSearchPending(false);
     setLocalSearchError(null);

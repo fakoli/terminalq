@@ -77,6 +77,16 @@ export interface RebriefPairComparisonSummary {
   readonly conclusionStatus?: "changed" | "unchanged" | null;
 }
 
+export interface RebriefArtifactFocusRequest {
+  readonly artifactId: string;
+  readonly requestId: number;
+}
+
+export interface RebriefPendingRetryKey {
+  readonly signature: string;
+  readonly key: string;
+}
+
 export interface RebriefComparisonProps {
   readonly mandateVersions: readonly RebriefMandateVersion[];
   readonly syntheses: readonly RebriefSynthesisSnapshot[];
@@ -86,7 +96,9 @@ export interface RebriefComparisonProps {
   readonly rebriefPending?: boolean;
   readonly rebriefError?: string | null;
   readonly comparisonSummary?: RebriefPairComparisonSummary | null;
-  readonly focusedArtifactId?: string | null;
+  readonly focusedArtifactRequest?: RebriefArtifactFocusRequest | null;
+  readonly pendingRetryKey?: RebriefPendingRetryKey | null;
+  readonly onPendingRetryKeyChange?: (entry: RebriefPendingRetryKey | null) => void;
   readonly onTriggerRebrief?: (request: RebriefActionRequest) => Promise<void> | void;
   readonly onSelectEvidence?: (evidenceId: string) => void;
   readonly onSelectMandateVersion?: (artifactId: string) => void;
@@ -698,17 +710,29 @@ export function RebriefComparisonView({
 export function RebriefComparison(props: RebriefComparisonProps) {
   const originalSelectId = useId();
   const revisedSelectId = useId();
-  const pendingKeyRef = useRef<{ readonly signature: string; readonly key: string } | null>(null);
+  const pendingKeyRef = useRef<RebriefPendingRetryKey | null>(props.pendingRetryKey ?? null);
+  const lastConsumedFocusRequestIdRef = useRef<number | null>(null);
   const inFlightRef = useRef(false);
   const [selectedOriginalId, setSelectedOriginalId] = useState<string | null>(null);
   const [selectedRevisedId, setSelectedRevisedId] = useState<string | null>(null);
   const [localPending, setLocalPending] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
-  // Sync comparison selection to an explicitly focused historical artifact from search/pins (F08).
+  // Sync lifted retry key from room/principal-scoped parent state when supplied (F19).
   useEffect(() => {
+    if (props.pendingRetryKey !== undefined) {
+      pendingKeyRef.current = props.pendingRetryKey;
+    }
+  }, [props.pendingRetryKey]);
+
+  // Consume each explicit artifact jump request at most once so refreshes keep manual selections (F34, F35).
+  useEffect(() => {
+    const request = props.focusedArtifactRequest ?? null;
+    if (!request || lastConsumedFocusRequestIdRef.current === request.requestId) {
+      return;
+    }
     const resolvedId = resolveFocusedSynthesisId(
-      props.focusedArtifactId,
+      request.artifactId,
       props.mandateVersions,
       props.syntheses,
     );
@@ -719,12 +743,13 @@ export function RebriefComparison(props: RebriefComparisonProps) {
     if (!matched) {
       return;
     }
+    lastConsumedFocusRequestIdRef.current = request.requestId;
     if (matched.status === "current") {
       setSelectedRevisedId(matched.artifact_id);
     } else {
       setSelectedOriginalId(matched.artifact_id);
     }
-  }, [props.focusedArtifactId, props.mandateVersions, props.syntheses]);
+  }, [props.focusedArtifactRequest, props.mandateVersions, props.syntheses]);
 
   const handleRequestRebrief = (
     sourceBriefingArtifactId: string,
@@ -734,13 +759,17 @@ export function RebriefComparison(props: RebriefComparisonProps) {
       return;
     }
     const signature = `${sourceBriefingArtifactId}|${mandateArtifactId}|${props.roomRevision ?? ""}`;
+    const currentPending =
+      props.pendingRetryKey !== undefined ? props.pendingRetryKey : pendingKeyRef.current;
     let idempotencyKey: string;
-    if (pendingKeyRef.current?.signature === signature) {
-      // Reuse identical bounded opaque key across uncertain retries (F19).
-      idempotencyKey = pendingKeyRef.current.key;
+    if (currentPending?.signature === signature) {
+      // Reuse identical bounded opaque key across uncertain retries, including after inspector close/reopen (F19).
+      idempotencyKey = currentPending.key;
     } else {
       idempotencyKey = nextBoundedIdempotencyKey(signature);
-      pendingKeyRef.current = { signature, key: idempotencyKey };
+      const nextEntry: RebriefPendingRetryKey = { signature, key: idempotencyKey };
+      pendingKeyRef.current = nextEntry;
+      props.onPendingRetryKeyChange?.(nextEntry);
     }
 
     inFlightRef.current = true;
@@ -757,6 +786,7 @@ export function RebriefComparison(props: RebriefComparisonProps) {
         });
         if (pendingKeyRef.current?.key === idempotencyKey) {
           pendingKeyRef.current = null;
+          props.onPendingRetryKeyChange?.(null);
         }
       } catch (error: unknown) {
         setLocalError(

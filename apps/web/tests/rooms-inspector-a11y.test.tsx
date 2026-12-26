@@ -1598,6 +1598,270 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
     expect(originalCol.textContent).toContain("Synthesis v1 (Historical target)");
   });
 
+  it("consumes artifact focus once so refreshes keep manual RebriefComparison selection (F34) and re-clicking the same pin restores it (F35)", () => {
+    const threeSyntheses: readonly RebriefSynthesisSnapshot[] = [
+      {
+        ...SYNTHESES_FIXTURE[0]!,
+        artifact_id: "art_briefing_v3",
+        version: 3,
+        status: "current",
+        title: "Synthesis v3 (Current)",
+      },
+      {
+        ...SYNTHESES_FIXTURE[0]!,
+        artifact_id: "art_briefing_v2",
+        version: 2,
+        status: "superseded",
+        title: "Synthesis v2 (Manual choice)",
+      },
+      {
+        ...SYNTHESES_FIXTURE[1]!,
+        artifact_id: "art_briefing_v1",
+        version: 1,
+        status: "superseded",
+        title: "Synthesis v1 (Historical target)",
+      },
+    ];
+
+    let triggerRefresh!: () => void;
+
+    function ArtifactFocusHarness() {
+      const [refreshTick, setRefreshTick] = useState(0);
+      triggerRefresh = () => setRefreshTick((n) => n + 1);
+      // Fresh array references on every background room refresh
+      const freshMandates = [...MANDATE_VERSIONS_FIXTURE];
+      const freshSyntheses = [...threeSyntheses];
+
+      return (
+        <div data-refresh-tick={refreshTick}>
+          <RoomsWorkspaceLayout
+            rooms={ROOMS_FIXTURE}
+            activeRoomId="room_night_wire"
+            activeRoomTitle="Night Wire"
+            activeRoomProfile="night_wire"
+            members={MEMBERS_FIXTURE}
+            contributions={CONTRIBUTIONS_FIXTURE}
+            evidence={EVIDENCE_FIXTURE}
+            rebriefProps={{
+              mandateVersions: freshMandates,
+              syntheses: freshSyntheses,
+            }}
+            searchPinsProps={{
+              roomId: "room_night_wire",
+              currentPrincipalId: "prn_owner",
+              currentUserRole: "owner",
+              personalPins: [],
+              roomPins: [
+                {
+                  pin_id: "pin_hist_v1",
+                  room_id: "room_night_wire",
+                  scope: "room",
+                  target_kind: "artifact",
+                  target_id: "art_briefing_v1",
+                  target_seq: 1,
+                  revision: 1,
+                  label: "Historical v1 brief",
+                  created_by_principal_id: "prn_owner",
+                  created_at: "2026-01-15T22:00:00Z",
+                },
+              ],
+            }}
+            viewportMode="desktop"
+            onSelectRoom={vi.fn()}
+          />
+        </div>
+      );
+    }
+
+    render(<ArtifactFocusHarness />);
+
+    // Open historical v1 pin -> selects v1
+    fireEvent.click(screen.getByRole("tab", { name: "Search & Pins" }));
+    const v1Pin = document.querySelector('li[data-pin-id="pin_hist_v1"]') as HTMLElement;
+    fireEvent.click(within(v1Pin).getByRole("button", { name: "Open" }));
+    expect(screen.getByRole("article", { name: "Original synthesis v1" }).textContent).toContain(
+      "Synthesis v1 (Historical target)",
+    );
+
+    // Manually select v2 in Original dropdown
+    const originalSelect = screen.getByLabelText("Original synthesis") as HTMLSelectElement;
+    fireEvent.change(originalSelect, { target: { value: "art_briefing_v2" } });
+    expect(screen.getByRole("article", { name: "Original synthesis v2" }).textContent).toContain(
+      "Synthesis v2 (Manual choice)",
+    );
+
+    // Background room refresh supplies fresh array references -> manual v2 selection MUST survive (F34)
+    act(() => {
+      triggerRefresh();
+    });
+    expect(screen.getByRole("article", { name: "Original synthesis v2" }).textContent).toContain(
+      "Synthesis v2 (Manual choice)",
+    );
+
+    // Clicking Open on the SAME v1 pin again MUST restore v1 (F35)
+    fireEvent.click(screen.getByRole("tab", { name: "Search & Pins" }));
+    const v1PinAgain = document.querySelector('li[data-pin-id="pin_hist_v1"]') as HTMLElement;
+    fireEvent.click(within(v1PinAgain).getByRole("button", { name: "Open" }));
+    expect(screen.getByRole("article", { name: "Original synthesis v1" }).textContent).toContain(
+      "Synthesis v1 (Historical target)",
+    );
+  });
+
+  it("preserves pending re-brief idempotencyKey across desktop inspector collapse/reopen and clears it on success (F19)", async () => {
+    const onTriggerRebrief = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Gateway timeout"))
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined);
+
+    render(
+      <RoomsWorkspaceLayout
+        rooms={ROOMS_FIXTURE}
+        activeRoomId="room_night_wire"
+        activeRoomTitle="Night Wire"
+        activeRoomProfile="night_wire"
+        members={MEMBERS_FIXTURE}
+        contributions={CONTRIBUTIONS_FIXTURE}
+        evidence={EVIDENCE_FIXTURE}
+        rebriefProps={{
+          mandateVersions: MANDATE_VERSIONS_FIXTURE,
+          syntheses: SYNTHESES_FIXTURE,
+          onTriggerRebrief,
+        }}
+        searchPinsProps={{
+          roomId: "room_night_wire",
+          currentPrincipalId: "prn_owner",
+          currentUserRole: "owner",
+          personalPins: [],
+          roomPins: [],
+        }}
+        viewportMode="desktop"
+        onSelectRoom={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "Re-briefs" }));
+    fireEvent.click(screen.getByRole("button", { name: /Re-brief v1/ }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toContain("Gateway timeout");
+    });
+    const failedKey = onTriggerRebrief.mock.calls[0]?.[0]?.idempotencyKey as string;
+
+    // Collapse desktop inspector (unmounts RoomInspector/RebriefComparison) and reopen
+    fireEvent.click(screen.getByRole("button", { name: "Hide inspector" }));
+    expect(screen.queryByTestId("room-inspector")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Show inspector" }));
+    expect(screen.getByTestId("room-inspector")).toBeTruthy();
+
+    // Retry re-brief after reopen -> MUST reuse exact same idempotencyKey (F19)
+    fireEvent.click(screen.getByRole("button", { name: /Re-brief v1/ }));
+    await waitFor(() => expect(onTriggerRebrief).toHaveBeenCalledTimes(2));
+    expect(onTriggerRebrief.mock.calls[1]?.[0]?.idempotencyKey).toBe(failedKey);
+
+    // Subsequent re-brief after success generates a fresh key
+    fireEvent.click(screen.getByRole("button", { name: /Re-brief v1/ }));
+    await waitFor(() => expect(onTriggerRebrief).toHaveBeenCalledTimes(3));
+    expect(onTriggerRebrief.mock.calls[2]?.[0]?.idempotencyKey).not.toBe(failedKey);
+  });
+
+  it("preserves submitted search pagination across mobile inspector drawer close on contribution jump and reopen (F31)", async () => {
+    const searchCalls: SearchPanelQuery[] = [];
+
+    function MobileSearchPaginationHarness() {
+      const [result, setResult] = useState<SearchPanelResult | null>(null);
+      const onSearch = async (query: SearchPanelQuery) => {
+        searchCalls.push(query);
+        setResult({
+          room_id: "room_night_wire",
+          query: query.q,
+          history_visible_from_seq: 0,
+          total_hits: 2,
+          next_cursor: query.cursor ? null : "cur_mobile_page_2",
+          hits: [
+            {
+              hit_id: "hit_mob_1",
+              kind: "message",
+              entity_id: "cnt_root_1",
+              room_seq: 1,
+              title: "AAPL services margin",
+              snippet: "Services margin reached 74.1%",
+              author_display_name: "Desk Wire",
+              created_at: "2026-01-15T14:00:00Z",
+            },
+          ],
+        });
+      };
+
+      return (
+        <RoomsWorkspaceLayout
+          rooms={ROOMS_FIXTURE}
+          activeRoomId="room_night_wire"
+          activeRoomTitle="Night Wire"
+          activeRoomProfile="night_wire"
+          members={MEMBERS_FIXTURE}
+          contributions={CONTRIBUTIONS_FIXTURE}
+          evidence={EVIDENCE_FIXTURE}
+          searchPinsProps={{
+            roomId: "room_night_wire",
+            currentPrincipalId: "prn_owner",
+            currentUserRole: "owner",
+            availableBots: [
+              { principal_id: "prn_wire_bot", display_name: "Desk Wire", handle: "@wire" },
+            ],
+            searchResult: result,
+            onSearch,
+            personalPins: [],
+            roomPins: [],
+          }}
+          viewportMode="mobile"
+          onSelectRoom={vi.fn()}
+        />
+      );
+    }
+
+    render(<MobileSearchPaginationHarness />);
+
+    // Open mobile Inspector drawer -> Search & Pins -> run filtered search
+    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    const drawer = screen.getByRole("dialog", { name: "Contextual inspector" });
+    fireEvent.click(within(drawer).getByRole("tab", { name: "Search & Pins" }));
+    fireEvent.change(within(drawer).getByLabelText("Search messages and artifacts"), {
+      target: { value: "margin" },
+    });
+    fireEvent.change(within(drawer).getByLabelText("Bot filter"), {
+      target: { value: "Desk Wire" },
+    });
+    fireEvent.change(within(drawer).getByLabelText("From (UTC)"), {
+      target: { value: "2026-01-15" },
+    });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Search room" }));
+
+    await waitFor(() => {
+      expect(within(drawer).getByRole("button", { name: "Load more results" })).toBeTruthy();
+    });
+
+    // Jump to loaded contribution -> closes mobile drawer (unmounts RoomSearchPinsPanel)
+    fireEvent.click(within(drawer).getByRole("button", { name: "Jump to item" }));
+    expect(screen.queryByRole("dialog", { name: "Contextual inspector" })).toBeNull();
+
+    // Reopen mobile Inspector drawer -> Load more results MUST stay enabled and preserve original filters (F31)
+    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    const reopenedDrawer = screen.getByRole("dialog", { name: "Contextual inspector" });
+    const loadMoreBtn = within(reopenedDrawer).getByRole("button", {
+      name: "Load more results",
+    }) as HTMLButtonElement;
+    expect(loadMoreBtn.disabled).toBe(false);
+
+    fireEvent.click(loadMoreBtn);
+    await waitFor(() => expect(searchCalls).toHaveLength(2));
+    expect(searchCalls[1]).toEqual({
+      q: "margin",
+      bot_name: "Desk Wire",
+      from_utc: "2026-01-15T00:00:00.000Z",
+      cursor: "cur_mobile_page_2",
+    });
+  });
+
   it("preserves per-room drafts & reading position on switch, resets inspector state across rooms (F06), never steals focus/scroll on SSE reconnects (F27), and cancels delayed timers on immediate flush (F25)", () => {
     vi.useFakeTimers();
     const transport = createStubComposerTransport();
