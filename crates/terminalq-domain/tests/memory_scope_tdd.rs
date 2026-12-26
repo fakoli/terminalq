@@ -1134,6 +1134,8 @@ fn restricted_visibility_missing_room_policy_and_suggestion_scope_overrides_fail
         &capture_policy,
     )
     .unwrap();
+    assert_eq!(suggestion.source_room_id(), &room_id);
+    assert_eq!(suggestion.room_id(), None);
     let (_accepted, room_bot_mem) = suggestion
         .accept(
             &owner_id,

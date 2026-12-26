@@ -857,6 +857,10 @@ pub enum MemoryError {
         expected: RoomId,
         actual: RoomId,
     },
+    RoomContextMismatch {
+        expected: RoomId,
+        actual: RoomId,
+    },
     BotSuggestionsDisabled {
         room_id: RoomId,
         mode: MemoryCaptureMode,
@@ -998,6 +1002,12 @@ impl fmt::Display for MemoryError {
                 write!(
                     f,
                     "room capture policy is for {actual} but operation targets {expected}"
+                )
+            }
+            Self::RoomContextMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "room policy context is for {actual} but operation targets {expected}"
                 )
             }
             Self::BotSuggestionsDisabled { room_id, mode } => write!(
@@ -1752,7 +1762,7 @@ impl MemoryItem {
                 .target_room_context
                 .ok_or(MemoryError::RoomContextRequiredForRoomScope)?;
             if room_ctx.room().id() != target_room_id {
-                return Err(MemoryError::RoomPolicyMismatch {
+                return Err(MemoryError::RoomContextMismatch {
                     expected: target_room_id.clone(),
                     actual: room_ctx.room().id().clone(),
                 });
@@ -2379,32 +2389,19 @@ impl MemorySuggestion {
         }
 
         let scope = request.override_scope.unwrap_or(self.proposed_scope);
-        let (room_id, bot_id) = match scope {
-            MemoryScope::UserPrivate => (request.override_room_id, request.override_bot_id),
-            MemoryScope::UserBot => (
-                request.override_room_id,
-                request
-                    .override_bot_id
-                    .or_else(|| self.proposed_bot_id.clone())
-                    .or_else(|| Some(self.proposing_bot_id.clone())),
-            ),
-            MemoryScope::RoomShared => (
-                request
-                    .override_room_id
-                    .or_else(|| self.room_id.clone())
-                    .or_else(|| Some(self.source_room_id.clone())),
-                request.override_bot_id,
-            ),
-            MemoryScope::RoomBot => (
-                request
-                    .override_room_id
-                    .or_else(|| self.room_id.clone())
-                    .or_else(|| Some(self.source_room_id.clone())),
-                request
-                    .override_bot_id
-                    .or_else(|| self.proposed_bot_id.clone())
-                    .or_else(|| Some(self.proposing_bot_id.clone())),
-            ),
+        let room_id = if scope.is_shared_scope() {
+            request
+                .override_room_id
+                .or_else(|| Some(self.source_room_id.clone()))
+        } else {
+            request.override_room_id
+        };
+        let bot_id = if matches!(scope, MemoryScope::UserBot | MemoryScope::RoomBot) {
+            request
+                .override_bot_id
+                .or_else(|| Some(self.proposing_bot_id.clone()))
+        } else {
+            request.override_bot_id
         };
         validate_scope_binding(scope, room_id.as_ref(), bot_id.as_ref())?;
 
@@ -2535,6 +2532,11 @@ impl MemorySuggestion {
 
     pub fn proposing_bot_display_name(&self) -> &str {
         &self.proposing_bot_display_name
+    }
+
+    /// Originating room in which the bot proposed this suggestion.
+    pub fn source_room_id(&self) -> &RoomId {
+        &self.source_room_id
     }
 
     pub fn room_id(&self) -> Option<&RoomId> {
