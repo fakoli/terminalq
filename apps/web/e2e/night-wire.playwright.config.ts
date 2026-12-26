@@ -112,6 +112,8 @@ function resolveChromiumExecutable(): string | undefined {
   return undefined;
 }
 
+let resolvedBuiltTqBinary: string | null = null;
+
 export function resolveTqBinary(): string {
   const explicit = process.env.TERMINALQ_TQ_BIN?.trim();
   if (explicit) {
@@ -122,19 +124,18 @@ export function resolveTqBinary(): string {
     return resolved;
   }
 
+  if (resolvedBuiltTqBinary && existsSync(resolvedBuiltTqBinary)) {
+    return resolvedBuiltTqBinary;
+  }
+
   const targetDir = process.env.CARGO_TARGET_DIR?.trim()
     ? resolve(process.env.CARGO_TARGET_DIR.trim())
     : join(REPO_ROOT, "target");
   const candidate = join(targetDir, "debug", "tq");
-  if (existsSync(candidate)) {
-    return candidate;
-  }
 
-  const fallbackRepoCandidate = join(REPO_ROOT, "target", "debug", "tq");
-  if (fallbackRepoCandidate !== candidate && existsSync(fallbackRepoCandidate)) {
-    return fallbackRepoCandidate;
-  }
-
+  // Always run an incremental cargo build once per Playwright worker when
+  // TERMINALQ_TQ_BIN is not explicitly supplied so shared CARGO_TARGET_DIR
+  // caches never serve a stale tq binary with outdated embedded web assets.
   execFileSync(
     "cargo",
     ["build", "--manifest-path", join(REPO_ROOT, "Cargo.toml"), "--locked", "--offline", "--bin", "tq"],
@@ -147,6 +148,7 @@ export function resolveTqBinary(): string {
   if (!existsSync(candidate)) {
     throw new Error(`Built tq binary not found at ${candidate}`);
   }
+  resolvedBuiltTqBinary = candidate;
   return candidate;
 }
 

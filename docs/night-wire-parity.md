@@ -29,9 +29,10 @@ npx playwright test -c e2e/night-wire.playwright.config.ts e2e/night-wire-parity
 ```
 
 `apps/web/e2e/night-wire.playwright.config.ts` resolves the compiled `tq` binary
-from `TERMINALQ_TQ_BIN`, `${CARGO_TARGET_DIR}/debug/tq`, or `target/debug/tq`
-(building `--locked --offline --bin tq` only when absent) and resolves the local
-Chromium executable automatically.
+from `TERMINALQ_TQ_BIN` when set, or performs an incremental
+`cargo build --locked --offline --bin tq` once per Playwright worker so shared
+`CARGO_TARGET_DIR` caches always serve the current checkout's embedded web
+assets, and resolves the local Chromium executable automatically.
 
 ## Isolation from Foundation Qualification (`T512` / `T513`)
 
