@@ -680,7 +680,9 @@ async fn expected_schemas() -> Result<&'static ExpectedSchemas, MigrationError> 
 }
 
 async fn build_expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
-    let options = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
+    let options = SqliteConnectOptions::from_str("sqlite::memory:")?
+        .foreign_keys(true)
+        .busy_timeout(crate::SQLITE_BUSY_TIMEOUT);
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options.clone())
@@ -788,7 +790,8 @@ mod tests {
             .filename(&path)
             .create_if_missing(true)
             .foreign_keys(true)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(crate::SQLITE_BUSY_TIMEOUT);
         let pool = SqlitePoolOptions::new()
             .max_connections(2)
             .connect_with(options)

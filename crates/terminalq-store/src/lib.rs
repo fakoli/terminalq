@@ -33,11 +33,22 @@ pub mod turns;
 pub mod tx;
 pub mod user_room_state;
 
+use std::time::Duration;
+
 /// Short identifier of the store crate used in diagnostics.
 pub const CRATE_NAME: &str = "terminalq-store";
 
 /// Store schema revision expected by this build.
 pub const STORE_SCHEMA_VERSION: u32 = 6;
+
+/// Shared SQLite busy-wait timeout applied to all store pools so concurrent
+/// writers wait cleanly for the write lock instead of failing immediately with
+/// `SQLITE_BUSY` (`database is locked`).
+pub const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Canonical initial monotonic `revocation_epoch` for a principal with no
+/// `privacy_policy_epochs` row yet, matching `DEFAULT 1 CHECK (revocation_epoch >= 1)`.
+pub const INITIAL_REVOCATION_EPOCH: u64 = 1;
 
 /// Startup probe used by lifecycle commands and the readiness report.
 pub const fn startup_ready() -> bool {

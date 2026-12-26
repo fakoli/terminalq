@@ -2989,7 +2989,7 @@ impl DisclosureStore {
             "provider": provider.as_str(),
             "vault_status": vault_status.as_str(),
             "status": status_str,
-            "revocation_epoch": revocation_epoch.max(1),
+            "revocation_epoch": revocation_epoch.max(crate::INITIAL_REVOCATION_EPOCH),
             "policy_version": policy_version.max(1),
             "revision": revision.max(1),
             "invalidated_disclosure_count": invalidated_disclosure_count,
