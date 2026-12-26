@@ -1,0 +1,1547 @@
+//! Citation and numerical grounding validator for live Night Wire drafts
+//! (PRD R011 / D003).
+//!
+//! Guarantees:
+//! - Every specialist [`DispatchDraft`] and Chief [`LedeDraft`] must cite at
+//!   least one authorized `evidence_id` and zero invented citations.
+//! - Every quantitative numerical claim in a draft must trace to an authorized
+//!   [`EvidenceEnvelope`] observation, [`ConflictLedgerReport`] conflict value,
+//!   active [`MandateConfig`], or server-owned `terminalq-finance` calculation.
+//! - Non-portfolio specialists (`MARA`, `QUILL`, `LEDGER`) cannot reference
+//!   private portfolio evidence IDs.
+//! - Synthetic demo fallback signatures (such as `$121,890.05` or `ev_demo_*`)
+//!   are explicitly rejected when absent from authorized live inputs.
+//! - `ATLAS` cannot suppress an explicit `VIGIL` dissent to fabricate false
+//!   consensus.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use terminalq_domain::policy::contains_sensitive_marker;
+use terminalq_finance::{
+    CapEvaluation, DEMO_MEGACAP_SYMBOLS, FinanceError, MandateConfig, MegacapCluster,
+    NightWireAgent, compute_megacap_cluster, evaluate_cap_policy,
+};
+use thiserror::Error;
+
+use crate::adapters::EvidenceFreshnessStatus;
+use crate::conflict_ledger::{ConflictLedgerReport, LiveObservationBatch};
+use crate::portfolio_ingest::ValidatedPortfolioBook;
+use crate::prompts::{DispatchDraft, LedeDraft};
+
+/// Hard cap on bounded repair retries permitted per agent (PRD R010 / R011).
+pub const MAX_REPAIR_RETRIES: u8 = 1;
+
+/// Half-cent / half-basis-point numeric matching tolerance (`0.005`), allowing
+/// exact 2-dp rounding while strictly distinguishing `$0.01` EPS conflicts and
+/// `0.1%` weight differences.
+pub const NUMERIC_MATCH_TOLERANCE: f64 = 0.005;
+
+/// Synthetic demo book total value ($121,890.05) guarded against silent fallback
+/// in live mode whenever the authorized live book has a different total value.
+const SYNTHETIC_DEMO_BOOK_TOTAL: f64 = 121_890.05;
+
+/// Synthetic evidence ID prefixes forbidden in live drafts unless explicitly
+/// authorized.
+const FORBIDDEN_SYNTHETIC_PREFIXES: &[&str] = &["ev_demo_", "ev_synth_", "ev_nw_synth_"];
+
+/// Unit category for unit-aware numerical grounding checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NumericUnit {
+    Currency,
+    Percent,
+    BasisPoints,
+    PercentagePoints,
+    Scalar,
+}
+
+impl fmt::Display for NumericUnit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Currency => f.write_str("currency"),
+            Self::Percent => f.write_str("percent"),
+            Self::BasisPoints => f.write_str("bps"),
+            Self::PercentagePoints => f.write_str("pts"),
+            Self::Scalar => f.write_str("scalar"),
+        }
+    }
+}
+
+/// Single authoritative numeric fact traceable to an `EvidenceEnvelope`,
+/// `ConflictLedgerReport`, `MandateConfig`, or `terminalq-finance` calculation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuthorizedNumericFact {
+    pub value: f64,
+    pub unit: NumericUnit,
+    pub label: String,
+    pub source_evidence_id: String,
+}
+
+/// Verified numeric token matched during grounding validation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerifiedNumericClaim {
+    pub raw_token: String,
+    pub value: f64,
+    pub unit: NumericUnit,
+    pub field: String,
+    pub matched_source: String,
+}
+
+/// Concrete grounding failure attached to the single bounded repair retry or
+/// strict-completion failure diagnostic.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GroundingDiscrepancy {
+    MalformedSchemaOutput {
+        reason: String,
+    },
+    MissingCitations {
+        agent: NightWireAgent,
+    },
+    InventedCitation {
+        citation: String,
+    },
+    PrivateEvidenceLeak {
+        agent: NightWireAgent,
+        citation: String,
+    },
+    UngroundedNumber {
+        raw_token: String,
+        parsed_value: f64,
+        unit: NumericUnit,
+        field: String,
+        nearest_authorized: Option<String>,
+    },
+    SyntheticFallbackLeak {
+        marker: String,
+        field: String,
+    },
+    SuppressedDissent {
+        dissenting_agent: NightWireAgent,
+        reason: String,
+    },
+    SensitiveContentMarker {
+        field: String,
+    },
+}
+
+impl fmt::Display for GroundingDiscrepancy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MalformedSchemaOutput { reason } => write!(
+                f,
+                "malformed structured JSON draft ({reason}); output strictly valid Contribution JSON"
+            ),
+            Self::MissingCitations { agent } => write!(
+                f,
+                "{} draft omitted required citations; cite at least one authorized evidence_id",
+                agent.callsign()
+            ),
+            Self::InventedCitation { citation } => write!(
+                f,
+                "invented or unauthorized citation {:?}; cite only authorized evidence_id values",
+                citation
+            ),
+            Self::PrivateEvidenceLeak { agent, citation } => write!(
+                f,
+                "{} is not authorized to reference private portfolio citation {:?}",
+                agent.callsign(),
+                citation
+            ),
+            Self::UngroundedNumber {
+                raw_token,
+                parsed_value,
+                unit,
+                field,
+                nearest_authorized,
+            } => match nearest_authorized {
+                Some(nearest) => write!(
+                    f,
+                    "ungrounded {unit} value {raw_token:?} ({parsed_value}) in {field}; nearest authorized fact is {nearest}"
+                ),
+                None => write!(
+                    f,
+                    "ungrounded {unit} value {raw_token:?} ({parsed_value}) in {field}; does not match any authorized EvidenceEnvelope or terminalq-finance calculation"
+                ),
+            },
+            Self::SyntheticFallbackLeak { marker, field } => write!(
+                f,
+                "synthetic demo fallback marker {marker:?} detected in live draft field {field}"
+            ),
+            Self::SuppressedDissent {
+                dissenting_agent,
+                reason,
+            } => write!(
+                f,
+                "ATLAS draft suppressed explicit {} dissent: {reason}",
+                dissenting_agent.callsign()
+            ),
+            Self::SensitiveContentMarker { field } => write!(
+                f,
+                "sensitive or credential-shaped content marker rejected in field {field}"
+            ),
+        }
+    }
+}
+
+/// Complete grounding audit report for one specialist or Chief draft.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroundingReport {
+    pub agent: NightWireAgent,
+    pub passed: bool,
+    pub verified_citations: Vec<String>,
+    pub verified_numbers: Vec<VerifiedNumericClaim>,
+    pub discrepancies: Vec<GroundingDiscrepancy>,
+}
+
+/// Errors building a [`GroundingAuthority`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum GroundingError {
+    #[error("terminalq-finance calculation failed while building grounding authority: {0}")]
+    Finance(#[from] FinanceError),
+}
+
+/// Extracted quantitative numeric claim from draft prose.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtractedNumericToken {
+    pub raw_token: String,
+    pub value: f64,
+    pub unit: NumericUnit,
+}
+
+/// Server-computed grounding authority containing every authorized citation and
+/// every authorized numerical fact for a live Night Wire agent.
+#[derive(Debug, Clone)]
+pub struct GroundingAuthority {
+    pub authorized_evidence_ids: BTreeSet<String>,
+    pub unavailable_evidence_ids: BTreeSet<String>,
+    pub private_evidence_ids: BTreeSet<String>,
+    pub numeric_facts: Vec<AuthorizedNumericFact>,
+    pub known_accession_numbers: BTreeSet<String>,
+    pub known_ciks: BTreeSet<String>,
+    pub allow_private_portfolio: bool,
+    pub live_book_matches_demo_total: bool,
+    pub cap_evaluation: Option<CapEvaluation>,
+    pub megacap_cluster: Option<MegacapCluster>,
+}
+
+impl GroundingAuthority {
+    /// Builds a deterministic [`GroundingAuthority`] from authorized live
+    /// [`EvidenceEnvelope`] observations, [`ConflictLedgerReport`],
+    /// [`MandateConfig`], and optional private [`ValidatedPortfolioBook`]
+    /// calculations via `terminalq-finance`.
+    pub fn from_live_context(
+        batch: &LiveObservationBatch,
+        ledger_report: &ConflictLedgerReport,
+        mandate: MandateConfig,
+        portfolio_book: Option<(&ValidatedPortfolioBook, &str)>,
+        include_private_portfolio: bool,
+    ) -> Result<Self, GroundingError> {
+        let mut authorized_evidence_ids = BTreeSet::new();
+        let mut unavailable_evidence_ids = BTreeSet::new();
+        let mut private_evidence_ids = BTreeSet::new();
+        let mut numeric_facts = Vec::new();
+        let mut known_accession_numbers = BTreeSet::new();
+        let mut known_ciks = BTreeSet::new();
+
+        // Mandate parameters (always authorized).
+        let cap_pct = f64::from(mandate.risk_band.cap_pct());
+        push_fact(
+            &mut numeric_facts,
+            cap_pct,
+            NumericUnit::Percent,
+            format!("mandate single-name cap ({}%)", mandate.risk_band.cap_pct()),
+            "mandate",
+        );
+        push_fact(
+            &mut numeric_facts,
+            cap_pct,
+            NumericUnit::Scalar,
+            format!("mandate cap pct ({})", mandate.risk_band.cap_pct()),
+            "mandate",
+        );
+
+        // Market quotes.
+        for env in &batch.quotes {
+            authorized_evidence_ids.insert(env.evidence_id.clone());
+            if env.freshness_status == EvidenceFreshnessStatus::Unavailable {
+                unavailable_evidence_ids.insert(env.evidence_id.clone());
+            }
+            register_staleness_facts(&mut numeric_facts, &env.evidence_id, env.staleness_seconds);
+            if let Some(q) = &env.payload {
+                push_fact(
+                    &mut numeric_facts,
+                    q.price,
+                    NumericUnit::Currency,
+                    format!("{} quote price (${:.2})", q.symbol, q.price),
+                    &env.evidence_id,
+                );
+                if let Some(prev) = q.previous_close {
+                    push_fact(
+                        &mut numeric_facts,
+                        prev,
+                        NumericUnit::Currency,
+                        format!("{} previous close (${:.2})", q.symbol, prev),
+                        &env.evidence_id,
+                    );
+                    let delta = q.price - prev;
+                    push_fact(
+                        &mut numeric_facts,
+                        delta,
+                        NumericUnit::Currency,
+                        format!("{} price delta (${:.2})", q.symbol, delta),
+                        &env.evidence_id,
+                    );
+                    if prev.abs() > f64::EPSILON {
+                        let pct = (delta / prev) * 100.0;
+                        push_fact(
+                            &mut numeric_facts,
+                            pct,
+                            NumericUnit::Percent,
+                            format!("{} daily change ({:.2}%)", q.symbol, pct),
+                            &env.evidence_id,
+                        );
+                        push_fact(
+                            &mut numeric_facts,
+                            pct * 100.0,
+                            NumericUnit::BasisPoints,
+                            format!("{} daily change ({:.0} bps)", q.symbol, pct * 100.0),
+                            &env.evidence_id,
+                        );
+                    }
+                }
+                if let Some(open) = q.day_open {
+                    push_fact(
+                        &mut numeric_facts,
+                        open,
+                        NumericUnit::Currency,
+                        format!("{} day open (${:.2})", q.symbol, open),
+                        &env.evidence_id,
+                    );
+                }
+                if let Some(high) = q.day_high {
+                    push_fact(
+                        &mut numeric_facts,
+                        high,
+                        NumericUnit::Currency,
+                        format!("{} day high (${:.2})", q.symbol, high),
+                        &env.evidence_id,
+                    );
+                }
+                if let Some(low) = q.day_low {
+                    push_fact(
+                        &mut numeric_facts,
+                        low,
+                        NumericUnit::Currency,
+                        format!("{} day low (${:.2})", q.symbol, low),
+                        &env.evidence_id,
+                    );
+                }
+                if let Some(vol) = q.volume {
+                    push_fact(
+                        &mut numeric_facts,
+                        vol as f64,
+                        NumericUnit::Scalar,
+                        format!("{} volume ({vol})", q.symbol),
+                        &env.evidence_id,
+                    );
+                }
+            }
+        }
+
+        // OHLCV series.
+        for env in &batch.ohlcv {
+            authorized_evidence_ids.insert(env.evidence_id.clone());
+            if env.freshness_status == EvidenceFreshnessStatus::Unavailable {
+                unavailable_evidence_ids.insert(env.evidence_id.clone());
+            }
+            register_staleness_facts(&mut numeric_facts, &env.evidence_id, env.staleness_seconds);
+            if let Some(series) = &env.payload {
+                push_fact(
+                    &mut numeric_facts,
+                    series.bars.len() as f64,
+                    NumericUnit::Scalar,
+                    format!("{} OHLCV bar count ({})", series.symbol, series.bars.len()),
+                    &env.evidence_id,
+                );
+                if let (Some(first), Some(last)) = (series.bars.first(), series.bars.last()) {
+                    push_fact(
+                        &mut numeric_facts,
+                        first.close,
+                        NumericUnit::Currency,
+                        format!("{} range start close (${:.2})", series.symbol, first.close),
+                        &env.evidence_id,
+                    );
+                    push_fact(
+                        &mut numeric_facts,
+                        last.close,
+                        NumericUnit::Currency,
+                        format!("{} latest close (${:.2})", series.symbol, last.close),
+                        &env.evidence_id,
+                    );
+                    if first.close.abs() > f64::EPSILON {
+                        let ret_pct = ((last.close - first.close) / first.close) * 100.0;
+                        push_fact(
+                            &mut numeric_facts,
+                            ret_pct,
+                            NumericUnit::Percent,
+                            format!("{} period return ({:.2}%)", series.symbol, ret_pct),
+                            &env.evidence_id,
+                        );
+                    }
+                }
+                let mut period_high: Option<f64> = None;
+                let mut period_low: Option<f64> = None;
+                for bar in &series.bars {
+                    period_high = Some(period_high.map_or(bar.high, |cur| cur.max(bar.high)));
+                    period_low = Some(period_low.map_or(bar.low, |cur| cur.min(bar.low)));
+                }
+                if let Some(hi) = period_high {
+                    push_fact(
+                        &mut numeric_facts,
+                        hi,
+                        NumericUnit::Currency,
+                        format!("{} period high (${:.2})", series.symbol, hi),
+                        &env.evidence_id,
+                    );
+                }
+                if let Some(lo) = period_low {
+                    push_fact(
+                        &mut numeric_facts,
+                        lo,
+                        NumericUnit::Currency,
+                        format!("{} period low (${:.2})", series.symbol, lo),
+                        &env.evidence_id,
+                    );
+                }
+            }
+        }
+
+        // FRED macro series.
+        for env in &batch.macro_series {
+            authorized_evidence_ids.insert(env.evidence_id.clone());
+            if env.freshness_status == EvidenceFreshnessStatus::Unavailable {
+                unavailable_evidence_ids.insert(env.evidence_id.clone());
+            }
+            register_staleness_facts(&mut numeric_facts, &env.evidence_id, env.staleness_seconds);
+            if let Some(macro_s) = &env.payload {
+                push_fact(
+                    &mut numeric_facts,
+                    macro_s.latest_value,
+                    NumericUnit::Percent,
+                    format!(
+                        "{} latest ({:.2}%)",
+                        macro_s.series_id, macro_s.latest_value
+                    ),
+                    &env.evidence_id,
+                );
+                push_fact(
+                    &mut numeric_facts,
+                    macro_s.latest_value,
+                    NumericUnit::Scalar,
+                    format!("{} latest ({:.2})", macro_s.series_id, macro_s.latest_value),
+                    &env.evidence_id,
+                );
+                for obs in &macro_s.observations {
+                    push_fact(
+                        &mut numeric_facts,
+                        obs.value,
+                        NumericUnit::Percent,
+                        format!("{} observation ({:.2}%)", macro_s.series_id, obs.value),
+                        &env.evidence_id,
+                    );
+                    push_fact(
+                        &mut numeric_facts,
+                        obs.value,
+                        NumericUnit::Scalar,
+                        format!("{} observation ({:.2})", macro_s.series_id, obs.value),
+                        &env.evidence_id,
+                    );
+                }
+            }
+        }
+
+        // SEC EDGAR filings.
+        for env in &batch.sec_filings {
+            authorized_evidence_ids.insert(env.evidence_id.clone());
+            if env.freshness_status == EvidenceFreshnessStatus::Unavailable {
+                unavailable_evidence_ids.insert(env.evidence_id.clone());
+            }
+            register_staleness_facts(&mut numeric_facts, &env.evidence_id, env.staleness_seconds);
+            if let Some(sec) = &env.payload {
+                known_ciks.insert(sec.cik.clone());
+                push_fact(
+                    &mut numeric_facts,
+                    sec.filings.len() as f64,
+                    NumericUnit::Scalar,
+                    format!("{} filing count ({})", sec.symbol, sec.filings.len()),
+                    &env.evidence_id,
+                );
+                for filing in &sec.filings {
+                    known_accession_numbers.insert(filing.accession_number.clone());
+                }
+            }
+        }
+
+        // Consensus estimates.
+        for env in &batch.consensus_estimates {
+            authorized_evidence_ids.insert(env.evidence_id.clone());
+            if env.freshness_status == EvidenceFreshnessStatus::Unavailable {
+                unavailable_evidence_ids.insert(env.evidence_id.clone());
+            }
+            register_staleness_facts(&mut numeric_facts, &env.evidence_id, env.staleness_seconds);
+            if let Some(est) = &env.payload {
+                push_fact(
+                    &mut numeric_facts,
+                    est.eps_estimate,
+                    NumericUnit::Currency,
+                    format!("{} EPS estimate (${:.2})", est.symbol, est.eps_estimate),
+                    &env.evidence_id,
+                );
+                push_fact(
+                    &mut numeric_facts,
+                    est.eps_estimate,
+                    NumericUnit::Scalar,
+                    format!("{} EPS estimate ({:.2})", est.symbol, est.eps_estimate),
+                    &env.evidence_id,
+                );
+                if let Some(rev) = est.revenue_estimate {
+                    push_fact(
+                        &mut numeric_facts,
+                        rev,
+                        NumericUnit::Currency,
+                        format!("{} revenue estimate (${:.2})", est.symbol, rev),
+                        &env.evidence_id,
+                    );
+                }
+                if let Some(analysts) = est.analyst_count {
+                    push_fact(
+                        &mut numeric_facts,
+                        f64::from(analysts),
+                        NumericUnit::Scalar,
+                        format!("{} analyst count ({analysts})", est.symbol),
+                        &env.evidence_id,
+                    );
+                }
+            }
+        }
+
+        // Conflict ledger report.
+        for id in &ledger_report.all_evidence_ids {
+            authorized_evidence_ids.insert(id.clone());
+        }
+        push_fact(
+            &mut numeric_facts,
+            f64::from(ledger_report.ledger.source_count),
+            NumericUnit::Scalar,
+            format!(
+                "ledger source_count ({})",
+                ledger_report.ledger.source_count
+            ),
+            "conflict_ledger",
+        );
+        push_fact(
+            &mut numeric_facts,
+            f64::from(ledger_report.ledger.conflict_count),
+            NumericUnit::Scalar,
+            format!(
+                "ledger conflict_count ({})",
+                ledger_report.ledger.conflict_count
+            ),
+            "conflict_ledger",
+        );
+        for conflict in &ledger_report.conflicts {
+            let src = conflict
+                .evidence_ids
+                .first()
+                .map(String::as_str)
+                .unwrap_or("conflict_ledger");
+            if let Some(spread) = conflict.spread {
+                push_fact(
+                    &mut numeric_facts,
+                    spread,
+                    NumericUnit::Currency,
+                    format!("{} conflict spread (${:.2})", conflict.subject, spread),
+                    src,
+                );
+                push_fact(
+                    &mut numeric_facts,
+                    spread,
+                    NumericUnit::Scalar,
+                    format!("{} conflict spread ({:.2})", conflict.subject, spread),
+                    src,
+                );
+                push_fact(
+                    &mut numeric_facts,
+                    spread,
+                    NumericUnit::PercentagePoints,
+                    format!("{} conflict spread ({:.2} pts)", conflict.subject, spread),
+                    src,
+                );
+            }
+            if let Some(bps) = conflict.relative_bps {
+                push_fact(
+                    &mut numeric_facts,
+                    bps,
+                    NumericUnit::BasisPoints,
+                    format!("{} conflict spread ({:.1} bps)", conflict.subject, bps),
+                    src,
+                );
+                push_fact(
+                    &mut numeric_facts,
+                    bps / 100.0,
+                    NumericUnit::Percent,
+                    format!("{} conflict spread ({:.2}%)", conflict.subject, bps / 100.0),
+                    src,
+                );
+            }
+        }
+
+        // Private portfolio & terminalq-finance calculations.
+        let mut live_book_matches_demo_total = false;
+        let mut computed_cap_eval = None;
+        let mut computed_megacap = None;
+
+        if let Some((book, portfolio_evidence_id)) = portfolio_book {
+            private_evidence_ids.insert(portfolio_evidence_id.to_string());
+            if include_private_portfolio {
+                authorized_evidence_ids.insert(portfolio_evidence_id.to_string());
+                let vp = &book.valued_portfolio;
+                if (vp.total_value - SYNTHETIC_DEMO_BOOK_TOTAL).abs() <= NUMERIC_MATCH_TOLERANCE {
+                    live_book_matches_demo_total = true;
+                }
+
+                push_fact(
+                    &mut numeric_facts,
+                    vp.total_value,
+                    NumericUnit::Currency,
+                    format!("portfolio total value ({})", vp.total_value_display),
+                    portfolio_evidence_id,
+                );
+                push_fact(
+                    &mut numeric_facts,
+                    vp.weight_sum_pct,
+                    NumericUnit::Percent,
+                    format!("portfolio weight sum ({:.1}%)", vp.weight_sum_pct),
+                    portfolio_evidence_id,
+                );
+                push_fact(
+                    &mut numeric_facts,
+                    vp.holdings.len() as f64,
+                    NumericUnit::Scalar,
+                    format!("portfolio holding count ({})", vp.holdings.len()),
+                    portfolio_evidence_id,
+                );
+
+                for holding in &vp.holdings {
+                    push_fact(
+                        &mut numeric_facts,
+                        holding.market_value,
+                        NumericUnit::Currency,
+                        format!(
+                            "{} market value ({})",
+                            holding.symbol, holding.market_value_display
+                        ),
+                        portfolio_evidence_id,
+                    );
+                    push_fact(
+                        &mut numeric_facts,
+                        holding.weight_pct,
+                        NumericUnit::Percent,
+                        format!("{} weight ({})", holding.symbol, holding.weight_display),
+                        portfolio_evidence_id,
+                    );
+                    if let Some(lp) = holding.last_price {
+                        push_fact(
+                            &mut numeric_facts,
+                            lp,
+                            NumericUnit::Currency,
+                            format!("{} last price (${:.2})", holding.symbol, lp),
+                            portfolio_evidence_id,
+                        );
+                    }
+                    if let Some(ch_pct) = holding.change_pct {
+                        push_fact(
+                            &mut numeric_facts,
+                            ch_pct,
+                            NumericUnit::Percent,
+                            format!("{} book change ({:.2}%)", holding.symbol, ch_pct),
+                            portfolio_evidence_id,
+                        );
+                    }
+                    if let Some(ch_bps) = holding.change_bps {
+                        push_fact(
+                            &mut numeric_facts,
+                            ch_bps as f64,
+                            NumericUnit::BasisPoints,
+                            format!("{} book change ({ch_bps} bps)", holding.symbol),
+                            portfolio_evidence_id,
+                        );
+                    }
+                }
+
+                let cap_eval = evaluate_cap_policy(vp, mandate.risk_band)?;
+                for breach in cap_eval
+                    .primary_breach
+                    .iter()
+                    .chain(cap_eval.secondary_breaches.iter())
+                {
+                    push_fact(
+                        &mut numeric_facts,
+                        breach.weight_pct,
+                        NumericUnit::Percent,
+                        format!(
+                            "{} breach weight ({:.1}%)",
+                            breach.symbol, breach.weight_pct
+                        ),
+                        portfolio_evidence_id,
+                    );
+                    push_fact(
+                        &mut numeric_facts,
+                        breach.over_pts,
+                        NumericUnit::PercentagePoints,
+                        format!("{} over cap ({})", breach.symbol, breach.over_pts_display),
+                        portfolio_evidence_id,
+                    );
+                    push_fact(
+                        &mut numeric_facts,
+                        breach.over_pts,
+                        NumericUnit::Percent,
+                        format!("{} over cap ({:.1}%)", breach.symbol, breach.over_pts),
+                        portfolio_evidence_id,
+                    );
+                    push_fact(
+                        &mut numeric_facts,
+                        breach.approx_trim_dollars as f64,
+                        NumericUnit::Currency,
+                        format!(
+                            "{} cap trim ({})",
+                            breach.symbol, breach.approx_trim_display
+                        ),
+                        portfolio_evidence_id,
+                    );
+                    push_fact(
+                        &mut numeric_facts,
+                        -(breach.approx_trim_dollars as f64),
+                        NumericUnit::Currency,
+                        format!(
+                            "{} cap trim delta (-{})",
+                            breach.symbol, breach.approx_trim_display
+                        ),
+                        portfolio_evidence_id,
+                    );
+                }
+                computed_cap_eval = Some(cap_eval);
+
+                if let Some(drift) = &book.drift {
+                    push_fact(
+                        &mut numeric_facts,
+                        drift.equity_pct,
+                        NumericUnit::Percent,
+                        format!("equity weight ({:.1}%)", drift.equity_pct),
+                        portfolio_evidence_id,
+                    );
+                    push_fact(
+                        &mut numeric_facts,
+                        drift.fixed_income_pct,
+                        NumericUnit::Percent,
+                        format!("fixed income weight ({:.1}%)", drift.fixed_income_pct),
+                        portfolio_evidence_id,
+                    );
+                    push_fact(
+                        &mut numeric_facts,
+                        drift.cash_pct,
+                        NumericUnit::Percent,
+                        format!("cash weight ({:.1}%)", drift.cash_pct),
+                        portfolio_evidence_id,
+                    );
+                    push_fact(
+                        &mut numeric_facts,
+                        f64::from(drift.target_mix.equity_pct),
+                        NumericUnit::Percent,
+                        format!("target equity ({}%)", drift.target_mix.equity_pct),
+                        portfolio_evidence_id,
+                    );
+                    push_fact(
+                        &mut numeric_facts,
+                        f64::from(drift.target_mix.fixed_income_pct),
+                        NumericUnit::Percent,
+                        format!(
+                            "target fixed income ({}%)",
+                            drift.target_mix.fixed_income_pct
+                        ),
+                        portfolio_evidence_id,
+                    );
+                    push_fact(
+                        &mut numeric_facts,
+                        f64::from(drift.target_mix.cash_pct),
+                        NumericUnit::Percent,
+                        format!("target cash ({}%)", drift.target_mix.cash_pct),
+                        portfolio_evidence_id,
+                    );
+                    push_fact(
+                        &mut numeric_facts,
+                        drift.equity_drift_pts,
+                        NumericUnit::PercentagePoints,
+                        format!("equity drift ({})", drift.equity_drift_display),
+                        portfolio_evidence_id,
+                    );
+                    push_fact(
+                        &mut numeric_facts,
+                        drift.equity_drift_pts,
+                        NumericUnit::Percent,
+                        format!("equity drift ({:.1}%)", drift.equity_drift_pts),
+                        portfolio_evidence_id,
+                    );
+                    push_fact(
+                        &mut numeric_facts,
+                        drift.approx_transfer_dollars as f64,
+                        NumericUnit::Currency,
+                        format!("drift transfer ({})", drift.approx_transfer_display),
+                        portfolio_evidence_id,
+                    );
+                    push_fact(
+                        &mut numeric_facts,
+                        -(drift.approx_transfer_dollars as f64),
+                        NumericUnit::Currency,
+                        format!("drift transfer delta (-{})", drift.approx_transfer_display),
+                        portfolio_evidence_id,
+                    );
+                }
+
+                let megacap = compute_megacap_cluster(vp, DEMO_MEGACAP_SYMBOLS);
+                if !megacap.symbols.is_empty() {
+                    push_fact(
+                        &mut numeric_facts,
+                        megacap.total_weight_pct,
+                        NumericUnit::Percent,
+                        format!("megacap cluster ({:.1}%)", megacap.total_weight_pct),
+                        portfolio_evidence_id,
+                    );
+                    for (sym, wt) in &megacap.component_weights_pct {
+                        push_fact(
+                            &mut numeric_facts,
+                            *wt,
+                            NumericUnit::Percent,
+                            format!("{sym} megacap component ({wt:.1}%)"),
+                            portfolio_evidence_id,
+                        );
+                    }
+                }
+                computed_megacap = Some(megacap);
+            }
+        }
+
+        Ok(Self {
+            authorized_evidence_ids,
+            unavailable_evidence_ids,
+            private_evidence_ids,
+            numeric_facts,
+            known_accession_numbers,
+            known_ciks,
+            allow_private_portfolio: include_private_portfolio,
+            live_book_matches_demo_total,
+            cap_evaluation: computed_cap_eval,
+            megacap_cluster: computed_megacap,
+        })
+    }
+
+    /// Checks whether a quantitative claim matches any authorized fact within
+    /// [`NUMERIC_MATCH_TOLERANCE`] honoring unit compatibility.
+    pub fn find_matching_fact(
+        &self,
+        value: f64,
+        unit: NumericUnit,
+    ) -> Option<&AuthorizedNumericFact> {
+        self.numeric_facts.iter().find(|fact| {
+            units_compatible(unit, fact.unit)
+                && (fact.value - value).abs() <= NUMERIC_MATCH_TOLERANCE + 1e-9
+        })
+    }
+
+    /// Returns a human-readable hint of the closest authorized fact in the same
+    /// unit family (attached to repair retry discrepancies).
+    pub fn nearest_fact_hint(&self, value: f64, unit: NumericUnit) -> Option<String> {
+        self.numeric_facts
+            .iter()
+            .filter(|fact| units_compatible(unit, fact.unit))
+            .min_by(|a, b| (a.value - value).abs().total_cmp(&(b.value - value).abs()))
+            .map(|fact| format!("{} [{}]", fact.label, fact.source_evidence_id))
+    }
+}
+
+/// Validates a specialist [`DispatchDraft`] against its scoped [`GroundingAuthority`].
+pub fn validate_dispatch_draft(
+    draft: &DispatchDraft,
+    authority: &GroundingAuthority,
+) -> GroundingReport {
+    let mut discrepancies = Vec::new();
+    let mut verified_citations = Vec::new();
+    let mut verified_numbers = Vec::new();
+
+    validate_citations(
+        draft.agent,
+        &draft.citations,
+        authority,
+        &mut verified_citations,
+        &mut discrepancies,
+    );
+
+    let mut fields: Vec<(String, &str)> = vec![
+        ("title".to_string(), draft.title.as_str()),
+        ("summary".to_string(), draft.summary.as_str()),
+    ];
+    for (idx, obs) in draft.observations.iter().enumerate() {
+        fields.push((format!("observations[{idx}]"), obs.as_str()));
+    }
+    for (idx, interp) in draft.interpretations.iter().enumerate() {
+        fields.push((format!("interpretations[{idx}]"), interp.as_str()));
+    }
+
+    validate_text_fields(
+        draft.agent,
+        &fields,
+        authority,
+        &mut verified_numbers,
+        &mut discrepancies,
+    );
+
+    GroundingReport {
+        agent: draft.agent,
+        passed: discrepancies.is_empty(),
+        verified_citations,
+        verified_numbers,
+        discrepancies,
+    }
+}
+
+/// Validates an `ATLAS` Chief [`LedeDraft`] against the full [`GroundingAuthority`]
+/// and the four validated specialist dispatches (ensuring dissent is preserved).
+pub fn validate_lede_draft(
+    draft: &LedeDraft,
+    authority: &GroundingAuthority,
+    specialist_dispatches: &[DispatchDraft],
+) -> GroundingReport {
+    let mut discrepancies = Vec::new();
+    let mut verified_citations = Vec::new();
+    let mut verified_numbers = Vec::new();
+
+    validate_citations(
+        NightWireAgent::Atlas,
+        &draft.citations,
+        authority,
+        &mut verified_citations,
+        &mut discrepancies,
+    );
+
+    let mut fields: Vec<(String, &str)> = vec![
+        ("headline".to_string(), draft.headline.as_str()),
+        ("summary".to_string(), draft.summary.as_str()),
+        ("verdict".to_string(), draft.verdict.as_str()),
+        (
+            "confidence_label".to_string(),
+            draft.confidence_label.as_str(),
+        ),
+    ];
+    if let Some(dissent) = &draft.dissent_summary {
+        fields.push(("dissent_summary".to_string(), dissent.as_str()));
+    }
+    for (idx, obs) in draft.observations.iter().enumerate() {
+        fields.push((format!("observations[{idx}]"), obs.as_str()));
+    }
+    for (idx, interp) in draft.interpretations.iter().enumerate() {
+        fields.push((format!("interpretations[{idx}]"), interp.as_str()));
+    }
+
+    validate_text_fields(
+        NightWireAgent::Atlas,
+        &fields,
+        authority,
+        &mut verified_numbers,
+        &mut discrepancies,
+    );
+
+    // Preserve explicit specialist dissent: ATLAS must not fabricate unanimity
+    // when VIGIL (or any specialist) filed an explicit dissent.
+    for specialist in specialist_dispatches {
+        if specialist.dissent {
+            let acknowledged = draft.dissent_summary.is_some()
+                || fields.iter().any(|(_, text)| {
+                    let lower = text.to_ascii_lowercase();
+                    lower.contains("dissent")
+                        || lower.contains("challenge")
+                        || lower.contains("objection")
+                        || lower.contains(&specialist.agent.callsign().to_ascii_lowercase())
+                });
+            if !acknowledged {
+                discrepancies.push(GroundingDiscrepancy::SuppressedDissent {
+                    dissenting_agent: specialist.agent,
+                    reason: format!(
+                        "{} filed explicit dissent ({:?}) that must be preserved in ATLAS synthesis",
+                        specialist.agent.callsign(),
+                        specialist.title
+                    ),
+                });
+            }
+        }
+    }
+
+    GroundingReport {
+        agent: NightWireAgent::Atlas,
+        passed: discrepancies.is_empty(),
+        verified_citations,
+        verified_numbers,
+        discrepancies,
+    }
+}
+
+fn validate_citations(
+    agent: NightWireAgent,
+    citations: &[String],
+    authority: &GroundingAuthority,
+    verified_citations: &mut Vec<String>,
+    discrepancies: &mut Vec<GroundingDiscrepancy>,
+) {
+    if citations.is_empty() {
+        discrepancies.push(GroundingDiscrepancy::MissingCitations { agent });
+        return;
+    }
+    let mut seen = BTreeSet::new();
+    for raw in citations {
+        let citation = raw.trim();
+        if citation.is_empty() {
+            discrepancies.push(GroundingDiscrepancy::InventedCitation {
+                citation: raw.clone(),
+            });
+            continue;
+        }
+        if !authority.allow_private_portfolio && authority.private_evidence_ids.contains(citation) {
+            discrepancies.push(GroundingDiscrepancy::PrivateEvidenceLeak {
+                agent,
+                citation: citation.to_string(),
+            });
+            continue;
+        }
+        if FORBIDDEN_SYNTHETIC_PREFIXES
+            .iter()
+            .any(|prefix| citation.starts_with(prefix))
+            && !authority.authorized_evidence_ids.contains(citation)
+        {
+            discrepancies.push(GroundingDiscrepancy::SyntheticFallbackLeak {
+                marker: citation.to_string(),
+                field: "citations".to_string(),
+            });
+            continue;
+        }
+        if authority.authorized_evidence_ids.contains(citation) {
+            if seen.insert(citation.to_string()) {
+                verified_citations.push(citation.to_string());
+            }
+        } else {
+            discrepancies.push(GroundingDiscrepancy::InventedCitation {
+                citation: citation.to_string(),
+            });
+        }
+    }
+}
+
+fn validate_text_fields(
+    agent: NightWireAgent,
+    fields: &[(String, &str)],
+    authority: &GroundingAuthority,
+    verified_numbers: &mut Vec<VerifiedNumericClaim>,
+    discrepancies: &mut Vec<GroundingDiscrepancy>,
+) {
+    for (field, text) in fields {
+        if contains_sensitive_marker(text) || text.contains("vlt_") {
+            discrepancies.push(GroundingDiscrepancy::SensitiveContentMarker {
+                field: field.clone(),
+            });
+        }
+        for prefix in FORBIDDEN_SYNTHETIC_PREFIXES {
+            if text.contains(prefix) {
+                discrepancies.push(GroundingDiscrepancy::SyntheticFallbackLeak {
+                    marker: (*prefix).to_string(),
+                    field: field.clone(),
+                });
+            }
+        }
+        // Check inline evidence ID citations mentioned in prose (ev_<...>).
+        for inline_id in extract_inline_evidence_ids(text) {
+            if !authority.allow_private_portfolio
+                && authority.private_evidence_ids.contains(&inline_id)
+            {
+                discrepancies.push(GroundingDiscrepancy::PrivateEvidenceLeak {
+                    agent,
+                    citation: inline_id,
+                });
+            } else if !authority.authorized_evidence_ids.contains(&inline_id) {
+                discrepancies.push(GroundingDiscrepancy::InventedCitation {
+                    citation: inline_id,
+                });
+            }
+        }
+
+        for token in extract_numeric_tokens(text, authority) {
+            if !authority.live_book_matches_demo_total
+                && token.unit == NumericUnit::Currency
+                && (token.value - SYNTHETIC_DEMO_BOOK_TOTAL).abs() <= NUMERIC_MATCH_TOLERANCE
+            {
+                discrepancies.push(GroundingDiscrepancy::SyntheticFallbackLeak {
+                    marker: token.raw_token.clone(),
+                    field: field.clone(),
+                });
+                continue;
+            }
+            if let Some(matched) = authority.find_matching_fact(token.value, token.unit) {
+                verified_numbers.push(VerifiedNumericClaim {
+                    raw_token: token.raw_token,
+                    value: token.value,
+                    unit: token.unit,
+                    field: field.clone(),
+                    matched_source: format!("{} [{}]", matched.label, matched.source_evidence_id),
+                });
+            } else {
+                discrepancies.push(GroundingDiscrepancy::UngroundedNumber {
+                    raw_token: token.raw_token,
+                    parsed_value: token.value,
+                    unit: token.unit,
+                    field: field.clone(),
+                    nearest_authorized: authority.nearest_fact_hint(token.value, token.unit),
+                });
+            }
+        }
+    }
+}
+
+/// Extracts quantitative numeric tokens from free-form draft text while masking
+/// non-quantitative identifiers (dates, `evidence_id`s, SEC accession numbers,
+/// CIKs, SEC form labels, fiscal quarters, and FRED series identifiers).
+pub fn extract_numeric_tokens(
+    text: &str,
+    authority: &GroundingAuthority,
+) -> Vec<ExtractedNumericToken> {
+    let masked = mask_non_quantitative_tokens(text, authority);
+    let chars: Vec<char> = masked.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+    let mut out = Vec::new();
+
+    while i < len {
+        // Detect optional leading currency sign or sign character.
+        let start = i;
+        let mut sign = 1.0_f64;
+        let mut saw_sign = false;
+        let mut saw_currency = false;
+
+        if matches!(chars[i], '+' | '-' | '−') {
+            // Only treat '-' as unary negative sign when preceded by start/whitespace/open-punct
+            // and followed by currency or digit (avoids hyphenated words like "cap-15%").
+            let prev_ok = i == 0
+                || chars[i - 1].is_whitespace()
+                || matches!(chars[i - 1], '(' | '[' | ':' | ',' | '=' | '≈' | '\u{00A0}');
+            let next_ok = i + 1 < len && (chars[i + 1].is_ascii_digit() || chars[i + 1] == '$');
+            if prev_ok && next_ok {
+                if matches!(chars[i], '-' | '−') {
+                    sign = -1.0;
+                }
+                saw_sign = true;
+                i += 1;
+            }
+        }
+
+        if i < len && chars[i] == '$' {
+            saw_currency = true;
+            i += 1;
+            if !saw_sign && i < len && matches!(chars[i], '+' | '-' | '−') {
+                if matches!(chars[i], '-' | '−') {
+                    sign = -1.0;
+                }
+                i += 1;
+            }
+        }
+
+        if i >= len || !chars[i].is_ascii_digit() {
+            i = start + 1;
+            continue;
+        }
+
+        // Skip numbers embedded directly inside alphanumeric identifiers (e.g., "v1", "DGS10").
+        if !saw_currency
+            && !saw_sign
+            && start > 0
+            && (chars[start - 1].is_ascii_alphanumeric() || chars[start - 1] == '_')
+        {
+            while i < len && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            continue;
+        }
+
+        let num_start = i;
+        let mut saw_decimal = false;
+        let mut saw_comma = false;
+        while i < len {
+            let ch = chars[i];
+            if ch.is_ascii_digit() {
+                i += 1;
+            } else if ch == ','
+                && i + 3 < len
+                && chars[i + 1].is_ascii_digit()
+                && chars[i + 2].is_ascii_digit()
+                && chars[i + 3].is_ascii_digit()
+            {
+                saw_comma = true;
+                i += 1;
+            } else if ch == '.' && !saw_decimal && i + 1 < len && chars[i + 1].is_ascii_digit() {
+                saw_decimal = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let num_end = i;
+
+        // If immediately followed by an alphabetic identifier suffix that is NOT a
+        // recognized scale/unit suffix (e.g. "10y", "10x" handled below, or "3rd"),
+        // inspect suffix carefully.
+        let mut scale = 1.0_f64;
+        let mut saw_scale = false;
+        if i < len && matches!(chars[i], 'k' | 'K' | 'M' | 'B' | 'T') {
+            let next_after = i + 1;
+            let boundary = next_after >= len
+                || !chars[next_after].is_ascii_alphanumeric() && chars[next_after] != '_';
+            if boundary && (saw_currency || saw_decimal || chars[i] != 'k') {
+                scale = match chars[i] {
+                    'k' | 'K' => 1_000.0,
+                    'M' => 1_000_000.0,
+                    'B' => 1_000_000_000.0,
+                    'T' => 1_000_000_000_000.0,
+                    _ => 1.0,
+                };
+                saw_scale = true;
+                i += 1;
+            }
+        }
+
+        // Check trailing unit markers: '%', 'bps', 'bp', 'pts', 'pt'.
+        let mut unit = if saw_currency {
+            NumericUnit::Currency
+        } else {
+            NumericUnit::Scalar
+        };
+        let mut saw_explicit_unit = saw_currency || saw_scale;
+
+        if i < len && chars[i] == '%' {
+            unit = NumericUnit::Percent;
+            saw_explicit_unit = true;
+            i += 1;
+        } else {
+            let after_ws = skip_spaces(&chars, i);
+            if let Some(consumed) = match_word_ci(&chars, after_ws, "bps")
+                .or_else(|| match_word_ci(&chars, after_ws, "bp"))
+            {
+                unit = NumericUnit::BasisPoints;
+                saw_explicit_unit = true;
+                i = consumed;
+            } else if let Some(consumed) = match_word_ci(&chars, after_ws, "pts")
+                .or_else(|| match_word_ci(&chars, after_ws, "pt"))
+            {
+                unit = NumericUnit::PercentagePoints;
+                saw_explicit_unit = true;
+                i = consumed;
+            } else if !saw_explicit_unit
+                && i < len
+                && (chars[i].is_ascii_alphabetic() || chars[i] == '_')
+            {
+                // Attached non-unit word like "2nd", "10K", "1y" — skip as non-quantitative label.
+                while i < len && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        let num_str: String = chars[num_start..num_end]
+            .iter()
+            .filter(|&&c| c != ',')
+            .collect();
+        let Ok(base_val) = num_str.parse::<f64>() else {
+            continue;
+        };
+        if !base_val.is_finite() {
+            continue;
+        }
+
+        let final_val = sign * base_val * scale;
+        let is_quantitative = saw_explicit_unit || saw_decimal || saw_comma || base_val >= 10.0;
+        if is_quantitative {
+            let raw_token: String = chars[start..i].iter().collect();
+            out.push(ExtractedNumericToken {
+                raw_token,
+                value: final_val,
+                unit,
+            });
+        }
+    }
+
+    out
+}
+
+fn mask_non_quantitative_tokens(text: &str, authority: &GroundingAuthority) -> String {
+    let mut s = text.to_string();
+
+    // Mask authorized & inline evidence IDs (ev_...) longest-first to avoid
+    // partial replacement of shared prefixes.
+    let mut inline_ids = extract_inline_evidence_ids(&s);
+    inline_ids.sort_by_key(|id| std::cmp::Reverse(id.len()));
+    for id in inline_ids {
+        s = s.replace(&id, &spaces(id.len()));
+    }
+    for acc in &authority.known_accession_numbers {
+        s = s.replace(acc, &spaces(acc.len()));
+    }
+    for cik in &authority.known_ciks {
+        s = s.replace(cik, &spaces(cik.len()));
+    }
+
+    // Mask ISO dates/timestamps (YYYY-MM-DD[THH:MM:SS[Z]]).
+    s = mask_iso_dates(&s);
+
+    // Mask SEC form labels (10-K, 10-Q, 8-K, 20-F, 13F, S-1) and fiscal labels (Q1..Q4, FY2026, 1Y, 10Y).
+    let mut masked_tokens = Vec::new();
+    for raw_part in s.split_inclusive(|c: char| {
+        c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | ';')
+    }) {
+        let trimmed = raw_part.trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':' | '.')
+        });
+        if is_non_quantitative_label(trimmed) {
+            masked_tokens.push(raw_part.replace(trimmed, &spaces(trimmed.len())));
+        } else {
+            masked_tokens.push(raw_part.to_string());
+        }
+    }
+    masked_tokens.concat()
+}
+
+fn is_non_quantitative_label(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let upper = token.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "10-K"
+            | "10-Q"
+            | "8-K"
+            | "20-F"
+            | "13F"
+            | "S-1"
+            | "10-K/A"
+            | "10-Q/A"
+            | "Q1"
+            | "Q2"
+            | "Q3"
+            | "Q4"
+    ) {
+        return true;
+    }
+    // Fiscal years: FY2025, FY26, CY2026, 2020..=2035 standalone calendar years.
+    if (upper.starts_with("FY") || upper.starts_with("CY"))
+        && upper[2..].len() >= 2
+        && upper[2..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    if token.len() == 4
+        && token.bytes().all(|b| b.is_ascii_digit())
+        && token
+            .parse::<u32>()
+            .is_ok_and(|y| (1990..=2099).contains(&y))
+    {
+        return true;
+    }
+    // Tenor / horizon tags: 1Y, 2Y, 5Y, 10Y, 30Y, 3M, 6M, 1D, 30D.
+    if upper.len() >= 2
+        && upper.len() <= 4
+        && matches!(upper.as_bytes().last(), Some(b'Y' | b'D'))
+        && upper[..upper.len() - 1].bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    // FRED / identifier codes starting with uppercase letters followed by digits (DGS10, DGS2, etc.).
+    if upper.len() >= 3
+        && upper
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic())
+        && upper.bytes().any(|b| b.is_ascii_digit())
+        && upper
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && !upper.starts_with("USD")
+    {
+        return true;
+    }
+    // Zero-padded 10-digit SEC CIK or accession number pattern NNNNNNNNNN-NN-NNNNNN.
+    if token.len() == 10 && token.starts_with('0') && token.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if token.len() == 20 {
+        let bytes = token.as_bytes();
+        if bytes[10] == b'-'
+            && bytes[13] == b'-'
+            && bytes[..10].iter().all(u8::is_ascii_digit)
+            && bytes[11..13].iter().all(u8::is_ascii_digit)
+            && bytes[14..].iter().all(u8::is_ascii_digit)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn mask_iso_dates(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = text.as_bytes().to_vec();
+    let mut i = 0;
+    while i + 10 <= bytes.len() {
+        let looks_like_date = bytes[i..i + 4].iter().all(u8::is_ascii_digit)
+            && bytes[i + 4] == b'-'
+            && bytes[i + 5..i + 7].iter().all(u8::is_ascii_digit)
+            && bytes[i + 7] == b'-'
+            && bytes[i + 8..i + 10].iter().all(u8::is_ascii_digit);
+        if looks_like_date {
+            let mut end = i + 10;
+            if end < bytes.len() && matches!(bytes[end], b'T' | b't') {
+                end += 1;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_digit()
+                        || matches!(bytes[end], b':' | b'.' | b'Z' | b'z' | b'+' | b'-'))
+                {
+                    end += 1;
+                }
+            }
+            for slot in &mut out[i..end] {
+                *slot = b' ';
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+fn extract_inline_evidence_ids(text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        let at_boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if at_boundary && &bytes[i..i + 3] == b"ev_" {
+            let start = i;
+            i += 3;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_lowercase()
+                    || bytes[i].is_ascii_digit()
+                    || matches!(bytes[i], b'_' | b'.' | b'-'))
+            {
+                i += 1;
+            }
+            let candidate = text[start..i].trim_end_matches('.');
+            if candidate.len() > 3 {
+                ids.push(candidate.to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    ids
+}
+
+fn spaces(len: usize) -> String {
+    " ".repeat(len)
+}
+
+fn skip_spaces(chars: &[char], mut idx: usize) -> usize {
+    while idx < chars.len() && (chars[idx] == ' ' || chars[idx] == '\u{00A0}') {
+        idx += 1;
+    }
+    idx
+}
+
+fn match_word_ci(chars: &[char], start: usize, word: &str) -> Option<usize> {
+    let word_chars: Vec<char> = word.chars().collect();
+    let end = start + word_chars.len();
+    if end > chars.len() {
+        return None;
+    }
+    for (a, b) in chars[start..end].iter().zip(word_chars.iter()) {
+        if !a.eq_ignore_ascii_case(b) {
+            return None;
+        }
+    }
+    if end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+        return None;
+    }
+    Some(end)
+}
+
+fn units_compatible(claimed: NumericUnit, fact: NumericUnit) -> bool {
+    match claimed {
+        NumericUnit::Currency => fact == NumericUnit::Currency,
+        NumericUnit::Percent => fact == NumericUnit::Percent,
+        NumericUnit::BasisPoints => fact == NumericUnit::BasisPoints,
+        NumericUnit::PercentagePoints => {
+            matches!(fact, NumericUnit::PercentagePoints | NumericUnit::Percent)
+        }
+        NumericUnit::Scalar => true,
+    }
+}
+
+fn push_fact(
+    facts: &mut Vec<AuthorizedNumericFact>,
+    value: f64,
+    unit: NumericUnit,
+    label: String,
+    source_evidence_id: &str,
+) {
+    if value.is_finite() {
+        facts.push(AuthorizedNumericFact {
+            value,
+            unit,
+            label,
+            source_evidence_id: source_evidence_id.to_string(),
+        });
+    }
+}
+
+fn register_staleness_facts(
+    facts: &mut Vec<AuthorizedNumericFact>,
+    evidence_id: &str,
+    staleness_seconds: Option<u64>,
+) {
+    if let Some(secs) = staleness_seconds {
+        push_fact(
+            facts,
+            secs as f64,
+            NumericUnit::Scalar,
+            format!("observation age ({secs}s)"),
+            evidence_id,
+        );
+        let days = secs / 86_400;
+        if days > 0 {
+            push_fact(
+                facts,
+                days as f64,
+                NumericUnit::Scalar,
+                format!("observation age ({days} days)"),
+                evidence_id,
+            );
+        }
+    }
+}

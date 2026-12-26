@@ -9,9 +9,13 @@
 pub mod adapters;
 pub mod cache;
 pub mod conflict_ledger;
+pub mod disclosure;
+pub mod grounding;
 pub mod http_client;
+pub mod orchestrator;
 pub mod portfolio_ingest;
 pub mod portfolio_store;
+pub mod prompts;
 pub mod provider_health;
 pub mod watchlist_ingest;
 
@@ -40,12 +44,31 @@ pub use conflict_ledger::{
     DEFAULT_QUOTE_TOLERANCE_BPS, DetectedConflict, LedgerArtifactStatus, LiveLedgerArtifact,
     LiveObservationBatch, aggregate_conflict_ledger,
 };
+pub use disclosure::{
+    DenyAllDisclosureVerifier, DisclosureBarrier, DisclosureCheckRequest, DisclosureDenial,
+    DisclosureFuture, DisclosureGateOutcome, DisclosureVerifier, InMemoryDisclosureRecord,
+    InMemoryDisclosureVerifier, LiveAccessContext, LiveBriefingHistory, LiveBriefingStatus,
+    LiveBriefingVersion, PendingDisclosureRequirement, PublicationVisibility,
+    SqliteDisclosureVerifier, VerifiedDisclosureApproval, collect_reusable_fresh_evidence_ids,
+    compute_disclosure_content_sha256,
+};
+pub use grounding::{
+    AuthorizedNumericFact, ExtractedNumericToken, GroundingAuthority, GroundingDiscrepancy,
+    GroundingError, GroundingReport, MAX_REPAIR_RETRIES, NUMERIC_MATCH_TOLERANCE, NumericUnit,
+    VerifiedNumericClaim, extract_numeric_tokens, validate_dispatch_draft, validate_lede_draft,
+};
 pub use http_client::{
     BoundedHttpClient, BoundedHttpResponse, DEFAULT_CONNECT_TIMEOUT, DEFAULT_INITIAL_BACKOFF,
     DEFAULT_MAX_BACKOFF, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_MAX_RETRIES, DEFAULT_TOTAL_DEADLINE,
     HttpClientConfig, HttpConfigError, HttpTransportError, QueryParam, ReadOnlyMethod,
     ReadOnlyRequest, RequestHeader, canonicalize_sanitized_query, format_sanitized_query,
     sanitize_url_locator, validate_request_url,
+};
+pub use orchestrator::{
+    AgentFailureDiagnostic, DEFAULT_LIVE_AGENT_TIMEOUT, DEFAULT_LIVE_AGENT_TOKEN_BUDGET,
+    LiveAgentExecutionReceipt, LiveCostBoundary, LiveNightWireOrchestrator, LiveNightWireRequest,
+    LiveNightWireResult, LiveOrchestratorConfig, LivePortfolioContext, OrchestrationError,
+    PARALLEL_SPECIALISTS, detect_stripped_paid_api_env_names, sanitized_live_env_vars,
 };
 pub use portfolio_ingest::{
     IngestError, PortfolioIngestFormat, PortfolioIngestOptions, ValidatedPortfolioBook,
@@ -57,6 +80,12 @@ pub use portfolio_store::{
     BindingAccessMode, ImportPortfolioRequest, LIVE_PORTFOLIO_OPERATION, LIVE_PORTFOLIO_ROOM_ID,
     LiveBookQueryState, LivePortfolioStore, LivePortfolioStoreError, PersistedPortfolioImport,
     PortfolioImportReceipt, PortfolioServiceBinding, validate_vault_ref,
+};
+pub use prompts::{
+    AuthorizedPortfolioPromptContext, DispatchDraft, LIVE_PROMPT_SCHEMA_VERSION, LedeDraft,
+    MAX_LIVE_PROMPT_BYTES, PromptDraftError, VersionedPrompt, build_chief_prompt,
+    build_repair_prompt, build_specialist_prompt, dispatch_draft_schema, lede_draft_schema,
+    parse_dispatch_draft_from_contribution, parse_lede_draft_from_contribution,
 };
 pub use provider_health::{
     LiveOperatingMode, LiveOverallStatus, LiveProvidersStatus, MAX_DIAGNOSTIC_CODE_LEN,
