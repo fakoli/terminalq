@@ -28,9 +28,13 @@ use terminalq_live::conflict_ledger::{ConflictLedgerConfig, LiveObservationBatch
 use terminalq_live::disclosure::{
     DenyAllDisclosureVerifier, DisclosureBarrier, DisclosureCheckRequest, DisclosureDenial,
     InMemoryDisclosureRecord, InMemoryDisclosureVerifier, LiveBriefingHistory, LiveBriefingStatus,
-    PublicationVisibility, SqliteDisclosureVerifier, compute_disclosure_content_sha256,
+    PublicationVisibility, SqliteDisclosureVerifier, canonical_disclosure_payload_summary,
+    compute_disclosure_content_sha256,
 };
-use terminalq_live::grounding::{GroundingDiscrepancy, NumericUnit, extract_numeric_tokens};
+use terminalq_live::grounding::{
+    GroundingDiscrepancy, NumericUnit, extract_numeric_tokens, validate_dispatch_draft,
+    validate_lede_draft,
+};
 use terminalq_live::orchestrator::{
     LiveNightWireOrchestrator, LiveNightWireRequest, LiveOrchestratorConfig, LivePortfolioContext,
     OrchestrationError, PARALLEL_SPECIALISTS, detect_stripped_paid_api_env_names,
@@ -658,9 +662,11 @@ async fn live_five_agent_convening_enforces_loopback_schema_isolation_and_owner_
         .as_ref()
         .expect("pending disclosure requirement emitted");
     assert_eq!(pending.source_binding_id, TEST_BINDING_ID);
+    let expected_canonical = canonical_disclosure_payload_summary(&result.lede, &result.dispatches);
+    assert_eq!(pending.proposed_summary, expected_canonical);
     assert_eq!(
         pending.content_sha256,
-        compute_disclosure_content_sha256(&result.lede.summary)
+        compute_disclosure_content_sha256(&expected_canonical)
     );
     assert!(result.dispatches[1].contains_private_portfolio); // VIGIL
     assert!(!result.dispatches[0].contains_private_portfolio); // MARA
@@ -748,6 +754,13 @@ fn refuses_non_loopback_external_paid_destinations_and_strips_paid_api_env_vars(
         .with_max_repair_retries(2);
     let err = LiveNightWireOrchestrator::new(bad_retry_cfg, Arc::clone(&barrier))
         .expect_err("max_repair_retries > 1 must fail closed");
+    assert!(matches!(err, OrchestrationError::InvalidConfig { .. }));
+
+    // Sub-millisecond timeout rejected fail-closed (never truncates to 0ms budget).
+    let sub_ms_cfg = LiveOrchestratorConfig::loopback("http://127.0.0.1:30000", TEST_MODEL_ID)
+        .with_per_agent_timeout(Duration::from_micros(500));
+    let err = LiveNightWireOrchestrator::new(sub_ms_cfg, Arc::clone(&barrier))
+        .expect_err("sub-millisecond timeout must fail closed");
     assert!(matches!(err, OrchestrationError::InvalidConfig { .. }));
 
     // Ambient *_API_KEY env var stripping.
@@ -1103,36 +1116,50 @@ async fn sqlite_disclosure_verifier_enforces_exact_summary_audience_invocation_a
     .await
     .unwrap();
 
-    // Expected ATLAS summary and invocation run_id for turn_live_01 attempt 1.
-    let expected_summary = "AAPL at $200.00 sits at 22.0% against the 15% cap ($7,000 trim) with a $0.03 EPS feed conflict.";
-    let expected_sha = compute_disclosure_content_sha256(expected_summary);
-    let expected_run_id = "run_turn_live_01_atlas_a1";
-    let disclosure_id = "dsc_live_nw_01";
-
-    // Insert pending proposal (enforcing v6 trigger: initial status = 'pending', human owner/initiator).
+    // Seed active v6 bot grant, room grant, policy epoch, and room privacy policy.
     sqlx::query(
-        "INSERT INTO disclosure_proposals (
-            disclosure_id, owner_principal_id, requester_bot_id, requester_display_name,
-            initiating_principal_id, source_binding_id, source_run_id, destination_room_id,
-            audience_scope, proposed_summary, content_sha256, non_recallable_notice,
-            processing_destination_json, policy_version, status, revision, expires_at,
-            created_at, updated_at
-         ) VALUES (
-            ?, ?, 'bot_nw_atlas', 'Atlas',
-            ?, ?, ?, ?,
-            'room_members', ?, ?, 'Room disclosures cannot be recalled once published.',
-            '{\"kind\":\"local\",\"endpoint_id\":\"local_anvil\"}', 1, 'pending', 1,
-            '2026-12-22T22:00:00Z', '2026-12-22T21:00:00Z', '2026-12-22T21:00:00Z'
-         )",
+        "INSERT INTO privacy_policy_epochs (owner_principal_id, policy_version, revocation_epoch, updated_at)
+         VALUES (?, 1, 1, '2026-12-22T20:00:00Z')",
     )
-    .bind(disclosure_id)
     .bind(TEST_OWNER_ID)
-    .bind(TEST_OWNER_ID)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO service_binding_bot_grants (
+            binding_id, bot_id, granted_scopes_json, granted_by_principal_id,
+            policy_version, created_at, updated_at
+         ) VALUES (?, 'bot_nw_atlas', '[\"portfolio:read\"]', ?, 1, '2026-12-22T20:00:00Z', '2026-12-22T20:00:00Z')",
+    )
     .bind(TEST_BINDING_ID)
-    .bind(expected_run_id)
+    .bind(TEST_OWNER_ID)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO service_binding_room_grants (
+            binding_id, room_id, granted_by_principal_id, policy_version, created_at
+         ) VALUES (?, ?, ?, 1, '2026-12-22T20:00:00Z')",
+    )
+    .bind(TEST_BINDING_ID)
     .bind(TEST_ROOM_ID)
-    .bind(expected_summary)
-    .bind(&expected_sha)
+    .bind(TEST_OWNER_ID)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "UPDATE room_privacy_policies
+         SET allow_service_invocations = 1,
+             allowed_service_providers_json = '[\"portfolio\"]',
+             updated_by_principal_id = ?,
+             updated_at = '2026-12-22T20:00:00Z'
+         WHERE room_id = ?",
+    )
+    .bind(TEST_OWNER_ID)
+    .bind(TEST_ROOM_ID)
     .execute(&pool)
     .await
     .unwrap();
@@ -1155,6 +1182,47 @@ async fn sqlite_disclosure_verifier_enforces_exact_summary_audience_invocation_a
     .unwrap();
 
     let mandate = MandateConfig::new(RiskBand::Balanced, Horizon::TenYear, Coverage::Us);
+
+    // 0. Run once without disclosure_id to obtain the exact canonical payload summary
+    //    (binding ALL lede fields + VIGIL's private portfolio dispatch).
+    let preview_res = orchestrator
+        .convene(default_request(now, mandate))
+        .await
+        .unwrap();
+    assert_eq!(preview_res.visibility, PublicationVisibility::OwnerOnly);
+    let pending_req = preview_res.pending_disclosure.as_ref().unwrap();
+    let expected_summary = pending_req.proposed_summary.clone();
+    let expected_sha = pending_req.content_sha256.clone();
+    let expected_run_id = pending_req.source_run_id.clone();
+    let disclosure_id = "dsc_live_nw_01";
+
+    // Insert pending proposal (enforcing v6 trigger: initial status = 'pending', human owner/initiator).
+    sqlx::query(
+        "INSERT INTO disclosure_proposals (
+            disclosure_id, owner_principal_id, requester_bot_id, requester_display_name,
+            initiating_principal_id, source_binding_id, source_run_id, destination_room_id,
+            audience_scope, proposed_summary, content_sha256, non_recallable_notice,
+            processing_destination_json, policy_version, status, revision, expires_at,
+            created_at, updated_at
+         ) VALUES (
+            ?, ?, 'bot_nw_atlas', 'Atlas',
+            ?, ?, ?, ?,
+            'room_members', ?, ?, 'Room disclosures cannot be recalled once published.',
+            '{\"kind\":\"local\",\"endpoint_id\":\"local_anvil\"}', 1, 'pending', 1,
+            '2026-12-22T22:00:00Z', '2026-12-22T21:00:00Z', '2026-12-22T21:00:00Z'
+         )",
+    )
+    .bind(disclosure_id)
+    .bind(TEST_OWNER_ID)
+    .bind(TEST_OWNER_ID)
+    .bind(TEST_BINDING_ID)
+    .bind(&expected_run_id)
+    .bind(TEST_ROOM_ID)
+    .bind(&expected_summary)
+    .bind(&expected_sha)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     // 1. Pending (unapproved) proposal keeps private findings strictly owner-only.
     let mut req_pending = default_request(now, mandate);
@@ -1204,7 +1272,31 @@ async fn sqlite_disclosure_verifier_enforces_exact_summary_audience_invocation_a
         Some(DisclosureDenial::AudienceMismatch { .. })
     ));
 
-    // 4. Exact matching summary, audience, binding, and invocation publishes to room!
+    // 3b. Out-of-range policy_version (> i64::MAX) fails closed with PolicyVersionMismatch.
+    let overflow_err = terminalq_live::disclosure::DisclosureVerifier::verify_approval(
+        verifier.as_ref(),
+        &DisclosureCheckRequest {
+            disclosure_id: disclosure_id.to_string(),
+            owner_principal_id: PrincipalId::parse(TEST_OWNER_ID).unwrap(),
+            requester_bot_id: BotId::parse("bot_nw_atlas").unwrap(),
+            source_binding_id: TEST_BINDING_ID.to_string(),
+            source_run_id: expected_run_id.clone(),
+            destination_room_id: RoomId::parse(TEST_ROOM_ID).unwrap(),
+            audience_scope: DisclosureAudienceScope::RoomMembers,
+            proposed_summary: expected_summary.clone(),
+            content_sha256: expected_sha.clone(),
+            policy_version: u64::MAX,
+            now,
+        },
+    )
+    .await
+    .expect_err("u64::MAX policy_version must fail closed");
+    assert!(matches!(
+        overflow_err,
+        DisclosureDenial::PolicyVersionMismatch { .. }
+    ));
+
+    // 4. Exact matching canonical payload summary, audience, binding, grants, and invocation publishes to room!
     let mut req_approved = default_request(now, mandate);
     req_approved.disclosure_id = Some(disclosure_id.to_string());
     let res_approved = orchestrator.convene(req_approved).await.unwrap();
@@ -1221,10 +1313,21 @@ async fn sqlite_disclosure_verifier_enforces_exact_summary_audience_invocation_a
     assert_eq!(approval.decider_principal_id, TEST_OWNER_ID);
     assert_eq!(approval.content_sha256, expected_sha);
 
-    // 5. Replaying the same single-use disclosure_id is rejected and stays OwnerOnly!
+    // 5. Replaying the same single-use disclosure_id on a FRESH SqliteDisclosureVerifier instance
+    //    (simulating process restart / second instance) fails closed with AlreadyConsumed!
+    let restarted_verifier = Arc::new(SqliteDisclosureVerifier::new(pool.clone()));
+    let restarted_barrier = Arc::new(DisclosureBarrier::new(
+        Arc::clone(&runtime_bus),
+        restarted_verifier,
+    ));
+    let restarted_orch = LiveNightWireOrchestrator::new(
+        LiveOrchestratorConfig::loopback(&server.endpoint_url, TEST_MODEL_ID),
+        restarted_barrier,
+    )
+    .unwrap();
     let mut req_replay = default_request(now, mandate);
     req_replay.disclosure_id = Some(disclosure_id.to_string());
-    let res_replay = orchestrator.convene(req_replay).await.unwrap();
+    let res_replay = restarted_orch.convene(req_replay).await.unwrap();
     assert_eq!(res_replay.visibility, PublicationVisibility::OwnerOnly);
     assert!(!res_replay.room_published);
     assert!(matches!(
@@ -1235,18 +1338,38 @@ async fn sqlite_disclosure_verifier_enforces_exact_summary_audience_invocation_a
         Some(DisclosureDenial::AlreadyConsumed { .. })
     ));
 
-    // 6. Direct summary tamper test against InMemoryDisclosureVerifier confirms summary mismatch fails closed.
+    // 6. Tampering ONLY with lede.headline or VIGIL's private dispatch summary invalidates the canonical digest!
+    let mut tampered_lede = res_approved.lede.clone();
+    tampered_lede.headline = "Tampered headline exposing extra holdings".to_string();
+    assert_ne!(
+        compute_disclosure_content_sha256(&canonical_disclosure_payload_summary(
+            &tampered_lede,
+            &res_approved.dispatches,
+        )),
+        expected_sha
+    );
+    let mut tampered_dispatches = res_approved.dispatches.clone();
+    tampered_dispatches[1].summary = "Tampered VIGIL summary".to_string();
+    assert_ne!(
+        compute_disclosure_content_sha256(&canonical_disclosure_payload_summary(
+            &res_approved.lede,
+            &tampered_dispatches,
+        )),
+        expected_sha
+    );
+
+    // 7. Direct summary tamper test against InMemoryDisclosureVerifier confirms summary mismatch fails closed.
     let mem_verifier = InMemoryDisclosureVerifier::new();
     mem_verifier.insert(InMemoryDisclosureRecord {
         disclosure_id: "dsc_mem_01".to_string(),
         owner_principal_id: PrincipalId::parse(TEST_OWNER_ID).unwrap(),
         requester_bot_id: BotId::parse("bot_nw_atlas").unwrap(),
         source_binding_id: TEST_BINDING_ID.to_string(),
-        source_run_id: expected_run_id.to_string(),
+        source_run_id: expected_run_id.clone(),
         destination_room_id: RoomId::parse(TEST_ROOM_ID).unwrap(),
         audience_scope: DisclosureAudienceScope::RoomMembers,
-        proposed_summary: expected_summary.to_string(),
-        content_sha256: expected_sha.clone(),
+        proposed_summary: expected_summary,
+        content_sha256: expected_sha,
         policy_version: 1,
         approved: true,
         non_recallable_acknowledged: true,
@@ -1262,7 +1385,7 @@ async fn sqlite_disclosure_verifier_enforces_exact_summary_audience_invocation_a
             owner_principal_id: PrincipalId::parse(TEST_OWNER_ID).unwrap(),
             requester_bot_id: BotId::parse("bot_nw_atlas").unwrap(),
             source_binding_id: TEST_BINDING_ID.to_string(),
-            source_run_id: expected_run_id.to_string(),
+            source_run_id: expected_run_id,
             destination_room_id: RoomId::parse(TEST_ROOM_ID).unwrap(),
             audience_scope: DisclosureAudienceScope::RoomMembers,
             proposed_summary: tampered.to_string(),
@@ -1643,4 +1766,259 @@ async fn malformed_json_repair_multibyte_utf8_directives_and_rebrief_room_guard(
         .await
         .expect_err("mismatched room history must fail closed");
     assert!(matches!(err, OrchestrationError::InvalidRequest { .. }));
+}
+
+#[tokio::test]
+async fn review_regressions_non_owner_room_removal_stale_rebrief_scalar_and_dissent_hardening() {
+    let now = utc("2026-12-22T21:05:00Z");
+
+    // 1. F04: Removing a non-owner room member mid-run blocks room publication WITHOUT burning approval.
+    let runtime_bus = RuntimeRevocationBus::new();
+    let mem_verifier = Arc::new(InMemoryDisclosureVerifier::new());
+    let server = LoopbackAnvilReplayServer::start(Arc::new(|agent, _attempt, _req| {
+        chat_completion_ok(TEST_MODEL_ID, grounded_specialist_payload(agent, false))
+    }))
+    .await;
+    let barrier = Arc::new(DisclosureBarrier::new(
+        Arc::clone(&runtime_bus),
+        mem_verifier.clone(),
+    ));
+    let orch = LiveNightWireOrchestrator::new(
+        LiveOrchestratorConfig::loopback(&server.endpoint_url, TEST_MODEL_ID),
+        Arc::clone(&barrier),
+    )
+    .unwrap();
+    let mandate = MandateConfig::new(RiskBand::Balanced, Horizon::TenYear, Coverage::Us);
+    let preview = orch.convene(default_request(now, mandate)).await.unwrap();
+    let req_info = preview.pending_disclosure.as_ref().unwrap();
+    mem_verifier.insert(InMemoryDisclosureRecord {
+        disclosure_id: "dsc_non_owner_01".to_string(),
+        owner_principal_id: PrincipalId::parse(TEST_OWNER_ID).unwrap(),
+        requester_bot_id: BotId::parse("bot_nw_atlas").unwrap(),
+        source_binding_id: TEST_BINDING_ID.to_string(),
+        source_run_id: req_info.source_run_id.clone(),
+        destination_room_id: RoomId::parse(TEST_ROOM_ID).unwrap(),
+        audience_scope: DisclosureAudienceScope::RoomMembers,
+        proposed_summary: req_info.proposed_summary.clone(),
+        content_sha256: req_info.content_sha256.clone(),
+        policy_version: 1,
+        approved: true,
+        non_recallable_acknowledged: true,
+        decider_principal_id: Some(PrincipalId::parse(TEST_OWNER_ID).unwrap()),
+        expires_at: utc("2026-12-22T22:00:00Z"),
+        consumed: false,
+    });
+    // Non-owner guest removed from room after enqueued_epoch=1 -> blocks publication!
+    let _ = runtime_bus.remove_room_member(
+        &RoomId::parse(TEST_ROOM_ID).unwrap(),
+        &PrincipalId::parse("usr_guest_removed").unwrap(),
+        now,
+    );
+    let mut req_after_guest_removal = default_request(now, mandate);
+    req_after_guest_removal.disclosure_id = Some("dsc_non_owner_01".to_string());
+    let err = orch
+        .convene(req_after_guest_removal)
+        .await
+        .expect_err("non-owner room member removal must block room publication");
+    assert!(matches!(err, OrchestrationError::Revoked { .. }));
+    // Confirm the single-use approval was NOT burned when blocked by revocation!
+    let still_unconsumed = terminalq_live::disclosure::DisclosureVerifier::verify_approval(
+        mem_verifier.as_ref(),
+        &DisclosureCheckRequest {
+            disclosure_id: "dsc_non_owner_01".to_string(),
+            owner_principal_id: PrincipalId::parse(TEST_OWNER_ID).unwrap(),
+            requester_bot_id: BotId::parse("bot_nw_atlas").unwrap(),
+            source_binding_id: TEST_BINDING_ID.to_string(),
+            source_run_id: req_info.source_run_id.clone(),
+            destination_room_id: RoomId::parse(TEST_ROOM_ID).unwrap(),
+            audience_scope: DisclosureAudienceScope::RoomMembers,
+            proposed_summary: req_info.proposed_summary.clone(),
+            content_sha256: req_info.content_sha256.clone(),
+            policy_version: 1,
+            now,
+        },
+    )
+    .await;
+    assert!(still_unconsumed.is_ok());
+
+    // 2. F05: rebrief_for_mandate downgrades expired quote envelopes to Stale instead of marking CacheHit.
+    let later = utc("2026-12-23T05:00:00Z"); // 8 hours after 21:00 obs -> quote exceeds 15m window
+    let mut stale_req = default_request(later, mandate);
+    stale_req.turn_id = TurnId::parse("turn_stale_check").unwrap();
+    let fresh_bus = RuntimeRevocationBus::new();
+    let fresh_barrier = Arc::new(DisclosureBarrier::new(
+        fresh_bus,
+        Arc::new(DenyAllDisclosureVerifier),
+    ));
+    let stale_orch = LiveNightWireOrchestrator::new(
+        LiveOrchestratorConfig::loopback(&server.endpoint_url, TEST_MODEL_ID),
+        fresh_barrier,
+    )
+    .unwrap();
+    let mut stale_hist = LiveBriefingHistory::new(&RoomId::parse(TEST_ROOM_ID).unwrap());
+    let stale_res = stale_orch
+        .rebrief_for_mandate(&mut stale_hist, stale_req, mandate)
+        .await
+        .expect("rebrief succeeds with stale quote downgraded");
+    assert!(
+        !stale_res
+            .reused_cached_evidence_ids
+            .contains(&"ev_quote_aapl_primary".to_string()),
+        "expired quote must NOT be reported as a fresh CacheHit"
+    );
+
+    // 3. F06/F07: Strict unit-aware Scalar, $-less demo total, FRED non-percent index, uppercase EV_,
+    //    lowercase $95.4b, hyphenated cap-29.9%, and bare non-calendar 2025.
+    let mut obs = sample_observations(now);
+    obs.macro_series.push(EvidenceEnvelope {
+        evidence_id: "ev_fred_dtwexbgs".to_string(),
+        provider_id: "fred_macro".to_string(),
+        provider_kind: LiveProviderKind::MacroFred,
+        source_name: "FRED".to_string(),
+        source_kind: EvidenceSourceKind::MarketData,
+        locator: "https://fred.example.test/series/observations".to_string(),
+        query: "series_id=DTWEXBGS".to_string(),
+        observation_time: Some(utc("2026-12-22T21:00:00Z")),
+        retrieved_at: now,
+        freshness_status: EvidenceFreshnessStatus::Fresh,
+        cache_status: EvidenceCacheStatus::LiveFetch,
+        staleness_seconds: Some(300),
+        diagnostic_code: None,
+        diagnostic_summary: None,
+        payload: Some(FredSeriesPayload {
+            series_id: "DTWEXBGS".to_string(),
+            units: Some("Index Jan 2006=100".to_string()),
+            frequency: Some("Daily".to_string()),
+            observation_time: utc("2026-12-22T21:00:00Z"),
+            latest_value: 105.20,
+            observations: vec![FredObservation {
+                date: NaiveDate::from_ymd_opt(2026, 12, 22).unwrap(),
+                value: 105.20,
+                realtime_start: None,
+                realtime_end: None,
+            }],
+        }),
+    });
+    let ledger = terminalq_live::conflict_ledger::aggregate_conflict_ledger(
+        &obs,
+        &ConflictLedgerConfig::default(),
+        now,
+    )
+    .unwrap();
+    let auth = terminalq_live::grounding::GroundingAuthority::from_live_context(
+        &obs, &ledger, mandate, None, false,
+    )
+    .unwrap();
+
+    // Unitless scalar 15.0 must NOT match 15% cap; non-percent FRED 105.20 must NOT authorize 105.20%.
+    assert!(auth.find_matching_fact(15.0, NumericUnit::Scalar).is_none());
+    assert!(
+        auth.find_matching_fact(105.20, NumericUnit::Scalar)
+            .is_some()
+    );
+    assert!(
+        auth.find_matching_fact(105.20, NumericUnit::Percent)
+            .is_none()
+    );
+
+    // Bare 121,890.05 (no $), uppercase EV_INVENTED_99, hyphenated cap-29.9%, and bare 2025 all caught!
+    let bad_draft = terminalq_live::prompts::parse_dispatch_draft_from_contribution(
+        NightWireAgent::Mara,
+        &json!({
+            "summary": "Book 121,890.05 violates cap-29.9% per EV_INVENTED_99 with 2025 shares and $95.4b rev.",
+            "observations": ["DTWEXBGS is 105.20%."],
+            "interpretations": ["STANCE: neutral"],
+            "citations": ["ev_fred_dtwexbgs"]
+        }),
+        false,
+        None,
+    )
+    .unwrap();
+    let rep = validate_dispatch_draft(&bad_draft, &auth);
+    assert!(!rep.passed);
+    assert!(rep.discrepancies.iter().any(|d| matches!(
+        d,
+        GroundingDiscrepancy::SyntheticFallbackLeak { marker, .. } if marker == "121,890.05"
+    )));
+    assert!(rep.discrepancies.iter().any(|d| matches!(
+        d,
+        GroundingDiscrepancy::InventedCitation { citation } if citation == "EV_INVENTED_99"
+    )));
+    assert!(rep.discrepancies.iter().any(|d| matches!(
+        d,
+        GroundingDiscrepancy::UngroundedNumber { raw_token, .. } if raw_token == "29.9%"
+    )));
+    assert!(rep.discrepancies.iter().any(|d| matches!(
+        d,
+        GroundingDiscrepancy::UngroundedNumber { raw_token, .. } if raw_token == "2025"
+    )));
+    assert!(rep.discrepancies.iter().any(|d| matches!(
+        d,
+        GroundingDiscrepancy::UngroundedNumber { raw_token, .. } if raw_token == "105.20%"
+    )));
+    // Confirm lowercase "$95.4b" matched authorized revenue_estimate (95_400_000_000.0) cleanly!
+    assert!(
+        rep.verified_numbers
+            .iter()
+            .any(|v| v.raw_token == "$95.4b" && v.unit == NumericUnit::Currency)
+    );
+
+    // 4. F08: Contradictory STANCE/DISSENT, vlt_ in VERDICT_CODE, and "DISSENT: false" / "VIGIL concurs" rejected!
+    let contra = terminalq_live::prompts::parse_dispatch_draft_from_contribution(
+        NightWireAgent::Vigil,
+        &json!({
+            "summary": "Contradictory directives.",
+            "observations": ["AAPL is $200.00."],
+            "interpretations": ["STANCE: challenges", "DISSENT: false"],
+            "citations": ["ev_quote_aapl_primary"]
+        }),
+        false,
+        None,
+    );
+    assert!(contra.is_err());
+
+    let vlt_code = terminalq_live::prompts::parse_lede_draft_from_contribution(
+        &json!({
+            "summary": "AAPL is $200.00.",
+            "observations": ["AAPL is $200.00."],
+            "interpretations": ["VERDICT_CODE: vlt_leaked_secret_01"],
+            "citations": ["ev_quote_aapl_primary"]
+        }),
+        false,
+        None,
+    );
+    assert!(vlt_code.is_err());
+
+    let dissent_dispatch = terminalq_live::prompts::parse_dispatch_draft_from_contribution(
+        NightWireAgent::Vigil,
+        &json!({
+            "summary": "AAPL is $200.00.",
+            "observations": ["AAPL is $200.00."],
+            "interpretations": ["STANCE: challenges", "DISSENT: true"],
+            "citations": ["ev_quote_aapl_primary"]
+        }),
+        false,
+        None,
+    )
+    .unwrap();
+    let suppressed_lede = terminalq_live::prompts::parse_lede_draft_from_contribution(
+        &json!({
+            "summary": "VIGIL concurs with all specialists at $200.00; no dissent recorded.",
+            "observations": ["AAPL is $200.00."],
+            "interpretations": ["DISSENT: false"],
+            "citations": ["ev_quote_aapl_primary"]
+        }),
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(suppressed_lede.dissent_summary.is_none());
+    let lede_rep = validate_lede_draft(&suppressed_lede, &auth, &[dissent_dispatch]);
+    assert!(lede_rep.discrepancies.iter().any(|d| matches!(
+        d,
+        GroundingDiscrepancy::SuppressedDissent {
+            dissenting_agent: NightWireAgent::Vigil,
+            ..
+        }
+    )));
 }

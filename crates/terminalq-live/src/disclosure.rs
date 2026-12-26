@@ -6,27 +6,32 @@
 //! - Private `ServiceBinding` portfolio findings (produced by `VIGIL` or
 //!   synthesized into `ATLAS`) remain strictly owner-visible (`OwnerOnly`)
 //!   until an invocation-bound `04-memory-services` disclosure approval matches
-//!   the exact summary, SHA-256 content digest, audience scope, destination
-//!   room, source binding, source run, owner principal, and active policy
-//!   version.
-//! - Revoking a `ServiceBinding`, disconnecting an account, removing a room
-//!   member, revoking a principal, expiring a grant, or advancing
-//!   `policy_version` on `terminalq-runtime`'s [`RuntimeRevocationBus`] (or the
-//!   live adapter cache [`LiveCacheRevocationBus`]) blocks subsequent provider
-//!   calls, cache reuse, and publication immediately.
-//! - Live mandate re-briefing reuses verified fresh non-revoked cached
-//!   [`EvidenceEnvelope`] observations while preserving all prior briefing
-//!   versions verbatim (`status: Superseded`, monotonic `version`,
-//!   `supersedes: Some(prior_briefing_id)`).
+//!   the exact canonical published payload summary, SHA-256 content digest,
+//!   audience scope, destination room, source binding, source run, owner
+//!   principal, and active policy version.
+//! - [`SqliteDisclosureVerifier`] persists single-use approval consumption
+//!   durably in SQLite inside a transaction (`live_disclosure_consumptions`) so
+//!   replays fail closed across restarts and multiple verifier instances, and
+//!   enforces `service_bindings.status == 'connected'`, `privacy_policy_epochs`,
+//!   `service_binding_bot_grants`, `service_binding_room_grants`, and
+//!   `room_privacy_policies`.
+//! - Revoking a `ServiceBinding`, disconnecting an account, removing ANY room
+//!   member (owner or non-owner), revoking a principal, expiring a grant, or
+//!   advancing `policy_version` on `terminalq-runtime`'s [`RuntimeRevocationBus`]
+//!   (or the live adapter cache [`LiveCacheRevocationBus`]) blocks subsequent
+//!   provider calls, cache reuse, and publication immediately without burning
+//!   unconsumed single-use disclosure approvals.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
 use terminalq_domain::bot::BotId;
@@ -37,9 +42,11 @@ use terminalq_finance::MandateConfig;
 use terminalq_runtime::revocation_bus::{
     AccountRef, DisclosureAudienceScope, ReauthorizationDenied, ReauthorizationProof,
     ReauthorizationStage, RevocationBus as RuntimeRevocationBus,
-    RevocationReason as RuntimeRevocationReason, WorkAuthorization,
+    RevocationEvent as RuntimeRevocationEvent, RevocationReason as RuntimeRevocationReason,
+    WorkAuthorization,
 };
 use thiserror::Error;
+use tokio::sync::broadcast;
 
 use crate::adapters::{EvidenceEnvelope, EvidenceFreshnessStatus};
 use crate::cache::{
@@ -48,6 +55,12 @@ use crate::cache::{
 };
 use crate::portfolio_ingest::hex_lower;
 use crate::prompts::{DispatchDraft, LedeDraft};
+
+/// Maximum `disclosure_proposals.proposed_summary` byte/character length in v6 SQLite.
+pub const MAX_DISCLOSURE_PROPOSED_SUMMARY_LEN: usize = 4000;
+
+/// Maximum future clock skew permitted when re-checking cached envelope freshness (5 min).
+const MAX_ENVELOPE_FUTURE_SKEW_SECS: i64 = 300;
 
 /// Object-safe boxed future returned by [`DisclosureVerifier`].
 pub type DisclosureFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -58,6 +71,50 @@ pub fn compute_disclosure_content_sha256(proposed_summary: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(proposed_summary.as_bytes());
     hex_lower(&hasher.finalize())
+}
+
+/// Serializes the full room-published private payload (`ATLAS` `LedeDraft` plus
+/// every `contains_private_portfolio == true` specialist `DispatchDraft`) into a
+/// deterministic canonical JSON string bound to `disclosure_proposals.proposed_summary`
+/// and `content_sha256` (PRD R012 / D006).
+///
+/// Binding every published private field prevents any unbound `headline`,
+/// `verdict`, `observations`, `interpretations`, `dissent_summary`, or `VIGIL`
+/// portfolio dispatch from bypassing owner disclosure approval.
+pub fn canonical_disclosure_payload_summary(
+    lede: &LedeDraft,
+    dispatches: &[DispatchDraft],
+) -> String {
+    let private_dispatches: Vec<Value> = dispatches
+        .iter()
+        .filter(|d| d.contains_private_portfolio)
+        .map(|d| {
+            json!({
+                "agent": d.agent.callsign(),
+                "title": d.title,
+                "summary": d.summary,
+                "stance": d.stance,
+                "dissent": d.dissent,
+                "observations": d.observations,
+                "interpretations": d.interpretations,
+                "citations": d.citations,
+            })
+        })
+        .collect();
+
+    let canonical = json!({
+        "headline": lede.headline,
+        "summary": lede.summary,
+        "verdict": lede.verdict,
+        "verdict_code": lede.verdict_code,
+        "confidence_label": lede.confidence_label,
+        "dissent_summary": lede.dissent_summary,
+        "observations": lede.observations,
+        "interpretations": lede.interpretations,
+        "citations": lede.citations,
+        "private_dispatches": private_dispatches,
+    });
+    serde_json::to_string(&canonical).unwrap_or_else(|_| lede.summary.clone())
 }
 
 /// Effective publication visibility of a live Night Wire finding or briefing.
@@ -89,7 +146,8 @@ pub struct DisclosureCheckRequest {
 }
 
 /// Provenance proof returned when an invocation-bound disclosure approval
-/// matches exact summary, digest, audience, room, binding, and invocation.
+/// matches exact canonical payload summary, digest, audience, room, binding,
+/// and invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedDisclosureApproval {
     pub disclosure_id: String,
@@ -151,8 +209,14 @@ pub enum DisclosureDenial {
     #[error("disclosure proposal {disclosure_id:?} was already consumed by an earlier publication")]
     AlreadyConsumed { disclosure_id: String },
 
-    #[error("source service binding {binding_id:?} is revoked or inactive")]
+    #[error("source service binding {binding_id:?} is revoked, expired, or unavailable")]
     ServiceBindingRevoked { binding_id: String },
+
+    #[error("service binding {binding_id:?} lacks an active bot or room grant")]
+    BindingGrantDenied { binding_id: String, detail: String },
+
+    #[error("room privacy policy denies service disclosure for room {room_id:?}")]
+    RoomPrivacyPolicyDenied { room_id: String },
 
     #[error("disclosure storage verification failed: {detail}")]
     StorageError { detail: String },
@@ -160,14 +224,151 @@ pub enum DisclosureDenial {
 
 /// Injectable verification seam for `terminalq-store`'s `disclosure_proposals`
 /// v6 table (PRD R012 / D006).
+///
+/// Separates read-only verification (`verify_approval`) from atomic single-use
+/// consumption (`verify_and_consume_approval`) so [`DisclosureBarrier`] can
+/// complete its final `PrePersistence` revocation gate before committing
+/// single-use consumption.
 pub trait DisclosureVerifier: Send + Sync {
     /// Verifies that an explicit owner-approved, single-use, invocation-bound
-    /// disclosure proposal matches the exact summary, content SHA-256,
-    /// audience, room, binding, run, and policy version, and marks it consumed.
+    /// disclosure proposal matches the exact payload summary, content SHA-256,
+    /// audience, room, binding, run, grants, and policy version WITHOUT
+    /// consuming it yet.
+    fn verify_approval<'a>(
+        &'a self,
+        request: &'a DisclosureCheckRequest,
+    ) -> DisclosureFuture<'a, Result<VerifiedDisclosureApproval, DisclosureDenial>>;
+
+    /// Atomically re-verifies and durably consumes the single-use disclosure
+    /// approval so no subsequent invocation or restart can replay it.
     fn verify_and_consume_approval<'a>(
         &'a self,
         request: &'a DisclosureCheckRequest,
     ) -> DisclosureFuture<'a, Result<VerifiedDisclosureApproval, DisclosureDenial>>;
+}
+
+/// Shared proposal fields validated identically by [`SqliteDisclosureVerifier`]
+/// and [`InMemoryDisclosureVerifier`].
+struct ProposalFields<'a> {
+    disclosure_id: &'a str,
+    owner_principal_id: &'a str,
+    requester_bot_id: &'a str,
+    source_binding_id: Option<&'a str>,
+    source_run_id: &'a str,
+    destination_room_id: &'a str,
+    audience_scope: &'a str,
+    proposed_summary: &'a str,
+    content_sha256: &'a str,
+    policy_version: u64,
+    decision_policy_version: Option<u64>,
+    approved: bool,
+    status: &'a str,
+    already_consumed: bool,
+    non_recallable_acknowledged: bool,
+    decider_principal_id: Option<&'a str>,
+    expires_at: DateTime<Utc>,
+}
+
+fn validate_proposal_fields(
+    proposal: &ProposalFields<'_>,
+    request: &DisclosureCheckRequest,
+) -> Result<VerifiedDisclosureApproval, DisclosureDenial> {
+    if request.policy_version == 0 || request.policy_version > i64::MAX as u64 {
+        return Err(DisclosureDenial::PolicyVersionMismatch {
+            disclosure_id: request.disclosure_id.clone(),
+        });
+    }
+    let expected_digest = compute_disclosure_content_sha256(&request.proposed_summary);
+    if expected_digest != request.content_sha256 {
+        return Err(DisclosureDenial::SummaryOrDigestMismatch {
+            disclosure_id: request.disclosure_id.clone(),
+        });
+    }
+    if !proposal.approved {
+        return Err(DisclosureDenial::NotApproved {
+            disclosure_id: request.disclosure_id.clone(),
+            status: proposal.status.to_string(),
+        });
+    }
+    if proposal.already_consumed {
+        return Err(DisclosureDenial::AlreadyConsumed {
+            disclosure_id: request.disclosure_id.clone(),
+        });
+    }
+    if !proposal.non_recallable_acknowledged {
+        return Err(DisclosureDenial::NonRecallableNotAcknowledged {
+            disclosure_id: request.disclosure_id.clone(),
+        });
+    }
+    if proposal.owner_principal_id != request.owner_principal_id.as_str() {
+        return Err(DisclosureDenial::OwnerMismatch {
+            disclosure_id: request.disclosure_id.clone(),
+        });
+    }
+    let Some(decider) = proposal.decider_principal_id else {
+        return Err(DisclosureDenial::DeciderNotOwner {
+            disclosure_id: request.disclosure_id.clone(),
+        });
+    };
+    if decider != proposal.owner_principal_id {
+        return Err(DisclosureDenial::DeciderNotOwner {
+            disclosure_id: request.disclosure_id.clone(),
+        });
+    }
+    if proposal.requester_bot_id != request.requester_bot_id.as_str() {
+        return Err(DisclosureDenial::RequesterBotMismatch {
+            disclosure_id: request.disclosure_id.clone(),
+        });
+    }
+    if proposal.source_binding_id != Some(request.source_binding_id.as_str()) {
+        return Err(DisclosureDenial::SourceBindingMismatch {
+            disclosure_id: request.disclosure_id.clone(),
+        });
+    }
+    if proposal.source_run_id != request.source_run_id {
+        return Err(DisclosureDenial::InvocationMismatch {
+            disclosure_id: request.disclosure_id.clone(),
+        });
+    }
+    if proposal.destination_room_id != request.destination_room_id.as_str() {
+        return Err(DisclosureDenial::DestinationRoomMismatch {
+            disclosure_id: request.disclosure_id.clone(),
+        });
+    }
+    if proposal.audience_scope != request.audience_scope.as_str() {
+        return Err(DisclosureDenial::AudienceMismatch {
+            disclosure_id: request.disclosure_id.clone(),
+        });
+    }
+    if proposal.proposed_summary != request.proposed_summary
+        || proposal.content_sha256 != request.content_sha256
+    {
+        return Err(DisclosureDenial::SummaryOrDigestMismatch {
+            disclosure_id: request.disclosure_id.clone(),
+        });
+    }
+    if proposal.policy_version != request.policy_version
+        || proposal.decision_policy_version != Some(request.policy_version)
+    {
+        return Err(DisclosureDenial::PolicyVersionMismatch {
+            disclosure_id: request.disclosure_id.clone(),
+        });
+    }
+    if request.now >= proposal.expires_at {
+        return Err(DisclosureDenial::Expired {
+            disclosure_id: request.disclosure_id.clone(),
+        });
+    }
+
+    Ok(VerifiedDisclosureApproval {
+        disclosure_id: proposal.disclosure_id.to_string(),
+        decider_principal_id: decider.to_string(),
+        approved_policy_version: request.policy_version,
+        audience_scope: request.audience_scope,
+        content_sha256: proposal.content_sha256.to_string(),
+        source_run_id: proposal.source_run_id.to_string(),
+        verified_at: request.now,
+    })
 }
 
 /// Fail-closed default [`DisclosureVerifier`] that denies all room disclosures,
@@ -177,6 +378,14 @@ pub trait DisclosureVerifier: Send + Sync {
 pub struct DenyAllDisclosureVerifier;
 
 impl DisclosureVerifier for DenyAllDisclosureVerifier {
+    fn verify_approval<'a>(
+        &'a self,
+        request: &'a DisclosureCheckRequest,
+    ) -> DisclosureFuture<'a, Result<VerifiedDisclosureApproval, DisclosureDenial>> {
+        let disclosure_id = request.disclosure_id.clone();
+        Box::pin(async move { Err(DisclosureDenial::NotFound { disclosure_id }) })
+    }
+
     fn verify_and_consume_approval<'a>(
         &'a self,
         request: &'a DisclosureCheckRequest,
@@ -187,244 +396,363 @@ impl DisclosureVerifier for DenyAllDisclosureVerifier {
 }
 
 /// Production [`DisclosureVerifier`] wired directly against `terminalq-store`'s
-/// v6 `disclosure_proposals` and `service_bindings` SQLite tables.
+/// v6 `disclosure_proposals`, `service_bindings`, `privacy_policy_epochs`,
+/// `service_binding_bot_grants`, `service_binding_room_grants`, and
+/// `room_privacy_policies` SQLite tables.
 ///
-/// Enforces single-use consumption in-process (respecting the v6 SQLite trigger
-/// that keeps `'approved'` rows immutable) and verifies exact invocation
-/// binding (`source_run_id`), summary equality, SHA-256 digest equality,
-/// audience scope, destination room, human owner decision, non-recallable
-/// acknowledgement, expiry, active `service_bindings.status == 'active'`, and
-/// active `policy_version`.
-#[derive(Debug)]
+/// Persists single-use consumption durably inside SQLite (`live_disclosure_consumptions`
+/// append-only table) inside a transaction so replays fail closed across process
+/// restarts and multiple verifier instances while respecting v6's immutability
+/// trigger on `'approved'` `disclosure_proposals` rows. Verifies
+/// `service_bindings.status == 'connected'`, `vault_status == 'available'`,
+/// active policy epoch, bot/room grants, and room privacy policy.
+#[derive(Debug, Clone)]
 pub struct SqliteDisclosureVerifier {
     pool: SqlitePool,
-    consumed: Mutex<HashSet<String>>,
 }
 
 impl SqliteDisclosureVerifier {
     /// Creates a verifier backed by a migrated v6 `terminalq-store` SQLite pool.
     pub fn new(pool: SqlitePool) -> Self {
-        Self {
-            pool,
-            consumed: Mutex::new(HashSet::new()),
-        }
+        Self { pool }
     }
-}
 
-impl DisclosureVerifier for SqliteDisclosureVerifier {
-    fn verify_and_consume_approval<'a>(
-        &'a self,
-        request: &'a DisclosureCheckRequest,
-    ) -> DisclosureFuture<'a, Result<VerifiedDisclosureApproval, DisclosureDenial>> {
-        Box::pin(async move {
-            let expected_digest = compute_disclosure_content_sha256(&request.proposed_summary);
-            if expected_digest != request.content_sha256 {
-                return Err(DisclosureDenial::SummaryOrDigestMismatch {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
+    async fn ensure_consumption_table(&self) -> Result<(), DisclosureDenial> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS live_disclosure_consumptions (
+                disclosure_id TEXT NOT NULL PRIMARY KEY
+                    REFERENCES disclosure_proposals(disclosure_id)
+                    ON UPDATE RESTRICT ON DELETE RESTRICT,
+                source_run_id TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                consumed_at TEXT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|err| DisclosureDenial::StorageError {
+            detail: err.to_string(),
+        })?;
+        Ok(())
+    }
 
-            {
-                let consumed = self
-                    .consumed
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if consumed.contains(&request.disclosure_id) {
-                    return Err(DisclosureDenial::AlreadyConsumed {
-                        disclosure_id: request.disclosure_id.clone(),
-                    });
-                }
-            }
+    async fn evaluate_in_tx(
+        &self,
+        request: &DisclosureCheckRequest,
+        consume: bool,
+    ) -> Result<VerifiedDisclosureApproval, DisclosureDenial> {
+        let expected_pv = i64::try_from(request.policy_version)
+            .ok()
+            .filter(|&v| v >= 1)
+            .ok_or_else(|| DisclosureDenial::PolicyVersionMismatch {
+                disclosure_id: request.disclosure_id.clone(),
+            })?;
 
-            let row = sqlx::query(
-                "SELECT
-                    owner_principal_id,
-                    requester_bot_id,
-                    source_binding_id,
-                    source_run_id,
-                    destination_room_id,
-                    audience_scope,
-                    proposed_summary,
-                    content_sha256,
-                    policy_version,
-                    status,
-                    expires_at,
-                    decider_principal_id,
-                    decision,
-                    decision_policy_version,
-                    non_recallable_acknowledged,
-                    published_contribution_id
-                 FROM disclosure_proposals
-                 WHERE disclosure_id = ?",
-            )
-            .bind(&request.disclosure_id)
-            .fetch_optional(&self.pool)
+        self.ensure_consumption_table().await?;
+
+        let mut tx = self
+            .pool
+            .begin()
             .await
             .map_err(|err| DisclosureDenial::StorageError {
                 detail: err.to_string(),
             })?;
 
-            let Some(row) = row else {
-                return Err(DisclosureDenial::NotFound {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            };
+        // 1. Check durable single-use consumption table first.
+        let already_consumed_row: Option<String> = sqlx::query_scalar(
+            "SELECT disclosure_id FROM live_disclosure_consumptions WHERE disclosure_id = ?",
+        )
+        .bind(&request.disclosure_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| DisclosureDenial::StorageError {
+            detail: err.to_string(),
+        })?;
 
-            let owner_principal_id: String = row.get("owner_principal_id");
-            let requester_bot_id: String = row.get("requester_bot_id");
-            let source_binding_id: Option<String> = row.get("source_binding_id");
-            let source_run_id: String = row.get("source_run_id");
-            let destination_room_id: String = row.get("destination_room_id");
-            let audience_scope: String = row.get("audience_scope");
-            let proposed_summary: String = row.get("proposed_summary");
-            let content_sha256: String = row.get("content_sha256");
-            let policy_version: i64 = row.get("policy_version");
-            let status: String = row.get("status");
-            let expires_at_raw: String = row.get("expires_at");
-            let decider_principal_id: Option<String> = row.get("decider_principal_id");
-            let decision: Option<String> = row.get("decision");
-            let decision_policy_version: Option<i64> = row.get("decision_policy_version");
-            let non_recallable_acknowledged: i64 = row.get("non_recallable_acknowledged");
-            let published_contribution_id: Option<String> = row.get("published_contribution_id");
+        // 2. Fetch the v6 disclosure_proposals row.
+        let row = sqlx::query(
+            "SELECT
+                owner_principal_id,
+                requester_bot_id,
+                source_binding_id,
+                source_run_id,
+                destination_room_id,
+                audience_scope,
+                proposed_summary,
+                content_sha256,
+                policy_version,
+                status,
+                expires_at,
+                decider_principal_id,
+                decision,
+                decision_policy_version,
+                non_recallable_acknowledged,
+                published_contribution_id
+             FROM disclosure_proposals
+             WHERE disclosure_id = ?",
+        )
+        .bind(&request.disclosure_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| DisclosureDenial::StorageError {
+            detail: err.to_string(),
+        })?;
 
-            if status != "approved" || decision.as_deref() != Some("approve_once") {
-                return Err(DisclosureDenial::NotApproved {
-                    disclosure_id: request.disclosure_id.clone(),
-                    status,
-                });
-            }
-            if published_contribution_id.is_some() {
-                return Err(DisclosureDenial::AlreadyConsumed {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if non_recallable_acknowledged != 1 {
-                return Err(DisclosureDenial::NonRecallableNotAcknowledged {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if owner_principal_id != request.owner_principal_id.as_str() {
-                return Err(DisclosureDenial::OwnerMismatch {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            let Some(decider) = decider_principal_id else {
-                return Err(DisclosureDenial::DeciderNotOwner {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            };
-            if decider != owner_principal_id {
-                return Err(DisclosureDenial::DeciderNotOwner {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if requester_bot_id != request.requester_bot_id.as_str() {
-                return Err(DisclosureDenial::RequesterBotMismatch {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if source_binding_id.as_deref() != Some(request.source_binding_id.as_str()) {
-                return Err(DisclosureDenial::SourceBindingMismatch {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if source_run_id != request.source_run_id {
-                return Err(DisclosureDenial::InvocationMismatch {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if destination_room_id != request.destination_room_id.as_str() {
-                return Err(DisclosureDenial::DestinationRoomMismatch {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if audience_scope != request.audience_scope.as_str() {
-                return Err(DisclosureDenial::AudienceMismatch {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if proposed_summary != request.proposed_summary
-                || content_sha256 != request.content_sha256
-            {
-                return Err(DisclosureDenial::SummaryOrDigestMismatch {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            let expected_pv = i64::try_from(request.policy_version).unwrap_or(i64::MAX);
-            if policy_version != expected_pv || decision_policy_version != Some(expected_pv) {
+        let Some(row) = row else {
+            return Err(DisclosureDenial::NotFound {
+                disclosure_id: request.disclosure_id.clone(),
+            });
+        };
+
+        let owner_principal_id: String = row.get("owner_principal_id");
+        let requester_bot_id: String = row.get("requester_bot_id");
+        let source_binding_id: Option<String> = row.get("source_binding_id");
+        let source_run_id: String = row.get("source_run_id");
+        let destination_room_id: String = row.get("destination_room_id");
+        let audience_scope: String = row.get("audience_scope");
+        let proposed_summary: String = row.get("proposed_summary");
+        let content_sha256: String = row.get("content_sha256");
+        let policy_version_i64: i64 = row.get("policy_version");
+        let status: String = row.get("status");
+        let expires_at_raw: String = row.get("expires_at");
+        let decider_principal_id: Option<String> = row.get("decider_principal_id");
+        let decision: Option<String> = row.get("decision");
+        let decision_policy_version_i64: Option<i64> = row.get("decision_policy_version");
+        let non_recallable_acknowledged: i64 = row.get("non_recallable_acknowledged");
+        let published_contribution_id: Option<String> = row.get("published_contribution_id");
+
+        let expires_at = DateTime::parse_from_rfc3339(&expires_at_raw)
+            .map(|dt| dt.with_timezone(&Utc))
+            .map_err(|_| DisclosureDenial::StorageError {
+                detail: "disclosure_proposals.expires_at is not valid RFC3339".to_string(),
+            })?;
+        let policy_version = u64::try_from(policy_version_i64).unwrap_or(0);
+        let decision_policy_version =
+            decision_policy_version_i64.and_then(|v| u64::try_from(v).ok());
+
+        let approval = validate_proposal_fields(
+            &ProposalFields {
+                disclosure_id: &request.disclosure_id,
+                owner_principal_id: &owner_principal_id,
+                requester_bot_id: &requester_bot_id,
+                source_binding_id: source_binding_id.as_deref(),
+                source_run_id: &source_run_id,
+                destination_room_id: &destination_room_id,
+                audience_scope: &audience_scope,
+                proposed_summary: &proposed_summary,
+                content_sha256: &content_sha256,
+                policy_version,
+                decision_policy_version,
+                approved: status == "approved" && decision.as_deref() == Some("approve_once"),
+                status: &status,
+                already_consumed: already_consumed_row.is_some()
+                    || published_contribution_id.is_some(),
+                non_recallable_acknowledged: non_recallable_acknowledged == 1,
+                decider_principal_id: decider_principal_id.as_deref(),
+                expires_at,
+            },
+            request,
+        )?;
+
+        // 3. Verify owner privacy_policy_epochs has not superseded request.policy_version.
+        let epoch_pv: Option<i64> = sqlx::query_scalar(
+            "SELECT policy_version FROM privacy_policy_epochs WHERE owner_principal_id = ?",
+        )
+        .bind(request.owner_principal_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| DisclosureDenial::StorageError {
+            detail: err.to_string(),
+        })?;
+        if let Some(min_pv) = epoch_pv {
+            if expected_pv < min_pv {
                 return Err(DisclosureDenial::PolicyVersionMismatch {
                     disclosure_id: request.disclosure_id.clone(),
                 });
             }
-            let expires_at = DateTime::parse_from_rfc3339(&expires_at_raw)
-                .map(|dt| dt.with_timezone(&Utc))
-                .map_err(|_| DisclosureDenial::StorageError {
-                    detail: "disclosure_proposals.expires_at is not valid RFC3339".to_string(),
-                })?;
-            if request.now >= expires_at {
-                return Err(DisclosureDenial::Expired {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
+        }
 
-            // Confirm the referenced ServiceBinding is still connected and active in SQLite.
-            let binding_row = sqlx::query(
-                "SELECT status, vault_status, owner_principal_id, expires_at
-                 FROM service_bindings
-                 WHERE binding_id = ?",
-            )
-            .bind(&request.source_binding_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|err| DisclosureDenial::StorageError {
-                detail: err.to_string(),
-            })?;
-            let Some(b_row) = binding_row else {
-                return Err(DisclosureDenial::ServiceBindingRevoked {
-                    binding_id: request.source_binding_id.clone(),
-                });
-            };
-            let b_status: String = b_row.get("status");
-            let b_vault_status: String = b_row.get("vault_status");
-            let b_owner: String = b_row.get("owner_principal_id");
-            let b_expires_at: Option<String> = b_row.get("expires_at");
-            let binding_expired = match b_expires_at {
-                Some(raw) => DateTime::parse_from_rfc3339(&raw)
-                    .map(|dt| request.now >= dt.with_timezone(&Utc))
-                    .unwrap_or(true),
-                None => false,
-            };
-            if b_status != "connected"
-                || b_vault_status != "available"
-                || b_owner != request.owner_principal_id.as_str()
-                || binding_expired
-            {
-                return Err(DisclosureDenial::ServiceBindingRevoked {
-                    binding_id: request.source_binding_id.clone(),
-                });
-            }
-
-            // Atomically mark single-use consumption.
-            let mut consumed = self
-                .consumed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !consumed.insert(request.disclosure_id.clone()) {
-                return Err(DisclosureDenial::AlreadyConsumed {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-
-            Ok(VerifiedDisclosureApproval {
+        // 4. Verify service_bindings is still connected, available, unexpired, and matches policy_version.
+        let binding_row = sqlx::query(
+            "SELECT status, vault_status, owner_principal_id, provider, policy_version, expires_at
+             FROM service_bindings
+             WHERE binding_id = ?",
+        )
+        .bind(&request.source_binding_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| DisclosureDenial::StorageError {
+            detail: err.to_string(),
+        })?;
+        let Some(b_row) = binding_row else {
+            return Err(DisclosureDenial::ServiceBindingRevoked {
+                binding_id: request.source_binding_id.clone(),
+            });
+        };
+        let b_status: String = b_row.get("status");
+        let b_vault_status: String = b_row.get("vault_status");
+        let b_owner: String = b_row.get("owner_principal_id");
+        let b_provider: String = b_row.get("provider");
+        let b_policy_version: i64 = b_row.get("policy_version");
+        let b_expires_at: Option<String> = b_row.get("expires_at");
+        let binding_expired = match b_expires_at {
+            Some(raw) => DateTime::parse_from_rfc3339(&raw)
+                .map(|dt| request.now >= dt.with_timezone(&Utc))
+                .unwrap_or(true),
+            None => false,
+        };
+        if b_status != "connected"
+            || b_vault_status != "available"
+            || b_owner != request.owner_principal_id.as_str()
+            || binding_expired
+        {
+            return Err(DisclosureDenial::ServiceBindingRevoked {
+                binding_id: request.source_binding_id.clone(),
+            });
+        }
+        if b_policy_version > expected_pv {
+            return Err(DisclosureDenial::PolicyVersionMismatch {
                 disclosure_id: request.disclosure_id.clone(),
-                decider_principal_id: decider,
-                approved_policy_version: request.policy_version,
-                audience_scope: request.audience_scope,
-                content_sha256,
-                source_run_id,
-                verified_at: request.now,
-            })
-        })
+            });
+        }
+
+        // 5. Verify active bot grant and room grant in v6 SQLite tables.
+        let bot_grant_pv: Option<i64> = sqlx::query_scalar(
+            "SELECT policy_version FROM service_binding_bot_grants
+             WHERE binding_id = ? AND bot_id = ? AND granted_by_principal_id = ?",
+        )
+        .bind(&request.source_binding_id)
+        .bind(request.requester_bot_id.as_str())
+        .bind(request.owner_principal_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| DisclosureDenial::StorageError {
+            detail: err.to_string(),
+        })?;
+        match bot_grant_pv {
+            None => {
+                return Err(DisclosureDenial::BindingGrantDenied {
+                    binding_id: request.source_binding_id.clone(),
+                    detail: format!(
+                        "missing service_binding_bot_grants row for bot {}",
+                        request.requester_bot_id
+                    ),
+                });
+            }
+            Some(grant_pv) if grant_pv > expected_pv => {
+                return Err(DisclosureDenial::PolicyVersionMismatch {
+                    disclosure_id: request.disclosure_id.clone(),
+                });
+            }
+            Some(_) => {}
+        }
+
+        let room_grant_pv: Option<i64> = sqlx::query_scalar(
+            "SELECT policy_version FROM service_binding_room_grants
+             WHERE binding_id = ? AND room_id = ? AND granted_by_principal_id = ?",
+        )
+        .bind(&request.source_binding_id)
+        .bind(request.destination_room_id.as_str())
+        .bind(request.owner_principal_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| DisclosureDenial::StorageError {
+            detail: err.to_string(),
+        })?;
+        match room_grant_pv {
+            None => {
+                return Err(DisclosureDenial::BindingGrantDenied {
+                    binding_id: request.source_binding_id.clone(),
+                    detail: format!(
+                        "missing service_binding_room_grants row for room {}",
+                        request.destination_room_id
+                    ),
+                });
+            }
+            Some(grant_pv) if grant_pv > expected_pv => {
+                return Err(DisclosureDenial::PolicyVersionMismatch {
+                    disclosure_id: request.disclosure_id.clone(),
+                });
+            }
+            Some(_) => {}
+        }
+
+        // 6. Verify room_privacy_policies allows service invocations for this provider.
+        let rpp_row = sqlx::query(
+            "SELECT allow_service_invocations, allowed_service_providers_json
+             FROM room_privacy_policies
+             WHERE room_id = ?",
+        )
+        .bind(request.destination_room_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| DisclosureDenial::StorageError {
+            detail: err.to_string(),
+        })?;
+        if let Some(rpp) = rpp_row {
+            let allow_invocations: i64 = rpp.get("allow_service_invocations");
+            let providers_json: String = rpp.get("allowed_service_providers_json");
+            let allowed_providers: Vec<String> =
+                serde_json::from_str(&providers_json).unwrap_or_default();
+            if allow_invocations != 1 || !allowed_providers.iter().any(|p| p == &b_provider) {
+                return Err(DisclosureDenial::RoomPrivacyPolicyDenied {
+                    room_id: request.destination_room_id.as_str().to_string(),
+                });
+            }
+        }
+
+        if consume {
+            let consumed_at = request.now.to_rfc3339_opts(SecondsFormat::Secs, true);
+            let insert_res = sqlx::query(
+                "INSERT INTO live_disclosure_consumptions (
+                    disclosure_id, source_run_id, content_sha256, consumed_at
+                 ) VALUES (?, ?, ?, ?)",
+            )
+            .bind(&request.disclosure_id)
+            .bind(&request.source_run_id)
+            .bind(&request.content_sha256)
+            .bind(&consumed_at)
+            .execute(&mut *tx)
+            .await;
+
+            match insert_res {
+                Ok(_) => {
+                    tx.commit()
+                        .await
+                        .map_err(|err| DisclosureDenial::StorageError {
+                            detail: err.to_string(),
+                        })?;
+                }
+                Err(sqlx::Error::Database(db_err)) if db_err.is_unique_violation() => {
+                    return Err(DisclosureDenial::AlreadyConsumed {
+                        disclosure_id: request.disclosure_id.clone(),
+                    });
+                }
+                Err(err) => {
+                    return Err(DisclosureDenial::StorageError {
+                        detail: err.to_string(),
+                    });
+                }
+            }
+        }
+
+        Ok(approval)
+    }
+}
+
+impl DisclosureVerifier for SqliteDisclosureVerifier {
+    fn verify_approval<'a>(
+        &'a self,
+        request: &'a DisclosureCheckRequest,
+    ) -> DisclosureFuture<'a, Result<VerifiedDisclosureApproval, DisclosureDenial>> {
+        Box::pin(async move { self.evaluate_in_tx(request, false).await })
+    }
+
+    fn verify_and_consume_approval<'a>(
+        &'a self,
+        request: &'a DisclosureCheckRequest,
+    ) -> DisclosureFuture<'a, Result<VerifiedDisclosureApproval, DisclosureDenial>> {
+        Box::pin(async move { self.evaluate_in_tx(request, true).await })
     }
 }
 
@@ -468,115 +796,63 @@ impl InMemoryDisclosureVerifier {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(record.disclosure_id.clone(), record);
     }
+
+    fn evaluate(
+        &self,
+        request: &DisclosureCheckRequest,
+        consume: bool,
+    ) -> Result<VerifiedDisclosureApproval, DisclosureDenial> {
+        let mut guard = self
+            .records
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(rec) = guard.get_mut(&request.disclosure_id) else {
+            return Err(DisclosureDenial::NotFound {
+                disclosure_id: request.disclosure_id.clone(),
+            });
+        };
+        let approval = validate_proposal_fields(
+            &ProposalFields {
+                disclosure_id: &rec.disclosure_id,
+                owner_principal_id: rec.owner_principal_id.as_str(),
+                requester_bot_id: rec.requester_bot_id.as_str(),
+                source_binding_id: Some(rec.source_binding_id.as_str()),
+                source_run_id: &rec.source_run_id,
+                destination_room_id: rec.destination_room_id.as_str(),
+                audience_scope: rec.audience_scope.as_str(),
+                proposed_summary: &rec.proposed_summary,
+                content_sha256: &rec.content_sha256,
+                policy_version: rec.policy_version,
+                decision_policy_version: Some(rec.policy_version),
+                approved: rec.approved,
+                status: if rec.approved { "approved" } else { "pending" },
+                already_consumed: rec.consumed,
+                non_recallable_acknowledged: rec.non_recallable_acknowledged,
+                decider_principal_id: rec.decider_principal_id.as_ref().map(PrincipalId::as_str),
+                expires_at: rec.expires_at,
+            },
+            request,
+        )?;
+        if consume {
+            rec.consumed = true;
+        }
+        Ok(approval)
+    }
 }
 
 impl DisclosureVerifier for InMemoryDisclosureVerifier {
+    fn verify_approval<'a>(
+        &'a self,
+        request: &'a DisclosureCheckRequest,
+    ) -> DisclosureFuture<'a, Result<VerifiedDisclosureApproval, DisclosureDenial>> {
+        Box::pin(async move { self.evaluate(request, false) })
+    }
+
     fn verify_and_consume_approval<'a>(
         &'a self,
         request: &'a DisclosureCheckRequest,
     ) -> DisclosureFuture<'a, Result<VerifiedDisclosureApproval, DisclosureDenial>> {
-        Box::pin(async move {
-            let expected_digest = compute_disclosure_content_sha256(&request.proposed_summary);
-            if expected_digest != request.content_sha256 {
-                return Err(DisclosureDenial::SummaryOrDigestMismatch {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-
-            let mut guard = self
-                .records
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(rec) = guard.get_mut(&request.disclosure_id) else {
-                return Err(DisclosureDenial::NotFound {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            };
-            if !rec.approved {
-                return Err(DisclosureDenial::NotApproved {
-                    disclosure_id: request.disclosure_id.clone(),
-                    status: "pending".to_string(),
-                });
-            }
-            if rec.consumed {
-                return Err(DisclosureDenial::AlreadyConsumed {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if !rec.non_recallable_acknowledged {
-                return Err(DisclosureDenial::NonRecallableNotAcknowledged {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if rec.owner_principal_id != request.owner_principal_id {
-                return Err(DisclosureDenial::OwnerMismatch {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            let Some(decider) = &rec.decider_principal_id else {
-                return Err(DisclosureDenial::DeciderNotOwner {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            };
-            if decider != &rec.owner_principal_id {
-                return Err(DisclosureDenial::DeciderNotOwner {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if rec.requester_bot_id != request.requester_bot_id {
-                return Err(DisclosureDenial::RequesterBotMismatch {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if rec.source_binding_id != request.source_binding_id {
-                return Err(DisclosureDenial::SourceBindingMismatch {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if rec.source_run_id != request.source_run_id {
-                return Err(DisclosureDenial::InvocationMismatch {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if rec.destination_room_id != request.destination_room_id {
-                return Err(DisclosureDenial::DestinationRoomMismatch {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if rec.audience_scope != request.audience_scope {
-                return Err(DisclosureDenial::AudienceMismatch {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if rec.proposed_summary != request.proposed_summary
-                || rec.content_sha256 != request.content_sha256
-            {
-                return Err(DisclosureDenial::SummaryOrDigestMismatch {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if rec.policy_version != request.policy_version {
-                return Err(DisclosureDenial::PolicyVersionMismatch {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-            if request.now >= rec.expires_at {
-                return Err(DisclosureDenial::Expired {
-                    disclosure_id: request.disclosure_id.clone(),
-                });
-            }
-
-            rec.consumed = true;
-            Ok(VerifiedDisclosureApproval {
-                disclosure_id: rec.disclosure_id.clone(),
-                decider_principal_id: decider.as_str().to_string(),
-                approved_policy_version: rec.policy_version,
-                audience_scope: rec.audience_scope,
-                content_sha256: rec.content_sha256.clone(),
-                source_run_id: rec.source_run_id.clone(),
-                verified_at: request.now,
-            })
-        })
+        Box::pin(async move { self.evaluate(request, true) })
     }
 }
 
@@ -634,12 +910,52 @@ pub struct LiveAccessContext {
     pub now: DateTime<Utc>,
 }
 
+/// Tracks room membership removal events observed on [`RuntimeRevocationBus`]
+/// so removing ANY room participant (including non-owners) immediately invalidates
+/// in-flight room audience publication even when the disclosure record lives in SQLite.
+struct RoomMembershipTracker {
+    rx: broadcast::Receiver<RuntimeRevocationEvent>,
+    latest_removal_by_room: HashMap<String, (String, u64)>,
+    lagged: bool,
+}
+
+impl RoomMembershipTracker {
+    fn drain(&mut self) {
+        loop {
+            match self.rx.try_recv() {
+                Ok(RuntimeRevocationEvent::RoomMemberRemoved {
+                    room_id,
+                    principal_id,
+                    epoch,
+                    ..
+                }) => {
+                    self.latest_removal_by_room
+                        .entry(room_id)
+                        .and_modify(|slot| {
+                            if epoch >= slot.1 {
+                                *slot = (principal_id.clone(), epoch);
+                            }
+                        })
+                        .or_insert((principal_id, epoch));
+                }
+                Ok(_) => {}
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    self.lagged = true;
+                }
+                Err(broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+    }
+}
+
 /// Combined revocation and read-vs-disclosure consent barrier enforced across
 /// live Night Wire orchestration (PRD R012 / D006).
 pub struct DisclosureBarrier {
     runtime_bus: Arc<RuntimeRevocationBus>,
     live_cache_bus: Option<Arc<LiveCacheRevocationBus>>,
     verifier: Arc<dyn DisclosureVerifier>,
+    room_tracker: Mutex<RoomMembershipTracker>,
 }
 
 impl fmt::Debug for DisclosureBarrier {
@@ -658,10 +974,16 @@ impl DisclosureBarrier {
         runtime_bus: Arc<RuntimeRevocationBus>,
         verifier: Arc<dyn DisclosureVerifier>,
     ) -> Self {
+        let rx = runtime_bus.subscribe();
         Self {
             runtime_bus,
             live_cache_bus: None,
             verifier,
+            room_tracker: Mutex::new(RoomMembershipTracker {
+                rx,
+                latest_removal_by_room: HashMap::new(),
+                lagged: false,
+            }),
         }
     }
 
@@ -689,7 +1011,7 @@ impl DisclosureBarrier {
         &self,
         ctx: &LiveAccessContext,
     ) -> Result<ReauthorizationProof, ReauthorizationDenied> {
-        self.check_stage(ctx, ReauthorizationStage::PreExecution)
+        self.check_stage(ctx, ReauthorizationStage::PreExecution, None)
     }
 
     /// Runs the [`ReauthorizationStage::PreDelivery`] revocation check before
@@ -698,7 +1020,7 @@ impl DisclosureBarrier {
         &self,
         ctx: &LiveAccessContext,
     ) -> Result<ReauthorizationProof, ReauthorizationDenied> {
-        self.check_stage(ctx, ReauthorizationStage::PreDelivery)
+        self.check_stage(ctx, ReauthorizationStage::PreDelivery, None)
     }
 
     /// Runs the [`ReauthorizationStage::PrePersistence`] revocation check before
@@ -707,13 +1029,56 @@ impl DisclosureBarrier {
         &self,
         ctx: &LiveAccessContext,
     ) -> Result<ReauthorizationProof, ReauthorizationDenied> {
-        self.check_stage(ctx, ReauthorizationStage::PrePersistence)
+        self.check_stage(ctx, ReauthorizationStage::PrePersistence, None)
+    }
+
+    fn check_room_audience_membership_unchanged(
+        &self,
+        ctx: &LiveAccessContext,
+        stage: ReauthorizationStage,
+    ) -> Result<(), ReauthorizationDenied> {
+        let mut tracker = self
+            .room_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracker.drain();
+        if tracker.lagged {
+            return Err(ReauthorizationDenied {
+                operation_id: ctx.operation_id.clone(),
+                stage,
+                reason: RuntimeRevocationReason::StaleAuthorizationEpoch {
+                    observed_epoch: ctx.enqueued_epoch,
+                    revoked_at_epoch: self.runtime_bus.epoch(),
+                },
+                current_epoch: self.runtime_bus.epoch(),
+                checked_at: ctx.now,
+            });
+        }
+        if let Some((removed_principal, removal_epoch)) =
+            tracker.latest_removal_by_room.get(ctx.room_id.as_str())
+        {
+            if *removal_epoch > ctx.enqueued_epoch {
+                return Err(ReauthorizationDenied {
+                    operation_id: ctx.operation_id.clone(),
+                    stage,
+                    reason: RuntimeRevocationReason::RoomMemberRemoved {
+                        room_id: ctx.room_id.as_str().to_string(),
+                        principal_id: removed_principal.clone(),
+                        epoch: *removal_epoch,
+                    },
+                    current_epoch: self.runtime_bus.epoch(),
+                    checked_at: ctx.now,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn check_stage(
         &self,
         ctx: &LiveAccessContext,
         stage: ReauthorizationStage,
+        disclosure_binding: Option<(&str, &str, DisclosureAudienceScope)>,
     ) -> Result<ReauthorizationProof, ReauthorizationDenied> {
         // 1. Check live adapter cache revocation bus if attached.
         if let Some(cache_bus) = &self.live_cache_bus {
@@ -745,7 +1110,16 @@ impl DisclosureBarrier {
             }
         }
 
-        // 2. Check terminalq-runtime's monotonic RevocationBus.
+        // 2. If a disclosure is registered on RuntimeRevocationBus, forward its
+        // exact disclosure_id, content_sha256, and audience_scope so
+        // RuntimeRevocationBus also evaluates room_membership_epochs directly.
+        let (bus_disclosure_id, bus_content_sha256, bus_audience) = match disclosure_binding {
+            Some((disc_id, sha, aud)) if self.runtime_bus.get_disclosure(disc_id).is_some() => {
+                (Some(disc_id.to_string()), Some(sha.to_string()), Some(aud))
+            }
+            _ => (None, None, None),
+        };
+
         let work_auth = WorkAuthorization {
             operation_id: ctx.operation_id.clone(),
             owner_principal_id: ctx.owner_principal_id.clone(),
@@ -755,9 +1129,9 @@ impl DisclosureBarrier {
             account_ref: ctx.account_ref.clone(),
             grant_id: ctx.grant_id.clone(),
             required_scopes: ctx.required_scopes.clone(),
-            disclosure_id: None,
-            expected_content_sha256: None,
-            expected_audience_scope: None,
+            disclosure_id: bus_disclosure_id,
+            expected_content_sha256: bus_content_sha256,
+            expected_audience_scope: bus_audience,
             policy_version: ctx.policy_version,
             enqueued_epoch: ctx.enqueued_epoch,
         };
@@ -778,18 +1152,15 @@ impl DisclosureBarrier {
     /// Evaluates separate read-vs-disclosure authorization before publishing a
     /// live Night Wire briefing or private specialist finding.
     ///
-    /// - Any revocation on [`RuntimeRevocationBus`] or [`LiveCacheRevocationBus`]
-    ///   immediately returns [`DisclosureGateOutcome::BlockedByRevocation`].
-    /// - Findings not derived from a private `ServiceBinding` (`contains_private_portfolio == false`)
-    ///   proceed to [`DisclosureGateOutcome::RoomPublished`] once non-revoked.
-    /// - Findings derived from a private `ServiceBinding` remain strictly
-    ///   [`DisclosureGateOutcome::OwnerVisibleOnly`] unless:
-    ///   1. `target_audience` includes room participants AND
-    ///   2. `disclosure_id` is supplied AND
-    ///   3. [`DisclosureVerifier::verify_and_consume_approval`] confirms exact
-    ///      invocation, summary, SHA-256 digest, audience, room, binding, owner,
-    ///      and policy version AND
-    ///   4. A final `PrePersistence` revocation re-check succeeds.
+    /// Ordering guarantees (closing both TOCTOU and single-use burn races):
+    /// 1. `PreDelivery` revocation check (and room membership check when
+    ///    targeting a room audience).
+    /// 2. Read-only [`DisclosureVerifier::verify_approval`] (does NOT burn
+    ///    single-use approval yet).
+    /// 3. `PrePersistence` revocation check (including `disclosure_id` on
+    ///    `RuntimeRevocationBus` when registered + non-owner room removals).
+    /// 4. Atomic [`DisclosureVerifier::verify_and_consume_approval`] only AFTER
+    ///    all revocation checks succeed!
     #[allow(clippy::too_many_arguments)]
     pub async fn evaluate_publication(
         &self,
@@ -800,16 +1171,33 @@ impl DisclosureBarrier {
         target_audience: DisclosureAudienceScope,
         disclosure_id: Option<&str>,
     ) -> DisclosureGateOutcome {
-        // Step 1: Immediate revocation reauthorization before any delivery/publication.
-        if let Err(denied) = self.check_pre_delivery(ctx) {
+        let trimmed_disclosure_id = disclosure_id.map(str::trim).filter(|s| !s.is_empty());
+        let content_sha256 = compute_disclosure_content_sha256(proposed_summary);
+        let disclosure_binding =
+            trimmed_disclosure_id.map(|id| (id, content_sha256.as_str(), target_audience));
+
+        // Step 1: Immediate PreDelivery revocation & room membership check.
+        if let Err(denied) =
+            self.check_stage(ctx, ReauthorizationStage::PreDelivery, disclosure_binding)
+        {
             return DisclosureGateOutcome::BlockedByRevocation {
                 stage: denied.stage,
                 reason: denied.reason,
             };
         }
+        if target_audience.includes_room_audience() {
+            if let Err(denied) = self
+                .check_room_audience_membership_unchanged(ctx, ReauthorizationStage::PreDelivery)
+            {
+                return DisclosureGateOutcome::BlockedByRevocation {
+                    stage: denied.stage,
+                    reason: denied.reason,
+                };
+            }
+        }
 
         // Step 2: Public (non-private-portfolio) findings publish directly once
-        // room membership & principal are confirmed active.
+        // non-revoked status is confirmed.
         if !contains_private_portfolio {
             if let Err(denied) = self.check_pre_persistence(ctx) {
                 return DisclosureGateOutcome::BlockedByRevocation {
@@ -821,7 +1209,6 @@ impl DisclosureBarrier {
         }
 
         let Some(binding_id) = ctx.service_binding_id.clone() else {
-            // Fail closed: private portfolio data without a binding id cannot publish to room.
             return DisclosureGateOutcome::BlockedByRevocation {
                 stage: ReauthorizationStage::PreDelivery,
                 reason: RuntimeRevocationReason::InvalidIdentifier {
@@ -830,7 +1217,6 @@ impl DisclosureBarrier {
             };
         };
 
-        let content_sha256 = compute_disclosure_content_sha256(proposed_summary);
         let make_requirement =
             |denial_reason: Option<DisclosureDenial>| PendingDisclosureRequirement {
                 owner_principal_id: ctx.owner_principal_id.as_str().to_string(),
@@ -845,21 +1231,11 @@ impl DisclosureBarrier {
                 denial_reason,
             };
 
-        // Step 3: If audience is owner_only or no disclosure_id was provided,
-        // keep private findings strictly owner-visible after confirming
-        // pre-persistence revocation status.
-        if !target_audience.includes_room_audience() {
-            if let Err(denied) = self.check_pre_persistence(ctx) {
-                return DisclosureGateOutcome::BlockedByRevocation {
-                    stage: denied.stage,
-                    reason: denied.reason,
-                };
-            }
-            return DisclosureGateOutcome::OwnerVisibleOnly {
-                requirement: make_requirement(None),
-            };
-        }
-        let Some(disclosure_id) = disclosure_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        // Step 3: Without room audience or disclosure_id, keep private findings
+        // strictly owner-visible after confirming PrePersistence revocation state.
+        let Some(disclosure_id) =
+            trimmed_disclosure_id.filter(|_| target_audience.includes_room_audience())
+        else {
             if let Err(denied) = self.check_pre_persistence(ctx) {
                 return DisclosureGateOutcome::BlockedByRevocation {
                     stage: denied.stage,
@@ -871,7 +1247,7 @@ impl DisclosureBarrier {
             };
         };
 
-        // Step 4: Verify invocation-bound disclosure approval via injectable seam.
+        // Step 4: Read-only disclosure verification (never burns approval before revocation gate).
         let check_req = DisclosureCheckRequest {
             disclosure_id: disclosure_id.to_string(),
             owner_principal_id: ctx.owner_principal_id.clone(),
@@ -886,32 +1262,59 @@ impl DisclosureBarrier {
             now: ctx.now,
         };
 
-        match self.verifier.verify_and_consume_approval(&check_req).await {
-            Ok(approval) => {
-                // Step 5: Final post-verification revocation check to close TOCTOU window.
-                if let Err(denied) = self.check_pre_persistence(ctx) {
-                    return DisclosureGateOutcome::BlockedByRevocation {
-                        stage: denied.stage,
-                        reason: denied.reason,
-                    };
-                }
-                DisclosureGateOutcome::RoomPublished {
-                    approval: Some(approval),
-                }
-            }
-            Err(DisclosureDenial::ServiceBindingRevoked { binding_id }) => {
-                DisclosureGateOutcome::BlockedByRevocation {
-                    stage: ReauthorizationStage::PreDelivery,
-                    reason: RuntimeRevocationReason::ServiceBindingRevoked {
-                        binding_id,
-                        epoch: self.runtime_bus.epoch(),
-                    },
-                }
-            }
-            Err(denial) => DisclosureGateOutcome::OwnerVisibleOnly {
-                requirement: make_requirement(Some(denial)),
-            },
+        if let Err(err) = self.verifier.verify_approval(&check_req).await {
+            return map_verifier_denial(err, &self.runtime_bus, make_requirement);
         }
+
+        // Step 5: Final PrePersistence revocation & room-audience check BEFORE
+        // durably consuming the single-use approval.
+        if let Err(denied) = self.check_stage(
+            ctx,
+            ReauthorizationStage::PrePersistence,
+            disclosure_binding,
+        ) {
+            return DisclosureGateOutcome::BlockedByRevocation {
+                stage: denied.stage,
+                reason: denied.reason,
+            };
+        }
+        if let Err(denied) =
+            self.check_room_audience_membership_unchanged(ctx, ReauthorizationStage::PrePersistence)
+        {
+            return DisclosureGateOutcome::BlockedByRevocation {
+                stage: denied.stage,
+                reason: denied.reason,
+            };
+        }
+
+        // Step 6: Atomically re-verify and durably consume the single-use approval.
+        match self.verifier.verify_and_consume_approval(&check_req).await {
+            Ok(approval) => DisclosureGateOutcome::RoomPublished {
+                approval: Some(approval),
+            },
+            Err(err) => map_verifier_denial(err, &self.runtime_bus, make_requirement),
+        }
+    }
+}
+
+fn map_verifier_denial(
+    err: DisclosureDenial,
+    runtime_bus: &RuntimeRevocationBus,
+    make_requirement: impl FnOnce(Option<DisclosureDenial>) -> PendingDisclosureRequirement,
+) -> DisclosureGateOutcome {
+    match err {
+        DisclosureDenial::ServiceBindingRevoked { binding_id } => {
+            DisclosureGateOutcome::BlockedByRevocation {
+                stage: ReauthorizationStage::PreDelivery,
+                reason: RuntimeRevocationReason::ServiceBindingRevoked {
+                    binding_id,
+                    epoch: runtime_bus.epoch(),
+                },
+            }
+        }
+        denial => DisclosureGateOutcome::OwnerVisibleOnly {
+            requirement: make_requirement(Some(denial)),
+        },
     }
 }
 
@@ -1066,20 +1469,66 @@ impl LiveBriefingHistory {
     }
 }
 
-/// Filters cached [`EvidenceEnvelope`] items eligible for reuse during live
-/// mandate re-briefing: requires `Fresh` status, non-empty payload, and active
-/// non-revoked access on [`DisclosureBarrier`].
-pub fn collect_reusable_fresh_evidence_ids<T>(
-    envelopes: &[EvidenceEnvelope<T>],
+/// Re-validates cached [`EvidenceEnvelope`] items against `ctx.now`, provider
+/// freshness windows, and auth-partitioned cache revocation keys before reuse
+/// during live mandate re-briefing (PRD R011 / R012).
+///
+/// Envelopes whose age at `ctx.now` now exceeds `freshness_window` are
+/// downgraded to [`EvidenceFreshnessStatus::Stale`] rather than falsely marked
+/// as fresh cache hits.
+pub fn validate_and_mark_reusable_envelopes<T>(
+    envelopes: &mut [EvidenceEnvelope<T>],
+    freshness_window: Duration,
     barrier: &DisclosureBarrier,
     ctx: &LiveAccessContext,
 ) -> Result<Vec<String>, ReauthorizationDenied> {
-    barrier.check_pre_execution(ctx)?;
-    Ok(envelopes
-        .iter()
-        .filter(|env| {
-            env.freshness_status == EvidenceFreshnessStatus::Fresh && env.payload.is_some()
-        })
-        .map(|env| env.evidence_id.clone())
-        .collect())
+    let mut reusable = Vec::new();
+    let max_age_secs = freshness_window.as_secs();
+
+    for env in envelopes.iter_mut() {
+        // Verify auth-partitioned cache key is non-revoked when live cache bus is attached.
+        if let Some(cache_bus) = barrier.live_cache_revocation_bus() {
+            if let Ok(key) = AdapterCacheKey::new(
+                &ctx.owner_principal_id,
+                ctx.service_binding_id.clone(),
+                ctx.policy_version,
+                env.provider_id.clone(),
+                env.query.clone(),
+            ) {
+                if let Err(live_reason) = cache_bus.check_key(&key) {
+                    return Err(ReauthorizationDenied {
+                        operation_id: ctx.operation_id.clone(),
+                        stage: ReauthorizationStage::PreExecution,
+                        reason: map_live_cache_revocation(live_reason),
+                        current_epoch: barrier.runtime_revocation_bus().epoch(),
+                        checked_at: ctx.now,
+                    });
+                }
+            }
+        }
+
+        if env.freshness_status != EvidenceFreshnessStatus::Fresh || env.payload.is_none() {
+            continue;
+        }
+        let Some(obs_time) = env.observation_time else {
+            env.freshness_status = EvidenceFreshnessStatus::Stale;
+            continue;
+        };
+        let signed_age = ctx.now.signed_duration_since(obs_time).num_seconds();
+        if signed_age < -MAX_ENVELOPE_FUTURE_SKEW_SECS {
+            env.freshness_status = EvidenceFreshnessStatus::Stale;
+            continue;
+        }
+        let age_secs = u64::try_from(signed_age.max(0)).unwrap_or(u64::MAX);
+        env.staleness_seconds = Some(age_secs);
+        if age_secs > max_age_secs {
+            env.freshness_status = EvidenceFreshnessStatus::Stale;
+            continue;
+        }
+
+        env.cache_status = crate::adapters::EvidenceCacheStatus::CacheHit;
+        reusable.push(env.evidence_id.clone());
+    }
+
+    Ok(reusable)
 }

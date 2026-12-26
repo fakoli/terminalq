@@ -48,9 +48,10 @@ pub use disclosure::{
     DenyAllDisclosureVerifier, DisclosureBarrier, DisclosureCheckRequest, DisclosureDenial,
     DisclosureFuture, DisclosureGateOutcome, DisclosureVerifier, InMemoryDisclosureRecord,
     InMemoryDisclosureVerifier, LiveAccessContext, LiveBriefingHistory, LiveBriefingStatus,
-    LiveBriefingVersion, PendingDisclosureRequirement, PublicationVisibility,
-    SqliteDisclosureVerifier, VerifiedDisclosureApproval, collect_reusable_fresh_evidence_ids,
-    compute_disclosure_content_sha256,
+    LiveBriefingVersion, MAX_DISCLOSURE_PROPOSED_SUMMARY_LEN, PendingDisclosureRequirement,
+    PublicationVisibility, SqliteDisclosureVerifier, VerifiedDisclosureApproval,
+    canonical_disclosure_payload_summary, compute_disclosure_content_sha256,
+    validate_and_mark_reusable_envelopes,
 };
 pub use grounding::{
     AuthorizedNumericFact, ExtractedNumericToken, GroundingAuthority, GroundingDiscrepancy,

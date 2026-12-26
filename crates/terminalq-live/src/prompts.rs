@@ -491,8 +491,8 @@ pub fn parse_dispatch_draft_from_contribution(
     let parsed = parse_contribution_envelope(payload)?;
 
     let mut title: Option<String> = None;
-    let mut stance = DispatchStance::Neutral;
-    let mut dissent = false;
+    let mut explicit_stance: Option<DispatchStance> = None;
+    let mut explicit_dissent: Option<bool> = None;
     let mut interpretations = Vec::new();
 
     for line in parsed.interpretations {
@@ -501,19 +501,35 @@ pub fn parse_dispatch_draft_from_contribution(
                 title = Some(rest.to_string());
             }
         } else if let Some(rest) = strip_directive_prefix(&line, "STANCE:") {
-            stance = parse_stance(rest)?;
-            if stance == DispatchStance::Challenges {
-                dissent = true;
-            }
+            explicit_stance = Some(parse_stance(rest)?);
         } else if let Some(rest) = strip_directive_prefix(&line, "DISSENT:") {
-            dissent = parse_bool_directive("DISSENT", rest)?;
-            if dissent && stance == DispatchStance::Neutral {
-                stance = DispatchStance::Challenges;
-            }
+            explicit_dissent = Some(parse_bool_directive("DISSENT", rest)?);
         } else {
             interpretations.push(line);
         }
     }
+
+    let (stance, dissent) = match (explicit_stance, explicit_dissent) {
+        (Some(DispatchStance::Challenges), Some(false)) => {
+            return Err(PromptDraftError::MalformedDraft {
+                reason: "contradictory directives: STANCE: challenges cannot be paired with DISSENT: false"
+                    .to_string(),
+            });
+        }
+        (Some(DispatchStance::Supports), Some(true)) => {
+            return Err(PromptDraftError::MalformedDraft {
+                reason:
+                    "contradictory directives: STANCE: supports cannot be paired with DISSENT: true"
+                        .to_string(),
+            });
+        }
+        (Some(DispatchStance::Challenges), _) => (DispatchStance::Challenges, true),
+        (Some(DispatchStance::Supports), _) => (DispatchStance::Supports, false),
+        (Some(DispatchStance::Neutral), Some(true)) => (DispatchStance::Challenges, true),
+        (Some(DispatchStance::Neutral), _) => (DispatchStance::Neutral, false),
+        (None, Some(true)) => (DispatchStance::Challenges, true),
+        (None, _) => (DispatchStance::Neutral, false),
+    };
 
     let resolved_title = title.unwrap_or_else(|| {
         format!(
@@ -572,7 +588,7 @@ pub fn parse_lede_draft_from_contribution(
                 confidence_label = Some(rest.to_string());
             }
         } else if let Some(rest) = strip_directive_prefix(&line, "DISSENT:") {
-            if !rest.is_empty() && !rest.eq_ignore_ascii_case("none") {
+            if !is_absent_or_negated_dissent(rest) {
                 dissent_summary = Some(rest.to_string());
             }
         } else {
@@ -716,10 +732,29 @@ fn validate_clean_draft_field(field: &'static str, value: &str) -> Result<(), Pr
             return Err(PromptDraftError::ForbiddenDraftContent { field });
         }
     }
-    if contains_sensitive_marker(value) {
+    if contains_sensitive_marker(value) || lowered.contains("vlt_") {
         return Err(PromptDraftError::ForbiddenDraftContent { field });
     }
     Ok(())
+}
+
+fn is_absent_or_negated_dissent(raw: &str) -> bool {
+    let norm = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    norm.is_empty()
+        || matches!(
+            norm.as_str(),
+            "none"
+                | "false"
+                | "no"
+                | "n/a"
+                | "na"
+                | "no dissent"
+                | "no objection"
+                | "no objections"
+                | "unanimous"
+        )
+        || norm.starts_with("no dissent")
+        || norm.starts_with("no objection")
 }
 
 fn validate_clean_input_text(field: &'static str, value: &str) -> Result<(), PromptDraftError> {
@@ -737,7 +772,7 @@ fn validate_clean_input_text(field: &'static str, value: &str) -> Result<(), Pro
             reason: format!("{field} contains control characters"),
         });
     }
-    if contains_sensitive_marker(trimmed) || trimmed.contains("vlt_") {
+    if contains_sensitive_marker(trimmed) || trimmed.to_ascii_lowercase().contains("vlt_") {
         return Err(PromptDraftError::SensitivePromptContent { field });
     }
     Ok(())
@@ -750,7 +785,7 @@ fn validate_prompt_bounds_and_hygiene(payload: &str) -> Result<(), PromptDraftEr
             max_bytes: MAX_LIVE_PROMPT_BYTES,
         });
     }
-    if contains_sensitive_marker(payload) || payload.contains("vlt_") {
+    if contains_sensitive_marker(payload) || payload.to_ascii_lowercase().contains("vlt_") {
         return Err(PromptDraftError::SensitivePromptContent {
             field: "user_payload",
         });

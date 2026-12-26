@@ -17,10 +17,12 @@
 //!   repair retry with exact discrepancies attached, and enforcing `03-runtime`
 //!   D003 strict completion (failing honestly rather than fabricating consensus
 //!   or substituting synthetic demo data).
-//! - Enforces [`DisclosureBarrier`] read-vs-disclosure consent and mid-run
+//! - Enforces [`DisclosureBarrier`] read-vs-disclosure consent (binding the full
+//!   canonical published private payload summary & SHA-256 digest) and mid-run
 //!   `RevocationBus` barriers before execution, before delivery, and before
 //!   publication/persistence, and supports live versioned mandate re-briefing
-//!   reusing fresh non-revoked cached envelopes while preserving prior versions.
+//!   reusing TTL-verified fresh non-revoked cached envelopes while preserving
+//!   prior versions.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -32,7 +34,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use terminalq_domain::bot::{
     BotCapability, BotDefinition, BotDefinitionSpec, BotId, BotVersion, DEFAULT_LOCAL_ENDPOINT_ID,
-    DisclosureAuthorization, HarnessId, ModelSelection, ProcessingDestination, ProcessingPolicy,
+    HarnessId, ModelSelection, ProcessingDestination, ProcessingPolicy,
 };
 use terminalq_domain::bot_run::{
     BotRunId, ExecutionGeneration, MAX_RUN_TIME_BUDGET_MS, TurnBudget, TurnId,
@@ -47,8 +49,8 @@ use terminalq_finance::{
 };
 use terminalq_runtime::harness::{
     DEFAULT_LOCAL_ANVIL_HARNESS_ID, DEFAULT_LOCAL_ANVIL_HARNESS_VERSION, DestinationGuard,
-    ExecutionRestrictions, HarnessAdapter, HarnessExecutionRequest, HarnessStartError,
-    HarnessVersion, LocalAnvilAdapter, LocalAnvilConfig, TerminalOutcomeDetail,
+    ExecutionRestrictions, HarnessAdapter, HarnessExecutionRequest, HarnessVersion,
+    LocalAnvilAdapter, LocalAnvilConfig, TerminalOutcomeDetail,
 };
 use terminalq_runtime::revocation_bus::{
     AccountRef, DisclosureAudienceScope, ReauthorizationStage,
@@ -56,7 +58,11 @@ use terminalq_runtime::revocation_bus::{
 };
 use thiserror::Error;
 
-use crate::adapters::{EvidenceCacheStatus, EvidenceFreshnessStatus, LiveProviderKind};
+use crate::adapters::{
+    DEFAULT_CONSENSUS_STALENESS_THRESHOLD, DEFAULT_FILING_FRESHNESS_WINDOW,
+    DEFAULT_FRED_FRESHNESS_WINDOW, DEFAULT_OHLCV_FRESHNESS_WINDOW, DEFAULT_QUOTE_FRESHNESS_WINDOW,
+    EvidenceCacheStatus, EvidenceFreshnessStatus, LiveProviderKind,
+};
 use crate::conflict_ledger::{
     ConflictLedgerConfig, ConflictLedgerError, ConflictLedgerReport, LiveObservationBatch,
     aggregate_conflict_ledger,
@@ -64,7 +70,7 @@ use crate::conflict_ledger::{
 use crate::disclosure::{
     DisclosureBarrier, DisclosureGateOutcome, LiveAccessContext, LiveBriefingHistory,
     PendingDisclosureRequirement, PublicationVisibility, VerifiedDisclosureApproval,
-    collect_reusable_fresh_evidence_ids,
+    canonical_disclosure_payload_summary, validate_and_mark_reusable_envelopes,
 };
 use crate::grounding::{
     GroundingAuthority, GroundingDiscrepancy, GroundingError, GroundingReport, MAX_REPAIR_RETRIES,
@@ -136,11 +142,8 @@ pub struct LiveOrchestratorConfig {
     pub model_id: String,
     pub cost_boundary: LiveCostBoundary,
     /// Optional explicit destination override; non-local or paid destinations
-    /// are refused fail-closed without explicit policy authorization.
+    /// are refused fail-closed in v1 local-only mode.
     pub requested_destination: Option<ProcessingDestination>,
-    /// Optional explicit disclosure authorization for an external destination.
-    pub external_disclosure_authorization: Option<DisclosureAuthorization>,
-    pub external_disclosure_data_scope: Option<String>,
     pub per_agent_timeout: Duration,
     pub per_agent_token_budget: u64,
     /// Bounded repair retry budget (`0` or `1`; values `> 1` fail closed).
@@ -177,8 +180,6 @@ impl LiveOrchestratorConfig {
             model_id: model_id.into(),
             cost_boundary: LiveCostBoundary::NoPaidSpend,
             requested_destination: None,
-            external_disclosure_authorization: None,
-            external_disclosure_data_scope: None,
             per_agent_timeout: DEFAULT_LIVE_AGENT_TIMEOUT,
             per_agent_token_budget: DEFAULT_LIVE_AGENT_TOKEN_BUDGET,
             max_repair_retries: MAX_REPAIR_RETRIES,
@@ -234,7 +235,7 @@ pub struct LiveNightWireRequest {
     pub portfolio_context: Option<LivePortfolioContext>,
     pub target_audience: DisclosureAudienceScope,
     /// Optional invocation-bound `disclosure_id` authorizing room publication
-    /// of private portfolio findings for the exact summary & audience.
+    /// of private portfolio findings for the exact canonical payload & audience.
     pub disclosure_id: Option<String>,
     /// Live provider kinds required to have at least one non-unavailable
     /// observation; missing required sources trigger D003 strict completion failure.
@@ -366,11 +367,11 @@ impl LiveNightWireOrchestrator {
                 ),
             });
         }
-        if config.per_agent_timeout.is_zero()
+        if config.per_agent_timeout < Duration::from_millis(1)
             || config.per_agent_timeout > Duration::from_millis(MAX_RUN_TIME_BUDGET_MS)
         {
             return Err(OrchestrationError::InvalidConfig {
-                reason: "per_agent_timeout must be > 0 and <= 120s".to_string(),
+                reason: "per_agent_timeout must be >= 1ms and <= 120s".to_string(),
             });
         }
         if config.per_agent_token_budget == 0 || config.per_agent_token_budget > i64::MAX as u64 {
@@ -499,35 +500,7 @@ impl LiveNightWireOrchestrator {
         let stripped_paid_api_env_vars =
             detect_stripped_paid_api_env_names(ambient_names.iter().map(String::as_str));
 
-        // Build base access context for pre-execution revocation gate.
-        let mut required_scopes = BTreeSet::new();
-        if request.portfolio_context.is_some() {
-            if let Ok(scope) = ServiceScope::parse("portfolio.read") {
-                required_scopes.insert(scope);
-            }
-        }
-        let base_access = LiveAccessContext {
-            operation_id: format!("op_nw_{}", request.turn_id.as_str()),
-            owner_principal_id: request.owner_principal.id().clone(),
-            acting_bot_id: bot_id_for_agent(NightWireAgent::Atlas)?,
-            room_id: request.room_id.clone(),
-            service_binding_id: request
-                .portfolio_context
-                .as_ref()
-                .map(|p| p.service_binding_id.clone()),
-            account_ref: request
-                .portfolio_context
-                .as_ref()
-                .and_then(|p| p.account_ref.clone()),
-            grant_id: request
-                .portfolio_context
-                .as_ref()
-                .and_then(|p| p.grant_id.clone()),
-            required_scopes: required_scopes.clone(),
-            policy_version: request.policy_version,
-            enqueued_epoch: request.enqueued_epoch,
-            now: request.now,
-        };
+        let base_access = build_base_access_context(&request, "op_nw")?;
 
         // Pre-execution revocation barrier: blocks immediately before any model call.
         self.barrier
@@ -562,7 +535,7 @@ impl LiveNightWireOrchestrator {
             });
         }
 
-        // Compute server-owned terminalq-finance analytics for active mandate.
+        // Compute server-owned terminalq-finance analytics once for the active mandate.
         let portfolio_calc = match &request.portfolio_context {
             Some(pctx) => {
                 let cap_eval =
@@ -586,29 +559,36 @@ impl LiveNightWireOrchestrator {
             request.now,
         )?;
 
-        // Track any fresh cached envelopes reused on this run.
         let reused_cached_evidence_ids = collect_cached_evidence_ids(&request.observations);
 
-        // Build public-only authority (MARA, QUILL, LEDGER) and full authority (VIGIL, ATLAS).
-        let portfolio_pair = request
+        // Build public-only authority (MARA, QUILL, LEDGER) and full authority (VIGIL, ATLAS)
+        // reusing the precomputed finance calculations without recomputing.
+        let private_ev_id = request
             .portfolio_context
             .as_ref()
-            .map(|p| (&p.book, p.portfolio_evidence_id.as_str()));
+            .map(|p| p.portfolio_evidence_id.as_str());
+        let precomputed_ref = portfolio_calc
+            .as_ref()
+            .map(|(pctx, cap, mega)| (&pctx.book, pctx.portfolio_evidence_id.as_str(), cap, mega));
 
-        let public_authority = GroundingAuthority::from_live_context(
+        let public_authority = GroundingAuthority::from_precomputed_context(
             &request.observations,
             &conflict_ledger,
             request.mandate,
-            portfolio_pair,
-            false,
-        )?;
-        let private_authority = GroundingAuthority::from_live_context(
-            &request.observations,
-            &conflict_ledger,
-            request.mandate,
-            portfolio_pair,
-            portfolio_pair.is_some(),
-        )?;
+            private_ev_id,
+            None,
+        );
+        let private_authority = if precomputed_ref.is_some() {
+            GroundingAuthority::from_precomputed_context(
+                &request.observations,
+                &conflict_ledger,
+                request.mandate,
+                private_ev_id,
+                precomputed_ref,
+            )
+        } else {
+            public_authority.clone()
+        };
 
         let portfolio_prompt_ctx = portfolio_calc.as_ref().map(|(pctx, cap_eval, megacap)| {
             AuthorizedPortfolioPromptContext {
@@ -727,23 +707,23 @@ impl LiveNightWireOrchestrator {
                 });
             }
         };
+        let atlas_run_id = atlas_receipt.run_id.clone();
         agent_receipts.push(atlas_receipt);
 
         // Phase 3: Disclosure barrier & final revocation gate before publication.
+        // Bind the FULL canonical published private payload (lede + private dispatches)
+        // to proposed_summary and content_sha256 so zero private fields escape unbound.
         let contains_private = lede.contains_private_portfolio
             || dispatches.iter().any(|d| d.contains_private_portfolio);
-        let atlas_run_id = agent_receipts
-            .last()
-            .map(|r| r.run_id.as_str())
-            .unwrap_or(request.turn_id.as_str());
+        let canonical_proposed_summary = canonical_disclosure_payload_summary(&lede, &dispatches);
 
         let gate_outcome = self
             .barrier
             .evaluate_publication(
                 &base_access,
                 contains_private,
-                atlas_run_id,
-                &lede.summary,
+                &atlas_run_id,
+                &canonical_proposed_summary,
                 request.target_audience,
                 request.disclosure_id.as_deref(),
             )
@@ -792,9 +772,9 @@ impl LiveNightWireOrchestrator {
         })
     }
 
-    /// Executes a live versioned mandate re-briefing reusing verified fresh
-    /// non-revoked cached [`EvidenceEnvelope`]s while preserving all prior
-    /// briefing versions intact in [`LiveBriefingHistory`] (PRD R011 / R012).
+    /// Executes a live versioned mandate re-briefing reusing verified fresh,
+    /// TTL-valid, non-revoked cached [`EvidenceEnvelope`]s while preserving all
+    /// prior briefing versions intact in [`LiveBriefingHistory`] (PRD R011 / R012).
     pub async fn rebrief_for_mandate(
         &self,
         history: &mut LiveBriefingHistory,
@@ -810,102 +790,95 @@ impl LiveNightWireOrchestrator {
                 ),
             });
         }
-        // Verify revocation gate before reusing any cached envelopes.
-        let mut required_scopes = BTreeSet::new();
-        if request.portfolio_context.is_some() {
-            if let Ok(scope) = ServiceScope::parse("portfolio.read") {
-                required_scopes.insert(scope);
-            }
-        }
-        let access = LiveAccessContext {
-            operation_id: format!("op_rebrief_{}", request.turn_id.as_str()),
-            owner_principal_id: request.owner_principal.id().clone(),
-            acting_bot_id: bot_id_for_agent(NightWireAgent::Atlas)?,
-            room_id: request.room_id.clone(),
-            service_binding_id: request
-                .portfolio_context
-                .as_ref()
-                .map(|p| p.service_binding_id.clone()),
-            account_ref: request
-                .portfolio_context
-                .as_ref()
-                .and_then(|p| p.account_ref.clone()),
-            grant_id: request
-                .portfolio_context
-                .as_ref()
-                .and_then(|p| p.grant_id.clone()),
-            required_scopes,
-            policy_version: request.policy_version,
-            enqueued_epoch: request.enqueued_epoch,
-            now: request.now,
-        };
 
-        let mut reused_fresh = Vec::new();
-        reused_fresh.extend(
-            collect_reusable_fresh_evidence_ids(
-                &request.observations.quotes,
-                &self.barrier,
-                &access,
-            )
-            .map_err(|d| OrchestrationError::Revoked {
-                stage: d.stage,
-                reason: d.reason,
-            })?,
-        );
-        reused_fresh.extend(
-            collect_reusable_fresh_evidence_ids(
-                &request.observations.ohlcv,
-                &self.barrier,
-                &access,
-            )
-            .map_err(|d| OrchestrationError::Revoked {
-                stage: d.stage,
-                reason: d.reason,
-            })?,
-        );
-        reused_fresh.extend(
-            collect_reusable_fresh_evidence_ids(
-                &request.observations.macro_series,
-                &self.barrier,
-                &access,
-            )
-            .map_err(|d| OrchestrationError::Revoked {
-                stage: d.stage,
-                reason: d.reason,
-            })?,
-        );
-        reused_fresh.extend(
-            collect_reusable_fresh_evidence_ids(
-                &request.observations.sec_filings,
-                &self.barrier,
-                &access,
-            )
-            .map_err(|d| OrchestrationError::Revoked {
-                stage: d.stage,
-                reason: d.reason,
-            })?,
-        );
-        reused_fresh.extend(
-            collect_reusable_fresh_evidence_ids(
-                &request.observations.consensus_estimates,
-                &self.barrier,
-                &access,
-            )
-            .map_err(|d| OrchestrationError::Revoked {
-                stage: d.stage,
-                reason: d.reason,
-            })?,
-        );
-        reused_fresh.sort();
-        reused_fresh.dedup();
+        let access = build_base_access_context(&request, "op_rebrief")?;
 
-        // Mark fresh cached envelopes as CacheHit for re-briefing provenance.
-        mark_fresh_envelopes_as_reused_cache(&mut request.observations);
+        // Single pre-execution revocation gate before inspecting or reusing cached envelopes.
+        self.barrier
+            .check_pre_execution(&access)
+            .map_err(|d| OrchestrationError::Revoked {
+                stage: d.stage,
+                reason: d.reason,
+            })?;
+
+        // Re-validate freshness against `request.now` and provider TTL windows +
+        // auth-partitioned cache revocation before marking envelopes `CacheHit`.
+        let mut verified_reused = Vec::new();
+        verified_reused.extend(
+            validate_and_mark_reusable_envelopes(
+                &mut request.observations.quotes,
+                DEFAULT_QUOTE_FRESHNESS_WINDOW,
+                &self.barrier,
+                &access,
+            )
+            .map_err(|d| OrchestrationError::Revoked {
+                stage: d.stage,
+                reason: d.reason,
+            })?,
+        );
+        verified_reused.extend(
+            validate_and_mark_reusable_envelopes(
+                &mut request.observations.ohlcv,
+                DEFAULT_OHLCV_FRESHNESS_WINDOW,
+                &self.barrier,
+                &access,
+            )
+            .map_err(|d| OrchestrationError::Revoked {
+                stage: d.stage,
+                reason: d.reason,
+            })?,
+        );
+        verified_reused.extend(
+            validate_and_mark_reusable_envelopes(
+                &mut request.observations.macro_series,
+                DEFAULT_FRED_FRESHNESS_WINDOW,
+                &self.barrier,
+                &access,
+            )
+            .map_err(|d| OrchestrationError::Revoked {
+                stage: d.stage,
+                reason: d.reason,
+            })?,
+        );
+        verified_reused.extend(
+            validate_and_mark_reusable_envelopes(
+                &mut request.observations.sec_filings,
+                DEFAULT_FILING_FRESHNESS_WINDOW,
+                &self.barrier,
+                &access,
+            )
+            .map_err(|d| OrchestrationError::Revoked {
+                stage: d.stage,
+                reason: d.reason,
+            })?,
+        );
+        verified_reused.extend(
+            validate_and_mark_reusable_envelopes(
+                &mut request.observations.consensus_estimates,
+                DEFAULT_CONSENSUS_STALENESS_THRESHOLD,
+                &self.barrier,
+                &access,
+            )
+            .map_err(|d| OrchestrationError::Revoked {
+                stage: d.stage,
+                reason: d.reason,
+            })?,
+        );
+        verified_reused.sort();
+        verified_reused.dedup();
+
         request.mandate = new_mandate;
 
-        // Re-run full live 5-agent orchestration under the new mandate.
+        // Re-run full live 5-agent orchestration under the new mandate;
+        // `convene` automatically collects all verified `CacheHit` IDs.
         let mut result = self.convene(request).await?;
-        result.reused_cached_evidence_ids = reused_fresh.clone();
+        for id in verified_reused {
+            if !result.reused_cached_evidence_ids.contains(&id) {
+                result.reused_cached_evidence_ids.push(id);
+            }
+        }
+        result.reused_cached_evidence_ids.sort();
+        result.reused_cached_evidence_ids.dedup();
 
         // Append versioned briefing to history while preserving prior versions verbatim.
         history.record_version(
@@ -914,7 +887,7 @@ impl LiveNightWireOrchestrator {
             result.generated_at,
             result.visibility,
             result.lede.source_binding_id.clone(),
-            reused_fresh,
+            result.reused_cached_evidence_ids.clone(),
             result.lede.clone(),
             result.dispatches.clone(),
             result.disclosure_approval.clone(),
@@ -974,145 +947,22 @@ impl LiveNightWireOrchestrator {
             agent_access.required_scopes.clear();
         }
 
-        let max_attempts = 1 + self.config.max_repair_retries;
-        let mut current_prompt = base_prompt.clone();
-        let mut last_discrepancies: Vec<GroundingDiscrepancy> = Vec::new();
-        let mut last_reason = String::new();
-        let mut total_tokens = 0_u64;
-        let mut total_elapsed = 0_u64;
-
-        for attempt in 1..=max_attempts {
-            // Re-check revocation before each attempt.
-            self.barrier
-                .check_pre_execution(&agent_access)
-                .map_err(|denied| AgentRunError::Revoked {
-                    stage: denied.stage,
-                    reason: denied.reason,
-                })?;
-
-            let run_id = make_run_id(&request.turn_id, agent, attempt)?;
-            let exec = self
-                .invoke_adapter_once(&current_prompt, request, &run_id, &agent_access)
-                .await?;
-            total_tokens = total_tokens.saturating_add(exec.tokens_used);
-            total_elapsed = total_elapsed.saturating_add(exec.elapsed_ms);
-
-            // Re-check revocation immediately after model response before parsing/delivery.
-            self.barrier
-                .check_pre_delivery(&agent_access)
-                .map_err(|denied| AgentRunError::Revoked {
-                    stage: denied.stage,
-                    reason: denied.reason,
-                })?;
-
-            match exec.outcome {
-                SingleInvokeOutcome::Payload {
-                    payload,
-                    actual_model,
-                } => {
-                    match parse_dispatch_draft_from_contribution(
-                        agent,
-                        &payload,
-                        contains_private,
-                        source_binding_id.clone(),
-                    ) {
-                        Ok(draft) => {
-                            let report = validate_dispatch_draft(&draft, authority);
-                            if report.passed {
-                                return Ok((
-                                    draft,
-                                    LiveAgentExecutionReceipt {
-                                        agent,
-                                        run_id: run_id.as_str().to_string(),
-                                        attempts: attempt,
-                                        repair_retry_used: attempt > 1,
-                                        selected_model: self.model_selection.model_id().to_string(),
-                                        actual_model,
-                                        tokens_used: total_tokens,
-                                        elapsed_ms: total_elapsed,
-                                        grounding_report: report,
-                                    },
-                                ));
-                            }
-                            last_discrepancies = report.discrepancies.clone();
-                            last_reason = format!(
-                                "{} draft failed grounding with {} discrepancy(ies)",
-                                agent.callsign(),
-                                report.discrepancies.len()
-                            );
-                            if attempt < max_attempts {
-                                current_prompt = build_repair_prompt(
-                                    &base_prompt,
-                                    Some(&payload),
-                                    &report.discrepancies,
-                                )
-                                .map_err(|err| {
-                                    AgentRunError::Failed(AgentFailureDiagnostic {
-                                        agent,
-                                        attempts: attempt,
-                                        reason: err.to_string(),
-                                        discrepancies: last_discrepancies.clone(),
-                                    })
-                                })?;
-                                continue;
-                            }
-                        }
-                        Err(parse_err) => {
-                            let disc = draft_error_to_discrepancy(agent, &parse_err);
-                            last_discrepancies = vec![disc.clone()];
-                            last_reason = parse_err.to_string();
-                            if attempt < max_attempts {
-                                current_prompt =
-                                    build_repair_prompt(&base_prompt, Some(&payload), &[disc])
-                                        .map_err(|err| {
-                                            AgentRunError::Failed(AgentFailureDiagnostic {
-                                                agent,
-                                                attempts: attempt,
-                                                reason: err.to_string(),
-                                                discrepancies: last_discrepancies.clone(),
-                                            })
-                                        })?;
-                                continue;
-                            }
-                        }
-                    }
-                }
-                SingleInvokeOutcome::InvalidOutput { reason } => {
-                    let disc = GroundingDiscrepancy::MalformedSchemaOutput {
-                        reason: reason.clone(),
-                    };
-                    last_discrepancies = vec![disc.clone()];
-                    last_reason = format!("malformed structured output from model: {reason}");
-                    if attempt < max_attempts {
-                        current_prompt =
-                            build_repair_prompt(&base_prompt, None, &[disc]).map_err(|err| {
-                                AgentRunError::Failed(AgentFailureDiagnostic {
-                                    agent,
-                                    attempts: attempt,
-                                    reason: err.to_string(),
-                                    discrepancies: last_discrepancies.clone(),
-                                })
-                            })?;
-                        continue;
-                    }
-                }
-                SingleInvokeOutcome::NonRetryableFailure { reason } => {
-                    return Err(AgentRunError::Failed(AgentFailureDiagnostic {
-                        agent,
-                        attempts: attempt,
-                        reason,
-                        discrepancies: Vec::new(),
-                    }));
-                }
-            }
-        }
-
-        Err(AgentRunError::Failed(AgentFailureDiagnostic {
+        self.run_agent_with_repair(
             agent,
-            attempts: max_attempts,
-            reason: last_reason,
-            discrepancies: last_discrepancies,
-        }))
+            &base_prompt,
+            request,
+            &agent_access,
+            |payload| {
+                parse_dispatch_draft_from_contribution(
+                    agent,
+                    payload,
+                    contains_private,
+                    source_binding_id.clone(),
+                )
+            },
+            |draft| validate_dispatch_draft(draft, authority),
+        )
+        .await
     }
 
     async fn run_chief(
@@ -1148,6 +998,38 @@ impl LiveNightWireOrchestrator {
             .map(|p| p.service_binding_id.to_string())
             .or_else(|| dispatches.iter().find_map(|d| d.source_binding_id.clone()));
 
+        self.run_agent_with_repair(
+            agent,
+            &base_prompt,
+            request,
+            base_access,
+            |payload| {
+                parse_lede_draft_from_contribution(
+                    payload,
+                    contains_private,
+                    source_binding_id.clone(),
+                )
+            },
+            |draft| validate_lede_draft(draft, authority, dispatches),
+        )
+        .await
+    }
+
+    /// Shared execution, revocation-fenced retry, and grounding validation loop
+    /// used by all four specialists and `ATLAS` Chief synthesis.
+    async fn run_agent_with_repair<D, ParseFn, ValidateFn>(
+        &self,
+        agent: NightWireAgent,
+        base_prompt: &VersionedPrompt,
+        request: &LiveNightWireRequest,
+        access: &LiveAccessContext,
+        parse_draft: ParseFn,
+        validate_draft: ValidateFn,
+    ) -> Result<(D, LiveAgentExecutionReceipt), AgentRunError>
+    where
+        ParseFn: Fn(&Value) -> Result<D, PromptDraftError>,
+        ValidateFn: Fn(&D) -> GroundingReport,
+    {
         let max_attempts = 1 + self.config.max_repair_retries;
         let mut current_prompt = base_prompt.clone();
         let mut last_discrepancies: Vec<GroundingDiscrepancy> = Vec::new();
@@ -1157,7 +1039,7 @@ impl LiveNightWireOrchestrator {
 
         for attempt in 1..=max_attempts {
             self.barrier
-                .check_pre_execution(base_access)
+                .check_pre_execution(access)
                 .map_err(|denied| AgentRunError::Revoked {
                     stage: denied.stage,
                     reason: denied.reason,
@@ -1165,13 +1047,13 @@ impl LiveNightWireOrchestrator {
 
             let run_id = make_run_id(&request.turn_id, agent, attempt)?;
             let exec = self
-                .invoke_adapter_once(&current_prompt, request, &run_id, base_access)
+                .invoke_adapter_once(&current_prompt, request, &run_id, access)
                 .await?;
             total_tokens = total_tokens.saturating_add(exec.tokens_used);
             total_elapsed = total_elapsed.saturating_add(exec.elapsed_ms);
 
             self.barrier
-                .check_pre_delivery(base_access)
+                .check_pre_delivery(access)
                 .map_err(|denied| AgentRunError::Revoked {
                     stage: denied.stage,
                     reason: denied.reason,
@@ -1181,81 +1063,80 @@ impl LiveNightWireOrchestrator {
                 SingleInvokeOutcome::Payload {
                     payload,
                     actual_model,
-                } => {
-                    match parse_lede_draft_from_contribution(
-                        &payload,
-                        contains_private,
-                        source_binding_id.clone(),
-                    ) {
-                        Ok(draft) => {
-                            let report = validate_lede_draft(&draft, authority, dispatches);
-                            if report.passed {
-                                return Ok((
-                                    draft,
-                                    LiveAgentExecutionReceipt {
-                                        agent,
-                                        run_id: run_id.as_str().to_string(),
-                                        attempts: attempt,
-                                        repair_retry_used: attempt > 1,
-                                        selected_model: self.model_selection.model_id().to_string(),
-                                        actual_model,
-                                        tokens_used: total_tokens,
-                                        elapsed_ms: total_elapsed,
-                                        grounding_report: report,
-                                    },
-                                ));
-                            }
-                            last_discrepancies = report.discrepancies.clone();
-                            last_reason = format!(
-                                "ATLAS Chief draft failed grounding with {} discrepancy(ies)",
-                                report.discrepancies.len()
-                            );
-                            if attempt < max_attempts {
-                                current_prompt = build_repair_prompt(
-                                    &base_prompt,
-                                    Some(&payload),
-                                    &report.discrepancies,
-                                )
-                                .map_err(|err| {
-                                    AgentRunError::Failed(AgentFailureDiagnostic {
-                                        agent,
-                                        attempts: attempt,
-                                        reason: err.to_string(),
-                                        discrepancies: last_discrepancies.clone(),
-                                    })
-                                })?;
-                                continue;
-                            }
+                } => match parse_draft(&payload) {
+                    Ok(draft) => {
+                        let report = validate_draft(&draft);
+                        if report.passed {
+                            return Ok((
+                                draft,
+                                LiveAgentExecutionReceipt {
+                                    agent,
+                                    run_id: run_id.as_str().to_string(),
+                                    attempts: attempt,
+                                    repair_retry_used: attempt > 1,
+                                    selected_model: self.model_selection.model_id().to_string(),
+                                    actual_model,
+                                    tokens_used: total_tokens,
+                                    elapsed_ms: total_elapsed,
+                                    grounding_report: report,
+                                },
+                            ));
                         }
-                        Err(parse_err) => {
-                            let disc = draft_error_to_discrepancy(agent, &parse_err);
-                            last_discrepancies = vec![disc.clone()];
-                            last_reason = parse_err.to_string();
-                            if attempt < max_attempts {
-                                current_prompt =
-                                    build_repair_prompt(&base_prompt, Some(&payload), &[disc])
-                                        .map_err(|err| {
-                                            AgentRunError::Failed(AgentFailureDiagnostic {
-                                                agent,
-                                                attempts: attempt,
-                                                reason: err.to_string(),
-                                                discrepancies: last_discrepancies.clone(),
-                                            })
-                                        })?;
-                                continue;
-                            }
+                        last_discrepancies = report.discrepancies.clone();
+                        last_reason = format!(
+                            "{} draft failed grounding with {} discrepancy(ies)",
+                            agent.callsign(),
+                            report.discrepancies.len()
+                        );
+                        if attempt < max_attempts {
+                            current_prompt = build_repair_prompt(
+                                base_prompt,
+                                Some(&payload),
+                                &report.discrepancies,
+                            )
+                            .map_err(|err| {
+                                AgentRunError::Failed(AgentFailureDiagnostic {
+                                    agent,
+                                    attempts: attempt,
+                                    reason: err.to_string(),
+                                    discrepancies: last_discrepancies.clone(),
+                                })
+                            })?;
+                            continue;
                         }
                     }
-                }
+                    Err(parse_err) => {
+                        let disc = draft_error_to_discrepancy(&parse_err);
+                        last_discrepancies = vec![disc.clone()];
+                        last_reason = parse_err.to_string();
+                        if attempt < max_attempts {
+                            current_prompt =
+                                build_repair_prompt(base_prompt, Some(&payload), &[disc]).map_err(
+                                    |err| {
+                                        AgentRunError::Failed(AgentFailureDiagnostic {
+                                            agent,
+                                            attempts: attempt,
+                                            reason: err.to_string(),
+                                            discrepancies: last_discrepancies.clone(),
+                                        })
+                                    },
+                                )?;
+                            continue;
+                        }
+                    }
+                },
                 SingleInvokeOutcome::InvalidOutput { reason } => {
                     let disc = GroundingDiscrepancy::MalformedSchemaOutput {
                         reason: reason.clone(),
                     };
                     last_discrepancies = vec![disc.clone()];
-                    last_reason = format!("malformed structured output from ATLAS: {reason}");
+                    last_reason = format!(
+                        "malformed structured output from {}: {reason}",
+                        agent.callsign()
+                    );
                     if attempt < max_attempts {
                         current_prompt =
-                            build_repair_prompt(&base_prompt, None, &[disc]).map_err(|err| {
+                            build_repair_prompt(base_prompt, None, &[disc]).map_err(|err| {
                                 AgentRunError::Failed(AgentFailureDiagnostic {
                                     agent,
                                     attempts: attempt,
@@ -1355,8 +1236,8 @@ impl LiveNightWireOrchestrator {
             execution_generation: request.execution_generation,
             bot_definition: bot_def,
             requested_destination: self.config.requested_destination.clone(),
-            disclosure_authorization: self.config.external_disclosure_authorization.clone(),
-            disclosure_data_scope: self.config.external_disclosure_data_scope.clone(),
+            disclosure_authorization: None,
+            disclosure_data_scope: None,
             active_policy_revision: policy_revision,
             approval_bindings: Vec::new(),
             restrictions: ExecutionRestrictions::privileged_default(),
@@ -1368,11 +1249,12 @@ impl LiveNightWireOrchestrator {
         let mut handle = match self.adapter.start(harness_req).await {
             Ok(h) => h,
             Err(start_err) => {
-                let reason = format_start_error(start_err);
                 return Ok(SingleInvokeResult {
                     tokens_used: 0,
                     elapsed_ms: 0,
-                    outcome: SingleInvokeOutcome::NonRetryableFailure { reason },
+                    outcome: SingleInvokeOutcome::NonRetryableFailure {
+                        reason: start_err.to_string(),
+                    },
                 });
             }
         };
@@ -1470,8 +1352,38 @@ enum SingleInvokeOutcome {
     },
 }
 
-fn format_start_error(err: HarnessStartError) -> String {
-    err.to_string()
+fn build_base_access_context(
+    request: &LiveNightWireRequest,
+    op_prefix: &str,
+) -> Result<LiveAccessContext, OrchestrationError> {
+    let mut required_scopes = BTreeSet::new();
+    if request.portfolio_context.is_some() {
+        if let Ok(scope) = ServiceScope::parse("portfolio.read") {
+            required_scopes.insert(scope);
+        }
+    }
+    Ok(LiveAccessContext {
+        operation_id: format!("{op_prefix}_{}", request.turn_id.as_str()),
+        owner_principal_id: request.owner_principal.id().clone(),
+        acting_bot_id: bot_id_for_agent(NightWireAgent::Atlas)?,
+        room_id: request.room_id.clone(),
+        service_binding_id: request
+            .portfolio_context
+            .as_ref()
+            .map(|p| p.service_binding_id.clone()),
+        account_ref: request
+            .portfolio_context
+            .as_ref()
+            .and_then(|p| p.account_ref.clone()),
+        grant_id: request
+            .portfolio_context
+            .as_ref()
+            .and_then(|p| p.grant_id.clone()),
+        required_scopes,
+        policy_version: request.policy_version,
+        enqueued_epoch: request.enqueued_epoch,
+        now: request.now,
+    })
 }
 
 fn bot_id_for_agent(agent: NightWireAgent) -> Result<BotId, OrchestrationError> {
@@ -1502,10 +1414,7 @@ fn make_run_id(
     })
 }
 
-fn draft_error_to_discrepancy(
-    _agent: NightWireAgent,
-    err: &PromptDraftError,
-) -> GroundingDiscrepancy {
+fn draft_error_to_discrepancy(err: &PromptDraftError) -> GroundingDiscrepancy {
     match err {
         PromptDraftError::ForbiddenDraftContent { field } => {
             GroundingDiscrepancy::SensitiveContentMarker {
@@ -1581,34 +1490,6 @@ fn collect_cached_evidence_ids(observations: &LiveObservationBatch) -> Vec<Strin
     ids.sort();
     ids.dedup();
     ids
-}
-
-fn mark_fresh_envelopes_as_reused_cache(observations: &mut LiveObservationBatch) {
-    for env in &mut observations.quotes {
-        if env.freshness_status == EvidenceFreshnessStatus::Fresh && env.payload.is_some() {
-            env.cache_status = EvidenceCacheStatus::CacheHit;
-        }
-    }
-    for env in &mut observations.ohlcv {
-        if env.freshness_status == EvidenceFreshnessStatus::Fresh && env.payload.is_some() {
-            env.cache_status = EvidenceCacheStatus::CacheHit;
-        }
-    }
-    for env in &mut observations.macro_series {
-        if env.freshness_status == EvidenceFreshnessStatus::Fresh && env.payload.is_some() {
-            env.cache_status = EvidenceCacheStatus::CacheHit;
-        }
-    }
-    for env in &mut observations.sec_filings {
-        if env.freshness_status == EvidenceFreshnessStatus::Fresh && env.payload.is_some() {
-            env.cache_status = EvidenceCacheStatus::CacheHit;
-        }
-    }
-    for env in &mut observations.consensus_estimates {
-        if env.freshness_status == EvidenceFreshnessStatus::Fresh && env.payload.is_some() {
-            env.cache_status = EvidenceCacheStatus::CacheHit;
-        }
-    }
 }
 
 fn deterministic_briefing_id(
