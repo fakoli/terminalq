@@ -82,11 +82,27 @@ struct BoundedExportIdempotencyMap {
     order: VecDeque<(String, String)>,
     entries: HashMap<(String, String), CachedExportEntry>,
     in_flight_locks: HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>,
+    owner_generations: HashMap<String, u64>,
 }
 
 impl BoundedExportIdempotencyMap {
     fn get(&self, key: &(String, String)) -> Option<&CachedExportEntry> {
         self.entries.get(key)
+    }
+
+    fn owner_generation(&self, owner_principal_id: &str) -> u64 {
+        self.owner_generations
+            .get(owner_principal_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_owner_generation(&mut self, owner_principal_id: &str) {
+        let generation = self
+            .owner_generations
+            .entry(owner_principal_id.to_owned())
+            .or_insert(0);
+        *generation = generation.saturating_add(1);
     }
 
     fn key_lock(&mut self, key: (String, String)) -> Arc<tokio::sync::Mutex<()>> {
@@ -103,7 +119,15 @@ impl BoundedExportIdempotencyMap {
         )
     }
 
-    fn insert(&mut self, key: (String, String), entry: CachedExportEntry) {
+    fn insert(
+        &mut self,
+        key: (String, String),
+        expected_generation: u64,
+        mut entry: CachedExportEntry,
+    ) {
+        if self.owner_generation(&key.0) != expected_generation {
+            entry.outcome = CachedExportOutcome::Revoked;
+        }
         if !self.entries.contains_key(&key) {
             if self.entries.len() >= MAX_IDEMPOTENCY_ENTRIES {
                 if let Some(oldest) = self.order.pop_front() {
@@ -122,14 +146,22 @@ impl BoundedExportIdempotencyMap {
     }
 
     fn sweep_stale_owner_epochs(&mut self, owner_principal_id: &str, current_epoch: u64) {
+        let mut revoked_any = false;
         for ((owner, _), entry) in &mut self.entries {
             if owner == owner_principal_id && entry.revocation_epoch != current_epoch {
+                if !matches!(entry.outcome, CachedExportOutcome::Revoked) {
+                    revoked_any = true;
+                }
                 entry.outcome = CachedExportOutcome::Revoked;
             }
+        }
+        if revoked_any {
+            self.bump_owner_generation(owner_principal_id);
         }
     }
 
     fn invalidate_owner(&mut self, owner_principal_id: &str) {
+        self.bump_owner_generation(owner_principal_id);
         for ((owner, _), entry) in &mut self.entries {
             if owner == owner_principal_id {
                 entry.outcome = CachedExportOutcome::Revoked;
@@ -447,10 +479,12 @@ async fn create_privacy_export(
             include_superseded,
             include_excluded,
         );
-        (key, fingerprint)
+        let pre_generation = current_owner_generation(&state.idempotency, owner_id.as_str());
+        (key, fingerprint, pre_generation)
     });
 
-    if let (Some((key, fingerprint)), Some(epoch)) = (idempotency_ctx, current_revocation_epoch) {
+    if let (Some((key, fingerprint, _)), Some(epoch)) = (idempotency_ctx, current_revocation_epoch)
+    {
         if let Some(cached) = check_export_idempotency(
             &state.idempotency,
             owner_id.as_str(),
@@ -482,9 +516,11 @@ async fn create_privacy_export(
         Err(err) => return lifecycle_error_response(ME_EXPORTS_PATH, err),
     };
 
-    // Re-check owner revocation epoch after the snapshot to ensure a concurrent
-    // forget cannot slip into the in-memory idempotency cache.
-    if let (Some((key, fingerprint)), Some(pre_epoch)) = (idempotency_ctx, current_revocation_epoch)
+    // Re-check owner revocation epoch AND in-memory invalidation generation
+    // under the cache mutex so a concurrent forget cannot be overwritten by
+    // a late cache insertion.
+    if let (Some((key, fingerprint, pre_generation)), Some(pre_epoch)) =
+        (idempotency_ctx, current_revocation_epoch)
     {
         let post_epoch = state
             .lifecycle_store
@@ -499,6 +535,7 @@ async fn create_privacy_export(
                     key,
                     fingerprint,
                     pre_epoch,
+                    pre_generation,
                     value,
                 );
             }
@@ -650,6 +687,13 @@ async fn acquire_idempotency_lock(
     Some(lock.lock_owned().await)
 }
 
+fn current_owner_generation(cache: &ExportIdempotencyCache, principal_id: &str) -> u64 {
+    cache
+        .lock()
+        .ok()
+        .map_or(0, |guard| guard.owner_generation(principal_id))
+}
+
 fn sweep_stale_owner_exports(
     cache: &ExportIdempotencyCache,
     principal_id: &str,
@@ -701,11 +745,13 @@ fn store_export_idempotency(
     key: &str,
     fingerprint: [u8; 32],
     revocation_epoch: u64,
+    expected_generation: u64,
     body_json: serde_json::Value,
 ) {
     if let Ok(mut guard) = cache.lock() {
         guard.insert(
             (principal_id.to_owned(), key.to_owned()),
+            expected_generation,
             CachedExportEntry {
                 fingerprint,
                 revocation_epoch,
@@ -897,6 +943,7 @@ mod tests {
         let cache: ExportIdempotencyCache =
             Arc::new(Mutex::new(BoundedExportIdempotencyMap::default()));
         let fingerprint = fingerprint_export_request(PrivacyExportFormat::Json, None, false, false);
+        let generation = current_owner_generation(&cache, "prn_owner_human");
 
         store_export_idempotency(
             &cache,
@@ -904,6 +951,7 @@ mod tests {
             "idem_exp_001",
             fingerprint,
             1,
+            generation,
             serde_json::json!({ "export_id": "exp_test01", "items": [{ "content": "Sensitive" }] }),
         );
         store_export_idempotency(
@@ -912,6 +960,7 @@ mod tests {
             "idem_exp_002",
             fingerprint,
             1,
+            generation,
             serde_json::json!({ "export_id": "exp_test02", "items": [{ "content": "Sensitive 2" }] }),
         );
 
@@ -947,5 +996,52 @@ mod tests {
                 .expect("entry present");
             assert!(matches!(entry.outcome, CachedExportOutcome::Revoked));
         }
+    }
+
+    #[test]
+    fn concurrent_forget_invalidation_blocks_late_export_cache_insertion() {
+        let cache: ExportIdempotencyCache =
+            Arc::new(Mutex::new(BoundedExportIdempotencyMap::default()));
+        let fingerprint = fingerprint_export_request(PrivacyExportFormat::Json, None, false, false);
+        let pre_generation = current_owner_generation(&cache, "prn_owner_human");
+
+        // Simulate concurrent DELETE /api/v1/memories/{id} invalidating owner cache
+        // before the in-flight export acquires the cache lock to insert its payload.
+        cache
+            .lock()
+            .expect("lock cache")
+            .invalidate_owner("prn_owner_human");
+
+        store_export_idempotency(
+            &cache,
+            "prn_owner_human",
+            "idem_exp_race_001",
+            fingerprint,
+            1,
+            pre_generation,
+            serde_json::json!({ "export_id": "exp_race01", "items": [{ "content": "Forgotten secret" }] }),
+        );
+
+        let guard = cache.lock().expect("lock cache");
+        assert!(
+            !guard.has_live_entries_for_owner("prn_owner_human"),
+            "late export insert after concurrent forget must not retain live payload in RAM"
+        );
+        let entry = guard
+            .get(&("prn_owner_human".to_owned(), "idem_exp_race_001".to_owned()))
+            .expect("tombstone entry recorded");
+        assert!(matches!(entry.outcome, CachedExportOutcome::Revoked));
+        drop(guard);
+
+        let replayed = check_export_idempotency(
+            &cache,
+            "prn_owner_human",
+            "idem_exp_race_001",
+            &fingerprint,
+            1,
+            ME_EXPORTS_PATH,
+        )
+        .expect("replayed tombstone must respond");
+        assert_eq!(replayed.status(), StatusCode::CONFLICT);
     }
 }
