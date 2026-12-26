@@ -401,13 +401,16 @@
     "store_schema_version": 6,
     "api_snapshots": {
       "health": {
-        "application_version": "0.1.0",
-        "domain_model_version": 1,
+        "app_version": "0.1.0",
+        "domain_model_version": "1.0.0",
+        "live_configured": false,
         "mode": "synthetic",
-        "remediation": null,
+        "remediation": [],
         "schema_version": 6,
-        "status": "ready",
+        "startup_stage": "ready",
+        "status": "ok",
         "store_configured": true,
+        "synthetic": true,
         "synthetic_isolated": true
       },
       "authenticated_principal": {
