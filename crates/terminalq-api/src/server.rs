@@ -474,7 +474,12 @@ pub async fn initialize_services_with_ownership_and_preferences(
             .map_err(|error| ServerError::Store {
                 message: format!("cannot initialize privacy deletion journal: {error}"),
             })?;
-    let sse = crate::sse::SseService::new(EventStore::new(pool.clone()));
+    let policy_mode = match config.mode {
+        crate::config::Mode::Synthetic => PolicyMode::Synthetic,
+        crate::config::Mode::Live => PolicyMode::Live,
+    };
+    let sse = crate::sse::SseService::new(EventStore::new(pool.clone()))
+        .with_disclosure_store(DisclosureStore::new(pool.clone(), policy_mode));
     Ok(PreparedServerServices {
         sse,
         pool,
@@ -981,12 +986,16 @@ fn router_with_components(
     let mut run_cancel_fallback: Option<Router> = None;
     if let Some(pool) = runtime_pool {
         let revocation_bus = revocation_bus.unwrap_or_else(RevocationBus::new);
-        let services_disclosure_state = ServicesDisclosureState::new(
+        let mut services_disclosure_state = ServicesDisclosureState::new(
             auth.clone(),
             ServiceBindingStore::new(pool.clone(), policy_mode),
             DisclosureStore::new(pool.clone(), policy_mode),
             revocation_bus.clone(),
         );
+        if let Some(mounted_sse) = sse.as_ref() {
+            services_disclosure_state =
+                services_disclosure_state.with_sse_sink(mounted_sse.clone());
+        }
         let effective_promotion_hook = promotion_privacy_hook
             .unwrap_or_else(|| services_disclosure_state.promotion_privacy_hook());
 

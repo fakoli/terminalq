@@ -42,7 +42,7 @@ use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -100,7 +100,8 @@ pub(crate) const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_CURSOR_LEN: usize = 128;
 pub(crate) const DEFAULT_LIST_LIMIT: usize = 50;
 pub(crate) const MAX_LIST_LIMIT: usize = 100;
-const MAX_IDEMPOTENCY_ENTRIES: usize = 1_024;
+/// Default per-principal idempotency cache retention bound for runtime mutations.
+pub const MAX_IDEMPOTENCY_ENTRIES_PER_PRINCIPAL: usize = 1_024;
 
 /// Frozen OpenAPI constants for `components.schemas.RuntimeConflictProblem` (HTTP 409).
 pub const PROBLEM_SAFE_TYPE_RUNTIME_CONFLICT: &str =
@@ -649,8 +650,90 @@ struct CachedIdempotentMutation {
     response_json: serde_json::Value,
 }
 
-type IdempotencyKeySlot = (String, &'static str, String);
-type IdempotencyCache = Arc<Mutex<HashMap<IdempotencyKeySlot, CachedIdempotentMutation>>>;
+type PrincipalOperationKey = (&'static str, String);
+
+#[derive(Default)]
+struct PrincipalIdempotencyBucket {
+    order: VecDeque<PrincipalOperationKey>,
+    entries: HashMap<PrincipalOperationKey, CachedIdempotentMutation>,
+}
+
+struct BoundedRuntimeIdempotencyMap {
+    per_principal_cap: usize,
+    principals: HashMap<String, PrincipalIdempotencyBucket>,
+    in_flight_locks: HashMap<String, HashMap<PrincipalOperationKey, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl Default for BoundedRuntimeIdempotencyMap {
+    fn default() -> Self {
+        Self::with_per_principal_cap(MAX_IDEMPOTENCY_ENTRIES_PER_PRINCIPAL)
+    }
+}
+
+impl BoundedRuntimeIdempotencyMap {
+    fn with_per_principal_cap(cap: usize) -> Self {
+        Self {
+            per_principal_cap: cap.max(1),
+            principals: HashMap::new(),
+            in_flight_locks: HashMap::new(),
+        }
+    }
+
+    fn get(
+        &self,
+        principal_id: &str,
+        operation: &'static str,
+        key: &str,
+    ) -> Option<&CachedIdempotentMutation> {
+        let bucket = self.principals.get(principal_id)?;
+        bucket.entries.get(&(operation, key.to_owned()))
+    }
+
+    fn key_lock(
+        &mut self,
+        principal_id: &str,
+        operation: &'static str,
+        key: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let principal_locks = self
+            .in_flight_locks
+            .entry(principal_id.to_owned())
+            .or_default();
+        let op_key = (operation, key.to_owned());
+        if principal_locks.len() >= self.per_principal_cap && !principal_locks.contains_key(&op_key)
+        {
+            principal_locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        Arc::clone(
+            principal_locks
+                .entry(op_key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    fn insert(
+        &mut self,
+        principal_id: String,
+        operation: &'static str,
+        key: String,
+        entry: CachedIdempotentMutation,
+    ) {
+        let bucket = self.principals.entry(principal_id).or_default();
+        let op_key = (operation, key);
+        if !bucket.entries.contains_key(&op_key) {
+            while bucket.entries.len() >= self.per_principal_cap {
+                let Some(oldest) = bucket.order.pop_front() else {
+                    break;
+                };
+                bucket.entries.remove(&oldest);
+            }
+            bucket.order.push_back(op_key.clone());
+        }
+        bucket.entries.insert(op_key, entry);
+    }
+}
+
+type IdempotencyCache = Arc<Mutex<BoundedRuntimeIdempotencyMap>>;
 
 /// Shared state for `/api/v1/bots*`, `/api/v1/rooms/{room_id}/runs*`,
 /// `/api/v1/tools*`, and `/api/v1/rooms/{room_id}/tool-calls/{tool_call_id}`.
@@ -678,13 +761,29 @@ impl RuntimeRoutesState {
             pool,
             cancellation,
             clock: Arc::new(|| DateTime::<Utc>::from(std::time::SystemTime::now())),
-            idempotency: Arc::new(Mutex::new(HashMap::new())),
+            idempotency: Arc::new(Mutex::new(BoundedRuntimeIdempotencyMap::default())),
         }
     }
 
     pub fn with_clock(mut self, clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static) -> Self {
         self.clock = Arc::new(clock);
         self
+    }
+
+    /// Overrides the per-principal idempotency cache bound (minimum 1).
+    pub fn with_idempotency_cap_per_principal(mut self, cap: usize) -> Self {
+        self.idempotency = Arc::new(Mutex::new(
+            BoundedRuntimeIdempotencyMap::with_per_principal_cap(cap),
+        ));
+        self
+    }
+
+    /// Clones this shared state with a different principal [`AuthState`] while
+    /// preserving the shared per-principal idempotency cache and cancellation registry.
+    pub fn with_auth(&self, auth: AuthState) -> Self {
+        let mut cloned = self.clone();
+        cloned.auth = auth;
+        cloned
     }
 
     pub fn cancellation_hook(&self) -> RuntimeCancellationHook {
@@ -699,6 +798,19 @@ impl RuntimeRoutesState {
         (self.clock)().to_rfc3339_opts(SecondsFormat::Secs, true)
     }
 
+    async fn acquire_idempotency_lock(
+        &self,
+        principal_id: &PrincipalId,
+        operation: &'static str,
+        key: &IdempotencyKey,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let lock = {
+            let mut guard = self.idempotency.lock().ok()?;
+            guard.key_lock(principal_id.as_str(), operation, key.as_str())
+        };
+        Some(lock.lock_owned().await)
+    }
+
     #[allow(clippy::result_large_err)]
     fn check_idempotency(
         &self,
@@ -711,12 +823,7 @@ impl RuntimeRoutesState {
         let Ok(guard) = self.idempotency.lock() else {
             return Err(internal_with_headers(instance));
         };
-        let lookup = (
-            principal_id.as_str().to_owned(),
-            operation,
-            key.as_str().to_owned(),
-        );
-        if let Some(entry) = guard.get(&lookup) {
+        if let Some(entry) = guard.get(principal_id.as_str(), operation, key.as_str()) {
             if &entry.fingerprint == fingerprint {
                 return Ok(Some(entry.response_json.clone()));
             }
@@ -737,15 +844,10 @@ impl RuntimeRoutesState {
         response_json: serde_json::Value,
     ) {
         if let Ok(mut guard) = self.idempotency.lock() {
-            if guard.len() >= MAX_IDEMPOTENCY_ENTRIES {
-                guard.clear();
-            }
             guard.insert(
-                (
-                    principal_id.as_str().to_owned(),
-                    operation,
-                    key.as_str().to_owned(),
-                ),
+                principal_id.as_str().to_owned(),
+                operation,
+                key.as_str().to_owned(),
                 CachedIdempotentMutation {
                     fingerprint,
                     response_json,
@@ -1308,6 +1410,9 @@ async fn create_bot(
     }
 
     let idempotency_key = idempotency_key.expect("validated");
+    let _idem_guard = state
+        .acquire_idempotency_lock(&caller.principal_id, "bots_create", &idempotency_key)
+        .await;
     let fingerprint = fingerprint_bot_create(&req);
     if let Some(replayed) = match state.check_idempotency(
         &caller.principal_id,
@@ -1574,6 +1679,9 @@ async fn update_bot(
     let idempotency_key = idempotency_key.expect("validated");
     let expected_version = expected_version.expect("validated");
     let expected_revision = expected_revision.expect("validated");
+    let _idem_guard = state
+        .acquire_idempotency_lock(&caller.principal_id, "bot_update", &idempotency_key)
+        .await;
     let fingerprint = fingerprint_bot_update(bot_id.as_str(), &req);
     if let Some(replayed) = match state.check_idempotency(
         &caller.principal_id,
@@ -2212,6 +2320,9 @@ async fn create_tool(
     let idempotency_key = idempotency_key.expect("validated");
     let tool_id = tool_id.expect("validated");
     let tool_version = tool_version.expect("validated");
+    let _idem_guard = state
+        .acquire_idempotency_lock(&caller.principal_id, "tools_create", &idempotency_key)
+        .await;
     let fingerprint = fingerprint_tool_create(&req);
     if let Some(replayed) = match state.check_idempotency(
         &caller.principal_id,
@@ -2504,6 +2615,13 @@ async fn update_tool_version(
     }
 
     let idempotency_key = idempotency_key.expect("validated");
+    let _idem_guard = state
+        .acquire_idempotency_lock(
+            &caller.principal_id,
+            "tool_version_update",
+            &idempotency_key,
+        )
+        .await;
     let fingerprint = fingerprint_tool_update(tool_id.as_str(), tool_version.as_str(), &req);
     if let Some(replayed) = match state.check_idempotency(
         &caller.principal_id,

@@ -94,30 +94,51 @@ struct CachedIdempotencyEntry {
     outcome: CachedIdempotencyOutcome,
 }
 
+type MemoryOpKey = (String, String);
+type PrincipalMemoryInFlightLocks = HashMap<MemoryOpKey, Arc<tokio::sync::Mutex<()>>>;
+
 #[derive(Default)]
+struct PrincipalMemoryIdempotencyBucket {
+    order: VecDeque<MemoryOpKey>,
+    entries: HashMap<MemoryOpKey, CachedIdempotencyEntry>,
+}
+
 struct BoundedIdempotencyMap {
-    order: VecDeque<(String, String, String)>,
-    entries: HashMap<(String, String, String), CachedIdempotencyEntry>,
-    in_flight_locks: HashMap<(String, String, String), Arc<tokio::sync::Mutex<()>>>,
+    per_principal_cap: usize,
+    principals: HashMap<String, PrincipalMemoryIdempotencyBucket>,
+    in_flight_locks: HashMap<String, PrincipalMemoryInFlightLocks>,
     forgotten_order: VecDeque<String>,
     forgotten_memories: HashSet<String>,
 }
 
+impl Default for BoundedIdempotencyMap {
+    fn default() -> Self {
+        Self {
+            per_principal_cap: MAX_IDEMPOTENCY_ENTRIES,
+            principals: HashMap::new(),
+            in_flight_locks: HashMap::new(),
+            forgotten_order: VecDeque::new(),
+            forgotten_memories: HashSet::new(),
+        }
+    }
+}
+
 impl BoundedIdempotencyMap {
     fn get(&self, key: &(String, String, String)) -> Option<&CachedIdempotencyEntry> {
-        self.entries.get(key)
+        let bucket = self.principals.get(&key.0)?;
+        bucket.entries.get(&(key.1.clone(), key.2.clone()))
     }
 
     fn key_lock(&mut self, key: (String, String, String)) -> Arc<tokio::sync::Mutex<()>> {
-        if self.in_flight_locks.len() >= MAX_IDEMPOTENCY_ENTRIES
-            && !self.in_flight_locks.contains_key(&key)
+        let principal_locks = self.in_flight_locks.entry(key.0).or_default();
+        let op_key = (key.1, key.2);
+        if principal_locks.len() >= self.per_principal_cap && !principal_locks.contains_key(&op_key)
         {
-            self.in_flight_locks
-                .retain(|_, lock| Arc::strong_count(lock) > 1);
+            principal_locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         }
         Arc::clone(
-            self.in_flight_locks
-                .entry(key)
+            principal_locks
+                .entry(op_key)
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
     }
@@ -130,15 +151,18 @@ impl BoundedIdempotencyMap {
         {
             entry.outcome = CachedIdempotencyOutcome::Forgotten;
         }
-        if !self.entries.contains_key(&key) {
-            if self.entries.len() >= MAX_IDEMPOTENCY_ENTRIES {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.entries.remove(&oldest);
-                }
+        let bucket = self.principals.entry(key.0).or_default();
+        let op_key = (key.1, key.2);
+        if !bucket.entries.contains_key(&op_key) {
+            while bucket.entries.len() >= self.per_principal_cap {
+                let Some(oldest) = bucket.order.pop_front() else {
+                    break;
+                };
+                bucket.entries.remove(&oldest);
             }
-            self.order.push_back(key.clone());
+            bucket.order.push_back(op_key.clone());
         }
-        self.entries.insert(key, entry);
+        bucket.entries.insert(op_key, entry);
     }
 
     /// Records `memory_id` as forgotten and scrubs all cached response bodies
@@ -154,9 +178,11 @@ impl BoundedIdempotencyMap {
             }
             self.forgotten_order.push_back(memory_id.to_owned());
         }
-        for entry in self.entries.values_mut() {
-            if entry.referenced_memory_ids.iter().any(|id| id == memory_id) {
-                entry.outcome = CachedIdempotencyOutcome::Forgotten;
+        for bucket in self.principals.values_mut() {
+            for entry in bucket.entries.values_mut() {
+                if entry.referenced_memory_ids.iter().any(|id| id == memory_id) {
+                    entry.outcome = CachedIdempotencyOutcome::Forgotten;
+                }
             }
         }
     }

@@ -19,9 +19,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::room::RoomId;
+use terminalq_store::disclosures::{
+    DisclosureStore, PRIVACY_DURABLE_EVENT_TYPES, PrivacyDurableEvent,
+};
 use terminalq_store::events::{
-    DurableEvent, EventStore, EventStoreError, ReplayCursor, ReplayDecision, ReplayLimits,
-    ReplayPageDecision, ReplayReset,
+    DurableEvent, EventStore, EventStoreError, ROOM_DURABLE_EVENT_TYPES,
+    RUNTIME_DURABLE_EVENT_TYPES, ReplayCursor, ReplayDecision, ReplayLimits, ReplayPageDecision,
+    ReplayReset,
 };
 use terminalq_store::tx::{CommittedEventPublisher, DispatchPublishResult};
 use tokio::sync::mpsc;
@@ -389,10 +393,55 @@ impl SubscriptionKey {
     }
 }
 
+#[derive(Debug, Clone)]
+enum HubDelivery {
+    Event(DurableEvent),
+    PrivacyFrame(SseFrame),
+    SkipPrivateSeq(i64),
+}
+
+#[derive(Debug, Clone)]
+enum ReplayItem {
+    Durable(DurableEvent),
+    PrivacyFrame(SseFrame),
+    SkipPrivateSeq(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrivacyDeliveryScope {
+    RoomMembers,
+    OwnerOnly(Option<String>),
+}
+
+fn privacy_delivery_scope(event_type: &str, payload_json: &str) -> PrivacyDeliveryScope {
+    if !PRIVACY_DURABLE_EVENT_TYPES.contains(&event_type) {
+        return PrivacyDeliveryScope::RoomMembers;
+    }
+    let owner = serde_json::from_str::<Value>(payload_json)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("owner_principal_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    PrivacyDeliveryScope::OwnerOnly(owner)
+}
+
+fn is_known_durable_event_type(event_type: &str) -> bool {
+    PRIVACY_DURABLE_EVENT_TYPES.contains(&event_type)
+        || ROOM_DURABLE_EVENT_TYPES.contains(&event_type)
+        || RUNTIME_DURABLE_EVENT_TYPES.contains(&event_type)
+        || matches!(
+            event_type,
+            "submission.filing" | "contribution.created" | "artifact.published" | "mandate.updated"
+        )
+}
+
 #[derive(Debug)]
 struct Subscriber {
     key: SubscriptionKey,
-    sender: mpsc::Sender<DurableEvent>,
+    sender: mpsc::Sender<HubDelivery>,
     reset_signal: Arc<AtomicU8>,
     overflow_generation: Arc<AtomicU64>,
     delivery_watermark: i64,
@@ -413,6 +462,14 @@ struct HubInner {
     next_overflow_generation: u64,
     subscribers: HashMap<u64, Subscriber>,
     pending_overflow: HashMap<SubscriptionKey, VecDeque<PendingOverflow>>,
+    auth_change_watermarks: HashMap<SubscriptionKey, i64>,
+    room_revocation_watermarks: HashMap<String, i64>,
+    /// Tracks room sequences of `PRIVACY_DURABLE_EVENT_TYPES` already published
+    /// via `publish_privacy_event` so `EventDispatcher` cursor advances over
+    /// privacy rows do not emit false `SequenceGap` resets before store decode
+    /// parity lands (`T802`), while clearing cleanly as soon as `publish_committed`
+    /// delivers them post-`T802`.
+    pending_privacy_dispatch_seqs: HashMap<String, VecDeque<i64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -424,7 +481,7 @@ struct EventHub {
 struct Registration {
     id: u64,
     key: SubscriptionKey,
-    receiver: mpsc::Receiver<DurableEvent>,
+    receiver: mpsc::Receiver<HubDelivery>,
     reset_signal: Arc<AtomicU8>,
     overflow_generation: Arc<AtomicU64>,
 }
@@ -606,6 +663,98 @@ impl EventHub {
         }
     }
 
+    fn auth_change_watermark(&self, room_id: &RoomId, principal_id: &PrincipalId) -> Option<i64> {
+        let Ok(inner) = self.inner.lock() else {
+            return None;
+        };
+        let key = SubscriptionKey::new(room_id, principal_id);
+        let principal_wm = inner.auth_change_watermarks.get(&key).copied();
+        let room_wm = inner
+            .room_revocation_watermarks
+            .get(room_id.as_str())
+            .copied();
+        match (principal_wm, room_wm) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn signal_room_revocation(
+        &self,
+        room_id: &RoomId,
+        owner_principal_id: &PrincipalId,
+        watermark_seq: i64,
+    ) -> usize {
+        let Ok(mut inner) = self.inner.lock() else {
+            return 0;
+        };
+        let room_str = room_id.as_str();
+        let effective_seq = watermark_seq.max(1);
+        let room_wm = inner
+            .room_revocation_watermarks
+            .entry(room_str.to_owned())
+            .or_insert(0);
+        *room_wm = (*room_wm).max(effective_seq);
+        let owner_key = SubscriptionKey::new(room_id, owner_principal_id);
+        let owner_wm = inner.auth_change_watermarks.entry(owner_key).or_insert(0);
+        *owner_wm = (*owner_wm).max(effective_seq);
+
+        let mut other_principals = Vec::new();
+        let mut reset_count = 0;
+        inner.subscribers.retain(|_, subscriber| {
+            if subscriber.key.room_id == room_str
+                && subscriber.key.principal_id != owner_principal_id.as_str()
+            {
+                subscriber.reset_signal.store(
+                    ResetReason::AuthorizationChanged.signal_code(),
+                    Ordering::Release,
+                );
+                other_principals.push(subscriber.key.clone());
+                reset_count += 1;
+                false
+            } else {
+                true
+            }
+        });
+        for key in other_principals {
+            inner.pending_overflow.remove(&key);
+            let entry = inner.auth_change_watermarks.entry(key).or_insert(0);
+            *entry = (*entry).max(effective_seq);
+        }
+        reset_count
+    }
+
+    fn signal_authorization_changed_at(
+        &self,
+        room_id: &RoomId,
+        principal_id: &PrincipalId,
+        watermark_seq: i64,
+    ) -> usize {
+        let Ok(mut inner) = self.inner.lock() else {
+            return 0;
+        };
+        let key = SubscriptionKey::new(room_id, principal_id);
+        let entry = inner.auth_change_watermarks.entry(key.clone()).or_insert(0);
+        *entry = (*entry).max(watermark_seq.max(1));
+        inner.pending_overflow.remove(&key);
+        let mut reset_count = 0;
+        inner.subscribers.retain(|_, subscriber| {
+            if subscriber.key == key {
+                subscriber.reset_signal.store(
+                    ResetReason::AuthorizationChanged.signal_code(),
+                    Ordering::Release,
+                );
+                reset_count += 1;
+                false
+            } else {
+                true
+            }
+        });
+        reset_count
+    }
+
     fn authorization_changed(&self, key: &SubscriptionKey) -> usize {
         let Ok(mut inner) = self.inner.lock() else {
             return 0;
@@ -639,6 +788,21 @@ impl EventHub {
             return PublishDisposition::DeliveryUnavailable;
         };
         let room_id = room_id.as_str();
+        if reason == ResetReason::SequenceGap {
+            let consumed_privacy_seq =
+                if let Some(pending) = inner.pending_privacy_dispatch_seqs.get_mut(room_id) {
+                    let popped = pending.pop_front().is_some();
+                    if pending.is_empty() {
+                        inner.pending_privacy_dispatch_seqs.remove(room_id);
+                    }
+                    popped
+                } else {
+                    false
+                };
+            if consumed_privacy_seq {
+                return PublishDisposition::Delivered;
+            }
+        }
         let mut reset = false;
         inner.subscribers.retain(|_, subscriber| {
             if subscriber.key.room_id == room_id {
@@ -689,9 +853,26 @@ impl EventHub {
                 .retain(|key, _| !(key.room_id == room_id && key.principal_id == removed_pid));
         }
 
+        let privacy_scope = privacy_delivery_scope(event.event_type(), event.payload_json());
+        let is_service_revoked = event.event_type() == "service.revoked";
         let recovery_floor = event.room_sequence();
+        if let Some(pending) = inner.pending_privacy_dispatch_seqs.get_mut(room_id) {
+            pending.retain(|&seq| seq > recovery_floor);
+            if pending.is_empty() {
+                inner.pending_privacy_dispatch_seqs.remove(room_id);
+            }
+        }
+        if is_service_revoked {
+            let room_wm = inner
+                .room_revocation_watermarks
+                .entry(room_id.to_owned())
+                .or_insert(0);
+            *room_wm = (*room_wm).max(recovery_floor);
+        }
+
         let mut delivered = false;
         let mut overflowed = Vec::new();
+        let mut revoked_other_principals = Vec::new();
         let mut next_generation = inner.next_overflow_generation;
         inner.subscribers.retain(|_, subscriber| {
             if subscriber.key.room_id != room_id {
@@ -718,13 +899,35 @@ impl EventHub {
                 delivered = true;
                 return true;
             }
+            let delivery_item = match &privacy_scope {
+                PrivacyDeliveryScope::RoomMembers => HubDelivery::Event(event.clone()),
+                PrivacyDeliveryScope::OwnerOnly(owner_opt) => {
+                    let authorized_owner = owner_opt
+                        .as_deref()
+                        .is_some_and(|owner| owner == subscriber.key.principal_id);
+                    if is_service_revoked && !authorized_owner {
+                        subscriber.reset_signal.store(
+                            ResetReason::AuthorizationChanged.signal_code(),
+                            Ordering::Release,
+                        );
+                        revoked_other_principals.push(subscriber.key.clone());
+                        delivered = true;
+                        return false;
+                    }
+                    if authorized_owner {
+                        HubDelivery::Event(event.clone())
+                    } else {
+                        HubDelivery::SkipPrivateSeq(event.room_sequence())
+                    }
+                }
+            };
             if subscriber.handoff_suppressed {
                 subscriber.suppressed_through =
                     subscriber.suppressed_through.max(event.room_sequence());
                 delivered = true;
                 return true;
             }
-            match subscriber.sender.try_send(event.clone()) {
+            match subscriber.sender.try_send(delivery_item) {
                 Ok(()) => {
                     subscriber.delivery_watermark = event.room_sequence();
                     delivered = true;
@@ -754,6 +957,11 @@ impl EventHub {
             }
         });
         inner.next_overflow_generation = next_generation;
+        for key in revoked_other_principals {
+            inner.pending_overflow.remove(&key);
+            let entry = inner.auth_change_watermarks.entry(key).or_insert(0);
+            *entry = (*entry).max(recovery_floor);
+        }
         let had_overflow = !overflowed.is_empty();
         for (key, overflow) in overflowed {
             inner
@@ -769,6 +977,143 @@ impl EventHub {
         } else {
             PublishDisposition::NoSubscribers
         }
+    }
+
+    fn publish_privacy_event(
+        &self,
+        event: &PrivacyDurableEvent,
+        is_revocation: bool,
+        explicit_owner: Option<&PrincipalId>,
+    ) -> usize {
+        let Ok(envelope) = event.envelope() else {
+            return 0;
+        };
+        let Ok(mut inner) = self.inner.lock() else {
+            return 0;
+        };
+        let room_id = event.room_id().as_str();
+        let seq = event.room_sequence();
+        let privacy_scope = privacy_delivery_scope(event.event_type(), event.payload_json());
+        if matches!(privacy_scope, PrivacyDeliveryScope::OwnerOnly(_)) {
+            let pending = inner
+                .pending_privacy_dispatch_seqs
+                .entry(room_id.to_owned())
+                .or_default();
+            if !pending.contains(&seq) {
+                while pending.len() >= 256 {
+                    pending.pop_front();
+                }
+                pending.push_back(seq);
+            }
+        }
+        let effective_revocation = is_revocation || event.event_type() == "service.revoked";
+        if effective_revocation {
+            let room_wm = inner
+                .room_revocation_watermarks
+                .entry(room_id.to_owned())
+                .or_insert(0);
+            *room_wm = (*room_wm).max(seq);
+            if let Some(owner) = explicit_owner {
+                let owner_key = SubscriptionKey::new(event.room_id(), owner);
+                let owner_wm = inner.auth_change_watermarks.entry(owner_key).or_insert(0);
+                *owner_wm = (*owner_wm).max(seq);
+            }
+        }
+        let frame = SseFrame {
+            id: Some(seq),
+            event: event.event_type().to_owned(),
+            data: envelope,
+        };
+        let mut delivered_count = 0_usize;
+        let mut overflowed = Vec::new();
+        let mut revoked_other_principals = Vec::new();
+        let mut next_generation = inner.next_overflow_generation;
+        inner.subscribers.retain(|_, subscriber| {
+            if subscriber.key.room_id != room_id {
+                return true;
+            }
+            if seq < subscriber.history_visible_from_seq {
+                subscriber.delivery_watermark = subscriber.delivery_watermark.max(seq);
+                return true;
+            }
+            if seq <= subscriber.delivery_watermark {
+                return true;
+            }
+            let (delivery_item, counts_as_delivery) = match &privacy_scope {
+                PrivacyDeliveryScope::RoomMembers => {
+                    (HubDelivery::PrivacyFrame(frame.clone()), true)
+                }
+                PrivacyDeliveryScope::OwnerOnly(owner_opt) => {
+                    let matches_payload_owner = owner_opt
+                        .as_deref()
+                        .is_some_and(|owner| owner == subscriber.key.principal_id);
+                    let matches_explicit_owner = explicit_owner
+                        .is_none_or(|owner| owner.as_str() == subscriber.key.principal_id);
+                    let authorized_owner = matches_payload_owner && matches_explicit_owner;
+                    if effective_revocation && !authorized_owner {
+                        subscriber.reset_signal.store(
+                            ResetReason::AuthorizationChanged.signal_code(),
+                            Ordering::Release,
+                        );
+                        revoked_other_principals.push(subscriber.key.clone());
+                        return false;
+                    }
+                    if authorized_owner {
+                        (HubDelivery::PrivacyFrame(frame.clone()), true)
+                    } else {
+                        (HubDelivery::SkipPrivateSeq(seq), false)
+                    }
+                }
+            };
+            if subscriber.handoff_suppressed {
+                subscriber.suppressed_through = subscriber.suppressed_through.max(seq);
+                return true;
+            }
+            match subscriber.sender.try_send(delivery_item) {
+                Ok(()) => {
+                    subscriber.delivery_watermark = seq;
+                    if counts_as_delivery {
+                        delivered_count += 1;
+                    }
+                    true
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    next_generation = next_generation.wrapping_add(1);
+                    if next_generation == 0 {
+                        next_generation = 1;
+                    }
+                    subscriber
+                        .overflow_generation
+                        .store(next_generation, Ordering::Release);
+                    subscriber
+                        .reset_signal
+                        .store(ResetReason::QueueOverflow.signal_code(), Ordering::Release);
+                    overflowed.push((
+                        subscriber.key.clone(),
+                        PendingOverflow {
+                            generation: next_generation,
+                            recovery_floor: seq,
+                        },
+                    ));
+                    false
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            }
+        });
+        inner.next_overflow_generation = next_generation;
+        for key in revoked_other_principals {
+            inner.pending_overflow.remove(&key);
+            let entry = inner.auth_change_watermarks.entry(key).or_insert(0);
+            *entry = (*entry).max(seq);
+        }
+        for (key, overflow) in overflowed {
+            inner
+                .pending_overflow
+                .entry(key)
+                .or_default()
+                .push_back(overflow);
+        }
+        delivered_count
     }
 }
 
@@ -813,6 +1158,7 @@ fn remove_pending_overflow(inner: &mut HubInner, key: &SubscriptionKey, generati
 #[derive(Clone)]
 pub struct SseService {
     store: EventStore,
+    disclosure_store: Option<DisclosureStore>,
     hub: EventHub,
     heartbeat_interval: Duration,
     limits: SseLimits,
@@ -866,11 +1212,62 @@ impl SseService {
         );
         Self {
             store,
+            disclosure_store: None,
             hub: EventHub::new(limits.subscriber_cap),
             heartbeat_interval,
             limits,
             clock,
         }
+    }
+
+    /// Attaches a [`DisclosureStore`] so durable `service.revoked` watermarks
+    /// and privacy event replay filtering remain restart-safe.
+    pub fn with_disclosure_store(mut self, disclosure_store: DisclosureStore) -> Self {
+        self.disclosure_store = Some(disclosure_store);
+        self
+    }
+
+    /// Publishes an authorized [`PrivacyDurableEvent`] to live subscribers
+    /// while enforcing strict owner-only delivery for `PRIVACY_DURABLE_EVENT_TYPES`.
+    pub fn publish_privacy_event(&self, event: &PrivacyDurableEvent) -> usize {
+        self.hub.publish_privacy_event(event, false, None)
+    }
+
+    /// Delivers `service.revoked` strictly to `owner_principal_id`, records the
+    /// revocation watermark, and signals `reset(authorization_changed)` to
+    /// non-owner live subscribers in the affected room.
+    pub fn notify_service_revoked(
+        &self,
+        owner_principal_id: &PrincipalId,
+        revoked_event: &PrivacyDurableEvent,
+    ) -> usize {
+        self.hub
+            .publish_privacy_event(revoked_event, true, Some(owner_principal_id))
+    }
+
+    /// Records a room-wide revocation watermark and resets non-owner active
+    /// streams when a revocation affects multiple rooms.
+    pub fn signal_room_revocation(
+        &self,
+        room_id: &RoomId,
+        owner_principal_id: &PrincipalId,
+        watermark_seq: i64,
+    ) -> usize {
+        self.hub
+            .signal_room_revocation(room_id, owner_principal_id, watermark_seq)
+    }
+
+    /// Signals `reset(authorization_changed)` to active streams for
+    /// `(room_id, principal_id)` and records the replay watermark so stale
+    /// `Last-Event-ID` reconnects reset cleanly.
+    pub fn signal_authorization_changed_at(
+        &self,
+        room_id: &RoomId,
+        principal_id: &PrincipalId,
+        watermark_seq: i64,
+    ) -> usize {
+        self.hub
+            .signal_authorization_changed_at(room_id, principal_id, watermark_seq)
     }
 
     /// Publishes an event that was reconstructed from the committed event log.
@@ -910,6 +1307,33 @@ impl SseService {
             event_cap: self.limits.replay_event_cap,
             byte_cap: self.limits.replay_byte_cap,
         };
+        if let Some(ReplayCursor::Sequence(cursor_seq)) = after_sequence {
+            let in_mem_wm = self.hub.auth_change_watermark(room_id, principal_id);
+            let durable_wm = match self.disclosure_store.as_ref() {
+                Some(ds) => ds
+                    .durable_service_revoked_watermark(room_id)
+                    .await
+                    .map_err(|_| SubscribeError::DeliveryUnavailable)?,
+                None => None,
+            };
+            let effective_wm = match (in_mem_wm, durable_wm) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(watermark) = effective_wm {
+                if cursor_seq < watermark {
+                    return Ok(self.terminal_reset_stream(
+                        principal_id,
+                        room_id,
+                        after_sequence,
+                        ResetReason::AuthorizationChanged,
+                        replay_limits,
+                    ));
+                }
+            }
+        }
 
         // Decide terminal replay outcomes before consuming subscriber capacity.
         // A second replay after registration closes the replay/live race while
@@ -1049,6 +1473,7 @@ impl SseService {
             principal_id: principal_id.clone(),
             room_id: room_id.clone(),
             store: self.store.clone(),
+            disclosure_store: self.disclosure_store.clone(),
             replay_limits,
             replay_through,
             replay_events: VecDeque::new(),
@@ -1113,6 +1538,7 @@ impl SseService {
             principal_id: principal_id.clone(),
             room_id: room_id.clone(),
             store: self.store.clone(),
+            disclosure_store: self.disclosure_store.clone(),
             replay_limits,
             replay_through: None,
             replay_events: VecDeque::new(),
@@ -1158,16 +1584,17 @@ pub struct RoomEventStream {
     principal_id: PrincipalId,
     room_id: RoomId,
     store: EventStore,
+    disclosure_store: Option<DisclosureStore>,
     replay_limits: ReplayLimits,
     replay_through: Option<i64>,
-    replay_events: VecDeque<DurableEvent>,
+    replay_events: VecDeque<ReplayItem>,
     initial: VecDeque<SseFrame>,
     close_after_initial: bool,
     closed: bool,
     last_sequence: i64,
     history_visible_from_seq: i64,
     expires_at: Option<DateTime<Utc>>,
-    receiver: mpsc::Receiver<DurableEvent>,
+    receiver: mpsc::Receiver<HubDelivery>,
     reset_signal: Arc<AtomicU8>,
     subscription_id: Option<u64>,
     hub: EventHub,
@@ -1203,28 +1630,28 @@ impl RoomEventStream {
                 }
                 return Some(frame);
             }
-            if let Some(expires_at) = self.expires_at
-                && self.clock.now() >= expires_at
-            {
-                match self
-                    .store
-                    .authorize_room_with_boundary_at(
-                        &self.principal_id,
-                        &self.room_id,
-                        self.clock.now(),
-                    )
-                    .await
-                {
-                    Ok(boundary) => {
-                        self.expires_at = boundary.expires_at;
-                        self.history_visible_from_seq = boundary.history_visible_from_seq;
-                    }
-                    Err(EventStoreError::Unauthorized | EventStoreError::RoomNotFound) => {
-                        return Some(self.close_with_reset(ResetReason::AuthorizationChanged));
-                    }
-                    Err(_) => {
-                        self.close();
-                        return None;
+            if let Some(expires_at) = self.expires_at {
+                if self.clock.now() >= expires_at {
+                    match self
+                        .store
+                        .authorize_room_with_boundary_at(
+                            &self.principal_id,
+                            &self.room_id,
+                            self.clock.now(),
+                        )
+                        .await
+                    {
+                        Ok(boundary) => {
+                            self.expires_at = boundary.expires_at;
+                            self.history_visible_from_seq = boundary.history_visible_from_seq;
+                        }
+                        Err(EventStoreError::Unauthorized | EventStoreError::RoomNotFound) => {
+                            return Some(self.close_with_reset(ResetReason::AuthorizationChanged));
+                        }
+                        Err(_) => {
+                            self.close();
+                            return None;
+                        }
                     }
                 }
             }
@@ -1242,8 +1669,13 @@ impl RoomEventStream {
                 }
                 return Some(self.heartbeat_frame());
             }
-            if let Some(event) = self.replay_events.pop_front() {
-                match self.event_frame(event) {
+            if let Some(item) = self.replay_events.pop_front() {
+                let frame_result = match item {
+                    ReplayItem::Durable(event) => self.event_frame(event),
+                    ReplayItem::PrivacyFrame(frame) => self.privacy_frame(frame),
+                    ReplayItem::SkipPrivateSeq(seq) => self.skip_private_seq(seq).map(|()| None),
+                };
+                match frame_result {
                     Ok(Some(frame)) => return Some(frame),
                     Ok(None) => continue,
                     Err(reason) => return Some(self.close_with_reset(reason)),
@@ -1267,7 +1699,11 @@ impl RoomEventStream {
                     .await
                 {
                     Ok(ReplayPageDecision::Events(page)) => {
-                        self.replay_events = page.into_events().into();
+                        self.replay_events = page
+                            .into_events()
+                            .into_iter()
+                            .map(ReplayItem::Durable)
+                            .collect();
                         if self.replay_events.is_empty() {
                             self.replay_through = None;
                             continue;
@@ -1276,6 +1712,22 @@ impl RoomEventStream {
                     }
                     Ok(ReplayPageDecision::Reset { reason }) => {
                         return Some(self.close_with_reset(reason.into()));
+                    }
+                    Err(EventStoreError::CorruptData("undeclared event type"))
+                        if self.disclosure_store.is_some() =>
+                    {
+                        match self.replay_privacy_aware_page(through_sequence).await {
+                            Ok(true) => continue,
+                            Ok(false) => {
+                                self.replay_through = None;
+                                continue;
+                            }
+                            Err(Some(reason)) => return Some(self.close_with_reset(reason)),
+                            Err(None) => {
+                                self.close();
+                                return None;
+                            }
+                        }
                     }
                     Err(EventStoreError::ReplayEventTooLarge | EventStoreError::CorruptData(_)) => {
                         return Some(self.close_with_reset(ResetReason::SequenceGap));
@@ -1306,15 +1758,22 @@ impl RoomEventStream {
                 () = tokio::time::sleep_until(next_wake) => {
                     continue;
                 }
-                maybe_event = self.receiver.recv() => {
+                maybe_delivery = self.receiver.recv() => {
                     if let Some(reason) = self.take_signaled_reset() {
                         return Some(self.close_with_reset(reason));
                     }
-                    let Some(event) = maybe_event else {
+                    let Some(delivery) = maybe_delivery else {
                         self.close();
                         return None;
                     };
-                    match self.event_frame(event) {
+                    let frame_result = match delivery {
+                        HubDelivery::Event(event) => self.event_frame(event),
+                        HubDelivery::PrivacyFrame(frame) => self.privacy_frame(frame),
+                        HubDelivery::SkipPrivateSeq(seq) => {
+                            self.skip_private_seq(seq).map(|()| None)
+                        }
+                    };
+                    match frame_result {
                         Ok(Some(frame)) => return Some(frame),
                         Ok(None) => continue,
                         Err(reason) => return Some(self.close_with_reset(reason)),
@@ -1322,6 +1781,105 @@ impl RoomEventStream {
                 }
             }
         }
+    }
+
+    async fn replay_privacy_aware_page(
+        &mut self,
+        through_sequence: i64,
+    ) -> Result<bool, Option<ResetReason>> {
+        let Some(ds) = self.disclosure_store.as_ref() else {
+            return Err(Some(ResetReason::SequenceGap));
+        };
+        let boundary = self
+            .store
+            .authorize_room_with_boundary_at(&self.principal_id, &self.room_id, self.clock.now())
+            .await
+            .map_err(|err| match err {
+                EventStoreError::Unauthorized | EventStoreError::RoomNotFound => {
+                    Some(ResetReason::AuthorizationChanged)
+                }
+                _ => None,
+            })?;
+        self.expires_at = boundary.expires_at;
+        self.history_visible_from_seq = boundary.history_visible_from_seq;
+
+        let floor_after = boundary
+            .history_visible_from_seq
+            .saturating_sub(1)
+            .min(through_sequence);
+        let effective_after = self.last_sequence.max(floor_after);
+        if effective_after >= through_sequence {
+            self.last_sequence = self.last_sequence.max(through_sequence);
+            return Ok(false);
+        }
+
+        let (first_retained, _latest, events, _truncated) = ds
+            .replay_room_events(&self.room_id, effective_after, self.replay_limits.event_cap)
+            .await
+            .map_err(|_| None)?;
+        let expected_first = effective_after.saturating_add(1);
+        if first_retained > expected_first {
+            return Err(Some(ResetReason::ReplayExpired));
+        }
+
+        let mut expected_sequence = expected_first;
+        let mut selected_bytes = 0_usize;
+        let mut items = VecDeque::new();
+        for event in events {
+            let seq = event.room_sequence();
+            if seq > through_sequence {
+                break;
+            }
+            if seq != expected_sequence {
+                return Err(Some(ResetReason::SequenceGap));
+            }
+            if !is_known_durable_event_type(event.event_type()) {
+                return Err(Some(ResetReason::SequenceGap));
+            }
+            let envelope = event
+                .envelope()
+                .map_err(|_| Some(ResetReason::SequenceGap))?;
+            let encoded_estimate = event.payload_json().len().saturating_add(256);
+            if items.is_empty() && encoded_estimate > self.replay_limits.byte_cap {
+                return Err(Some(ResetReason::SequenceGap));
+            }
+            if selected_bytes.saturating_add(encoded_estimate) > self.replay_limits.byte_cap {
+                break;
+            }
+            selected_bytes = selected_bytes.saturating_add(encoded_estimate);
+
+            if seq < self.history_visible_from_seq {
+                items.push_back(ReplayItem::SkipPrivateSeq(seq));
+            } else {
+                match privacy_delivery_scope(event.event_type(), event.payload_json()) {
+                    PrivacyDeliveryScope::RoomMembers => {
+                        items.push_back(ReplayItem::PrivacyFrame(SseFrame {
+                            id: Some(seq),
+                            event: event.event_type().to_owned(),
+                            data: envelope,
+                        }));
+                    }
+                    PrivacyDeliveryScope::OwnerOnly(owner_opt) => {
+                        if owner_opt.as_deref() == Some(self.principal_id.as_str()) {
+                            items.push_back(ReplayItem::PrivacyFrame(SseFrame {
+                                id: Some(seq),
+                                event: event.event_type().to_owned(),
+                                data: envelope,
+                            }));
+                        } else {
+                            items.push_back(ReplayItem::SkipPrivateSeq(seq));
+                        }
+                    }
+                }
+            }
+            expected_sequence = expected_sequence.saturating_add(1);
+        }
+
+        if items.is_empty() {
+            return Err(Some(ResetReason::SequenceGap));
+        }
+        self.replay_events = items;
+        Ok(true)
     }
 
     fn event_frame(&mut self, event: DurableEvent) -> Result<Option<SseFrame>, ResetReason> {
@@ -1345,6 +1903,14 @@ impl RoomEventStream {
         if sequence != expected_next {
             return Err(ResetReason::SequenceGap);
         }
+        if let PrivacyDeliveryScope::OwnerOnly(owner_opt) =
+            privacy_delivery_scope(event.event_type(), event.payload_json())
+        {
+            if owner_opt.as_deref() != Some(self.principal_id.as_str()) {
+                self.last_sequence = sequence;
+                return Ok(None);
+            }
+        }
         let data = event.envelope().map_err(|_| ResetReason::SequenceGap)?;
         self.last_sequence = sequence;
         Ok(Some(SseFrame {
@@ -1352,6 +1918,51 @@ impl RoomEventStream {
             event: event.event_type().to_owned(),
             data,
         }))
+    }
+
+    fn privacy_frame(&mut self, frame: SseFrame) -> Result<Option<SseFrame>, ResetReason> {
+        let Some(sequence) = frame.id else {
+            return Ok(Some(frame));
+        };
+        if sequence < self.history_visible_from_seq {
+            if sequence > self.last_sequence {
+                self.last_sequence = sequence;
+            }
+            return Ok(None);
+        }
+        if sequence <= self.last_sequence {
+            return Ok(None);
+        }
+        let expected_next = self
+            .last_sequence
+            .saturating_add(1)
+            .max(self.history_visible_from_seq);
+        if sequence != expected_next {
+            return Err(ResetReason::SequenceGap);
+        }
+        self.last_sequence = sequence;
+        Ok(Some(frame))
+    }
+
+    fn skip_private_seq(&mut self, sequence: i64) -> Result<(), ResetReason> {
+        if sequence < self.history_visible_from_seq {
+            if sequence > self.last_sequence {
+                self.last_sequence = sequence;
+            }
+            return Ok(());
+        }
+        if sequence <= self.last_sequence {
+            return Ok(());
+        }
+        let expected_next = self
+            .last_sequence
+            .saturating_add(1)
+            .max(self.history_visible_from_seq);
+        if sequence != expected_next {
+            return Err(ResetReason::SequenceGap);
+        }
+        self.last_sequence = sequence;
+        Ok(())
     }
 
     fn heartbeat_frame(&mut self) -> SseFrame {
@@ -1560,7 +2171,7 @@ mod tests {
 
         for _ in 0..SUBSCRIBER_QUEUE_BOUND {
             sender
-                .try_send(event.clone())
+                .try_send(HubDelivery::Event(event.clone()))
                 .expect("fill replay handoff queue");
         }
         assert_eq!(
