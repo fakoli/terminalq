@@ -2199,7 +2199,74 @@ fn hardening_regressions_external_authorizer_disclosure_binding_history_cutoff_a
     assert!(!split_tag.text.contains('<'));
     assert!(!split_tag.text.contains('>'));
 
-    // F12: verify_prompt_fencing enforces tag-name whitespace boundary and leading-space attribute keys!
+    // R2 F2 regression: approved revision-1 disclosure with matching owner, room, digest, and
+    // audience (and no principal-level min_policy_version advancement) must be REJECTED at
+    // request.policy_revision == 3 even when input.policy_version is None or Some(3)!
+    bus.register_pending_disclosure(PendingDisclosureSpec {
+        disclosure_id: "dsc_stale_rev1".to_owned(),
+        owner_principal_id: alice.id().clone(),
+        requester_bot_id: bot_def.bot_id().clone(),
+        destination_room_id: room_a.clone(),
+        source_binding_id: None,
+        account_ref: Some(AccountRef::parse("acct_stale_rev1").unwrap()),
+        source_grant_id: None,
+        audience_scope: DisclosureAudienceScope::RoomMembers,
+        content_sha256: sha256_zero_hex(),
+        policy_version: 1,
+        created_at: t0,
+        expires_at: t0 + ChronoDuration::hours(1),
+    })
+    .unwrap();
+    bus.approve_disclosure(
+        "dsc_stale_rev1",
+        &alice,
+        &sha256_zero_hex(),
+        DisclosureAudienceScope::RoomMembers,
+        &room_a,
+        t0 + ChronoDuration::minutes(1),
+    )
+    .unwrap();
+    let ev_stale_stored_disc = sample_envelope(
+        "ev_stale_stored_disc",
+        "tc_stale_stored_disc",
+        &req.run_id,
+        TOOL_ID_PORTFOLIO_INSPECT,
+        EvidenceVisibility::PrivateOwner,
+        json!({ "k": "STALE_STORED_DISCLOSURE_REV1_MUST_REJECT" }),
+        None,
+    );
+    let mut stale_disc_req = req.clone();
+    stale_disc_req.room_bot_grants = &grants;
+    stale_disc_req.tool_evidence = vec![ToolEvidenceInput {
+        envelope: ev_stale_stored_disc,
+        owner_principal_id: alice.id().clone(),
+        room_id: Some(room_a.clone()),
+        allowed_bots: BTreeSet::from([bot_def.bot_id().clone()]),
+        source_binding_id: None,
+        source_account_ref: Some(AccountRef::parse("acct_stale_rev1").unwrap()),
+        source_grant_id: None,
+        required_scopes: BTreeSet::new(),
+        source_disclosure_id: Some("dsc_stale_rev1".to_owned()),
+        expected_disclosure_content_sha256: Some(sha256_zero_hex()),
+        expected_disclosure_audience_scope: Some(DisclosureAudienceScope::RoomMembers),
+        policy_version: Some(policy_rev.get()),
+        mandatory_marker: None,
+        recency_seq: 12,
+    }];
+    stale_disc_req.supplemental_evidence.clear();
+    let stale_disc_assembled = assembler.assemble(&registry, &stale_disc_req).unwrap();
+    assert!(
+        stale_disc_assembled.receipt.included_refs.is_empty(),
+        "stored disclosure approved under older policy_version=1 must be rejected at policy_revision=3"
+    );
+    assert!(
+        !stale_disc_assembled
+            .prompt_payload
+            .contains("STALE_STORED_DISCLOSURE_REV1_MUST_REJECT")
+    );
+    assert_eq!(stale_disc_assembled.excluded_unauthorized_count, 1);
+
+    // F12: verify_prompt_fencing enforces tag-name whitespace boundary and true XML attribute parsing!
     let bad_tag_name = format!(
         "<trusted_policy bot_id=\"b\">\n{NON_EXECUTABLE_EVIDENCE_DIRECTIVE}\n\nbody\n</trusted_policy>\n\n<untrusted_evidence_evil kind=\"document\" ref_id=\"x\">\nhi\n</untrusted_evidence>"
     );
@@ -2209,4 +2276,10 @@ fn hardening_regressions_external_authorizer_disclosure_binding_history_cutoff_a
         "<trusted_policy bot_id=\"b\">\n{NON_EXECUTABLE_EVIDENCE_DIRECTIVE}\n\nbody\n</trusted_policy>\n\n<untrusted_evidence artifact_kind=\"document\" parent_ref_id=\"x\">\nhi\n</untrusted_evidence>"
     );
     assert!(verify_prompt_fencing(&bad_attr_suffix).is_err());
+
+    // R2 F12 regression: quoted attribute value containing ` kind="` must NOT masquerade as a real `kind` attribute!
+    let spoofed_quoted_attr = format!(
+        "<trusted_policy bot_id=\"b\">\n{NON_EXECUTABLE_EVIDENCE_DIRECTIVE}\n\nbody\n</trusted_policy>\n\n<untrusted_evidence foo=\"x kind=\" ref_id=\"y\">\nhi\n</untrusted_evidence>"
+    );
+    assert!(verify_prompt_fencing(&spoofed_quoted_attr).is_err());
 }

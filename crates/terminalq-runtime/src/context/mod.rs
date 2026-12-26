@@ -2082,10 +2082,17 @@ impl ContextAssembler {
             policy_version: request.policy_revision.get(),
             enqueued_epoch: request.enqueued_revocation_epoch,
         };
-        let reauth_result = if input.source_disclosure_id.is_some() {
+        let reauth_result = if let Some(ref disclosure_id) = input.source_disclosure_id {
             if input.expected_disclosure_content_sha256.is_none()
                 || input.expected_disclosure_audience_scope.is_none()
             {
+                return false;
+            }
+            let Some(stored_disclosure) = self.revocation_bus.get_disclosure(disclosure_id.trim())
+            else {
+                return false;
+            };
+            if stored_disclosure.policy_version != request.policy_revision.get() {
                 return false;
             }
             self.revocation_bus

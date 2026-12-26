@@ -680,7 +680,9 @@ pub fn verify_prompt_fencing(prompt: &str) -> Result<(), FenceError> {
             });
         };
         let header = &rest[..tag_end];
-        if !header.contains(" kind=\"") || !header.contains(" ref_id=\"") {
+        let attrs_str = &header[UNTRUSTED_EVIDENCE_OPEN_TAG.len()..];
+        let attr_names = parse_strict_tag_attribute_names(attrs_str)?;
+        if !attr_names.contains("kind") || !attr_names.contains("ref_id") {
             return Err(FenceError::VerificationFailed {
                 reason: "<untrusted_evidence> opening tag must carry kind and ref_id attributes"
                     .to_owned(),
@@ -703,4 +705,60 @@ pub fn verify_prompt_fencing(prompt: &str) -> Result<(), FenceError> {
     }
 
     Ok(())
+}
+
+/// Parses `key="value"` attributes at actual token boundaries while consuming
+/// double-quoted values so substring patterns inside an attribute value can
+/// never masquerade as required `kind` or `ref_id` attributes.
+fn parse_strict_tag_attribute_names(
+    attrs: &str,
+) -> Result<std::collections::BTreeSet<&str>, FenceError> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut s = attrs;
+
+    loop {
+        let trimmed = s.trim_start_matches(' ');
+        if trimmed.is_empty() {
+            break;
+        }
+        if trimmed.len() == s.len() {
+            return Err(FenceError::VerificationFailed {
+                reason: "missing whitespace separator before attribute in <untrusted_evidence> tag"
+                    .to_owned(),
+            });
+        }
+        let Some((key, after_eq)) = trimmed.split_once("=\"") else {
+            return Err(FenceError::VerificationFailed {
+                reason: "malformed attribute syntax in <untrusted_evidence> tag".to_owned(),
+            });
+        };
+        if key.is_empty()
+            || !key.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.')
+            })
+        {
+            return Err(FenceError::VerificationFailed {
+                reason: format!("invalid attribute key '{key}' in <untrusted_evidence> tag"),
+            });
+        }
+        let Some((value, rest)) = after_eq.split_once('"') else {
+            return Err(FenceError::VerificationFailed {
+                reason: "unterminated quoted attribute value in <untrusted_evidence> tag"
+                    .to_owned(),
+            });
+        };
+        if value.is_empty() || value.contains('<') || value.contains('>') {
+            return Err(FenceError::VerificationFailed {
+                reason: format!("invalid attribute value for '{key}' in <untrusted_evidence> tag"),
+            });
+        }
+        if !names.insert(key) {
+            return Err(FenceError::VerificationFailed {
+                reason: format!("duplicate attribute '{key}' in <untrusted_evidence> tag"),
+            });
+        }
+        s = rest;
+    }
+
+    Ok(names)
 }
