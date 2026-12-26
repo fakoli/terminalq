@@ -16,6 +16,8 @@ pub(crate) const VERSIONED_MIGRATION: &str =
 const DISPATCH_MIGRATION: &str = include_str!("../migrations/0003_event_dispatch_cursors.sql");
 const ROOMS_MULTI_BOT_MIGRATION: &str = include_str!("../migrations/0004_rooms_multi_bot.sql");
 const RUNTIME_SCHEMA_MIGRATION: &str = include_str!("../migrations/0005_runtime_schema.sql");
+const PRIVACY_SERVICES_MEMORY_MIGRATION: &str =
+    include_str!("../migrations/0040_privacy_services_memory.sql");
 
 #[derive(Clone, Copy)]
 pub(crate) struct Migration {
@@ -49,6 +51,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         version: 5,
         name: "runtime_schema",
         sql: RUNTIME_SCHEMA_MIGRATION,
+    },
+    Migration {
+        version: 6,
+        name: "privacy_services_memory",
+        sql: PRIVACY_SERVICES_MEMORY_MIGRATION,
     },
 ];
 
@@ -141,6 +148,7 @@ struct ExpectedSchemas {
     version_three: Vec<SchemaObject>,
     version_four: Vec<SchemaObject>,
     version_five: Vec<SchemaObject>,
+    version_six: Vec<SchemaObject>,
 }
 
 /// Validates a supported schema without migrating or writing to it.
@@ -207,6 +215,7 @@ static FRESH_SCHEMA_SQL: LazyLock<String> = LazyLock::new(|| {
             + DISPATCH_MIGRATION.len()
             + ROOMS_MULTI_BOT_MIGRATION.len()
             + RUNTIME_SCHEMA_MIGRATION.len()
+            + PRIVACY_SERVICES_MEMORY_MIGRATION.len()
             + 8,
     );
     for sql in [
@@ -216,6 +225,7 @@ static FRESH_SCHEMA_SQL: LazyLock<String> = LazyLock::new(|| {
         DISPATCH_MIGRATION,
         ROOMS_MULTI_BOT_MIGRATION,
         RUNTIME_SCHEMA_MIGRATION,
+        PRIVACY_SERVICES_MEMORY_MIGRATION,
     ] {
         script.push_str(sql);
         script.push('\n');
@@ -450,6 +460,17 @@ async fn detect_version(
     }
 
     if actual == expected.version_five {
+        if declared != 5 {
+            return Err(incompatible(
+                declared,
+                "version 5 schema must declare user_version 5",
+            ));
+        }
+        validate_migration_history_up_to(connection, 5).await?;
+        return Ok(5);
+    }
+
+    if actual == expected.version_six {
         if declared != i64::from(STORE_SCHEMA_VERSION) {
             return Err(incompatible(
                 declared,
@@ -680,6 +701,10 @@ async fn build_expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
         .execute(&pool)
         .await?;
     let version_five = schema_objects_from_pool(&pool).await?;
+    sqlx::raw_sql(PRIVACY_SERVICES_MEMORY_MIGRATION)
+        .execute(&pool)
+        .await?;
+    let version_six = schema_objects_from_pool(&pool).await?;
     pool.close().await;
 
     let dispatch_pool = SqlitePoolOptions::new()
@@ -703,6 +728,7 @@ async fn build_expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
         version_three,
         version_four,
         version_five,
+        version_six,
     })
 }
 
