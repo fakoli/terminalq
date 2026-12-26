@@ -1,0 +1,524 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { ContractSchemas } from "../src/api/client";
+import { BotCapabilityBadge, type BadgeBotSummary, type BadgeRuntimeBotRun } from "../src/components/BotCapabilityBadge";
+import { ToolReceiptCard, type CardToolCallReceipt } from "../src/components/ToolReceiptCard";
+import {
+  useRuntimeControls,
+  type BotList,
+  type BotRunCancelResult,
+  type BotSummary,
+  type FetchImplementation,
+  type RuntimeBotRun,
+  type RuntimeBotRunList,
+  type RuntimeSseEvent,
+  type RuntimeStreamHandlers,
+  type RuntimeStreamTransport,
+  type ToolCallReceipt,
+} from "../src/hooks/useRuntimeControls";
+
+const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+// Compile-time parity check against generated /api/v1 schemas.
+type AssertAssignable<To, From extends To> = [To, From];
+type RuntimeReceiptParity = readonly [
+  AssertAssignable<CardToolCallReceipt, ContractSchemas["ToolCallReceipt"]>,
+  AssertAssignable<ToolCallReceipt, ContractSchemas["ToolCallReceipt"]>,
+  AssertAssignable<BadgeBotSummary, ContractSchemas["BotSummary"]>,
+  AssertAssignable<BotSummary, ContractSchemas["BotSummary"]>,
+  AssertAssignable<BadgeRuntimeBotRun, ContractSchemas["RuntimeBotRun"]>,
+  AssertAssignable<RuntimeBotRun, ContractSchemas["RuntimeBotRun"]>,
+];
+const RUNTIME_RECEIPT_PARITY: RuntimeReceiptParity | null = null;
+void RUNTIME_RECEIPT_PARITY;
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+const DIGEST_A = "a".repeat(64);
+const DIGEST_B = "b".repeat(64);
+
+function makeReceipt(overrides: Partial<ToolCallReceipt> = {}): ToolCallReceipt {
+  return {
+    tool_call_id: "tcall_demo_01",
+    run_id: "run_demo_01",
+    turn_id: "turn_demo_01",
+    room_id: "room_night_wire",
+    bot_id: "bot_risk_analyst",
+    bot_version: 2,
+    tool_id: "portfolio.concentration_calc",
+    tool_version: "1.2.0",
+    status: "completed",
+    revision: 3,
+    execution_generation: 1,
+    execution_mode: "synthetic",
+    canonical_args_digest: DIGEST_A,
+    safe_input_summary: "Compute single-name concentration for synthetic core portfolio (read-only).",
+    outcome_summary: "Top position is 22.1% vs 15.0% mandate cap.",
+    approval_id: "apr_demo_01",
+    approval_status: "consumed",
+    evidence_ids: ["ev_portfolio_01", "ev_mandate_02"],
+    calculation_lineage: {
+      calculation_id: "calc_conc_01",
+      calculation_name: "position_concentration_ratio",
+      calculation_version: "1.2.0",
+      input_evidence_ids: ["ev_portfolio_01"],
+      formula_summary: "max_position_value / total_portfolio_value",
+      inputs_digest: DIGEST_B,
+      computed_at: "2026-12-26T09:10:00Z",
+    },
+    isolation: {
+      backend: "docker",
+      network_egress: "none",
+      read_only_root_fs: true,
+      limit_exceeded: null,
+      vault_ref: "vlt_demo_portfolio_001",
+    },
+    cost: {
+      tokens_used: 420,
+      duration_ms: 840,
+      estimated_cost_micros: 0,
+      currency: "USD",
+      quota_bucket: "local-standard",
+    },
+    post_revocation_redacted: false,
+    warnings: ["Stale quote skipped for secondary ticker"],
+    requested_at: "2026-12-26T09:09:58Z",
+    started_at: "2026-12-26T09:09:59Z",
+    completed_at: "2026-12-26T09:10:00Z",
+    ...overrides,
+  };
+}
+
+function makeBot(overrides: Partial<BotSummary> = {}): BotSummary {
+  return {
+    bot_id: "bot_risk_analyst",
+    principal_id: "prn_bot_risk_analyst",
+    status: "active",
+    current_version: 2,
+    revision: 4,
+    definition: {
+      bot_id: "bot_risk_analyst",
+      version: 2,
+      operator_principal_id: "prn_owner_demo",
+      display_name: "Risk Desk Analyst",
+      role: "Portfolio risk reviewer",
+      instructions_summary: "Reviews concentration and mandate compliance using read-only tools.",
+      instructions_digest: DIGEST_A,
+      harness_id: "anvil-local",
+      model_selection: {
+        provider_alias: "anvil-local",
+        model_id: "local-analyst-v1",
+      },
+      declared_capabilities: [
+        "read_room_context",
+        "inspect_portfolio",
+        "deterministic_calculation",
+        "delegate_handoff",
+      ],
+      required_tools: ["portfolio.concentration_calc"],
+      supported_output_types: ["contribution", "calculation_report"],
+      processing_policy: {
+        default_destination: {
+          kind: "local",
+          endpoint_id: "anvil-local-router",
+        },
+        allowed_local_endpoints: ["anvil-local-router"],
+        selected_external_destinations: [],
+        paid_api_opt_in: false,
+        paid_api_disabled_in_v1: true,
+      },
+      created_at: "2026-12-20T10:00:00Z",
+    },
+    effective_permissions: {
+      room_id: "room_night_wire",
+      policy_revision: 5,
+      granted_capabilities: ["read_room_context", "deterministic_calculation"],
+      denied_capabilities: ["inspect_portfolio", "delegate_handoff"],
+      allowed_tool_ids: ["portfolio.concentration_calc"],
+      effective_processing_policy: {
+        default_destination: {
+          kind: "local",
+          endpoint_id: "anvil-local-router",
+        },
+        allowed_local_endpoints: ["anvil-local-router"],
+        selected_external_destinations: [],
+        paid_api_opt_in: false,
+        paid_api_disabled_in_v1: true,
+      },
+      personal_resource_access_granted: false,
+      private_publish_permission_granted: false,
+    },
+    updated_at: "2026-12-25T14:00:00Z",
+    ...overrides,
+  };
+}
+
+function makeRun(overrides: Partial<RuntimeBotRun> = {}): RuntimeBotRun {
+  return {
+    run_id: "run_demo_01",
+    turn_id: "turn_demo_01",
+    room_id: "room_night_wire",
+    bot_id: "bot_risk_analyst",
+    bot_version: 2,
+    bot_principal_id: "prn_bot_risk_analyst",
+    parent_run_id: null,
+    root_run_id: "run_demo_01",
+    status: "running",
+    revision: 2,
+    execution_generation: 1,
+    execution_mode: "synthetic",
+    selected_harness_id: "anvil-local",
+    actual_harness_id: "anvil-local",
+    selected_model_id: "local-analyst-v1",
+    actual_model_id: "local-analyst-v1",
+    destination: {
+      kind: "local",
+      endpoint_id: "anvil-local-router",
+    },
+    policy_revision: 5,
+    budget: {
+      remaining_time_ms: 45_000,
+      remaining_tokens: 8_000,
+      remaining_tool_calls: 4,
+      remaining_handoffs: 1,
+      elapsed_ms: 3_200,
+      tokens_used: 420,
+      tool_calls_used: 1,
+    },
+    has_uncertain_external_effect: false,
+    completion_outcome: null,
+    contribution_id: null,
+    failure_code: null,
+    failure_detail: null,
+    started_at: "2026-12-26T09:09:55Z",
+    completed_at: null,
+    created_at: "2026-12-26T09:09:54Z",
+    updated_at: "2026-12-26T09:09:59Z",
+    ...overrides,
+  };
+}
+
+function jsonResponse(body: unknown, status = 200, contentType = "application/json"): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": contentType },
+  });
+}
+
+describe("ToolReceiptCard", () => {
+  it("renders a bounded keyboard-expandable receipt with progress, cost, isolation and evidence links", () => {
+    const onSelectEvidence = vi.fn();
+    const onSelectCalculation = vi.fn();
+    const receipt = makeReceipt();
+
+    render(
+      <ToolReceiptCard
+        receipt={receipt}
+        botDisplayName="Risk Desk Analyst"
+        onSelectEvidence={onSelectEvidence}
+        onSelectCalculation={onSelectCalculation}
+      />,
+    );
+
+    const toggleButton = screen.getByRole("button", { name: "Inspect receipt" });
+    expect(toggleButton.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByText("Completed")).toBeTruthy();
+    expect(screen.getByText("Single-use consumed")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: /Tool receipt details/i })).toBeNull();
+
+    // Expand with keyboard interaction and confirm focus stays on toggle.
+    toggleButton.focus();
+    fireEvent.click(toggleButton);
+    expect(document.activeElement).toBe(toggleButton);
+    expect(toggleButton.getAttribute("aria-expanded")).toBe("true");
+    expect(toggleButton.textContent).toBe("Hide receipt");
+
+    const details = screen.getByRole("region", { name: /Tool receipt details/i });
+    expect(details.textContent).toContain("Execution completed");
+    expect(details.textContent).toContain("Top position is 22.1% vs 15.0% mandate cap.");
+    expect(details.textContent).toContain("Single-use consumed (apr_demo_01)");
+    expect(details.textContent).toContain("420 tokens");
+    expect(details.textContent).toContain("840 ms");
+    expect(details.textContent).toContain("local-standard");
+    expect(details.textContent).toContain("docker");
+    expect(details.textContent).toContain("read-only root FS");
+    expect(details.textContent).toContain("position_concentration_ratio");
+    expect(details.textContent).toContain("Stale quote skipped for secondary ticker");
+
+    fireEvent.click(within(details).getByRole("button", { name: "ev_portfolio_01" }));
+    expect(onSelectEvidence).toHaveBeenCalledWith("ev_portfolio_01");
+
+    fireEvent.click(within(details).getByRole("button", { name: "Calculation calc_conc_01" }));
+    expect(onSelectCalculation).toHaveBeenCalledWith("calc_conc_01");
+  });
+
+  it("never renders raw process streams, credentials, hidden instructions or private reasoning", () => {
+    const untrustedReceipt = {
+      ...makeReceipt({ post_revocation_redacted: true }),
+      raw_stdout: "LEAKED_STDOUT_STREAM",
+      raw_stderr: "LEAKED_STDERR_STREAM",
+      credentials: "LEAKED_API_SECRET_TOKEN",
+      hidden_instructions: "LEAKED_SYSTEM_PROMPT",
+      private_reasoning: "LEAKED_CHAIN_OF_THOUGHT",
+    } as unknown as ToolCallReceipt;
+
+    const { container } = render(<ToolReceiptCard receipt={untrustedReceipt} defaultExpanded />);
+    const text = container.textContent ?? "";
+
+    expect(text).toContain("Restricted details withheld after evidence revocation");
+    expect(text).not.toContain("LEAKED_STDOUT_STREAM");
+    expect(text).not.toContain("LEAKED_STDERR_STREAM");
+    expect(text).not.toContain("LEAKED_API_SECRET_TOKEN");
+    expect(text).not.toContain("LEAKED_SYSTEM_PROMPT");
+    expect(text).not.toContain("LEAKED_CHAIN_OF_THOUGHT");
+  });
+});
+
+describe("BotCapabilityBadge & run cancellation", () => {
+  it("distinguishes declared capabilities, processing destination and effective room permissions and cancels active runs", async () => {
+    const bot = makeBot();
+    const run = makeRun();
+
+    const fetchMock = vi.fn<FetchImplementation>(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/bots?room_id=room_night_wire")) {
+        return jsonResponse({ items: [bot], room_id: "room_night_wire", total: 1 } satisfies BotList);
+      }
+      if (url.endsWith("/rooms/room_night_wire/runs")) {
+        return jsonResponse({
+          room_id: "room_night_wire",
+          items: [run],
+          total: 1,
+          watermark: { event_seq: 10, captured_at: "2026-12-26T09:10:00Z" },
+        } satisfies RuntimeBotRunList);
+      }
+      if (url.endsWith("/me/approvals?room_id=room_night_wire")) {
+        return jsonResponse({
+          principal_id: "prn_owner_demo",
+          items: [],
+          pending_count: 0,
+          total: 0,
+        });
+      }
+      if (url.endsWith("/rooms/room_night_wire/runs/run_demo_01/cancel") && init?.method === "POST") {
+        const result: BotRunCancelResult = {
+          turn: {
+            turn_id: "turn_demo_01",
+            room_id: "room_night_wire",
+            revision: 3,
+            initiator_principal_id: "prn_owner_demo",
+            trigger_contribution_id: "ctb_demo_01",
+            root_contribution_id: "ctb_demo_01",
+            status: "cancelled",
+            input_cutoff_seq: 10,
+            policy_revision: 5,
+            roster_revision: 2,
+            planned_bot_principal_ids: ["prn_bot_risk_analyst"],
+            runs: [],
+            handoffs: [],
+            missing_contributions: [],
+            budget_usage: {
+              bot_replies_used: 0,
+              max_bot_replies: 4,
+              max_hop_depth_used: 0,
+              max_handoff_hops: 2,
+              runs_used: 1,
+              max_runs: 4,
+              tool_calls_used: 1,
+              max_tool_calls: 6,
+              tokens_used: 420,
+              token_budget: 8000,
+              elapsed_ms: 3200,
+              run_timeout_seconds: 120,
+            },
+            created_at: "2026-12-26T09:09:54Z",
+            updated_at: "2026-12-26T09:10:05Z",
+          },
+          cancelled_run_ids: ["run_demo_01"],
+          unaffected_run_ids: [],
+          invalidated_generation: 1,
+          room_revision: 8,
+        };
+        return jsonResponse(result);
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    function RuntimeBotProbe() {
+      const controls = useRuntimeControls({
+        roomId: "room_night_wire",
+        baseUrl: "http://127.0.0.1:8000/api/v1",
+        fetchImplementation: fetchMock,
+      });
+
+      return (
+        <div>
+          {controls.bots.map((item) => (
+            <BotCapabilityBadge
+              key={item.bot_id}
+              bot={item}
+              activeRuns={controls.runs}
+              busyRunIds={controls.busyRunIds}
+              cancelConflictByRunId={controls.conflictByRunId}
+              onCancelRun={(runId, expectedRevision) =>
+                controls.cancelRun(runId, { expected_revision: expectedRevision })
+              }
+            />
+          ))}
+          {controls.announcement ? <output>{controls.announcement}</output> : null}
+        </div>
+      );
+    }
+
+    render(<RuntimeBotProbe />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Risk Desk Analyst" })).toBeTruthy();
+    });
+
+    const declaredList = screen.getByRole("list", { name: "Declared capabilities" });
+    expect(declaredList.textContent).toContain("Inspect portfolio");
+    expect(declaredList.textContent).toContain("Delegate handoff");
+
+    const grantedList = screen.getByRole("list", { name: "Effective granted capabilities" });
+    expect(grantedList.textContent).toContain("Read room context");
+    expect(grantedList.textContent).toContain("Deterministic calculation");
+    expect(grantedList.textContent).not.toContain("Inspect portfolio");
+
+    const deniedList = screen.getByRole("list", { name: "Effective denied capabilities" });
+    expect(deniedList.textContent).toContain("Inspect portfolio");
+    expect(deniedList.textContent).toContain("Delegate handoff");
+
+    expect(screen.getAllByText(/Local \(anvil-local-router\)/).length).toBeGreaterThanOrEqual(1);
+
+    const cancelButton = screen.getByRole("button", {
+      name: "Cancel run run_demo_01 for Risk Desk Analyst",
+    });
+    fireEvent.click(cancelButton);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Cancelled run run_demo_01/)).toBeTruthy();
+    });
+    expect(
+      screen.queryByRole("button", { name: "Cancel run run_demo_01 for Risk Desk Analyst" }),
+    ).toBeNull();
+  });
+});
+
+describe("useRuntimeControls SSE reconnect deduplication", () => {
+  it("survives SSE reconnects and replayed toolcall.status frames without duplicate receipts", async () => {
+    const handlersList: RuntimeStreamHandlers[] = [];
+    const transport: RuntimeStreamTransport = {
+      subscribe(_roomId, handlers) {
+        handlersList.push(handlers);
+        queueMicrotask(() => handlers.onOpen());
+        return { close: vi.fn() };
+      },
+    };
+
+    const eventRunning: RuntimeSseEvent = {
+      event_id: "evt_tool_1",
+      room_id: "room_night_wire",
+      room_seq: 11,
+      event_type: "toolcall.status",
+      entity_id: "tcall_stream_01",
+      entity_revision: 1,
+      occurred_at: "2026-12-26T09:15:00Z",
+      payload: {
+        tool_call_id: "tcall_stream_01",
+        run_id: "run_demo_01",
+        turn_id: "turn_demo_01",
+        bot_id: "bot_risk_analyst",
+        tool_id: "portfolio.concentration_calc",
+        tool_version: "1.2.0",
+        status: "running",
+        revision: 1,
+        execution_generation: 1,
+        execution_mode: "synthetic",
+        safe_input_summary: "Checking concentration limits.",
+      },
+    };
+
+    const eventCompleted: RuntimeSseEvent = {
+      ...eventRunning,
+      event_id: "evt_tool_2",
+      room_seq: 12,
+      entity_revision: 2,
+      occurred_at: "2026-12-26T09:15:02Z",
+      payload: {
+        ...eventRunning.payload,
+        status: "completed",
+        revision: 2,
+        outcome_summary: "Concentration within 15% limit.",
+        evidence_ids: ["ev_calc_99"],
+      },
+    };
+
+    function StreamReceiptsProbe() {
+      const controls = useRuntimeControls({
+        roomId: "room_night_wire",
+        autoLoad: false,
+        autoConnectStream: true,
+        streamTransport: transport,
+      });
+      return (
+        <div>
+          <span data-testid="stream-status">{controls.streamStatus}</span>
+          {controls.receipts.map((receipt) => (
+            <ToolReceiptCard key={receipt.tool_call_id} receipt={receipt} defaultExpanded />
+          ))}
+        </div>
+      );
+    }
+
+    render(<StreamReceiptsProbe />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("stream-status").textContent).toBe("open");
+    });
+
+    const handlers = handlersList[0];
+    if (!handlers) {
+      throw new Error("Expected SSE subscription");
+    }
+
+    act(() => {
+      handlers.onEvent(eventRunning);
+      handlers.onEvent(eventCompleted);
+      // Simulate reconnect replay of both older and duplicate frames.
+      handlers.onEvent(eventRunning);
+      handlers.onEvent(eventCompleted);
+      handlers.onEvent({
+        ...eventRunning,
+        event_id: "evt_tool_stale_replay",
+        room_seq: 13,
+      });
+    });
+
+    const cards = document.querySelectorAll('[data-tool-call-id="tcall_stream_01"]');
+    expect(cards.length).toBe(1);
+    expect(cards[0]?.getAttribute("data-tool-status")).toBe("completed");
+    expect(cards[0]?.textContent).toContain("Concentration within 15% limit.");
+  });
+
+  it("keeps runtime UI components free of direct fetch or EventSource calls", () => {
+    const componentFiles = [
+      "src/components/ToolReceiptCard.tsx",
+      "src/components/ToolApprovalCard.tsx",
+      "src/components/BotCapabilityBadge.tsx",
+    ];
+    for (const relPath of componentFiles) {
+      const source = readFileSync(resolve(WEB_ROOT, relPath), "utf8");
+      expect(source).not.toMatch(/\bfetch\s*\(/);
+      expect(source).not.toMatch(/\bEventSource\b/);
+    }
+  });
+});
