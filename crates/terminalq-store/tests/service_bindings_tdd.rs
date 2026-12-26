@@ -1805,7 +1805,7 @@ async fn round1_security_and_contract_regressions_fractional_expiry_cross_princi
     // F1: Cross-principal invocation on revoked binding must NOT leak revocation state!
     let cross_revoked = store
         .authorize_invocation(ServiceInvocationRequest {
-            caller: other_human,
+            caller: other_human.clone(),
             binding_id: "bnd_frac_01".to_owned(),
             room_id: None,
             initiating_user_scopes: scopes_set(&["portfolio:read"]),
@@ -1826,6 +1826,101 @@ async fn round1_security_and_contract_regressions_fractional_expiry_cross_princi
         cross_revoked,
         ServiceBindingError::Unauthorized(ref d)
             if d.reason == PolicyDenialReason::CrossPrincipalAccessDenied
+    ));
+
+    // R2-F1: Cross-principal update() and revoke() on a revoked binding must return
+    // CrossPrincipalAccessDenied (not ResourceRevokedOrDeleted), while owner calls
+    // receive ResourceRevokedOrDeleted.
+    let cross_update_revoked = store
+        .update(
+            &other_human,
+            "bnd_frac_01",
+            UpdateServiceBindingRequest {
+                expected_revision: Revision::new(4).unwrap(),
+                account_label: Some("Foreign Update".to_owned()),
+                granted_scopes: None,
+                bot_grants: None,
+                permitted_bot_ids: None,
+                permitted_room_ids: None,
+                processing_policy: None,
+                expires_at: None,
+                vault_status: None,
+                renew_binding: false,
+                now: "2026-01-10T09:16:10Z".to_owned(),
+                timestamp_epoch_ms: 1_768_480_370_000,
+            },
+        )
+        .await
+        .expect_err("cross-principal update on revoked binding must deny");
+    assert!(matches!(
+        cross_update_revoked,
+        ServiceBindingError::Unauthorized(ref d)
+            if d.reason == PolicyDenialReason::CrossPrincipalAccessDenied
+    ));
+
+    let cross_revoke_revoked = store
+        .revoke(
+            &other_human,
+            "bnd_frac_01",
+            RevokeServiceBindingRequest {
+                expected_revision: Revision::new(4).unwrap(),
+                reason: Some("foreign probe".to_owned()),
+                now: "2026-01-10T09:16:20Z".to_owned(),
+                timestamp_epoch_ms: 1_768_480_380_000,
+            },
+        )
+        .await
+        .expect_err("cross-principal revoke on revoked binding must deny");
+    assert!(matches!(
+        cross_revoke_revoked,
+        ServiceBindingError::Unauthorized(ref d)
+            if d.reason == PolicyDenialReason::CrossPrincipalAccessDenied
+    ));
+
+    let owner_update_revoked = store
+        .update(
+            &owner,
+            "bnd_frac_01",
+            UpdateServiceBindingRequest {
+                expected_revision: Revision::new(4).unwrap(),
+                account_label: Some("Owner Update".to_owned()),
+                granted_scopes: None,
+                bot_grants: None,
+                permitted_bot_ids: None,
+                permitted_room_ids: None,
+                processing_policy: None,
+                expires_at: None,
+                vault_status: None,
+                renew_binding: false,
+                now: "2026-01-10T09:16:30Z".to_owned(),
+                timestamp_epoch_ms: 1_768_480_390_000,
+            },
+        )
+        .await
+        .expect_err("owner update on revoked binding must deny as ResourceRevokedOrDeleted");
+    assert!(matches!(
+        owner_update_revoked,
+        ServiceBindingError::Unauthorized(ref d)
+            if d.reason == PolicyDenialReason::ResourceRevokedOrDeleted
+    ));
+
+    let owner_revoke_revoked = store
+        .revoke(
+            &owner,
+            "bnd_frac_01",
+            RevokeServiceBindingRequest {
+                expected_revision: Revision::new(4).unwrap(),
+                reason: Some("second revoke".to_owned()),
+                now: "2026-01-10T09:16:40Z".to_owned(),
+                timestamp_epoch_ms: 1_768_480_400_000,
+            },
+        )
+        .await
+        .expect_err("owner second revoke on revoked binding must deny as ResourceRevokedOrDeleted");
+    assert!(matches!(
+        owner_revoke_revoked,
+        ServiceBindingError::Unauthorized(ref d)
+            if d.reason == PolicyDenialReason::ResourceRevokedOrDeleted
     ));
 
     // F9: Revoked cross-room bot call logs summary matching BotCrossRoomAccessDenied.

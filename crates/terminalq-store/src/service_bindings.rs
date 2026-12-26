@@ -1013,10 +1013,9 @@ impl ServiceBindingStore {
 
         let existing_policy_rev = Revision::new(existing.policy_version)
             .map_err(|_| ServiceBindingError::CorruptData("invalid binding policy_version"))?;
-        let object = header_protected_object(
-            &existing,
-            existing.status == ServiceConnectionStatus::Revoked,
-        )?;
+        // Authorize ownership, bot attribution, and role BEFORE checking revocation
+        // so foreign callers cannot probe whether a binding is revoked.
+        let object = header_protected_object(&existing, false)?;
         self.policy
             .authorize_object_access(
                 caller,
@@ -1027,6 +1026,22 @@ impl ServiceBindingStore {
                 req.timestamp_epoch_ms,
             )
             .map_err(|denial| ServiceBindingError::Unauthorized(Box::new(denial)))?;
+        if existing.status == ServiceConnectionStatus::Revoked {
+            let _ = tx.rollback().await;
+            let revoked_object = header_protected_object(&existing, true)?;
+            return Err(ServiceBindingError::Unauthorized(Box::new(
+                self.policy
+                    .authorize_object_access(
+                        caller,
+                        &revoked_object,
+                        None,
+                        OperationKind::Write,
+                        existing_policy_rev,
+                        req.timestamp_epoch_ms,
+                    )
+                    .expect_err("revoked binding write must deny"),
+            )));
+        }
 
         if existing.revision != req.expected_revision.get() {
             let _ = tx.rollback().await;
@@ -1318,10 +1333,9 @@ impl ServiceBindingStore {
 
         let existing_policy_rev = Revision::new(existing.policy_version)
             .map_err(|_| ServiceBindingError::CorruptData("invalid binding policy_version"))?;
-        let object = header_protected_object(
-            &existing,
-            existing.status == ServiceConnectionStatus::Revoked,
-        )?;
+        // Authorize ownership, bot attribution, and role BEFORE checking revocation
+        // so foreign callers cannot probe whether a binding is revoked.
+        let object = header_protected_object(&existing, false)?;
         self.policy
             .authorize_object_access(
                 caller,
@@ -1332,6 +1346,22 @@ impl ServiceBindingStore {
                 req.timestamp_epoch_ms,
             )
             .map_err(|denial| ServiceBindingError::Unauthorized(Box::new(denial)))?;
+        if existing.status == ServiceConnectionStatus::Revoked {
+            let _ = tx.rollback().await;
+            let revoked_object = header_protected_object(&existing, true)?;
+            return Err(ServiceBindingError::Unauthorized(Box::new(
+                self.policy
+                    .authorize_object_access(
+                        caller,
+                        &revoked_object,
+                        None,
+                        OperationKind::Delete,
+                        existing_policy_rev,
+                        req.timestamp_epoch_ms,
+                    )
+                    .expect_err("revoked binding delete must deny"),
+            )));
+        }
 
         if existing.revision != req.expected_revision.get() {
             let _ = tx.rollback().await;
