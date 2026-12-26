@@ -464,6 +464,11 @@ describe("Typed room REST client (apps/web/src/api/rooms.ts)", () => {
       idempotency_key: "idem_inv_check",
     };
 
+    // Positive control: valid baseline bot invitation must pass validation
+    await expect(client.createInvitation("room_night_wire", inviteRequest)).resolves.toMatchObject({
+      invitation_id: "inv_bot_1",
+    });
+
     // Single defect 1: invalid invitation_code (contains period)
     invitationPayload = { ...validBotInvitation, invitation_code: "bad.code" };
     await expect(client.createInvitation("room_night_wire", inviteRequest)).rejects.toBeInstanceOf(

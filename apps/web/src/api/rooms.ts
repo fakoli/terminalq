@@ -778,7 +778,8 @@ function isRoomInvitationShape(value: unknown): value is RoomInvitation {
     !INVITATION_CODE_PATTERN.test(value.invitation_code) ||
     !isIdentifier(value.invitee_principal_id) ||
     (value.invitee_kind !== "human" && value.invitee_kind !== "bot") ||
-    !isBoundedString(value.invitee_display_name, 1, 120) ||
+    typeof value.invitee_display_name !== "string" ||
+    value.invitee_display_name.length < 1 ||
     !isIdentifier(value.invited_by_principal_id) ||
     (value.room_role !== "member" && value.room_role !== "viewer") ||
     (value.status !== "pending" &&
