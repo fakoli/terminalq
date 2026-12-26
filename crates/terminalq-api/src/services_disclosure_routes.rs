@@ -107,6 +107,7 @@ const MAX_IDENTIFIER_LEN: usize = 128;
 const DEFAULT_LIST_LIMIT: usize = 50;
 const MAX_LIST_LIMIT: usize = 100;
 const MAX_SERVICE_IDEMPOTENCY_ENTRIES: usize = 1_024;
+const MAX_TRACKED_PRINCIPALS: usize = 256;
 const SSE_SUBSCRIBER_QUEUE_BOUND: usize = 64;
 const SSE_REPLAY_EVENT_CAP: usize = 10_000;
 const SSE_REPLAY_BYTE_CAP: usize = 8 * 1024 * 1024;
@@ -370,6 +371,7 @@ pub struct AuthorizedPrivacySseService {
     event_store: EventStore,
     disclosure_store: DisclosureStore,
     inner: Arc<Mutex<AuthorizedSseHubInner>>,
+    sse_sink: Option<crate::sse::SseService>,
     heartbeat_interval: Duration,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
 }
@@ -380,9 +382,18 @@ impl AuthorizedPrivacySseService {
             event_store,
             disclosure_store,
             inner: Arc::new(Mutex::new(AuthorizedSseHubInner::default())),
+            sse_sink: None,
             heartbeat_interval: SSE_HEARTBEAT_INTERVAL,
             clock: Arc::new(|| DateTime::<Utc>::from(std::time::SystemTime::now())),
         }
+    }
+
+    /// Bridges authorized privacy publications, service revocations and
+    /// authorization-change resets into a mounted [`crate::sse::SseService`]
+    /// so all room SSE subscribers share one isolated delivery pipeline.
+    pub fn with_sse_sink(mut self, sse_sink: crate::sse::SseService) -> Self {
+        self.sse_sink = Some(sse_sink);
+        self
     }
 
     /// Overrides heartbeat cadence and UTC clock (for deterministic tests).
@@ -414,47 +425,49 @@ impl AuthorizedPrivacySseService {
             return 0;
         };
         let seq = event.room_sequence();
-        let owner_only = extract_privacy_event_owner(event.event_type(), &envelope);
+        let privacy_scope = privacy_event_delivery_scope(event.event_type(), &envelope);
         let frame = AuthorizedSseFrame {
             id: Some(seq),
             event: event.event_type().to_owned(),
             data: envelope,
         };
         let room_id = event.room_id().as_str();
-        let Ok(mut inner) = self.inner.lock() else {
-            return 0;
-        };
         let mut delivered = 0_usize;
-        inner.subscribers.retain(|_, sub| {
-            if sub.room_id != room_id {
-                return true;
-            }
-            if let Some(required_owner) = owner_only.as_deref() {
-                if sub.principal_id != required_owner {
-                    return match sub.sender.try_send(SubscriberMessage::SkipPrivateSeq(seq)) {
-                        Ok(()) => true,
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            sub.reset_signal
-                                .store(RESET_QUEUE_OVERFLOW, Ordering::Release);
-                            false
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => false,
-                    };
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.subscribers.retain(|_, sub| {
+                if sub.room_id != room_id {
+                    return true;
                 }
-            }
-            match sub.sender.try_send(SubscriberMessage::Frame(frame.clone())) {
-                Ok(()) => {
-                    delivered += 1;
-                    true
+                if let PrivacyEventDeliveryScope::OwnerOnly(ref required_owner) = privacy_scope {
+                    if required_owner.as_deref() != Some(sub.principal_id.as_str()) {
+                        return match sub.sender.try_send(SubscriberMessage::SkipPrivateSeq(seq)) {
+                            Ok(()) => true,
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                sub.reset_signal
+                                    .store(RESET_QUEUE_OVERFLOW, Ordering::Release);
+                                false
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => false,
+                        };
+                    }
                 }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    sub.reset_signal
-                        .store(RESET_QUEUE_OVERFLOW, Ordering::Release);
-                    false
+                match sub.sender.try_send(SubscriberMessage::Frame(frame.clone())) {
+                    Ok(()) => {
+                        delivered += 1;
+                        true
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        sub.reset_signal
+                            .store(RESET_QUEUE_OVERFLOW, Ordering::Release);
+                        false
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => false,
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => false,
-            }
-        });
+            });
+        }
+        if let Some(ref sink) = self.sse_sink {
+            delivered = delivered.saturating_add(sink.publish_privacy_event(event));
+        }
         delivered
     }
 
@@ -473,22 +486,103 @@ impl AuthorizedPrivacySseService {
         owner_principal_id: &PrincipalId,
         revoked_event: &PrivacyDurableEvent,
     ) -> usize {
-        let delivered = self.publish_authorized(revoked_event);
+        let mut delivered = 0_usize;
+        let seq = revoked_event.room_sequence();
+        let effective_seq = seq.max(1);
+        let room_key = revoked_event.room_id().as_str().to_owned();
+        let maybe_frame_and_scope = revoked_event.envelope().ok().map(|envelope| {
+            let scope = privacy_event_delivery_scope(revoked_event.event_type(), &envelope);
+            let frame = AuthorizedSseFrame {
+                id: Some(seq),
+                event: revoked_event.event_type().to_owned(),
+                data: envelope,
+            };
+            (frame, scope)
+        });
         if let Ok(mut inner) = self.inner.lock() {
-            let room_key = revoked_event.room_id().as_str().to_owned();
             let owner_key = (room_key.clone(), owner_principal_id.as_str().to_owned());
-            let seq = revoked_event.room_sequence();
             let entry = inner.auth_change_watermarks.entry(owner_key).or_insert(0);
-            *entry = (*entry).max(seq);
+            *entry = (*entry).max(effective_seq);
 
-            // Signal non-owner subscribers in the affected room to reset without
-            // exposing the owner's private service.revoked payload.
+            // Unconditionally record revocation watermark and signal non-owner
+            // subscribers in the affected room to reset even if envelope
+            // serialization fails; only emit the live frame to the authorized
+            // owner when a valid envelope is present.
+            let mut other_principals = Vec::new();
+            inner.subscribers.retain(|_, sub| {
+                if sub.room_id != room_key {
+                    return true;
+                }
+                let is_owner_principal = sub.principal_id == owner_principal_id.as_str();
+                if !is_owner_principal {
+                    sub.reset_signal
+                        .store(RESET_AUTH_CHANGED, Ordering::Release);
+                    other_principals.push(sub.principal_id.clone());
+                    return false;
+                }
+                let Some((ref frame, ref privacy_scope)) = maybe_frame_and_scope else {
+                    return true;
+                };
+                let payload_authorizes_owner = match privacy_scope {
+                    PrivacyEventDeliveryScope::OwnerOnly(required_owner) => {
+                        required_owner.as_deref() == Some(owner_principal_id.as_str())
+                    }
+                    PrivacyEventDeliveryScope::RoomMembers => true,
+                };
+                if !payload_authorizes_owner {
+                    return true;
+                }
+                match sub.sender.try_send(SubscriberMessage::Frame(frame.clone())) {
+                    Ok(()) => {
+                        delivered += 1;
+                        true
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        sub.reset_signal
+                            .store(RESET_QUEUE_OVERFLOW, Ordering::Release);
+                        false
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => false,
+                }
+            });
+            for other in other_principals {
+                let entry = inner
+                    .auth_change_watermarks
+                    .entry((room_key.clone(), other))
+                    .or_insert(0);
+                *entry = (*entry).max(effective_seq);
+            }
+        }
+        if let Some(ref sink) = self.sse_sink {
+            delivered = delivered
+                .saturating_add(sink.notify_service_revoked(owner_principal_id, revoked_event));
+        }
+        delivered
+    }
+
+    /// Records a revocation boundary on a secondary affected room and resets
+    /// non-owner live streams without exposing private revocation details.
+    pub fn signal_room_revocation(
+        &self,
+        room_id: &RoomId,
+        owner_principal_id: &PrincipalId,
+        watermark_seq: i64,
+    ) -> usize {
+        let mut reset_count = 0_usize;
+        let effective_seq = watermark_seq.max(1);
+        if let Ok(mut inner) = self.inner.lock() {
+            let room_key = room_id.as_str().to_owned();
+            let owner_key = (room_key.clone(), owner_principal_id.as_str().to_owned());
+            let entry = inner.auth_change_watermarks.entry(owner_key).or_insert(0);
+            *entry = (*entry).max(effective_seq);
+
             let mut other_principals = Vec::new();
             inner.subscribers.retain(|_, sub| {
                 if sub.room_id == room_key && sub.principal_id != owner_principal_id.as_str() {
                     sub.reset_signal
                         .store(RESET_AUTH_CHANGED, Ordering::Release);
                     other_principals.push(sub.principal_id.clone());
+                    reset_count += 1;
                     false
                 } else {
                     true
@@ -499,10 +593,17 @@ impl AuthorizedPrivacySseService {
                     .auth_change_watermarks
                     .entry((room_key.clone(), other))
                     .or_insert(0);
-                *entry = (*entry).max(seq);
+                *entry = (*entry).max(effective_seq);
             }
         }
-        delivered
+        if let Some(ref sink) = self.sse_sink {
+            reset_count = reset_count.saturating_add(sink.signal_room_revocation(
+                room_id,
+                owner_principal_id,
+                effective_seq,
+            ));
+        }
+        reset_count
     }
 
     /// Signals `reset (reason: authorization_changed)` to active streams for
@@ -514,27 +615,33 @@ impl AuthorizedPrivacySseService {
         principal_id: &PrincipalId,
         watermark_seq: i64,
     ) -> usize {
-        let Ok(mut inner) = self.inner.lock() else {
-            return 0;
-        };
-        let key = (
-            room_id.as_str().to_owned(),
-            principal_id.as_str().to_owned(),
-        );
-        let entry = inner.auth_change_watermarks.entry(key).or_insert(0);
-        *entry = (*entry).max(watermark_seq.max(1));
-
         let mut reset_count = 0_usize;
-        inner.subscribers.retain(|_, sub| {
-            if sub.room_id == room_id.as_str() && sub.principal_id == principal_id.as_str() {
-                sub.reset_signal
-                    .store(RESET_AUTH_CHANGED, Ordering::Release);
-                reset_count += 1;
-                false
-            } else {
-                true
-            }
-        });
+        if let Ok(mut inner) = self.inner.lock() {
+            let key = (
+                room_id.as_str().to_owned(),
+                principal_id.as_str().to_owned(),
+            );
+            let entry = inner.auth_change_watermarks.entry(key).or_insert(0);
+            *entry = (*entry).max(watermark_seq.max(1));
+
+            inner.subscribers.retain(|_, sub| {
+                if sub.room_id == room_id.as_str() && sub.principal_id == principal_id.as_str() {
+                    sub.reset_signal
+                        .store(RESET_AUTH_CHANGED, Ordering::Release);
+                    reset_count += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if let Some(ref sink) = self.sse_sink {
+            reset_count = reset_count.saturating_add(sink.signal_authorization_changed_at(
+                room_id,
+                principal_id,
+                watermark_seq,
+            ));
+        }
         reset_count
     }
 
@@ -695,12 +802,14 @@ impl AuthorizedPrivacySseService {
                     Arc::clone(&self.clock),
                 ));
             };
-            // Strict server-side per-principal authorization filter:
-            // non-owners NEVER receive another principal's private events,
-            // while remaining subscribed without spurious reset loops.
-            if let Some(required_owner) = extract_privacy_event_owner(event.event_type(), &envelope)
+            // Strict server-side per-principal authorization filter (fail-closed):
+            // non-owners (and privacy events missing owner_principal_id) NEVER
+            // receive another principal's private events, while remaining
+            // subscribed without spurious reset loops.
+            if let PrivacyEventDeliveryScope::OwnerOnly(required_owner) =
+                privacy_event_delivery_scope(event.event_type(), &envelope)
             {
-                if required_owner != principal_id.as_str() {
+                if required_owner.as_deref() != Some(principal_id.as_str()) {
                     last_seen_store_seq = seq;
                     expected_store_seq = seq.saturating_add(1);
                     continue;
@@ -893,15 +1002,25 @@ impl Drop for AuthorizedSseStream {
     }
 }
 
-fn extract_privacy_event_owner(event_type: &str, envelope: &serde_json::Value) -> Option<String> {
-    if !PRIVACY_DURABLE_EVENT_TYPES.contains(&event_type) {
-        return None;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrivacyEventDeliveryScope {
+    RoomMembers,
+    OwnerOnly(Option<String>),
+}
+
+fn privacy_event_delivery_scope(
+    event_type: &str,
+    envelope: &serde_json::Value,
+) -> PrivacyEventDeliveryScope {
+    if !PRIVACY_DURABLE_EVENT_TYPES.contains(&event_type) && event_type != "portfolio.imported" {
+        return PrivacyEventDeliveryScope::RoomMembers;
     }
-    envelope
+    let owner = envelope
         .get("payload")
         .and_then(|p| p.get("owner_principal_id"))
         .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned)
+        .map(ToOwned::to_owned);
+    PrivacyEventDeliveryScope::OwnerOnly(owner)
 }
 
 fn parse_last_event_id(raw: &str) -> Result<ReplayCursor, AuthorizedSseError> {
@@ -925,42 +1044,158 @@ struct CachedIdempotencyEntry {
     body_json: serde_json::Value,
 }
 
+type ServiceOpKey = (String, String);
+type PrincipalServiceInFlightLocks = HashMap<ServiceOpKey, Arc<tokio::sync::Mutex<()>>>;
+
 #[derive(Default)]
+struct PrincipalServiceIdempotencyBucket {
+    order: VecDeque<ServiceOpKey>,
+    entries: HashMap<ServiceOpKey, CachedIdempotencyEntry>,
+}
+
 struct BoundedIdempotencyMap {
-    order: VecDeque<(String, String, String)>,
-    entries: HashMap<(String, String, String), CachedIdempotencyEntry>,
-    in_flight_locks: HashMap<(String, String, String), Arc<tokio::sync::Mutex<()>>>,
+    per_principal_cap: usize,
+    max_tracked_principals: usize,
+    principal_order: VecDeque<String>,
+    principals: HashMap<String, PrincipalServiceIdempotencyBucket>,
+    in_flight_locks: HashMap<String, PrincipalServiceInFlightLocks>,
+}
+
+impl Default for BoundedIdempotencyMap {
+    fn default() -> Self {
+        Self::with_per_principal_cap(MAX_SERVICE_IDEMPOTENCY_ENTRIES)
+    }
 }
 
 impl BoundedIdempotencyMap {
+    fn with_per_principal_cap(cap: usize) -> Self {
+        Self {
+            per_principal_cap: cap.max(1),
+            max_tracked_principals: MAX_TRACKED_PRINCIPALS,
+            principal_order: VecDeque::new(),
+            principals: HashMap::new(),
+            in_flight_locks: HashMap::new(),
+        }
+    }
+
+    fn principal_has_active_locks(&self, principal_id: &str) -> bool {
+        self.in_flight_locks
+            .get(principal_id)
+            .is_some_and(|locks| locks.values().any(|lock| Arc::strong_count(lock) > 1))
+    }
+
+    fn touch_principal(&mut self, principal_id: &str) {
+        if let Some(pos) = self.principal_order.iter().position(|p| p == principal_id) {
+            self.principal_order.remove(pos);
+        }
+        self.principal_order.push_back(principal_id.to_owned());
+    }
+
+    fn evict_one_principal_if_full(&mut self, incoming_principal: &str) {
+        if self.principals.contains_key(incoming_principal) {
+            return;
+        }
+        while self.principals.len() >= self.max_tracked_principals {
+            let victim_pos = self
+                .principal_order
+                .iter()
+                .position(|p| {
+                    !self.principal_has_active_locks(p)
+                        && self.principals.get(p).is_none_or(|b| b.entries.is_empty())
+                })
+                .or_else(|| {
+                    self.principal_order
+                        .iter()
+                        .position(|p| !self.principal_has_active_locks(p))
+                })
+                .or_else(|| (!self.principal_order.is_empty()).then_some(0));
+            let Some(pos) = victim_pos else {
+                break;
+            };
+            if let Some(victim) = self.principal_order.remove(pos) {
+                self.principals.remove(&victim);
+                if !self.principal_has_active_locks(&victim) {
+                    self.in_flight_locks.remove(&victim);
+                }
+            }
+        }
+    }
+
     fn get(&self, key: &(String, String, String)) -> Option<&CachedIdempotencyEntry> {
-        self.entries.get(key)
+        let bucket = self.principals.get(&key.0)?;
+        bucket.entries.get(&(key.1.clone(), key.2.clone()))
     }
 
     fn key_lock(&mut self, key: (String, String, String)) -> Arc<tokio::sync::Mutex<()>> {
-        if self.in_flight_locks.len() >= MAX_SERVICE_IDEMPOTENCY_ENTRIES
-            && !self.in_flight_locks.contains_key(&key)
+        if self.in_flight_locks.len() >= self.max_tracked_principals
+            && !self.in_flight_locks.contains_key(&key.0)
         {
-            self.in_flight_locks
-                .retain(|_, lock| Arc::strong_count(lock) > 1);
+            self.in_flight_locks.retain(|_, locks| {
+                locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+                !locks.is_empty()
+            });
+        }
+        let principal_locks = self.in_flight_locks.entry(key.0).or_default();
+        let op_key = (key.1, key.2);
+        if principal_locks.len() >= self.per_principal_cap && !principal_locks.contains_key(&op_key)
+        {
+            principal_locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         }
         Arc::clone(
-            self.in_flight_locks
-                .entry(key)
+            principal_locks
+                .entry(op_key)
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
     }
 
-    fn insert(&mut self, key: (String, String, String), entry: CachedIdempotencyEntry) {
-        if !self.entries.contains_key(&key) {
-            if self.entries.len() >= MAX_SERVICE_IDEMPOTENCY_ENTRIES {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.entries.remove(&oldest);
-                }
+    fn prune_idle_lock(&mut self, principal_id: &str, op_key: &ServiceOpKey) {
+        let remove_principal = if let Some(locks) = self.in_flight_locks.get_mut(principal_id) {
+            let remove_op = locks
+                .get(op_key)
+                .is_some_and(|lock| Arc::strong_count(lock) == 1);
+            if remove_op {
+                locks.remove(op_key);
             }
-            self.order.push_back(key.clone());
+            locks.is_empty()
+        } else {
+            false
+        };
+        if remove_principal {
+            self.in_flight_locks.remove(principal_id);
         }
-        self.entries.insert(key, entry);
+    }
+
+    fn insert(&mut self, key: (String, String, String), entry: CachedIdempotencyEntry) {
+        self.evict_one_principal_if_full(&key.0);
+        self.touch_principal(&key.0);
+        let bucket = self.principals.entry(key.0).or_default();
+        let op_key = (key.1, key.2);
+        if !bucket.entries.contains_key(&op_key) {
+            while bucket.entries.len() >= self.per_principal_cap {
+                let Some(oldest) = bucket.order.pop_front() else {
+                    break;
+                };
+                bucket.entries.remove(&oldest);
+            }
+            bucket.order.push_back(op_key.clone());
+        }
+        bucket.entries.insert(op_key, entry);
+    }
+}
+
+struct ServiceIdempotencyLockGuard {
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    cache: ServiceIdempotencyCache,
+    principal_id: String,
+    op_key: ServiceOpKey,
+}
+
+impl Drop for ServiceIdempotencyLockGuard {
+    fn drop(&mut self) {
+        self.guard.take();
+        if let Ok(mut map) = self.cache.lock() {
+            map.prune_idle_lock(&self.principal_id, &self.op_key);
+        }
     }
 }
 
@@ -972,7 +1207,7 @@ async fn acquire_service_idempotency_lock(
     principal_id: &str,
     operation: &str,
     key: &str,
-) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+) -> Option<ServiceIdempotencyLockGuard> {
     let lock = {
         let mut guard = cache.lock().ok()?;
         guard.key_lock((
@@ -981,7 +1216,13 @@ async fn acquire_service_idempotency_lock(
             key.to_owned(),
         ))
     };
-    Some(lock.lock_owned().await)
+    let owned = lock.lock_owned().await;
+    Some(ServiceIdempotencyLockGuard {
+        guard: Some(owned),
+        cache: Arc::clone(cache),
+        principal_id: principal_id.to_owned(),
+        op_key: (operation.to_owned(), key.to_owned()),
+    })
 }
 
 type ServiceIdempotencyCache = Arc<Mutex<BoundedIdempotencyMap>>;
@@ -1035,6 +1276,53 @@ impl ServicesDisclosureState {
             .sse
             .with_heartbeat_timing(interval, Arc::clone(&self.clock));
         self
+    }
+
+    /// Reuses an existing [`AuthorizedPrivacySseService`] hub across multiple routers.
+    pub fn with_sse(mut self, sse: AuthorizedPrivacySseService) -> Self {
+        self.sse = sse;
+        self
+    }
+
+    /// Bridges this state's [`AuthorizedPrivacySseService`] into a mounted
+    /// [`crate::sse::SseService`] so all privacy events and revocation resets
+    /// reach live room SSE subscribers.
+    pub fn with_sse_sink(mut self, sse_sink: crate::sse::SseService) -> Self {
+        self.sse = self.sse.with_sse_sink(sse_sink);
+        self
+    }
+
+    /// Clones this shared state with a different principal [`AuthState`] while
+    /// preserving the shared SSE hub, revocation bus, and per-principal
+    /// idempotency cache.
+    pub fn with_auth(&self, auth: AuthState) -> Self {
+        let mut cloned = self.clone();
+        cloned.auth = auth;
+        cloned
+    }
+
+    /// Overrides the per-principal service idempotency cache bound (minimum 1).
+    pub fn with_idempotency_cap_per_principal(mut self, cap: usize) -> Self {
+        self.service_idempotency = Arc::new(Mutex::new(
+            BoundedIdempotencyMap::with_per_principal_cap(cap),
+        ));
+        self
+    }
+
+    /// Returns the number of tracked principals in the service idempotency cache.
+    pub fn idempotency_tracked_principals_len(&self) -> usize {
+        self.service_idempotency
+            .lock()
+            .map(|guard| guard.principals.len())
+            .unwrap_or(0)
+    }
+
+    /// Returns the number of non-empty principal lock buckets in the service idempotency cache.
+    pub fn idempotency_in_flight_lock_buckets_len(&self) -> usize {
+        self.service_idempotency
+            .lock()
+            .map(|guard| guard.in_flight_locks.len())
+            .unwrap_or(0)
     }
 
     pub fn service_store(&self) -> &ServiceBindingStore {
@@ -1971,21 +2259,31 @@ async fn revoke_service(
     let now_dt = state.now_utc();
     let now = state.now_utc_string();
 
-    // Capture previously permitted rooms before revocation clears grants.
-    let mut affected_rooms: BTreeSet<String> = state
+    // Capture previously permitted rooms first (prioritizing explicitly granted
+    // rooms before general owner rooms) before revocation clears grants.
+    let mut seen_rooms = BTreeSet::new();
+    let mut affected_rooms = Vec::new();
+    if let Ok(binding) = state
         .service_store
         .get(&caller, &binding_id, &now, state.now_epoch_ms())
         .await
-        .ok()
-        .map(|b| b.permitted_room_ids.into_iter().collect())
-        .unwrap_or_default();
+    {
+        for room_id in binding.permitted_room_ids {
+            if seen_rooms.insert(room_id.clone()) {
+                affected_rooms.push(room_id);
+            }
+        }
+    }
     if let Ok(owner_rooms) = state
         .disclosure_store
         .list_owner_room_ids(caller.initiating_user_id(), &now)
         .await
     {
         for room_id in owner_rooms {
-            affected_rooms.insert(room_id.as_str().to_owned());
+            let id_str = room_id.as_str().to_owned();
+            if seen_rooms.insert(id_str.clone()) {
+                affected_rooms.push(id_str);
+            }
         }
     }
 
@@ -2074,6 +2372,16 @@ async fn revoke_service(
             state
                 .sse
                 .notify_service_revoked(caller.initiating_user_id(), &event);
+        } else {
+            let watermark = state
+                .disclosure_store
+                .current_room_event_sequence(&room_id)
+                .await
+                .unwrap_or(0)
+                .max(1);
+            state
+                .sse
+                .signal_room_revocation(&room_id, caller.initiating_user_id(), watermark);
         }
     }
 

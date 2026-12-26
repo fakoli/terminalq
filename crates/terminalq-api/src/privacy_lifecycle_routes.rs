@@ -73,6 +73,7 @@ const ME_EXPORTS_PATH: &str = "/api/v1/me/exports";
 const ME_DELETIONS_PATH: &str = "/api/v1/me/deletions";
 const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
 const MAX_IDEMPOTENCY_ENTRIES: usize = 1_024;
+const MAX_TRACKED_PRINCIPALS: usize = 256;
 const DEFAULT_DELETIONS_LIMIT: usize = 50;
 const MAX_DELETIONS_LIMIT: usize = 100;
 const MAX_CURSOR_LEN: usize = 128;
@@ -94,17 +95,85 @@ struct CachedExportEntry {
     outcome: CachedExportOutcome,
 }
 
+type PrincipalExportInFlightLocks = HashMap<String, Arc<tokio::sync::Mutex<()>>>;
+
 #[derive(Default)]
+struct PrincipalExportIdempotencyBucket {
+    order: VecDeque<String>,
+    entries: HashMap<String, CachedExportEntry>,
+}
+
 struct BoundedExportIdempotencyMap {
-    order: VecDeque<(String, String)>,
-    entries: HashMap<(String, String), CachedExportEntry>,
-    in_flight_locks: HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>,
+    per_principal_cap: usize,
+    max_tracked_principals: usize,
+    principal_order: VecDeque<String>,
+    principals: HashMap<String, PrincipalExportIdempotencyBucket>,
+    in_flight_locks: HashMap<String, PrincipalExportInFlightLocks>,
+    owner_generation_order: VecDeque<String>,
     owner_generations: HashMap<String, u64>,
 }
 
+impl Default for BoundedExportIdempotencyMap {
+    fn default() -> Self {
+        Self {
+            per_principal_cap: MAX_IDEMPOTENCY_ENTRIES,
+            max_tracked_principals: MAX_TRACKED_PRINCIPALS,
+            principal_order: VecDeque::new(),
+            principals: HashMap::new(),
+            in_flight_locks: HashMap::new(),
+            owner_generation_order: VecDeque::new(),
+            owner_generations: HashMap::new(),
+        }
+    }
+}
+
 impl BoundedExportIdempotencyMap {
+    fn principal_has_active_locks(&self, principal_id: &str) -> bool {
+        self.in_flight_locks
+            .get(principal_id)
+            .is_some_and(|locks| locks.values().any(|lock| Arc::strong_count(lock) > 1))
+    }
+
+    fn touch_principal(&mut self, principal_id: &str) {
+        if let Some(pos) = self.principal_order.iter().position(|p| p == principal_id) {
+            self.principal_order.remove(pos);
+        }
+        self.principal_order.push_back(principal_id.to_owned());
+    }
+
+    fn evict_one_principal_if_full(&mut self, incoming_principal: &str) {
+        if self.principals.contains_key(incoming_principal) {
+            return;
+        }
+        while self.principals.len() >= self.max_tracked_principals {
+            let victim_pos = self
+                .principal_order
+                .iter()
+                .position(|p| {
+                    !self.principal_has_active_locks(p)
+                        && self.principals.get(p).is_none_or(|b| b.entries.is_empty())
+                })
+                .or_else(|| {
+                    self.principal_order
+                        .iter()
+                        .position(|p| !self.principal_has_active_locks(p))
+                })
+                .or_else(|| (!self.principal_order.is_empty()).then_some(0));
+            let Some(pos) = victim_pos else {
+                break;
+            };
+            if let Some(victim) = self.principal_order.remove(pos) {
+                self.principals.remove(&victim);
+                if !self.principal_has_active_locks(&victim) {
+                    self.in_flight_locks.remove(&victim);
+                }
+            }
+        }
+    }
+
     fn get(&self, key: &(String, String)) -> Option<&CachedExportEntry> {
-        self.entries.get(key)
+        let bucket = self.principals.get(&key.0)?;
+        bucket.entries.get(&key.1)
     }
 
     fn owner_generation(&self, owner_principal_id: &str) -> u64 {
@@ -115,6 +184,38 @@ impl BoundedExportIdempotencyMap {
     }
 
     fn bump_owner_generation(&mut self, owner_principal_id: &str) {
+        if !self.owner_generations.contains_key(owner_principal_id) {
+            while self.owner_generations.len() >= self.max_tracked_principals {
+                let victim_pos = self
+                    .owner_generation_order
+                    .iter()
+                    .position(|p| {
+                        !self.principal_has_active_locks(p) && !self.principals.contains_key(p)
+                    })
+                    .or_else(|| {
+                        self.owner_generation_order
+                            .iter()
+                            .position(|p| !self.principal_has_active_locks(p))
+                    })
+                    .or_else(|| (!self.owner_generation_order.is_empty()).then_some(0));
+                let Some(pos) = victim_pos else {
+                    break;
+                };
+                if let Some(victim) = self.owner_generation_order.remove(pos) {
+                    self.owner_generations.remove(&victim);
+                }
+            }
+            self.owner_generation_order
+                .push_back(owner_principal_id.to_owned());
+        } else if let Some(pos) = self
+            .owner_generation_order
+            .iter()
+            .position(|p| p == owner_principal_id)
+        {
+            self.owner_generation_order.remove(pos);
+            self.owner_generation_order
+                .push_back(owner_principal_id.to_owned());
+        }
         let generation = self
             .owner_generations
             .entry(owner_principal_id.to_owned())
@@ -123,17 +224,43 @@ impl BoundedExportIdempotencyMap {
     }
 
     fn key_lock(&mut self, key: (String, String)) -> Arc<tokio::sync::Mutex<()>> {
-        if self.in_flight_locks.len() >= MAX_IDEMPOTENCY_ENTRIES
-            && !self.in_flight_locks.contains_key(&key)
+        if self.in_flight_locks.len() >= self.max_tracked_principals
+            && !self.in_flight_locks.contains_key(&key.0)
         {
-            self.in_flight_locks
-                .retain(|_, lock| Arc::strong_count(lock) > 1);
+            self.in_flight_locks.retain(|_, locks| {
+                locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+                !locks.is_empty()
+            });
+        }
+        let principal_locks = self.in_flight_locks.entry(key.0).or_default();
+        let idem_key = key.1;
+        if principal_locks.len() >= self.per_principal_cap
+            && !principal_locks.contains_key(&idem_key)
+        {
+            principal_locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         }
         Arc::clone(
-            self.in_flight_locks
-                .entry(key)
+            principal_locks
+                .entry(idem_key)
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    fn prune_idle_lock(&mut self, principal_id: &str, idem_key: &str) {
+        let remove_principal = if let Some(locks) = self.in_flight_locks.get_mut(principal_id) {
+            let remove_key = locks
+                .get(idem_key)
+                .is_some_and(|lock| Arc::strong_count(lock) == 1);
+            if remove_key {
+                locks.remove(idem_key);
+            }
+            locks.is_empty()
+        } else {
+            false
+        };
+        if remove_principal {
+            self.in_flight_locks.remove(principal_id);
+        }
     }
 
     fn insert(
@@ -145,31 +272,43 @@ impl BoundedExportIdempotencyMap {
         if self.owner_generation(&key.0) != expected_generation {
             entry.outcome = CachedExportOutcome::Revoked;
         }
-        if !self.entries.contains_key(&key) {
-            if self.entries.len() >= MAX_IDEMPOTENCY_ENTRIES {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.entries.remove(&oldest);
-                }
+        self.evict_one_principal_if_full(&key.0);
+        self.touch_principal(&key.0);
+        let bucket = self.principals.entry(key.0).or_default();
+        let idem_key = key.1;
+        if !bucket.entries.contains_key(&idem_key) {
+            while bucket.entries.len() >= self.per_principal_cap {
+                let Some(oldest) = bucket.order.pop_front() else {
+                    break;
+                };
+                bucket.entries.remove(&oldest);
             }
-            self.order.push_back(key.clone());
+            bucket.order.push_back(idem_key.clone());
         }
-        self.entries.insert(key, entry);
+        bucket.entries.insert(idem_key, entry);
     }
 
     fn has_live_entries_for_owner(&self, owner_principal_id: &str) -> bool {
-        self.entries.iter().any(|((owner, _), entry)| {
-            owner == owner_principal_id && matches!(entry.outcome, CachedExportOutcome::Response(_))
-        })
+        self.principals
+            .get(owner_principal_id)
+            .is_some_and(|bucket| {
+                bucket
+                    .entries
+                    .values()
+                    .any(|entry| matches!(entry.outcome, CachedExportOutcome::Response(_)))
+            })
     }
 
     fn sweep_stale_owner_epochs(&mut self, owner_principal_id: &str, current_epoch: u64) {
         let mut revoked_any = false;
-        for ((owner, _), entry) in &mut self.entries {
-            if owner == owner_principal_id && entry.revocation_epoch != current_epoch {
-                if !matches!(entry.outcome, CachedExportOutcome::Revoked) {
-                    revoked_any = true;
+        if let Some(bucket) = self.principals.get_mut(owner_principal_id) {
+            for entry in bucket.entries.values_mut() {
+                if entry.revocation_epoch != current_epoch {
+                    if !matches!(entry.outcome, CachedExportOutcome::Revoked) {
+                        revoked_any = true;
+                    }
+                    entry.outcome = CachedExportOutcome::Revoked;
                 }
-                entry.outcome = CachedExportOutcome::Revoked;
             }
         }
         if revoked_any {
@@ -179,8 +318,8 @@ impl BoundedExportIdempotencyMap {
 
     fn invalidate_owner(&mut self, owner_principal_id: &str) {
         self.bump_owner_generation(owner_principal_id);
-        for ((owner, _), entry) in &mut self.entries {
-            if owner == owner_principal_id {
+        if let Some(bucket) = self.principals.get_mut(owner_principal_id) {
+            for entry in bucket.entries.values_mut() {
                 entry.outcome = CachedExportOutcome::Revoked;
             }
         }
@@ -1279,16 +1418,38 @@ fn safe_lifecycle_request_instance(path: &str) -> String {
 // Idempotency helpers
 // ============================================================================
 
+struct ExportIdempotencyLockGuard {
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    cache: ExportIdempotencyCache,
+    principal_id: String,
+    idem_key: String,
+}
+
+impl Drop for ExportIdempotencyLockGuard {
+    fn drop(&mut self) {
+        self.guard.take();
+        if let Ok(mut map) = self.cache.lock() {
+            map.prune_idle_lock(&self.principal_id, &self.idem_key);
+        }
+    }
+}
+
 async fn acquire_idempotency_lock(
     cache: &ExportIdempotencyCache,
     principal_id: &str,
     key: &str,
-) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+) -> Option<ExportIdempotencyLockGuard> {
     let lock = {
         let mut guard = cache.lock().ok()?;
         guard.key_lock((principal_id.to_owned(), key.to_owned()))
     };
-    Some(lock.lock_owned().await)
+    let owned = lock.lock_owned().await;
+    Some(ExportIdempotencyLockGuard {
+        guard: Some(owned),
+        cache: Arc::clone(cache),
+        principal_id: principal_id.to_owned(),
+        idem_key: key.to_owned(),
+    })
 }
 
 fn current_owner_generation(cache: &ExportIdempotencyCache, principal_id: &str) -> u64 {
@@ -1647,5 +1808,36 @@ mod tests {
         )
         .expect("replayed tombstone must respond");
         assert_eq!(replayed.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn export_idempotency_bounds_principals_generations_and_prunes_idle_locks() {
+        let cache: ExportIdempotencyCache =
+            Arc::new(Mutex::new(BoundedExportIdempotencyMap::default()));
+        let fingerprint = fingerprint_export_request(PrivacyExportFormat::Json, None, false, false);
+        for i in 0..(MAX_TRACKED_PRINCIPALS + 10) {
+            let pid = format!("prn_exp_scale_{i:04}");
+            let key = format!("idem_exp_{i:04}");
+            {
+                let _lock = acquire_idempotency_lock(&cache, &pid, &key)
+                    .await
+                    .expect("acquire export lock");
+                let owner_gen = current_owner_generation(&cache, &pid);
+                store_export_idempotency(
+                    &cache,
+                    &pid,
+                    &key,
+                    fingerprint,
+                    1,
+                    owner_gen,
+                    serde_json::json!({ "export_id": format!("exp_{i:04}") }),
+                );
+            }
+            cache.lock().expect("lock cache").invalidate_owner(&pid);
+        }
+        let guard = cache.lock().expect("lock cache");
+        assert!(guard.principals.len() <= MAX_TRACKED_PRINCIPALS);
+        assert!(guard.owner_generations.len() <= MAX_TRACKED_PRINCIPALS);
+        assert_eq!(guard.in_flight_locks.len(), 0);
     }
 }
