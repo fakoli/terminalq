@@ -3,6 +3,8 @@
 use crate::auth::{AuthState, LOCAL_OWNER_DISPLAY_NAME, LOCAL_OWNER_PRINCIPAL_ID};
 use crate::config::AppConfig;
 use crate::health::{APPLICATION_VERSION, HealthReport, HealthStatus, LiveDependencies};
+use crate::live_night_wire::LiveNightWireService;
+use crate::live_portfolio::LivePortfolioService;
 use axum::Extension;
 use axum::Router;
 use axum::extract::Path;
@@ -247,7 +249,7 @@ pub async fn initialize_services_with_ownership_and_preferences(
     if matches!(config.mode, crate::config::Mode::Synthetic) {
         let live_store = config.live_root.join("store.sqlite3");
         if let Ok(store) = SyntheticSubmissionStore::from_isolated_paths_with_store(
-            &config.store_path(),
+            config.store_path(),
             &live_store,
             mutations.clone(),
         ) {
@@ -419,6 +421,28 @@ pub fn router_with_auth_and_sse(
     router_with_optional_services(config, live, auth, None, Some(sse), None, None, None)
 }
 
+/// Builds the live-mode router with explicit [`LivePortfolioService`] and
+/// [`LiveNightWireService`] handles for production wiring and recorded-HTTP
+/// live integration tests.
+pub fn router_with_auth_and_live(
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    live_portfolio: LivePortfolioService,
+    live_night_wire: Option<LiveNightWireService>,
+) -> Router {
+    router_with_components(
+        config,
+        live,
+        auth,
+        None,
+        None,
+        None,
+        live_portfolio,
+        live_night_wire,
+    )
+}
+
 /// Builds the production router and retains the publishing mutation store used
 /// by future mutation handlers alongside the shared SSE hub.
 pub fn router_with_auth_and_services(
@@ -491,9 +515,34 @@ fn router_with_optional_services(
         }
         crate::config::Mode::Live => None,
     };
-    router_with_components(config, live, auth, preferences, submission, sse)
+    let live_portfolio = LivePortfolioService::from_config(&config, live.clone());
+    let live_night_wire = match config.mode {
+        crate::config::Mode::Live => {
+            Some(LiveNightWireService::from_portfolio(live_portfolio.clone()))
+        }
+        crate::config::Mode::Synthetic => None,
+    };
+    router_with_components(
+        config,
+        live,
+        auth,
+        preferences,
+        submission,
+        sse,
+        live_portfolio,
+        live_night_wire,
+    )
 }
 
+#[derive(serde::Serialize)]
+struct HealthEnvelope {
+    #[serde(flatten)]
+    report: HealthReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_providers: Option<Vec<terminalq_live::provider_health::ProviderHealthSummary>>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn router_with_components(
     config: AppConfig,
     live: LiveDependencies,
@@ -501,6 +550,8 @@ fn router_with_components(
     preferences: Option<terminalq_store::preferences::PreferenceStore>,
     submission: Option<NightWireSubmissionService>,
     sse: Option<crate::sse::SseService>,
+    live_portfolio: LivePortfolioService,
+    live_night_wire: Option<LiveNightWireService>,
 ) -> Router {
     let index_config = config.clone();
     let index_live = live.clone();
@@ -512,12 +563,19 @@ fn router_with_components(
 
     let health_config = config.clone();
     let health_live = live.clone();
+    let health_portfolio = live_portfolio.clone();
     let health = move || {
         let config = health_config.clone();
         let live = health_live.clone();
+        let portfolio = health_portfolio.clone();
         async move {
             let report = compute_report(config, live).await;
-            let body = serde_json::to_string(&report)
+            let live_providers = portfolio.evaluate_health_live_providers().await;
+            let envelope = HealthEnvelope {
+                report,
+                live_providers,
+            };
+            let body = serde_json::to_string(&envelope)
                 .unwrap_or_else(|_| "{\"status\":\"error\"}".to_owned());
             (
                 [
@@ -531,12 +589,19 @@ fn router_with_components(
 
     let diagnostics_config = config.clone();
     let diagnostics_live = live.clone();
+    let diagnostics_portfolio = live_portfolio.clone();
     let diagnostics = move || {
         let config = diagnostics_config.clone();
         let live = diagnostics_live.clone();
+        let portfolio = diagnostics_portfolio.clone();
         async move {
             let report = compute_report(config, live).await;
-            let body = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_owned());
+            let live_providers = portfolio.evaluate_health_live_providers().await;
+            let envelope = HealthEnvelope {
+                report,
+                live_providers,
+            };
+            let body = serde_json::to_string(&envelope).unwrap_or_else(|_| "{}".to_owned());
             (
                 [
                     (CONTENT_TYPE, "application/json"),
@@ -562,7 +627,8 @@ fn router_with_components(
         }
     };
 
-    let submission_snapshot = submission.is_some();
+    let live_room_routes_active = live_night_wire.is_some();
+    let submission_snapshot = submission.is_some() || live_room_routes_active;
     let submission_preferences = preferences.clone();
     let protected_routes = if submission_snapshot {
         crate::routes::router_without_snapshot(auth.clone(), preferences)
@@ -582,13 +648,19 @@ fn router_with_components(
         .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/mode", get(mode))
         .merge(protected_routes)
-        .merge(crate::submission::router(
+        .merge(crate::live_portfolio::router(auth.clone(), live_portfolio));
+
+    if let Some(live_nw) = live_night_wire {
+        app = app.merge(crate::live_night_wire::router(auth, live_nw));
+    } else {
+        app = app.merge(crate::submission::router(
             auth.clone(),
             submission,
             submission_preferences,
         ));
-    if let Some(sse) = sse {
-        app = app.merge(crate::sse::router(auth, sse));
+        if let Some(sse) = sse {
+            app = app.merge(crate::sse::router(auth, sse));
+        }
     }
     app.layer(middleware::from_fn(crate::routes::enforce_local_request))
 }

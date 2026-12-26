@@ -1,0 +1,1713 @@
+//! End-to-end TDD suite for `terminalq-07-live-intelligence:T708`:
+//! - `POST /api/v1/portfolio/imports` (CSV & JSON, RFC 9457 400/409, idempotency,
+//!   durable `portfolio.imported` SSE framing, read-only `ServiceBinding`)
+//! - `GET /api/v1/portfolio/imports/latest` (owner-scoped, 404 when empty, zero synthetic fallback)
+//! - `GET /api/v1/live/providers/status` & `Health.live_providers`
+//! - Live-mode Night Wire `POST /submissions`, `PATCH /mandate` (versioned re-briefing),
+//!   `GET /snapshot` (owner-only private disclosure isolation), `GET /events`, and
+//!   `RevocationBus` mid-run blocking
+//! - `--mode synthetic` 100% isolation and offline determinism
+//! - `cookieAuth`, loopback `Host`/`Origin`, spoof-header rejection, strict duplicate-key
+//!   JSON rejection, and `Cache-Control: no-store` enforcement.
+
+#![forbid(unsafe_code)]
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
+use axum::http::{HeaderMap, Method, Request, StatusCode};
+use chrono::{DateTime, NaiveDate, Utc};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use terminalq_api::auth::{
+    AuthState, LOCAL_OWNER_DISPLAY_NAME, LOCAL_OWNER_PRINCIPAL_ID, SessionPrincipal,
+};
+use terminalq_api::config::{AppConfig, Mode};
+use terminalq_api::health::LiveDependencies;
+use terminalq_api::live_night_wire::{
+    LiveNightWireOptions, LiveNightWireService, StaticLiveObservationSource,
+};
+use terminalq_api::live_portfolio::{
+    LIVE_PROVIDERS_STATUS_PATH, LivePortfolioService, PORTFOLIO_IMPORTS_LATEST_PATH,
+    PORTFOLIO_IMPORTS_PATH, PROBLEM_SAFE_DETAIL_PORTFOLIO_IMPORT_CONFLICT,
+    PROBLEM_SAFE_TYPE_PORTFOLIO_IMPORT_CONFLICT,
+};
+use terminalq_api::server::{router_with_auth, router_with_auth_and_live};
+use terminalq_finance::EvidenceSourceKind;
+use terminalq_live::adapters::{
+    ConsensusEstimate, EvidenceCacheStatus, EvidenceEnvelope, EvidenceFreshnessStatus,
+    FredObservation, FredSeriesPayload, LiveProviderKind, MarketQuote, OhlcvBar, OhlcvSeries,
+    SecFilingMetadata, SecFilingsPayload, SecFormType,
+};
+use terminalq_live::conflict_ledger::LiveObservationBatch;
+use terminalq_live::disclosure::{DenyAllDisclosureVerifier, DisclosureBarrier};
+use terminalq_live::orchestrator::{LiveNightWireOrchestrator, LiveOrchestratorConfig};
+use terminalq_live::portfolio_store::LIVE_PORTFOLIO_ROOM_ID;
+use terminalq_runtime::revocation_bus::RevocationBus as RuntimeRevocationBus;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+const TEST_MODEL_ID: &str = "anvil/llm.primary";
+const TEST_HOST: &str = "127.0.0.1:7313";
+const TEST_ORIGIN: &str = "http://127.0.0.1:7313";
+const LIVE_ROOM_ID: &str = "room_live_desk";
+const SECOND_OWNER_ID: &str = "prn_second_human";
+
+static NEXT_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn utc(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s)
+        .expect("valid RFC3339 timestamp")
+        .with_timezone(&Utc)
+}
+
+fn fixed_clock(ts: &str) -> Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> {
+    let fixed = utc(ts);
+    Arc::new(move || fixed)
+}
+
+struct ScratchHome {
+    root: PathBuf,
+}
+
+impl ScratchHome {
+    fn new(label: &str) -> Self {
+        let seq = NEXT_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut root = std::env::temp_dir();
+        root.push(format!("tq-live-api-{label}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create scratch home");
+        Self { root }
+    }
+
+    fn config(&self, mode: Mode) -> AppConfig {
+        let cfg = AppConfig::new(&self.root, mode);
+        seed_managed_layout(&cfg);
+        cfg
+    }
+}
+
+impl Drop for ScratchHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn seed_managed_layout(config: &AppConfig) {
+    #[cfg(unix)]
+    let private_dir = |path: &std::path::Path| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("dir 0700");
+    };
+    #[cfg(not(unix))]
+    let private_dir = |_: &std::path::Path| {};
+    #[cfg(unix)]
+    let private_file = |path: &std::path::Path| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("file 0600");
+    };
+    #[cfg(not(unix))]
+    let private_file = |_: &std::path::Path| {};
+
+    private_dir(&config.home);
+    for root in [&config.synthetic_root, &config.live_root] {
+        std::fs::create_dir_all(root).expect("mode root");
+        private_dir(root);
+        for leaf in ["data", "cache", "runtime"] {
+            std::fs::create_dir_all(root.join(leaf)).expect("managed leaf");
+            private_dir(&root.join(leaf));
+        }
+    }
+    let synthetic_cfg = config.synthetic_root.join("config.toml");
+    std::fs::write(&synthetic_cfg, "mode = \"synthetic\"\n").expect("synthetic config");
+    private_file(&synthetic_cfg);
+    let live_cfg = config.live_root.join("config.toml");
+    std::fs::write(&live_cfg, "mode = \"live\"\n").expect("live config");
+    private_file(&live_cfg);
+    let marker = config.home.join("environment.json");
+    std::fs::write(&marker, "{}\n").expect("env marker");
+    private_file(&marker);
+}
+
+fn owner_principal() -> SessionPrincipal {
+    SessionPrincipal {
+        principal_id: LOCAL_OWNER_PRINCIPAL_ID,
+        kind: "human",
+        display_name: LOCAL_OWNER_DISPLAY_NAME,
+        role: "owner",
+        owner_principal_id: None,
+    }
+}
+
+fn second_principal() -> SessionPrincipal {
+    SessionPrincipal {
+        principal_id: SECOND_OWNER_ID,
+        kind: "human",
+        display_name: "Second Member",
+        role: "member",
+        owner_principal_id: None,
+    }
+}
+
+fn test_auth(mode: Mode, principal: SessionPrincipal) -> (AuthState, String) {
+    let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
+    let auth = AuthState::from_bootstrap_secret_for_principal(&secret, mode, principal);
+    (auth, secret)
+}
+
+async fn bootstrap_cookie(app: &Router, secret: &str) -> String {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/session/bootstrap")
+                .header(HOST, TEST_HOST)
+                .header(ORIGIN, TEST_ORIGIN)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "secret": secret }).to_string()))
+                .expect("bootstrap request"),
+        )
+        .await
+        .expect("bootstrap response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let set_cookie = response
+        .headers()
+        .get(SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("Set-Cookie header");
+    set_cookie
+        .split(';')
+        .next()
+        .expect("tq_session cookie")
+        .to_owned()
+}
+
+async fn send_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    cookie: Option<&str>,
+    body: Option<String>,
+) -> (StatusCode, HeaderMap, Value) {
+    let mut builder = Request::builder()
+        .method(method.clone())
+        .uri(uri)
+        .header(HOST, TEST_HOST);
+    if method != Method::GET {
+        builder = builder
+            .header(ORIGIN, TEST_ORIGIN)
+            .header(CONTENT_TYPE, "application/json");
+    }
+    if let Some(c) = cookie {
+        builder = builder.header(COOKIE, c);
+    }
+    let req = builder
+        .body(body.map(Body::from).unwrap_or_else(Body::empty))
+        .expect("request");
+    let resp = app.clone().oneshot(req).await.expect("response");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("response body")
+        .to_bytes();
+    let json_val: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("expected JSON body for {uri} ({status}): {e}"));
+    (status, headers, json_val)
+}
+
+fn assert_no_store_headers(headers: &HeaderMap) {
+    assert_eq!(
+        headers.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+}
+
+fn assert_problem_headers(headers: &HeaderMap) {
+    assert_no_store_headers(headers);
+    assert_eq!(
+        headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/problem+json")
+    );
+}
+
+fn sample_csv_import_request(idempotency_key: &str) -> Value {
+    json!({
+        "source_format": "csv",
+        "account_label": "Local Test Portfolio Book (Read-Only)",
+        "as_of": "2026-12-22",
+        "currency": "USD",
+        "holdings_csv": "symbol,name,asset_class,quantity,market_value,currency,cost_basis,sector\nAAPL,Apple Inc.,single_name_equity,110,22000.00,USD,16500.00,Technology\nMSFT,Microsoft Corp.,single_name_equity,45,18000.00,USD,14200.00,Technology\nBND,Total Bond ETF,fixed_income_etf,500,40000.00,USD,39200.00,Fixed Income\nSGOV,0-3 Month Treasury ETF,cash,200,20000.00,USD,19980.00,Cash\n",
+        "target_mix": {
+            "equity_pct": 84.0,
+            "fixed_income_pct": 15.0,
+            "cash_pct": 1.0,
+            "single_name_cap_pct": 15.0
+        },
+        "watchlist": [
+            { "symbol": "NVDA", "label": "NVIDIA Corp.", "note": "Watchlist earnings catalyst" },
+            { "symbol": "TLT", "label": "20Y Treasury ETF", "note": null }
+        ],
+        "idempotency_key": idempotency_key
+    })
+}
+
+fn sample_json_import_request(idempotency_key: &str, expected_revision: Option<u64>) -> Value {
+    let mut payload = json!({
+        "source_format": "json",
+        "account_label": "Updated Local JSON Book",
+        "as_of": "2026-12-22",
+        "currency": "USD",
+        "holdings": [
+            {
+                "symbol": "MSFT",
+                "name": "Microsoft Corp.",
+                "asset_class": "single_name_equity",
+                "quantity": 40.0,
+                "market_value": 18000.0,
+                "currency": "USD",
+                "cost_basis": 14200.0,
+                "sector": "Information Technology"
+            },
+            {
+                "symbol": "VTI",
+                "name": "Vanguard Total Stock Market ETF",
+                "asset_class": "equity_etf",
+                "quantity": 250.0,
+                "market_value": 67000.0,
+                "currency": "USD",
+                "cost_basis": 58500.0,
+                "sector": "Broad Market"
+            },
+            {
+                "symbol": "SGOV",
+                "name": "iShares 0-3 Month Treasury Bond ETF",
+                "asset_class": "fixed_income_etf",
+                "quantity": 150.0,
+                "market_value": 15000.0,
+                "currency": "USD",
+                "cost_basis": 14985.0,
+                "sector": "Short Treasury"
+            }
+        ],
+        "target_mix": {
+            "equity_pct": 84.0,
+            "fixed_income_pct": 15.0,
+            "cash_pct": 1.0,
+            "single_name_cap_pct": 15.0
+        },
+        "idempotency_key": idempotency_key
+    });
+    if let Some(rev) = expected_revision {
+        payload["expected_revision"] = json!(rev);
+    }
+    payload
+}
+
+fn sample_live_observations(now: DateTime<Utc>) -> LiveObservationBatch {
+    let obs_time = utc("2026-12-22T21:00:00Z");
+    let mut batch = LiveObservationBatch::new();
+    batch.quotes.push(EvidenceEnvelope {
+        evidence_id: "ev_quote_aapl_primary".to_owned(),
+        provider_id: "quotes_primary".to_owned(),
+        provider_kind: LiveProviderKind::MarketQuotes,
+        source_name: "Quotes Primary".to_owned(),
+        source_kind: EvidenceSourceKind::MarketData,
+        locator: "https://quotes.example.test/v1/quote".to_owned(),
+        query: "symbol=AAPL".to_owned(),
+        observation_time: Some(obs_time),
+        retrieved_at: now,
+        freshness_status: EvidenceFreshnessStatus::Fresh,
+        cache_status: EvidenceCacheStatus::LiveFetch,
+        staleness_seconds: Some(300),
+        diagnostic_code: None,
+        diagnostic_summary: None,
+        payload: Some(MarketQuote {
+            symbol: "AAPL".to_owned(),
+            currency: "USD".to_owned(),
+            price: 200.00,
+            previous_close: Some(196.00),
+            day_open: Some(197.50),
+            day_high: Some(201.00),
+            day_low: Some(196.50),
+            volume: Some(42_000_000),
+            exchange: Some("NASDAQ".to_owned()),
+            market_state: Some("REGULAR".to_owned()),
+            observation_time: obs_time,
+        }),
+    });
+    batch.ohlcv.push(EvidenceEnvelope {
+        evidence_id: "ev_ohlcv_aapl_1y".to_owned(),
+        provider_id: "quotes_primary".to_owned(),
+        provider_kind: LiveProviderKind::MarketQuotes,
+        source_name: "Quotes Primary OHLCV".to_owned(),
+        source_kind: EvidenceSourceKind::MarketData,
+        locator: "https://quotes.example.test/v1/ohlcv".to_owned(),
+        query: "range=1y&symbol=AAPL".to_owned(),
+        observation_time: Some(obs_time),
+        retrieved_at: now,
+        freshness_status: EvidenceFreshnessStatus::Fresh,
+        cache_status: EvidenceCacheStatus::LiveFetch,
+        staleness_seconds: Some(300),
+        diagnostic_code: None,
+        diagnostic_summary: None,
+        payload: Some(OhlcvSeries {
+            symbol: "AAPL".to_owned(),
+            currency: "USD".to_owned(),
+            interval: "1d".to_owned(),
+            range: "1y".to_owned(),
+            split_adjusted: true,
+            observation_time: obs_time,
+            bars: vec![
+                OhlcvBar {
+                    date: NaiveDate::from_ymd_opt(2026, 1, 2).unwrap(),
+                    open: 180.0,
+                    high: 182.0,
+                    low: 179.0,
+                    close: 180.0,
+                    adjusted_close: 180.0,
+                    volume: 30_000_000,
+                },
+                OhlcvBar {
+                    date: NaiveDate::from_ymd_opt(2026, 12, 22).unwrap(),
+                    open: 197.5,
+                    high: 201.0,
+                    low: 196.5,
+                    close: 200.0,
+                    adjusted_close: 200.0,
+                    volume: 42_000_000,
+                },
+            ],
+        }),
+    });
+    batch.macro_series.push(EvidenceEnvelope {
+        evidence_id: "ev_fred_dgs10".to_owned(),
+        provider_id: "fred_macro".to_owned(),
+        provider_kind: LiveProviderKind::MacroFred,
+        source_name: "FRED DGS10".to_owned(),
+        source_kind: EvidenceSourceKind::MarketData,
+        locator: "https://fred.example.test/series/observations".to_owned(),
+        query: "series_id=DGS10".to_owned(),
+        observation_time: Some(obs_time),
+        retrieved_at: now,
+        freshness_status: EvidenceFreshnessStatus::Fresh,
+        cache_status: EvidenceCacheStatus::LiveFetch,
+        staleness_seconds: Some(300),
+        diagnostic_code: None,
+        diagnostic_summary: None,
+        payload: Some(FredSeriesPayload {
+            series_id: "DGS10".to_owned(),
+            units: Some("Percent".to_owned()),
+            frequency: Some("Daily".to_owned()),
+            observation_time: obs_time,
+            latest_value: 4.32,
+            observations: vec![FredObservation {
+                date: NaiveDate::from_ymd_opt(2026, 12, 22).unwrap(),
+                value: 4.32,
+                realtime_start: None,
+                realtime_end: None,
+            }],
+        }),
+    });
+    batch.sec_filings.push(EvidenceEnvelope {
+        evidence_id: "ev_sec_aapl_10k".to_owned(),
+        provider_id: "sec_edgar".to_owned(),
+        provider_kind: LiveProviderKind::SecEdgar,
+        source_name: "SEC EDGAR".to_owned(),
+        source_kind: EvidenceSourceKind::Filing,
+        locator: "https://sec.example.test/submissions/CIK0000320193.json".to_owned(),
+        query: "cik=0000320193".to_owned(),
+        observation_time: Some(obs_time),
+        retrieved_at: now,
+        freshness_status: EvidenceFreshnessStatus::Fresh,
+        cache_status: EvidenceCacheStatus::LiveFetch,
+        staleness_seconds: Some(300),
+        diagnostic_code: None,
+        diagnostic_summary: None,
+        payload: Some(SecFilingsPayload {
+            symbol: "AAPL".to_owned(),
+            cik: "0000320193".to_owned(),
+            observation_time: obs_time,
+            filings: vec![SecFilingMetadata {
+                accession_number: "0000320193-26-000106".to_owned(),
+                form_type: SecFormType::Form10K,
+                filing_date: NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+                report_date: Some(NaiveDate::from_ymd_opt(2026, 9, 26).unwrap()),
+                document_locator: Some("https://sec.example.test/aapl-10k.htm".to_owned()),
+                sections: Vec::new(),
+            }],
+        }),
+    });
+    batch.consensus_estimates.push(EvidenceEnvelope {
+        evidence_id: "ev_consensus_aapl_a".to_owned(),
+        provider_id: "sec_consensus_a".to_owned(),
+        provider_kind: LiveProviderKind::SecEdgar,
+        source_name: "Consensus A".to_owned(),
+        source_kind: EvidenceSourceKind::MarketData,
+        locator: "https://consensus-a.example.test/v1/eps".to_owned(),
+        query: "symbol=AAPL".to_owned(),
+        observation_time: Some(obs_time),
+        retrieved_at: now,
+        freshness_status: EvidenceFreshnessStatus::Fresh,
+        cache_status: EvidenceCacheStatus::LiveFetch,
+        staleness_seconds: Some(300),
+        diagnostic_code: None,
+        diagnostic_summary: None,
+        payload: Some(ConsensusEstimate {
+            symbol: "AAPL".to_owned(),
+            fiscal_period: "Q4 FY2026".to_owned(),
+            currency: "USD".to_owned(),
+            eps_estimate: 2.15,
+            revenue_estimate: Some(95_400_000_000.0),
+            analyst_count: Some(38),
+            estimate_as_of: obs_time,
+        }),
+    });
+    batch.consensus_estimates.push(EvidenceEnvelope {
+        evidence_id: "ev_consensus_aapl_b".to_owned(),
+        provider_id: "sec_consensus_b".to_owned(),
+        provider_kind: LiveProviderKind::SecEdgar,
+        source_name: "Consensus B".to_owned(),
+        source_kind: EvidenceSourceKind::MarketData,
+        locator: "https://consensus-b.example.test/v1/eps".to_owned(),
+        query: "symbol=AAPL".to_owned(),
+        observation_time: Some(obs_time),
+        retrieved_at: now,
+        freshness_status: EvidenceFreshnessStatus::Fresh,
+        cache_status: EvidenceCacheStatus::LiveFetch,
+        staleness_seconds: Some(300),
+        diagnostic_code: None,
+        diagnostic_summary: None,
+        payload: Some(ConsensusEstimate {
+            symbol: "AAPL".to_owned(),
+            fiscal_period: "Q4 FY2026".to_owned(),
+            currency: "USD".to_owned(),
+            eps_estimate: 2.18,
+            revenue_estimate: Some(95_400_000_000.0),
+            analyst_count: Some(36),
+            estimate_as_of: obs_time,
+        }),
+    });
+    batch
+}
+
+// ============================================================================
+// Offline Loopback Local Anvil Replay Server (127.0.0.1 only)
+// ============================================================================
+
+struct LoopbackAnvilServer {
+    endpoint_url: String,
+    call_count: Arc<AtomicU64>,
+    active_mode: Arc<AtomicBool>,
+    portfolio_ev_id: Arc<Mutex<String>>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl LoopbackAnvilServer {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback 127.0.0.1");
+        let port = listener.local_addr().expect("addr").port();
+        let endpoint_url = format!("http://127.0.0.1:{port}");
+        let call_count = Arc::new(AtomicU64::new(0));
+        let active_mode = Arc::new(AtomicBool::new(false));
+        let portfolio_ev_id = Arc::new(Mutex::new("ev_portfolio_placeholder".to_owned()));
+
+        let calls_ref = Arc::clone(&call_count);
+        let active_ref = Arc::clone(&active_mode);
+        let ev_ref = Arc::clone(&portfolio_ev_id);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = Arc::clone(&calls_ref);
+                let active = Arc::clone(&active_ref);
+                let ev_holder = Arc::clone(&ev_ref);
+                tokio::spawn(async move {
+                    let Some(raw_body) = read_http_body(&mut stream).await else {
+                        return;
+                    };
+                    let req_json: Value =
+                        serde_json::from_slice(&raw_body).unwrap_or_else(|_| json!({}));
+                    let user_content = req_json["messages"]
+                        .as_array()
+                        .and_then(|arr| arr.get(1))
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if user_content.is_empty() {
+                        // Simple health probe connection.
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                            .await;
+                        return;
+                    }
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let agent = detect_agent(user_content);
+                    let pev = ev_holder.lock().unwrap().clone();
+                    let is_active = active.load(Ordering::SeqCst);
+                    let draft = grounded_draft(&agent, &pev, is_active);
+                    let resp = json!({
+                        "id": "chatcmpl_live_api_tdd",
+                        "object": "chat.completion",
+                        "model": TEST_MODEL_ID,
+                        "choices": [{
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": serde_json::to_string(&draft).unwrap()
+                            }
+                        }],
+                        "usage": {
+                            "prompt_tokens": 110,
+                            "completion_tokens": 60,
+                            "total_tokens": 170
+                        }
+                    });
+                    let bytes = serde_json::to_vec(&resp).unwrap();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&bytes).await;
+                });
+            }
+        });
+
+        Self {
+            endpoint_url,
+            call_count,
+            active_mode,
+            portfolio_ev_id,
+            _task: task,
+        }
+    }
+
+    fn set_portfolio_evidence_id(&self, id: String) {
+        *self.portfolio_ev_id.lock().unwrap() = id;
+    }
+
+    fn set_active_mandate(&self, active: bool) {
+        self.active_mode.store(active, Ordering::SeqCst);
+    }
+
+    fn calls(&self) -> u64 {
+        self.call_count.load(Ordering::SeqCst)
+    }
+}
+
+async fn read_http_body(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end]);
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("content-length") {
+                val.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_length {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    Some(buf[header_end..header_end + content_length].to_vec())
+}
+
+fn detect_agent(user_content: &str) -> String {
+    for line in user_content.lines() {
+        if let Some(rest) = line.strip_prefix("AGENT:") {
+            if let Some(word) = rest.split_whitespace().next() {
+                return word.to_owned();
+            }
+        }
+    }
+    "UNKNOWN".to_owned()
+}
+
+fn grounded_draft(agent: &str, portfolio_ev_id: &str, active_cap_22: bool) -> Value {
+    match agent {
+        "MARA" => json!({
+            "summary": "10Y Treasury yield DGS10 sits at 4.32% while AAPL trades at $200.00.",
+            "observations": [
+                "FRED DGS10 latest yield is 4.32%.",
+                "AAPL market quote is $200.00 versus previous close $196.00."
+            ],
+            "interpretations": [
+                "TITLE: Rates & Dollar Backdrop",
+                "STANCE: neutral",
+                "Higher long-end rates keep duration sensitivity elevated."
+            ],
+            "citations": ["ev_fred_dgs10", "ev_quote_aapl_primary"]
+        }),
+        "VIGIL" if !active_cap_22 => json!({
+            "summary": "AAPL at 22.0% breaches the 15% balanced cap by 7.0 pts, requiring a $7,000 trim.",
+            "observations": [
+                "Live book total value is $100,000.00 with AAPL at $22,000.00 (22.0%).",
+                "Under Balanced 15% cap, AAPL exceeds limit by 7.0 pts (trim $7,000) and MSFT at 18.0% exceeds by 3.0 pts (trim $3,000)."
+            ],
+            "interpretations": [
+                "TITLE: Single-Name Cap Breach Dissent",
+                "STANCE: challenges",
+                "DISSENT: true",
+                "Concentration risk dominates heading into earnings."
+            ],
+            "citations": [portfolio_ev_id, "ev_quote_aapl_primary"]
+        }),
+        "VIGIL" => json!({
+            "summary": "Under Active 22% cap, AAPL at 22.0% and MSFT at 18.0% are within single-name limits.",
+            "observations": [
+                "Live book total value is $100,000.00 with AAPL at 22.0% and MSFT at 18.0%.",
+                "Active mandate raises single-name cap to 22%, clearing prior breaches."
+            ],
+            "interpretations": [
+                "TITLE: Active Mandate Cap Clearance",
+                "STANCE: supports",
+                "DISSENT: false",
+                "No forced trim is required under Active 22% cap."
+            ],
+            "citations": [portfolio_ev_id, "ev_quote_aapl_primary"]
+        }),
+        "QUILL" => json!({
+            "summary": "AAPL 10-K is filed and consensus EPS spans $2.15 to $2.18 across two feeds.",
+            "observations": [
+                "SEC EDGAR 10-K filing recorded for CIK 0000320193.",
+                "Consensus Q4 FY2026 EPS sits at $2.15 (38 analysts) vs $2.18 (36 analysts)."
+            ],
+            "interpretations": [
+                "TITLE: Filings & EPS Consensus",
+                "STANCE: supports",
+                "Providers diverge by $0.03 on Q4 EPS."
+            ],
+            "citations": ["ev_sec_aapl_10k", "ev_consensus_aapl_a", "ev_consensus_aapl_b"]
+        }),
+        "LEDGER" => json!({
+            "summary": "Conflict ledger flags a $0.03 EPS spread across consensus feeds.",
+            "observations": [
+                "Two consensus providers disagree on AAPL EPS ($2.15 vs $2.18, spread $0.03).",
+                "All live quotes and macro observations are fresh."
+            ],
+            "interpretations": [
+                "TITLE: Provenance & Conflict Audit",
+                "STANCE: neutral",
+                "EPS conflict is pinned to top ledger rows."
+            ],
+            "citations": ["ev_consensus_aapl_a", "ev_consensus_aapl_b", "ev_quote_aapl_primary"]
+        }),
+        "ATLAS" if !active_cap_22 => json!({
+            "summary": "AAPL at $200.00 sits at 22.0% against the 15% cap ($7,000 trim) with a $0.03 EPS feed conflict.",
+            "observations": [
+                "VIGIL dissents on single-name concentration: AAPL 22.0% breaches the 15% cap by 7.0 pts ($7,000 trim).",
+                "QUILL and LEDGER flag a $0.03 consensus EPS spread ($2.15 vs $2.18); MARA notes DGS10 at 4.32%."
+            ],
+            "interpretations": [
+                "HEADLINE: Trim AAPL toward 15% cap into earnings",
+                "VERDICT: Trim AAPL by $7,000",
+                "VERDICT_CODE: trim_to_cap",
+                "CONFIDENCE: Grounded · live",
+                "DISSENT: VIGIL challenges holding 22.0% AAPL above the 15% cap."
+            ],
+            "citations": [
+                portfolio_ev_id,
+                "ev_quote_aapl_primary",
+                "ev_fred_dgs10",
+                "ev_sec_aapl_10k",
+                "ev_consensus_aapl_a",
+                "ev_consensus_aapl_b"
+            ]
+        }),
+        _ => json!({
+            "summary": "Under Active 22% cap, AAPL at 22.0% ($200.00) sits within limit while $0.03 EPS conflict remains flagged.",
+            "observations": [
+                "VIGIL confirms AAPL 22.0% and MSFT 18.0% are within the Active 22% single-name cap.",
+                "LEDGER keeps the $0.03 EPS consensus spread ($2.15 vs $2.18) pinned while DGS10 holds at 4.32%."
+            ],
+            "interpretations": [
+                "HEADLINE: Hold AAPL within Active 22% cap and watch EPS spread",
+                "VERDICT: Hold within Active cap",
+                "VERDICT_CODE: hold_in_cap",
+                "CONFIDENCE: Grounded · live",
+                "DISSENT: None under Active 22% cap."
+            ],
+            "citations": [
+                portfolio_ev_id,
+                "ev_quote_aapl_primary",
+                "ev_fred_dgs10",
+                "ev_sec_aapl_10k",
+                "ev_consensus_aapl_a",
+                "ev_consensus_aapl_b"
+            ]
+        }),
+    }
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[tokio::test]
+async fn live_portfolio_import_emits_durable_sse_enforces_idempotency_and_conflicts() {
+    let home = ScratchHome::new("portfolio-import");
+    let config = home.config(Mode::Live);
+    let live_deps = LiveDependencies::default();
+    let portfolio = LivePortfolioService::from_config(&config, live_deps.clone())
+        .with_clock(fixed_clock("2026-12-22T22:00:00Z"));
+    let live_nw = LiveNightWireService::from_portfolio(portfolio.clone());
+
+    let (auth, owner_secret) = test_auth(Mode::Live, owner_principal());
+    let app = router_with_auth_and_live(
+        config.clone(),
+        live_deps,
+        auth,
+        portfolio.clone(),
+        Some(live_nw),
+    );
+    let cookie = bootstrap_cookie(&app, &owner_secret).await;
+
+    // 1. Before import: /latest returns 404 (never falls back to synthetic demo holdings).
+    let (status, headers, problem) = send_json(
+        &app,
+        Method::GET,
+        PORTFOLIO_IMPORTS_LATEST_PATH,
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_problem_headers(&headers);
+    assert_eq!(problem["code"], "not_found");
+
+    // 2. Import valid CSV book -> 201 Created with terminalq-finance valuation & zero bot grants.
+    let csv_req = sample_csv_import_request("pimp-key:0001");
+    let (status, headers, record) = send_json(
+        &app,
+        Method::POST,
+        PORTFOLIO_IMPORTS_PATH,
+        Some(&cookie),
+        Some(csv_req.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "import failed: {record}");
+    assert_no_store_headers(&headers);
+    assert_eq!(record["mode"], "live");
+    assert_eq!(record["source_format"], "csv");
+    assert_eq!(record["owner_principal_id"], LOCAL_OWNER_PRINCIPAL_ID);
+    assert_eq!(record["revision"], 1);
+    assert_eq!(record["holding_count"], 4);
+    assert_eq!(record["cap_eligible_count"], 2);
+    assert_eq!(record["watchlist_count"], 2);
+    assert_eq!(record["total_market_value"], 100_000.0);
+    assert_eq!(record["total_market_value_display"], "$100,000.00");
+    assert_eq!(record["read_only"], true);
+    assert_eq!(record["auto_granted_bot_count"], 0);
+    assert_eq!(record["idempotency_replayed"], false);
+    assert!(
+        record["vault_ref"]
+            .as_str()
+            .unwrap()
+            .starts_with("vlt_live_portfolio_")
+    );
+    assert_eq!(record["cap_status"]["status"], "over");
+    assert_eq!(record["cap_status"]["symbol"], "AAPL");
+    let first_import_id = record["import_id"].as_str().unwrap().to_owned();
+    let binding_id = record["provider_binding_id"].as_str().unwrap().to_owned();
+
+    // 3. Durable `portfolio.imported` SSE frame emitted on room_live_portfolio
+    //    contains ONLY metadata (ID, digest, counts) — ZERO holdings or dollar values!
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/rooms/{LIVE_PORTFOLIO_ROOM_ID}/events"))
+                .header(HOST, TEST_HOST)
+                .header(COOKIE, &cookie)
+                .header("Last-Event-ID", "0")
+                .body(Body::empty())
+                .expect("sse request"),
+        )
+        .await
+        .expect("sse response");
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert_eq!(
+        sse_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+    assert_no_store_headers(sse_resp.headers());
+    let mut sse_body = sse_resp.into_body();
+    let frame_bytes = sse_body
+        .frame()
+        .await
+        .expect("first SSE frame")
+        .expect("frame ok")
+        .into_data()
+        .expect("data chunk");
+    let frame_text = String::from_utf8(frame_bytes.to_vec()).expect("utf8 frame");
+    assert!(frame_text.starts_with("id: 1\nevent: portfolio.imported\ndata: "));
+    assert!(frame_text.ends_with("\n\n"));
+    let data_line = frame_text
+        .lines()
+        .find_map(|l| l.strip_prefix("data: "))
+        .expect("data line");
+    let envelope: Value = serde_json::from_str(data_line).expect("envelope JSON");
+    assert_eq!(envelope["event_type"], "portfolio.imported");
+    assert_eq!(envelope["entity_id"], first_import_id);
+    assert_eq!(envelope["entity_revision"], 1);
+    assert_eq!(envelope["payload"]["import_id"], first_import_id);
+    assert_eq!(envelope["payload"]["revision"], 1);
+    assert_eq!(envelope["payload"]["holding_count"], 4);
+    assert_eq!(envelope["payload"]["cap_eligible_count"], 2);
+    assert_eq!(envelope["payload"]["watchlist_count"], 2);
+    assert_eq!(envelope["payload"]["read_only"], true);
+    assert_eq!(envelope["payload"]["auto_granted_bot_count"], 0);
+    // Privacy invariant: NEVER leak holdings, symbols, or dollar totals in SSE payload!
+    assert!(envelope["payload"].get("holdings").is_none());
+    assert!(envelope["payload"].get("total_market_value").is_none());
+    assert!(!data_line.contains("AAPL"));
+    assert!(!data_line.contains("100000"));
+
+    // 4. Idempotent replay with identical key & payload -> 201 with idempotency_replayed: true.
+    let (status, _, replayed) = send_json(
+        &app,
+        Method::POST,
+        PORTFOLIO_IMPORTS_PATH,
+        Some(&cookie),
+        Some(csv_req.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(replayed["import_id"], first_import_id);
+    assert_eq!(replayed["revision"], 1);
+    assert_eq!(replayed["idempotency_replayed"], true);
+
+    // 5. Same key with DIFFERENT payload -> 409 PortfolioImportConflictProblem (conflicting_idempotency_key).
+    let conflicting = sample_json_import_request("pimp-key:0001", None);
+    let (status, headers, conflict) = send_json(
+        &app,
+        Method::POST,
+        PORTFOLIO_IMPORTS_PATH,
+        Some(&cookie),
+        Some(conflicting.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_problem_headers(&headers);
+    assert_eq!(
+        conflict["type"],
+        PROBLEM_SAFE_TYPE_PORTFOLIO_IMPORT_CONFLICT
+    );
+    assert_eq!(
+        conflict["detail"],
+        PROBLEM_SAFE_DETAIL_PORTFOLIO_IMPORT_CONFLICT
+    );
+    assert_eq!(conflict["code"], "conflicting_idempotency_key");
+    assert!(conflict.get("errors").is_none());
+
+    // 6. Stale expected_revision -> 409 PortfolioImportConflictProblem (stale_revision).
+    let stale_req = sample_json_import_request("pimp-key:0002", Some(0));
+    let (status, headers, stale_conflict) = send_json(
+        &app,
+        Method::POST,
+        PORTFOLIO_IMPORTS_PATH,
+        Some(&cookie),
+        Some(stale_req.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_problem_headers(&headers);
+    assert_eq!(stale_conflict["code"], "stale_revision");
+
+    // 7. Matching expected_revision: 1 with JSON holdings -> 201, revision: 2!
+    let json_req = sample_json_import_request("pimp-key:0003", Some(1));
+    let (status, _, record2) = send_json(
+        &app,
+        Method::POST,
+        PORTFOLIO_IMPORTS_PATH,
+        Some(&cookie),
+        Some(json_req.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "json import failed: {record2}");
+    assert_eq!(record2["revision"], 2);
+    assert_eq!(record2["source_format"], "json");
+    assert_eq!(record2["cap_eligible_count"], 1);
+    assert_eq!(record2["cap_status"]["symbol"], "MSFT");
+
+    // 8. GET /api/v1/portfolio/imports/latest returns revision 2, and binding filter works.
+    let (status, headers, latest) = send_json(
+        &app,
+        Method::GET,
+        PORTFOLIO_IMPORTS_LATEST_PATH,
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_no_store_headers(&headers);
+    assert_eq!(latest["revision"], 2);
+    assert_eq!(latest["import_id"], record2["import_id"]);
+
+    let (status, _, filtered_latest) = send_json(
+        &app,
+        Method::GET,
+        &format!("{PORTFOLIO_IMPORTS_LATEST_PATH}?provider_binding_id={binding_id}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(filtered_latest["import_id"], first_import_id);
+
+    // 9. Revoked provider_binding_id -> 409 PortfolioImportConflictProblem (binding_revoked).
+    portfolio
+        .mark_binding_revoked_in_live_store(LOCAL_OWNER_PRINCIPAL_ID, &binding_id)
+        .await
+        .expect("mark revoked");
+    let mut revoked_req = sample_json_import_request("pimp-key:0004", Some(2));
+    revoked_req["provider_binding_id"] = json!(binding_id);
+    let (status, headers, revoked_conflict) = send_json(
+        &app,
+        Method::POST,
+        PORTFOLIO_IMPORTS_PATH,
+        Some(&cookie),
+        Some(revoked_req.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_problem_headers(&headers);
+    assert_eq!(revoked_conflict["code"], "binding_revoked");
+
+    // 10. Principal-scoped idempotency: second principal can use the SAME key "pimp-key:0001"
+    //     without conflicting with owner's import, and owner's /latest remains untouched.
+    let (auth2, secret2) = test_auth(Mode::Live, second_principal());
+    let app2 =
+        router_with_auth_and_live(config, LiveDependencies::default(), auth2, portfolio, None);
+    let cookie2 = bootstrap_cookie(&app2, &secret2).await;
+    let second_req = sample_json_import_request("pimp-key:0001", None);
+    let (status, _, second_rec) = send_json(
+        &app2,
+        Method::POST,
+        PORTFOLIO_IMPORTS_PATH,
+        Some(&cookie2),
+        Some(second_req.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(second_rec["owner_principal_id"], SECOND_OWNER_ID);
+    assert_eq!(second_rec["revision"], 1);
+}
+
+#[tokio::test]
+async fn live_routes_enforce_auth_host_origin_spoof_headers_and_strict_400_validation() {
+    let home = ScratchHome::new("security-validation");
+    let config = home.config(Mode::Live);
+    let live_deps = LiveDependencies::default();
+    let portfolio = LivePortfolioService::from_config(&config, live_deps.clone())
+        .with_clock(fixed_clock("2026-12-22T22:00:00Z"));
+    let live_nw = LiveNightWireService::from_portfolio(portfolio.clone());
+    let (auth, secret) = test_auth(Mode::Live, owner_principal());
+    let app = router_with_auth_and_live(config, live_deps, auth, portfolio, Some(live_nw));
+    let cookie = bootstrap_cookie(&app, &secret).await;
+
+    // 1. Missing cookie -> 401 UnauthorizedProblem.
+    let (status, headers, body) =
+        send_json(&app, Method::GET, LIVE_PROVIDERS_STATUS_PATH, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_problem_headers(&headers);
+    assert_eq!(body["code"], "unauthorized");
+
+    // 2. Spoofed identity header (X-User-Id / X-Principal-Id / X-Acting-As) -> 403 Forbidden.
+    for spoof_header in [
+        "x-user-id",
+        "x-principal-id",
+        "x-acting-as",
+        "x-forwarded-user",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(LIVE_PROVIDERS_STATUS_PATH)
+                    .header(HOST, TEST_HOST)
+                    .header(COOKIE, &cookie)
+                    .header(spoof_header, "prn_attacker_human")
+                    .body(Body::empty())
+                    .expect("spoof request"),
+            )
+            .await
+            .expect("spoof response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "spoof header {spoof_header} must fail closed with 403"
+        );
+        assert_problem_headers(resp.headers());
+    }
+
+    // 3. Non-loopback Host -> 403 forbidden_host.
+    let host_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(LIVE_PROVIDERS_STATUS_PATH)
+                .header(HOST, "evil.example.test:7313")
+                .header(COOKIE, &cookie)
+                .body(Body::empty())
+                .expect("bad host"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(host_resp.status(), StatusCode::FORBIDDEN);
+    assert_problem_headers(host_resp.headers());
+
+    // 4. Cross-origin Origin on POST -> 403 forbidden_origin.
+    let origin_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(PORTFOLIO_IMPORTS_PATH)
+                .header(HOST, TEST_HOST)
+                .header(ORIGIN, "http://evil.example.test:7313")
+                .header(CONTENT_TYPE, "application/json")
+                .header(COOKIE, &cookie)
+                .body(Body::from("{}"))
+                .expect("bad origin"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(origin_resp.status(), StatusCode::FORBIDDEN);
+    assert_problem_headers(origin_resp.headers());
+
+    // 5. Duplicate JSON keys -> HTTP 400 (NEVER 422!) with code = duplicate_key.
+    let dup_json = r#"{"source_format":"json","source_format":"csv","account_label":"Dup","as_of":"2026-12-22","currency":"USD","holdings":[]}"#;
+    let (status, headers, body) = send_json(
+        &app,
+        Method::POST,
+        PORTFOLIO_IMPORTS_PATH,
+        Some(&cookie),
+        Some(dup_json.to_owned()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_problem_headers(&headers);
+    assert_eq!(body["errors"][0]["code"], "duplicate_key");
+
+    // 6. Future as_of date, mixed currencies, bad target mix sum, malformed CSV -> ALL 400 (never 422).
+    let invalid_cases = vec![
+        // Future as_of
+        json!({
+            "source_format": "json",
+            "account_label": "Future Book",
+            "as_of": "2027-01-15",
+            "currency": "USD",
+            "holdings": [{
+                "symbol": "AAPL", "name": "Apple", "asset_class": "single_name_equity",
+                "quantity": 10.0, "market_value": 2000.0, "currency": "USD"
+            }]
+        }),
+        // Mixed currencies
+        json!({
+            "source_format": "json",
+            "account_label": "Mixed Currency",
+            "as_of": "2026-12-22",
+            "currency": "USD",
+            "holdings": [
+                {"symbol": "AAPL", "name": "Apple", "asset_class": "single_name_equity", "quantity": 10.0, "market_value": 2000.0, "currency": "USD"},
+                {"symbol": "SAP", "name": "SAP", "asset_class": "single_name_equity", "quantity": 5.0, "market_value": 1000.0, "currency": "EUR"}
+            ]
+        }),
+        // Target mix sum != 100.0 +/- 0.1
+        json!({
+            "source_format": "json",
+            "account_label": "Bad Targets",
+            "as_of": "2026-12-22",
+            "currency": "USD",
+            "holdings": [{"symbol": "AAPL", "name": "Apple", "asset_class": "single_name_equity", "quantity": 10.0, "market_value": 2000.0, "currency": "USD"}],
+            "target_mix": {"equity_pct": 80.0, "fixed_income_pct": 10.0, "cash_pct": 5.0}
+        }),
+        // Malformed CSV (unclosed quote)
+        json!({
+            "source_format": "csv",
+            "account_label": "Broken CSV",
+            "as_of": "2026-12-22",
+            "currency": "USD",
+            "holdings_csv": "symbol,asset_class,market_value\n\"AAPL,single_name_equity,1000\n"
+        }),
+        // Both holdings and holdings_csv
+        json!({
+            "source_format": "json",
+            "account_label": "Both Formats",
+            "as_of": "2026-12-22",
+            "currency": "USD",
+            "holdings": [{"symbol": "AAPL", "name": "Apple", "asset_class": "single_name_equity", "quantity": 10.0, "market_value": 2000.0, "currency": "USD"}],
+            "holdings_csv": "symbol,asset_class,market_value\nAAPL,single_name_equity,2000\n"
+        }),
+    ];
+
+    for (idx, payload) in invalid_cases.into_iter().enumerate() {
+        let (status, headers, problem) = send_json(
+            &app,
+            Method::POST,
+            PORTFOLIO_IMPORTS_PATH,
+            Some(&cookie),
+            Some(payload.to_string()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "invalid case #{idx} must return 400 (never 422): {problem}"
+        );
+        assert_problem_headers(&headers);
+        assert_eq!(problem["code"], "validation_error");
+        assert!(problem["errors"].as_array().is_some_and(|e| !e.is_empty()));
+    }
+
+    // 7. Invalid query params on provider status -> 400 ValidationProblem.
+    let (status, headers, problem) = send_json(
+        &app,
+        Method::GET,
+        &format!("{LIVE_PROVIDERS_STATUS_PATH}?provider_kind=invalid_kind"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_problem_headers(&headers);
+    assert_eq!(problem["errors"][0]["field"], "provider_kind");
+}
+
+#[tokio::test]
+async fn live_unconfigured_states_report_explicit_health_and_503_without_synthetic_fallback() {
+    let home = ScratchHome::new("live-unconfigured");
+    let config = home.config(Mode::Live);
+    let live_deps = LiveDependencies::default();
+    let (auth, secret) = test_auth(Mode::Live, owner_principal());
+    let app = router_with_auth(config, live_deps, auth);
+    let cookie = bootstrap_cookie(&app, &secret).await;
+
+    // 1. Health in live mode exposes `live_providers` with explicit `unconfigured` entries.
+    let (status, headers, health) =
+        send_json(&app, Method::GET, "/api/v1/health", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_no_store_headers(&headers);
+    assert_eq!(health["mode"], "live");
+    assert_eq!(health["status"], "unconfigured");
+    let providers = health["live_providers"]
+        .as_array()
+        .expect("Health.live_providers present in live mode");
+    assert_eq!(providers.len(), 5);
+    assert!(providers.iter().all(|p| p["status"] == "unconfigured"));
+    assert!(providers.iter().all(|p| p["read_only"] == true));
+
+    // 2. GET /api/v1/live/providers/status reports overall_status: unconfigured, zero synthetic fallback.
+    let (status, headers, prov_status) = send_json(
+        &app,
+        Method::GET,
+        LIVE_PROVIDERS_STATUS_PATH,
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_no_store_headers(&headers);
+    assert_eq!(prov_status["mode"], "live");
+    assert_eq!(prov_status["synthetic_fallback_allowed"], false);
+    assert_eq!(prov_status["paid_api_disabled"], true);
+    assert_eq!(prov_status["portfolio_configured"], false);
+    assert_eq!(prov_status["overall_status"], "unconfigured");
+    assert_eq!(prov_status["providers"].as_array().unwrap().len(), 5);
+
+    // Query filters narrow results cleanly.
+    let (status, _, filtered) = send_json(
+        &app,
+        Method::GET,
+        &format!("{LIVE_PROVIDERS_STATUS_PATH}?provider_kind=local_portfolio&status=unconfigured"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(filtered["providers"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["providers"][0]["provider_id"], "local_portfolio");
+
+    // 3. Live Night Wire submission and mandate PATCH fail closed with 503 when unconfigured.
+    let (sub_status, sub_headers, sub_problem) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/submissions"),
+        Some(&cookie),
+        Some(
+            json!({
+                "prompt": "Analyze my live book concentration risk.",
+                "idempotency_key": "live-unconf:0001"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(sub_status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_problem_headers(&sub_headers);
+    assert_eq!(sub_problem["code"], "store_unavailable");
+
+    let (mandate_status, mandate_headers, mandate_problem) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/mandate"),
+        Some(&cookie),
+        Some(json!({ "risk_band": "conservative" }).to_string()),
+    )
+    .await;
+    assert_eq!(mandate_status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_problem_headers(&mandate_headers);
+    assert_eq!(mandate_problem["code"], "store_unavailable");
+}
+
+#[tokio::test]
+async fn live_night_wire_end_to_end_submission_mandate_rebrief_privacy_and_revocation() {
+    let home = ScratchHome::new("live-night-wire-e2e");
+    let config = home.config(Mode::Live);
+    let now_str = "2026-12-22T22:00:00Z";
+    let now = utc(now_str);
+
+    // Start offline loopback local Anvil replay server (127.0.0.1:0).
+    let anvil = LoopbackAnvilServer::start().await;
+    let live_deps = LiveDependencies {
+        opt_in: true,
+        endpoint: Some(anvil.endpoint_url.clone()),
+    };
+
+    let runtime_bus = RuntimeRevocationBus::new();
+    let portfolio = LivePortfolioService::from_config(&config, live_deps.clone())
+        .with_revocation_bus(Arc::clone(&runtime_bus))
+        .with_clock(fixed_clock(now_str));
+
+    let barrier = Arc::new(DisclosureBarrier::new(
+        Arc::clone(&runtime_bus),
+        Arc::new(DenyAllDisclosureVerifier),
+    ));
+    let orch_cfg = LiveOrchestratorConfig::loopback(&anvil.endpoint_url, TEST_MODEL_ID);
+    let orchestrator =
+        Arc::new(LiveNightWireOrchestrator::new(orch_cfg, barrier).expect("live orchestrator"));
+
+    let obs_source = Arc::new(StaticLiveObservationSource::new(sample_live_observations(
+        now,
+    )));
+    let live_nw = LiveNightWireService::with_components(
+        portfolio.clone(),
+        Some(orchestrator),
+        obs_source,
+        LiveNightWireOptions::default(),
+    );
+    live_nw
+        .register_room(
+            LIVE_ROOM_ID,
+            "Live Night Wire Desk",
+            LOCAL_OWNER_PRINCIPAL_ID,
+        )
+        .await;
+    // Also authorize a second non-owner human member in LIVE_ROOM_ID to test OwnerOnly isolation.
+    portfolio.authorize_room_member(LIVE_ROOM_ID, SECOND_OWNER_ID);
+
+    let (auth, owner_secret) = test_auth(Mode::Live, owner_principal());
+    let app = router_with_auth_and_live(
+        config.clone(),
+        live_deps.clone(),
+        auth,
+        portfolio.clone(),
+        Some(live_nw.clone()),
+    );
+    let cookie = bootstrap_cookie(&app, &owner_secret).await;
+
+    // 1. Before importing portfolio: submission fails closed with 503 even though local Anvil is up.
+    let (status, _, problem) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/submissions"),
+        Some(&cookie),
+        Some(
+            json!({
+                "prompt": "Review AAPL concentration before earnings.",
+                "idempotency_key": "live-sub:no-book"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(problem["code"], "store_unavailable");
+    assert_eq!(
+        anvil.calls(),
+        0,
+        "must never call Anvil without a live book"
+    );
+
+    // 2. Import live CSV portfolio ($100,000 book, distinct from synthetic $121,890.05).
+    let (status, _, imported) = send_json(
+        &app,
+        Method::POST,
+        PORTFOLIO_IMPORTS_PATH,
+        Some(&cookie),
+        Some(sample_csv_import_request("live-e2e-import:0001").to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let content_sha256 = imported["content_sha256"].as_str().unwrap();
+    let binding_id = imported["provider_binding_id"].as_str().unwrap().to_owned();
+    let expected_portfolio_ev_id = format!("ev_portfolio_{}", &content_sha256[..12]);
+    anvil.set_portfolio_evidence_id(expected_portfolio_ev_id);
+
+    // 3. Health + provider status now report local_portfolio and local_anvil as healthy!
+    let (status, _, health) = send_json(&app, Method::GET, "/api/v1/health", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health["status"], "ready");
+    let lp = health["live_providers"].as_array().unwrap();
+    assert_eq!(
+        lp.iter()
+            .find(|p| p["provider_id"] == "local_portfolio")
+            .unwrap()["status"],
+        "healthy"
+    );
+    assert_eq!(
+        lp.iter()
+            .find(|p| p["provider_id"] == "local_anvil")
+            .unwrap()["status"],
+        "healthy"
+    );
+
+    // 4. Run live Night Wire submission over identical `/api/v1/rooms/{room_id}/submissions`.
+    let sub_body = json!({
+        "prompt": "Review AAPL concentration risk heading into Q4 earnings.",
+        "idempotency_key": "live-sub:0001",
+        "expected_revision": 0
+    });
+    let (status, headers, sub_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/submissions"),
+        Some(&cookie),
+        Some(sub_body.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "live submission failed: {sub_res}");
+    assert_no_store_headers(&headers);
+    assert_eq!(sub_res["status"], "filed");
+    assert_eq!(sub_res["room_id"], LIVE_ROOM_ID);
+    assert_eq!(sub_res["revision"], 1);
+    assert_eq!(sub_res["dispatches"].as_array().unwrap().len(), 4);
+    assert!(sub_res["lede"].as_str().unwrap().contains("$7,000"));
+    assert_eq!(anvil.calls(), 5, "4 specialists + 1 ATLAS Chief");
+
+    // 5. Idempotent replay returns exact SubmissionResult with ZERO additional LLM calls.
+    let (status, _, replayed_sub) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/submissions"),
+        Some(&cookie),
+        Some(sub_body.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replayed_sub, sub_res);
+    assert_eq!(anvil.calls(), 5, "idempotent replay must not invoke Anvil");
+
+    // 6. Conflicting idempotency key -> 409 SubmissionConflictProblem.
+    let (status, headers, conflict_sub) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/submissions"),
+        Some(&cookie),
+        Some(
+            json!({
+                "prompt": "Different prompt under same key",
+                "idempotency_key": "live-sub:0001"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_problem_headers(&headers);
+    assert_eq!(conflict_sub["code"], "conflicting_idempotency_key");
+
+    // 7. Owner snapshot reflects live book ($100,000, NEVER synthetic $121,890.05) + conflict-first ledger.
+    let (status, _, owner_snap) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/snapshot"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(owner_snap["mode"], "live");
+    assert_eq!(owner_snap["synthetic"], false);
+    let artifacts = owner_snap["artifacts"].as_array().unwrap();
+    let book = artifacts
+        .iter()
+        .find(|a| a["kind"] == "book" && a["status"] == "current")
+        .expect("owner sees live book artifact");
+    assert_eq!(book["totals"]["market_value"], 100_000.0);
+    assert_ne!(book["totals"]["market_value"], 121_890.05);
+    let ledger = artifacts
+        .iter()
+        .find(|a| a["kind"] == "ledger" && a["status"] == "current")
+        .expect("live conflict-first ledger");
+    assert_eq!(ledger["conflict_count"], 1);
+    assert_eq!(ledger["entries"].as_array().unwrap().len(), 0);
+    assert!(
+        ledger["provenance_entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take(3)
+            .any(|row| row["status"] == "flag"),
+        "EPS conflict must be pinned in top 3 provenance rows"
+    );
+
+    // 8. OwnerOnly disclosure barrier: non-owner room member MUST NOT see private book or private VIGIL/ATLAS outputs.
+    let (auth_member, member_secret) = test_auth(Mode::Live, second_principal());
+    let app_member = router_with_auth_and_live(
+        config,
+        live_deps,
+        auth_member,
+        portfolio,
+        Some(live_nw.clone()),
+    );
+    let member_cookie = bootstrap_cookie(&app_member, &member_secret).await;
+    let (status, _, member_snap) = send_json(
+        &app_member,
+        Method::GET,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/snapshot"),
+        Some(&member_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !member_snap["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "book"),
+        "non-owner must not see owner's private book"
+    );
+    assert!(
+        !member_snap["contributions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["author"]["principal_id"] == "prn_vigil_bot"),
+        "unapproved private VIGIL portfolio dispatch must remain OwnerOnly"
+    );
+
+    // 9. No-op PATCH /mandate (already balanced/10y/usdm) -> changed: false, zero LLM calls.
+    let (status, _, noop_res) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/mandate"),
+        Some(&cookie),
+        Some(
+            json!({
+                "risk_band": "balanced",
+                "expected_revision": 1,
+                "idempotency_key": "live-mandate:noop"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(noop_res["changed"], false);
+    assert_eq!(noop_res["rebrief_status"], "unchanged");
+    assert_eq!(anvil.calls(), 5, "no-op mandate must not invoke Anvil");
+
+    // 10. Effective PATCH /mandate (risk_band -> active) -> versioned re-briefing preserving v1!
+    anvil.set_active_mandate(true);
+    let (status, headers, mandate_res) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/mandate"),
+        Some(&cookie),
+        Some(
+            json!({
+                "risk_band": "active",
+                "expected_revision": 1,
+                "idempotency_key": "live-mandate:active"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "live mandate PATCH failed: {mandate_res}"
+    );
+    assert_no_store_headers(&headers);
+    assert_eq!(mandate_res["changed"], true);
+    assert_eq!(mandate_res["rebrief_status"], "completed");
+    assert_eq!(mandate_res["mandate"]["risk_band"], "active");
+    assert_eq!(mandate_res["superseded_artifact_id"], "mandate_live_0001");
+    assert_eq!(mandate_res["briefing_artifact_id"], "brief_live_0002");
+    assert_eq!(anvil.calls(), 10, "rebrief convened 5 grounded agents");
+    assert_eq!(live_nw.briefing_history_len(LIVE_ROOM_ID).await, 1);
+
+    // Verify both briefing versions exist in snapshot (v1 superseded, v2 current superseding v1).
+    let (status, _, post_rebrief_snap) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/snapshot"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let briefings: Vec<&Value> = post_rebrief_snap["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["kind"] == "briefing")
+        .collect();
+    assert_eq!(briefings.len(), 2);
+    assert_eq!(briefings[0]["artifact_id"], "brief_live_0001");
+    assert_eq!(briefings[0]["status"], "superseded");
+    assert_eq!(briefings[1]["artifact_id"], "brief_live_0002");
+    assert_eq!(briefings[1]["status"], "current");
+    assert_eq!(briefings[1]["version"], 2);
+    assert_eq!(briefings[1]["supersedes"], "brief_live_0001");
+
+    // 11. Mid-run RevocationBus barrier blocks subsequent live convening immediately with 403!
+    let _ = runtime_bus.revoke_service_binding(&binding_id, now);
+    let (status, headers, revoked_res) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/submissions"),
+        Some(&cookie),
+        Some(
+            json!({
+                "prompt": "Re-evaluate after binding revocation.",
+                "idempotency_key": "live-sub:after-revoke"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_problem_headers(&headers);
+    assert_eq!(revoked_res["code"], "forbidden");
+    assert_eq!(
+        anvil.calls(),
+        10,
+        "revoked binding must stop execution before calling Anvil"
+    );
+}
+
+#[tokio::test]
+async fn synthetic_mode_keeps_live_routes_inactive_and_omits_health_live_providers() {
+    let home = ScratchHome::new("synthetic-isolation");
+    let config = home.config(Mode::Synthetic);
+    let (auth, secret) = test_auth(Mode::Synthetic, owner_principal());
+    let app = router_with_auth(config, LiveDependencies::default(), auth);
+    let cookie = bootstrap_cookie(&app, &secret).await;
+
+    // 1. Health omits `live_providers` in synthetic mode.
+    let (status, headers, health) =
+        send_json(&app, Method::GET, "/api/v1/health", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_no_store_headers(&headers);
+    assert_eq!(health["mode"], "synthetic");
+    assert_eq!(health["status"], "ready");
+    assert!(
+        health.get("live_providers").is_none(),
+        "Health.live_providers must be omitted in synthetic mode"
+    );
+
+    // 2. POST /api/v1/portfolio/imports fails closed with 409 mode_conflict.
+    let (status, headers, conflict) = send_json(
+        &app,
+        Method::POST,
+        PORTFOLIO_IMPORTS_PATH,
+        Some(&cookie),
+        Some(sample_csv_import_request("syn-mode-key:0001").to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_problem_headers(&headers);
+    assert_eq!(
+        conflict["type"],
+        PROBLEM_SAFE_TYPE_PORTFOLIO_IMPORT_CONFLICT
+    );
+    assert_eq!(conflict["code"], "mode_conflict");
+
+    // 3. GET /api/v1/portfolio/imports/latest returns 404 (never leaks synthetic book).
+    let (status, headers, problem) = send_json(
+        &app,
+        Method::GET,
+        PORTFOLIO_IMPORTS_LATEST_PATH,
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_problem_headers(&headers);
+    assert_eq!(problem["code"], "not_found");
+
+    // 4. GET /api/v1/live/providers/status reports synthetic mode + all unconfigured offline.
+    let (status, headers, prov_status) = send_json(
+        &app,
+        Method::GET,
+        LIVE_PROVIDERS_STATUS_PATH,
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_no_store_headers(&headers);
+    assert_eq!(prov_status["mode"], "synthetic");
+    assert_eq!(prov_status["synthetic_fallback_allowed"], false);
+    assert_eq!(prov_status["portfolio_configured"], false);
+    assert_eq!(prov_status["overall_status"], "unconfigured");
+    assert!(
+        prov_status["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["status"] == "unconfigured" && p["configured"] == false)
+    );
+}

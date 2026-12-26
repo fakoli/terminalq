@@ -2070,6 +2070,8 @@ dependencies = [
  "sha2",
  "sqlx",
  "terminalq-domain",
+ "terminalq-finance",
+ "terminalq-live",
  "terminalq-runtime",
  "terminalq-store",
  "tokio",
