@@ -467,24 +467,28 @@ async fn load_or_init_live_room(
         }
     }
 
-    // Attempt to hydrate persisted state from isolated live sidecar SQLite (F-05).
+    // Hydrate persisted state from isolated live sidecar SQLite; fail closed if the
+    // sidecar DB cannot be opened so transient failures never poison service.rooms
+    // with a fresh revision-0 room (F-05, F-17).
     if service.portfolio.mode() == Mode::Live {
-        if let Ok(pool) = service.portfolio.sidecar_pool().await {
-            let persisted: Option<String> = sqlx::query_scalar(
-                "SELECT state_json FROM live_night_wire_rooms WHERE room_id = ?",
-            )
-            .bind(key)
-            .fetch_optional(&pool)
+        let pool = service
+            .portfolio
+            .sidecar_pool()
             .await
             .map_err(|_| RoomLoadError::Unavailable)?;
+        let persisted: Option<String> =
+            sqlx::query_scalar("SELECT state_json FROM live_night_wire_rooms WHERE room_id = ?")
+                .bind(key)
+                .fetch_optional(&pool)
+                .await
+                .map_err(|_| RoomLoadError::Unavailable)?;
 
-            if let Some(json_text) = persisted {
-                let state: LiveRoomState =
-                    serde_json::from_str(&json_text).map_err(|_| RoomLoadError::Unavailable)?;
-                let mut rooms = service.rooms.lock().await;
-                let entry = rooms.entry(key.to_owned()).or_insert_with(|| state.clone());
-                return Ok(entry.clone());
-            }
+        if let Some(json_text) = persisted {
+            let state: LiveRoomState =
+                serde_json::from_str(&json_text).map_err(|_| RoomLoadError::Unavailable)?;
+            let mut rooms = service.rooms.lock().await;
+            let entry = rooms.entry(key.to_owned()).or_insert_with(|| state.clone());
+            return Ok(entry.clone());
         }
     }
 
@@ -1160,9 +1164,10 @@ async fn live_update_mandate(
     };
     let briefing_id = sub_res.artifact_ids.first().cloned();
 
+    let room_tag = live_room_event_tag(&room.room_id);
     let mandate_event = PendingLiveEvent {
         event_id: format!(
-            "evt_live_mandate_{:04}_{:04}",
+            "evt_live_{room_tag}_mandate_{:04}_{:04}",
             room.revision, room.mandate_version
         ),
         event_type: "mandate.updated".to_owned(),
@@ -1724,9 +1729,10 @@ fn apply_live_convening_to_room(
         starter_id: starter_id.map(ToOwned::to_owned),
         convened_ms: Some(result.agent_receipts.iter().map(|r| r.elapsed_ms).sum()),
     };
+    let room_tag = live_room_event_tag(&room.room_id);
     room.latest_filing = Some(filing.clone());
     events.push(PendingLiveEvent {
-        event_id: format!("evt_live_filing_{rev:04}"),
+        event_id: format!("evt_live_{room_tag}_filing_{rev:04}"),
         event_type: "submission.filing".to_owned(),
         entity_id: submission_id.clone(),
         entity_revision: rev,
@@ -1801,7 +1807,7 @@ fn apply_live_convening_to_room(
         });
 
         events.push(PendingLiveEvent {
-            event_id: format!("evt_live_ctb_{rev:04}_{}", idx + 1),
+            event_id: format!("evt_live_{room_tag}_ctb_{rev:04}_{}", idx + 1),
             event_type: "contribution.created".to_owned(),
             entity_id: ctb_id.clone(),
             entity_revision: 1,
@@ -1855,7 +1861,7 @@ fn apply_live_convening_to_room(
         owner_only_principal_id: briefing_owner_scope.clone(),
     });
     events.push(PendingLiveEvent {
-        event_id: format!("evt_live_ctb_{rev:04}_atlas"),
+        event_id: format!("evt_live_{room_tag}_ctb_{rev:04}_atlas"),
         event_type: "contribution.created".to_owned(),
         entity_id: atlas_ctb_id.clone(),
         entity_revision: 1,
@@ -1973,7 +1979,7 @@ fn apply_live_convening_to_room(
     }
 
     events.push(PendingLiveEvent {
-        event_id: format!("evt_live_brief_{:04}", room.briefing_version),
+        event_id: format!("evt_live_{room_tag}_brief_{:04}", room.briefing_version),
         event_type: "artifact.published".to_owned(),
         entity_id: briefing_id.clone(),
         entity_revision: room.briefing_version,
@@ -2546,6 +2552,18 @@ fn unavailable_no_store(instance: &str) -> Response {
     let mut resp = ProblemDetails::unavailable(instance).into_response();
     apply_no_store_headers(&mut resp);
     resp
+}
+
+fn live_room_event_tag(room_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(room_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 fn internal_no_store(instance: &str) -> Response {

@@ -1769,7 +1769,7 @@ async fn live_night_wire_end_to_end_submission_mandate_rebrief_privacy_and_revoc
         live_deps,
         auth_restarted,
         restarted_portfolio,
-        Some(restarted_nw),
+        Some(restarted_nw.clone()),
     );
     let cookie_restarted = bootstrap_cookie(&app_restarted, &secret_restarted).await;
 
@@ -1828,6 +1828,77 @@ async fn live_night_wire_end_to_end_submission_mandate_rebrief_privacy_and_revoc
     assert_eq!(post_restart_sub["revision"], 3);
     assert_eq!(anvil.calls(), 15);
 
+    // 10b. Multi-room durable SSE isolation (F-16): a second registered live room sharing the
+    //      same sidecar SQLite database submits and updates its mandate cleanly without colliding
+    //      on live_durable_events.event_id UNIQUE constraints.
+    const SECOND_LIVE_ROOM_ID: &str = "room_live_desk_two";
+    restarted_nw
+        .register_room(
+            SECOND_LIVE_ROOM_ID,
+            "Live Desk Two",
+            LOCAL_OWNER_PRINCIPAL_ID,
+        )
+        .await;
+    let (status, _, room2_sub) = send_json(
+        &app_restarted,
+        Method::POST,
+        &format!("/api/v1/rooms/{SECOND_LIVE_ROOM_ID}/submissions"),
+        Some(&cookie_restarted),
+        Some(
+            json!({
+                "prompt": "Second live room initial Night Wire convening.",
+                "idempotency_key": "live-sub:room2-0001"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "second live room submission failed: {room2_sub}"
+    );
+    assert_eq!(room2_sub["room_id"], SECOND_LIVE_ROOM_ID);
+    assert_eq!(room2_sub["revision"], 1);
+
+    let (status, _, room2_mandate) = send_json(
+        &app_restarted,
+        Method::PATCH,
+        &format!("/api/v1/rooms/{SECOND_LIVE_ROOM_ID}/mandate"),
+        Some(&cookie_restarted),
+        Some(
+            json!({
+                "risk_band": "active",
+                "horizon": "10y",
+                "coverage": "usdm",
+                "expected_revision": 1,
+                "idempotency_key": "live-mandate:room2-0001"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "second live room mandate update failed: {room2_mandate}"
+    );
+    assert_eq!(room2_mandate["room_revision"], 2);
+    assert_eq!(room2_mandate["changed"], true);
+
+    let (status, _, room2_snap) = send_json(
+        &app_restarted,
+        Method::GET,
+        &format!("/api/v1/rooms/{SECOND_LIVE_ROOM_ID}/snapshot"),
+        Some(&cookie_restarted),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(room2_snap["revision"], 2);
+    assert!(room2_snap["watermark"]["event_seq"].as_i64().unwrap() >= 2);
+    assert_eq!(anvil.calls(), 25);
+
     // 11. Mid-run RevocationBus barrier blocks subsequent live convening immediately with 403!
     let _ = runtime_bus.revoke_service_binding(&binding_id, now);
     let (status, headers, revoked_res) = send_json(
@@ -1849,9 +1920,140 @@ async fn live_night_wire_end_to_end_submission_mandate_rebrief_privacy_and_revoc
     assert_eq!(revoked_res["code"], "forbidden");
     assert_eq!(
         anvil.calls(),
-        15,
+        25,
         "revoked binding must stop execution before calling Anvil"
     );
+}
+
+#[tokio::test]
+async fn live_room_hydration_fails_closed_on_transient_sidecar_error_without_poisoning_cache() {
+    let now_str = "2026-12-22T22:00:00Z";
+    let now = utc(now_str);
+    let home = ScratchHome::new("sidecar-transient-hydration");
+    let config = home.config(Mode::Live);
+    let anvil = LoopbackAnvilServer::start().await;
+    let live_deps = LiveDependencies {
+        opt_in: true,
+        endpoint: Some(anvil.endpoint_url.clone()),
+    };
+
+    // Phase 1: Import book and commit revision 1 in LIVE_ROOM_ID, then drop the app/pools
+    // so the SQLite sidecar files are closed cleanly.
+    {
+        let runtime_bus = RuntimeRevocationBus::new();
+        let portfolio = LivePortfolioService::from_config(&config, live_deps.clone())
+            .with_revocation_bus(Arc::clone(&runtime_bus))
+            .with_clock(fixed_clock(now_str));
+        let barrier = Arc::new(DisclosureBarrier::new(
+            Arc::clone(&runtime_bus),
+            Arc::new(DenyAllDisclosureVerifier),
+        ));
+        let orch_cfg = LiveOrchestratorConfig::loopback(&anvil.endpoint_url, TEST_MODEL_ID);
+        let orchestrator =
+            Arc::new(LiveNightWireOrchestrator::new(orch_cfg, barrier).expect("live orchestrator"));
+        let live_nw = LiveNightWireService::with_components(
+            portfolio.clone(),
+            Some(orchestrator),
+            Arc::new(StaticLiveObservationSource::new(sample_live_observations(
+                now,
+            ))),
+            LiveNightWireOptions::default(),
+        );
+        let (auth, secret) = test_auth(Mode::Live, owner_principal());
+        let app = router_with_auth_and_live(
+            config.clone(),
+            live_deps.clone(),
+            auth,
+            portfolio,
+            Some(live_nw),
+        );
+        let cookie = bootstrap_cookie(&app, &secret).await;
+
+        let (status, _, imported) = send_json(
+            &app,
+            Method::POST,
+            PORTFOLIO_IMPORTS_PATH,
+            Some(&cookie),
+            Some(sample_csv_import_request("transient-pimp:0001").to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let content_sha256 = imported["content_sha256"].as_str().unwrap();
+        anvil.set_portfolio_evidence_id(format!("ev_portfolio_{}", &content_sha256[..12]));
+
+        let (status, _, sub_res) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/v1/rooms/{LIVE_ROOM_ID}/submissions"),
+            Some(&cookie),
+            Some(
+                json!({
+                    "prompt": "Commit revision 1 before transient sidecar outage.",
+                    "idempotency_key": "transient-sub:0001"
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "phase 1 submission failed: {sub_res}"
+        );
+        assert_eq!(sub_res["revision"], 1);
+    }
+
+    // Phase 2: Construct a fresh restarted app and temporarily obstruct the sidecar DB path
+    // with a directory so sidecar_pool() fails on first room hydration (F-17).
+    let sidecar_path = config
+        .live_root
+        .join("data")
+        .join("live_intelligence.sqlite3");
+    let backup_path = config
+        .live_root
+        .join("data")
+        .join("live_intelligence.sqlite3.bak");
+    std::fs::rename(&sidecar_path, &backup_path).expect("move sidecar db aside");
+    std::fs::create_dir(&sidecar_path).expect("obstruct sidecar db path with directory");
+
+    let portfolio2 = LivePortfolioService::from_config(&config, live_deps.clone())
+        .with_clock(fixed_clock("2026-12-22T22:00:00Z"));
+    let live_nw2 = LiveNightWireService::from_portfolio(portfolio2.clone());
+    let (auth2, secret2) = test_auth(Mode::Live, owner_principal());
+    let app2 = router_with_auth_and_live(config, live_deps, auth2, portfolio2, Some(live_nw2));
+    let cookie2 = bootstrap_cookie(&app2, &secret2).await;
+
+    let (status, headers, err_body) = send_json(
+        &app2,
+        Method::GET,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/snapshot"),
+        Some(&cookie2),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_problem_headers(&headers);
+    assert_eq!(err_body["code"], "store_unavailable");
+
+    // Restore the sidecar DB and hit the SAME app2 instance: it MUST hydrate revision 1
+    // from SQLite rather than serving a poisoned revision-0 in-memory room!
+    std::fs::remove_dir(&sidecar_path).expect("remove obstructing dir");
+    std::fs::rename(&backup_path, &sidecar_path).expect("restore sidecar db");
+
+    let (status, _, recovered_snap) = send_json(
+        &app2,
+        Method::GET,
+        &format!("/api/v1/rooms/{LIVE_ROOM_ID}/snapshot"),
+        Some(&cookie2),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        recovered_snap["revision"], 1,
+        "transient sidecar open failure must not poison in-memory room cache with revision 0"
+    );
+    assert!(recovered_snap["watermark"]["event_seq"].as_i64().unwrap() > 0);
 }
 
 #[tokio::test]
