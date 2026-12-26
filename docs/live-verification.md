@@ -5,8 +5,13 @@ live adapter, contact a provider, or authorize paid spending. Synthetic success
 is evidence about application behavior only; it is not evidence that a live
 provider, model, personal service, hosted deployment, or desktop package works.
 
-This policy implements PRD `terminalq-05-qualification` R016 and D008. Release
-evidence manifests and promotion decisions are separate tasks (T516 and T517).
+This policy documents the default-deny live-verification gate implemented in
+`crates/terminalq-qualification/src/live.rs` (`terminalq-05-qualification` R016
+and D008). Immutable release evidence manifests
+(`crates/terminalq-qualification/src/evidence.rs`) bind smoke results via
+canonical SHA-256 digests, and fail-closed promotion decisions
+(`crates/terminalq-qualification/src/promotion.rs`, enforced by
+`promotion_gate_tdd` in CI) evaluate the complete required evidence set.
 
 ## Default-deny boundary
 
@@ -18,14 +23,50 @@ cookie, token, credential, or user data, and does not discover an endpoint
 implicitly. Adapter diagnostics are reduced to fixed credential-free categories
 before they can enter CLI output or release evidence.
 
-The existing lifecycle settings `TERMINALQ_LIVE_OPT_IN` and
-`TERMINALQ_LIVE_ENDPOINT` only describe whether `tq` live-mode readiness can
-reach a configured loopback service. They do **not** authorize release
-verification. A ready live-mode health report is not live-verification evidence.
+The lifecycle settings `TERMINALQ_LIVE_OPT_IN` and `TERMINALQ_LIVE_ENDPOINT`
+only describe whether `tq` live-mode readiness can reach a configured loopback
+service. They do **not** authorize release verification, and a live-mode
+`GET /api/v1/health` response with `status: "ok"` is runtime readiness only —
+never live-verification evidence.
+
+Runtime health, diagnostics, and CLI lifecycle boundaries remain distinct from
+live-verification authorization:
+
+- **`GET /api/v1/health`:** Unauthenticated (`security: []`), emits
+  `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`, and reports
+  `status` in `ok | degraded | unconfigured` alongside required readiness fields
+  (`mode`, `app_version`, `schema_version`, `startup_stage`, `synthetic`,
+  `live_configured`, `remediation`, `generated_at`) and optional additive fields
+  (`instance_id`, `domain_model_version`, `store_configured`,
+  `synthetic_isolated`, and `live_providers` in live mode). No private content
+  or credentials are ever returned.
+- **`GET /api/v1/diagnostics` and `GET /api/v1/mode`:** Cookie-authenticated
+  (`tq_session`), emitting `Cache-Control: no-store` and
+  `X-Content-Type-Options: nosniff`, and failing closed with HTTP `401
+  UnauthorizedProblem` (`application/problem+json`) when unauthenticated.
+- **`tq diagnose [--home PATH] [--mode synthetic|live] [--port N]`:** Checks
+  local filesystem metadata and loopback `127.0.0.1:<port>` bind availability.
+  When a local TerminalQ instance already owns the port, `tq diagnose` probes
+  unauthenticated `GET /api/v1/health` (verifying `status == "ok"`, matching
+  `mode`, and matching `instance_id`) plus local disk state without requiring a
+  session cookie or reading private data.
+- **`tq start [--home PATH] [--mode synthetic|live] [--port N] [--allowed-origin HTTPS_ORIGIN]`:**
+  Binds strictly to `127.0.0.1` (default port `7313`). Enabling an opt-in remote
+  TLS-terminating reverse-proxy origin via
+  `tq start --allowed-origin https://desk.example.test:7313` (or
+  `TERMINALQ_ALLOWED_ORIGIN=https://desk.example.test:7313`) suppresses local
+  browser launch, writes a private `0600` one-time remote bootstrap handoff file
+  with a 10-minute (`600s`) TTL, enforces exact `Host`/`Origin` matching, and
+  adds `; Secure` to `tq_session` cookies bootstrapped from that HTTPS origin.
+  It never enables non-loopback listening or live-verification authorization.
+- **`tq setup` and `tq portfolio import`:** `tq setup [--home PATH] [--mode synthetic|live]`
+  prepares isolated mode directories, and `tq portfolio import --file PATH [--targets PATH] [--watchlist PATH] [--home PATH] [--mode live] [--idempotency-key KEY] [--vault-ref REF] [--json]`
+  ingests local holdings into the isolated `live/` SQLite store (refusing
+  synthetic mode). Neither command authorizes live release smoke execution.
 
 CI and normal developer commands must keep using the default gate. They must
-not translate ambient credentials, endpoint variables, or a live-mode selection
-into the live-smoke opt-in.
+not translate ambient credentials, endpoint variables, `--allowed-origin`, or a
+live-mode selection into a live-smoke opt-in.
 
 ## Explicit authorization contract
 
@@ -127,9 +168,28 @@ verified.
 
 The gate result records the release identifier, capability-manifest digest,
 authorized capability, destination, data scope, cost boundary, verified
-capabilities, unverified capabilities, and observed paid spend. T516 will bind
-this result into the immutable release evidence manifest. T517 will decide
-promotion from the complete required evidence set.
+capabilities, unverified capabilities, and observed paid spend.
+`EvidenceManifest` (`crates/terminalq-qualification/src/evidence.rs`) binds this
+result into an immutable, deterministic, content-addressed JSON manifest using
+canonical SHA-256 digests (`canonical_sha256` content-integrity verification;
+manifests do not carry external cryptographic signatures such as Sigstore or
+Ed25519 attestations). `PromotionPolicy` and `PromotionDecision`
+(`crates/terminalq-qualification/src/promotion.rs`) evaluate the complete
+required evidence set fail-closed and block release promotion whenever any
+required check or capability binding is missing, failed, skipped, or unverified.
+
+Note that TerminalQ ships two separate opt-in live smoke binaries with distinct
+authorization contracts:
+
+- `terminalq-live-smoke` (this document, in `terminalq-qualification`): requires
+  `--opt-in local-anvil-smoke` and sends a single credential-free `POST` to
+  `/v1/qualification/local-test-book-smoke` to verify the `local-anvil-adapter`
+  qualification path.
+- `terminalq-live-nightwire-smoke` (in `terminalq-live`, documented in
+  [`docs/live-night-wire-smoke.md`](live-night-wire-smoke.md)): requires
+  `TERMINALQ_LIVE_OPT_IN=1` with `--capability live-night-wire` and exercises a
+  two-turn local Anvil OpenAI-compatible synthesis and mandate re-brief flow
+  against a local test book.
 
 The integration test launches a controlled loopback test-book server and runs the
 production binary and adapter end to end. This proves the release path without a
