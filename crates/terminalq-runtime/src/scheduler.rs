@@ -381,39 +381,39 @@ pub fn outcome_from_run_execution_result(
     result: &RunExecutionResult,
     is_coordinator_synthesis: bool,
 ) -> BotExecutionOutcome {
-    if result.completion.publishable
-        && let Some(validated) = result.validated_contribution.as_ref()
-    {
-        let body = if !validated.summary.trim().is_empty() {
-            validated.summary.clone()
-        } else {
-            validated
-                .observations
+    if result.completion.publishable {
+        if let Some(validated) = result.validated_contribution.as_ref() {
+            let body = if !validated.summary.trim().is_empty() {
+                validated.summary.clone()
+            } else {
+                validated
+                    .observations
+                    .iter()
+                    .map(|o| o.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let title = if is_coordinator_synthesis {
+                format!("{} Synthesis", validated.bot_id)
+            } else {
+                format!("{} Dispatch", validated.bot_id)
+            };
+            let mut draft = if is_coordinator_synthesis {
+                BotReplyDraft::synthesis(title, body)
+            } else {
+                BotReplyDraft::dispatch(title, body)
+            };
+            draft.summary = validated.summary.clone();
+            draft.dissent = !validated.dissent_links.is_empty();
+            draft.evidence_ids = validated
+                .cited_evidence_ids
                 .iter()
-                .map(|o| o.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let title = if is_coordinator_synthesis {
-            format!("{} Synthesis", validated.bot_id)
-        } else {
-            format!("{} Dispatch", validated.bot_id)
-        };
-        let mut draft = if is_coordinator_synthesis {
-            BotReplyDraft::synthesis(title, body)
-        } else {
-            BotReplyDraft::dispatch(title, body)
-        };
-        draft.summary = validated.summary.clone();
-        draft.dissent = !validated.dissent_links.is_empty();
-        draft.evidence_ids = validated
-            .cited_evidence_ids
-            .iter()
-            .map(|id| id.as_str().to_owned())
-            .collect();
-        draft.tool_calls_used = result.run.budget.tool_calls_used;
-        draft.tokens_used = result.run.budget.tokens_used;
-        return BotExecutionOutcome::Publish(draft);
+                .map(|id| id.as_str().to_owned())
+                .collect();
+            draft.tool_calls_used = result.run.budget.tool_calls_used;
+            draft.tokens_used = result.run.budget.tokens_used;
+            return BotExecutionOutcome::Publish(draft);
+        }
     }
 
     let detail = result
@@ -1453,56 +1453,60 @@ impl TurnScheduler {
         // now that all planned contributors have settled.
         if self.config.coordinator_synthesis_policy
             == CoordinatorSynthesisPolicy::AutoWhenCoordinatorConfigured
-            && let Some(coord_id) = snap.coordinator_principal_id.as_ref()
-            && snap.turn.coordinator_synthesis_contribution_id.is_none()
-            && !snap
-                .turn
-                .runs
-                .iter()
-                .any(|r| r.bot_principal_id == coord_id.as_str())
         {
-            let usable_contributions = snap
-                .turn
-                .runs
-                .iter()
-                .filter(|r| {
-                    r.status == RoomBotRunStatus::Completed.as_str() && r.contribution_id.is_some()
-                })
-                .count();
-            // Only synthesize when >= 1 usable contribution remains; when zero
-            // usable contributions remain, proceed directly to `failed`/`cancelled`
-            // settlement without fabricating a verdict (AC3).
-            if usable_contributions > 0
-                && snap.turn.budget_usage.runs_used < snap.turn.budget_usage.max_runs
-            {
-                match self
-                    .store
-                    .enqueue_coordinator_synthesis_run(EnqueueCoordinatorSynthesisCommand {
-                        room_id: room_id.clone(),
-                        turn_id: turn_id.to_owned(),
-                        coordinator_principal_id: coord_id.clone(),
-                        now: now.clone(),
-                    })
-                    .await
+            if let Some(coord_id) = snap.coordinator_principal_id.as_ref() {
+                if snap.turn.coordinator_synthesis_contribution_id.is_none()
+                    && !snap
+                        .turn
+                        .runs
+                        .iter()
+                        .any(|r| r.bot_principal_id == coord_id.as_str())
                 {
-                    Ok(_)
-                    | Err(TurnStoreError::Conflict {
-                        code: RoomConflictCode::StaleRevision,
-                        ..
-                    }) => return Ok(true),
-                    Err(TurnStoreError::IllegalStateTransition { .. }) => {
-                        // Turn already settled to a terminal state on a concurrent drain.
-                        return Ok(false);
+                    let usable_contributions = snap
+                        .turn
+                        .runs
+                        .iter()
+                        .filter(|r| {
+                            r.status == RoomBotRunStatus::Completed.as_str()
+                                && r.contribution_id.is_some()
+                        })
+                        .count();
+                    // Only synthesize when >= 1 usable contribution remains; when zero
+                    // usable contributions remain, proceed directly to `failed`/`cancelled`
+                    // settlement without fabricating a verdict (AC3).
+                    if usable_contributions > 0
+                        && snap.turn.budget_usage.runs_used < snap.turn.budget_usage.max_runs
+                    {
+                        match self
+                            .store
+                            .enqueue_coordinator_synthesis_run(EnqueueCoordinatorSynthesisCommand {
+                                room_id: room_id.clone(),
+                                turn_id: turn_id.to_owned(),
+                                coordinator_principal_id: coord_id.clone(),
+                                now: now.clone(),
+                            })
+                            .await
+                        {
+                            Ok(_)
+                            | Err(TurnStoreError::Conflict {
+                                code: RoomConflictCode::StaleRevision,
+                                ..
+                            }) => return Ok(true),
+                            Err(TurnStoreError::IllegalStateTransition { .. }) => {
+                                // Turn already settled to a terminal state on a concurrent drain.
+                                return Ok(false);
+                            }
+                            Err(TurnStoreError::AuthorizationDenied { .. })
+                            | Err(TurnStoreError::Conflict {
+                                code: RoomConflictCode::BudgetExceeded,
+                                ..
+                            }) => {
+                                // Coordinator is unavailable/removed or budget capped;
+                                // proceed to settle the turn with contributor results.
+                            }
+                            Err(err) => return Err(err.into()),
+                        }
                     }
-                    Err(TurnStoreError::AuthorizationDenied { .. })
-                    | Err(TurnStoreError::Conflict {
-                        code: RoomConflictCode::BudgetExceeded,
-                        ..
-                    }) => {
-                        // Coordinator is unavailable/removed or budget capped;
-                        // proceed to settle the turn with contributor results.
-                    }
-                    Err(err) => return Err(err.into()),
                 }
             }
         }
@@ -1671,9 +1675,10 @@ fn collect_missing_contributors_for_synthesis(
         }
         let status = RoomBotRunStatus::parse(&run.status).unwrap_or(RoomBotRunStatus::Failed);
         let raw_detail = run.failure_reason.as_deref().unwrap_or("").trim();
-        let (reason, detail) = if let Some((prefix, rest)) = raw_detail.split_once(':')
-            && let Some(parsed) = MissingContributionReason::parse(prefix.trim())
-        {
+        let parsed_prefixed = raw_detail.split_once(':').and_then(|(prefix, rest)| {
+            MissingContributionReason::parse(prefix.trim()).map(|parsed| (parsed, rest))
+        });
+        let (reason, detail) = if let Some((parsed, rest)) = parsed_prefixed {
             let text = rest.trim();
             (
                 parsed,

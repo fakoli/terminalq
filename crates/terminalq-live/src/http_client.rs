@@ -878,16 +878,16 @@ impl BoundedHttpClient {
                 });
             }
 
-            if let Some(cl) = response.content_length()
-                && cl > max_response_bytes as u64
-            {
-                return Err(HttpTransportError::ResponseTooLarge {
-                    safe_target,
-                    max_bytes: max_response_bytes,
-                    observed_bytes: Some(cl),
-                    attempts,
-                    elapsed_ms: elapsed_ms_u64(start),
-                });
+            if let Some(cl) = response.content_length() {
+                if cl > max_response_bytes as u64 {
+                    return Err(HttpTransportError::ResponseTooLarge {
+                        safe_target,
+                        max_bytes: max_response_bytes,
+                        observed_bytes: Some(cl),
+                        attempts,
+                        elapsed_ms: elapsed_ms_u64(start),
+                    });
+                }
             }
 
             let body_bytes = match read_bounded_body(

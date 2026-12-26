@@ -348,23 +348,23 @@ fn check_key_locked(
             epoch,
         });
     }
-    if let Some(binding_id) = &key.service_binding_id
-        && let Some(&epoch) = state.revoked_bindings.get(binding_id)
-    {
-        return Err(RevocationReason::ServiceBindingRevoked {
-            service_binding_id: binding_id.clone(),
-            epoch,
-        });
+    if let Some(binding_id) = &key.service_binding_id {
+        if let Some(&epoch) = state.revoked_bindings.get(binding_id) {
+            return Err(RevocationReason::ServiceBindingRevoked {
+                service_binding_id: binding_id.clone(),
+                epoch,
+            });
+        }
     }
-    if let Some(&min_active) = state.min_policy_versions.get(&key.principal_id)
-        && key.policy_version < min_active
-    {
-        return Err(RevocationReason::PolicyVersionSuperseded {
-            principal_id: key.principal_id.clone(),
-            policy_version: key.policy_version,
-            min_active_policy_version: min_active,
-            epoch: state.epoch,
-        });
+    if let Some(&min_active) = state.min_policy_versions.get(&key.principal_id) {
+        if key.policy_version < min_active {
+            return Err(RevocationReason::PolicyVersionSuperseded {
+                principal_id: key.principal_id.clone(),
+                policy_version: key.policy_version,
+                min_active_policy_version: min_active,
+                epoch: state.epoch,
+            });
+        }
     }
     Ok(())
 }
@@ -758,4 +758,64 @@ fn sanitize_canonical_query_key(raw: &str) -> Result<String, CacheError> {
         }
     }
     Ok(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_key_enforces_binding_revocation_and_policy_version_floor() {
+        let bus = RevocationBus::new();
+        let principal = PrincipalId::parse("usr_cache_unit_check").expect("valid principal");
+        let now = DateTime::parse_from_rfc3339("2026-05-01T12:00:00Z")
+            .expect("valid timestamp")
+            .with_timezone(&Utc);
+
+        let bound_v1 = AdapterCacheKey::for_binding(
+            &principal,
+            "sb_unit_binding_a",
+            1,
+            "market_quotes",
+            "symbol=AAPL",
+        )
+        .expect("valid cache key");
+        let other_binding_v2 = AdapterCacheKey::for_binding(
+            &principal,
+            "sb_unit_binding_b",
+            2,
+            "market_quotes",
+            "symbol=AAPL",
+        )
+        .expect("valid cache key");
+        let unbound_v1 = AdapterCacheKey::new(&principal, None, 1, "sec_edgar", "cik=0000320193")
+            .expect("valid cache key");
+
+        assert_eq!(bus.check_key(&bound_v1), Ok(()));
+        assert_eq!(bus.check_key(&other_binding_v2), Ok(()));
+        assert_eq!(bus.check_key(&unbound_v1), Ok(()));
+
+        let rev_event = bus.revoke_service_binding("sb_unit_binding_a", now);
+        assert_eq!(
+            bus.check_key(&bound_v1),
+            Err(RevocationReason::ServiceBindingRevoked {
+                service_binding_id: "sb_unit_binding_a".to_string(),
+                epoch: rev_event.epoch(),
+            })
+        );
+        assert_eq!(bus.check_key(&other_binding_v2), Ok(()));
+        assert_eq!(bus.check_key(&unbound_v1), Ok(()));
+
+        let pol_event = bus.advance_policy_version(&principal, 2, now);
+        assert_eq!(
+            bus.check_key(&unbound_v1),
+            Err(RevocationReason::PolicyVersionSuperseded {
+                principal_id: principal.as_str().to_string(),
+                policy_version: 1,
+                min_active_policy_version: 2,
+                epoch: pol_event.epoch(),
+            })
+        );
+        assert_eq!(bus.check_key(&other_binding_v2), Ok(()));
+    }
 }

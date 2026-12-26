@@ -725,10 +725,10 @@ impl ToolHandler for PortfolioInspectTool {
             if !include_cash && holding.asset_class.is_cash() {
                 continue;
             }
-            if let Some(filter) = &symbol_filter
-                && !filter.contains(&holding.symbol.to_ascii_uppercase())
-            {
-                continue;
+            if let Some(filter) = &symbol_filter {
+                if !filter.contains(&holding.symbol.to_ascii_uppercase()) {
+                    continue;
+                }
             }
             rendered_holdings.push(json!({
                 "symbol": holding.symbol,

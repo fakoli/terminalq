@@ -1507,13 +1507,13 @@ fn validate_schema_node(
     }
 
     for doc_key in ["title", "description"] {
-        if let Some(val) = obj.get(doc_key)
-            && !val.is_string()
-        {
-            return Err(SchemaValidationError::new(
-                path,
-                format!("{doc_key} must be a string"),
-            ));
+        if let Some(val) = obj.get(doc_key) {
+            if !val.is_string() {
+                return Err(SchemaValidationError::new(
+                    path,
+                    format!("{doc_key} must be a string"),
+                ));
+            }
         }
     }
 
@@ -1609,22 +1609,22 @@ fn validate_schema_node(
     validate_f64_pair(obj, "minimum", "maximum", path)?;
     validate_f64_pair(obj, "exclusiveMinimum", "exclusiveMaximum", path)?;
 
-    if let Some(unique_items) = obj.get("uniqueItems")
-        && !unique_items.is_boolean()
-    {
-        return Err(SchemaValidationError::new(
-            path,
-            "uniqueItems must be a boolean",
-        ));
+    if let Some(unique_items) = obj.get("uniqueItems") {
+        if !unique_items.is_boolean() {
+            return Err(SchemaValidationError::new(
+                path,
+                "uniqueItems must be a boolean",
+            ));
+        }
     }
 
-    if let Some(format) = obj.get("format")
-        && format.as_str() != Some("date-time")
-    {
-        return Err(SchemaValidationError::new(
-            path,
-            "only format 'date-time' is supported in deterministic tool schemas",
-        ));
+    if let Some(format) = obj.get("format") {
+        if format.as_str() != Some("date-time") {
+            return Err(SchemaValidationError::new(
+                path,
+                "only format 'date-time' is supported in deterministic tool schemas",
+            ));
+        }
     }
 
     for combinator in ["anyOf", "allOf", "oneOf"] {
@@ -1683,13 +1683,13 @@ fn validate_u64_pair(
         })?),
         None => None,
     };
-    if let (Some(min_v), Some(max_v)) = (min_val, max_val)
-        && min_v > max_v
-    {
-        return Err(SchemaValidationError::new(
-            path,
-            format!("{min_key} ({min_v}) must not exceed {max_key} ({max_v})"),
-        ));
+    if let (Some(min_v), Some(max_v)) = (min_val, max_val) {
+        if min_v > max_v {
+            return Err(SchemaValidationError::new(
+                path,
+                format!("{min_key} ({min_v}) must not exceed {max_key} ({max_v})"),
+            ));
+        }
     }
     Ok(())
 }
@@ -1720,13 +1720,13 @@ fn validate_f64_pair(
         ),
         None => None,
     };
-    if let (Some(min_v), Some(max_v)) = (min_val, max_val)
-        && compare_json_numbers(min_v, max_v) == Some(std::cmp::Ordering::Greater)
-    {
-        return Err(SchemaValidationError::new(
-            path,
-            format!("{min_key} ({min_v}) must not exceed {max_key} ({max_v})"),
-        ));
+    if let (Some(min_v), Some(max_v)) = (min_val, max_val) {
+        if compare_json_numbers(min_v, max_v) == Some(std::cmp::Ordering::Greater) {
+            return Err(SchemaValidationError::new(
+                path,
+                format!("{min_key} ({min_v}) must not exceed {max_key} ({max_v})"),
+            ));
+        }
     }
     Ok(())
 }
@@ -1777,22 +1777,22 @@ fn validate_instance_node(
         }
     }
 
-    if let Some(expected_const) = obj.get("const")
-        && instance != expected_const
-    {
-        return Err(SchemaValidationError::new(
-            path,
-            format!("value must equal constant {expected_const}"),
-        ));
+    if let Some(expected_const) = obj.get("const") {
+        if instance != expected_const {
+            return Err(SchemaValidationError::new(
+                path,
+                format!("value must equal constant {expected_const}"),
+            ));
+        }
     }
 
-    if let Some(enum_values) = obj.get("enum").and_then(Value::as_array)
-        && !enum_values.iter().any(|candidate| candidate == instance)
-    {
-        return Err(SchemaValidationError::new(
-            path,
-            format!("value {instance} is not in allowed enum"),
-        ));
+    if let Some(enum_values) = obj.get("enum").and_then(Value::as_array) {
+        if !enum_values.iter().any(|candidate| candidate == instance) {
+            return Err(SchemaValidationError::new(
+                path,
+                format!("value {instance} is not in allowed enum"),
+            ));
+        }
     }
 
     match instance {
@@ -1809,15 +1809,16 @@ fn validate_instance_node(
         }
     }
 
-    if let Some(any_of) = obj.get("anyOf").and_then(Value::as_array)
-        && !any_of
+    if let Some(any_of) = obj.get("anyOf").and_then(Value::as_array) {
+        if !any_of
             .iter()
             .any(|subschema| validate_instance_node(subschema, instance, path, depth + 1).is_ok())
-    {
-        return Err(SchemaValidationError::new(
-            path,
-            "value did not satisfy any branch of anyOf",
-        ));
+        {
+            return Err(SchemaValidationError::new(
+                path,
+                "value did not satisfy any branch of anyOf",
+            ));
+        }
     }
 
     if let Some(one_of) = obj.get("oneOf").and_then(Value::as_array) {
@@ -1844,38 +1845,38 @@ fn validate_object_instance(
     path: &str,
     depth: usize,
 ) -> Result<(), SchemaValidationError> {
-    if let Some(min_props) = schema.get("minProperties").and_then(Value::as_u64)
-        && (map.len() as u64) < min_props
-    {
-        return Err(SchemaValidationError::new(
-            path,
-            format!(
-                "object has {} properties, minimum is {min_props}",
-                map.len()
-            ),
-        ));
+    if let Some(min_props) = schema.get("minProperties").and_then(Value::as_u64) {
+        if (map.len() as u64) < min_props {
+            return Err(SchemaValidationError::new(
+                path,
+                format!(
+                    "object has {} properties, minimum is {min_props}",
+                    map.len()
+                ),
+            ));
+        }
     }
-    if let Some(max_props) = schema.get("maxProperties").and_then(Value::as_u64)
-        && (map.len() as u64) > max_props
-    {
-        return Err(SchemaValidationError::new(
-            path,
-            format!(
-                "object has {} properties, maximum is {max_props}",
-                map.len()
-            ),
-        ));
+    if let Some(max_props) = schema.get("maxProperties").and_then(Value::as_u64) {
+        if (map.len() as u64) > max_props {
+            return Err(SchemaValidationError::new(
+                path,
+                format!(
+                    "object has {} properties, maximum is {max_props}",
+                    map.len()
+                ),
+            ));
+        }
     }
 
     if let Some(required) = schema.get("required").and_then(Value::as_array) {
         for req in required {
-            if let Some(key) = req.as_str()
-                && !map.contains_key(key)
-            {
-                return Err(SchemaValidationError::new(
-                    format!("{path}.{key}"),
-                    format!("missing required property '{key}'"),
-                ));
+            if let Some(key) = req.as_str() {
+                if !map.contains_key(key) {
+                    return Err(SchemaValidationError::new(
+                        format!("{path}.{key}"),
+                        format!("missing required property '{key}'"),
+                    ));
+                }
             }
         }
     }
@@ -1914,21 +1915,21 @@ fn validate_array_instance(
     path: &str,
     depth: usize,
 ) -> Result<(), SchemaValidationError> {
-    if let Some(min_items) = schema.get("minItems").and_then(Value::as_u64)
-        && (items.len() as u64) < min_items
-    {
-        return Err(SchemaValidationError::new(
-            path,
-            format!("array has {} items, minimum is {min_items}", items.len()),
-        ));
+    if let Some(min_items) = schema.get("minItems").and_then(Value::as_u64) {
+        if (items.len() as u64) < min_items {
+            return Err(SchemaValidationError::new(
+                path,
+                format!("array has {} items, minimum is {min_items}", items.len()),
+            ));
+        }
     }
-    if let Some(max_items) = schema.get("maxItems").and_then(Value::as_u64)
-        && (items.len() as u64) > max_items
-    {
-        return Err(SchemaValidationError::new(
-            path,
-            format!("array has {} items, maximum is {max_items}", items.len()),
-        ));
+    if let Some(max_items) = schema.get("maxItems").and_then(Value::as_u64) {
+        if (items.len() as u64) > max_items {
+            return Err(SchemaValidationError::new(
+                path,
+                format!("array has {} items, maximum is {max_items}", items.len()),
+            ));
+        }
     }
     if schema.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
         let mut seen = BTreeSet::new();
@@ -1957,21 +1958,21 @@ fn validate_string_instance(
     path: &str,
 ) -> Result<(), SchemaValidationError> {
     let len = text.chars().count() as u64;
-    if let Some(min_len) = schema.get("minLength").and_then(Value::as_u64)
-        && len < min_len
-    {
-        return Err(SchemaValidationError::new(
-            path,
-            format!("string length {len} is less than minLength {min_len}"),
-        ));
+    if let Some(min_len) = schema.get("minLength").and_then(Value::as_u64) {
+        if len < min_len {
+            return Err(SchemaValidationError::new(
+                path,
+                format!("string length {len} is less than minLength {min_len}"),
+            ));
+        }
     }
-    if let Some(max_len) = schema.get("maxLength").and_then(Value::as_u64)
-        && len > max_len
-    {
-        return Err(SchemaValidationError::new(
-            path,
-            format!("string length {len} exceeds maxLength {max_len}"),
-        ));
+    if let Some(max_len) = schema.get("maxLength").and_then(Value::as_u64) {
+        if len > max_len {
+            return Err(SchemaValidationError::new(
+                path,
+                format!("string length {len} exceeds maxLength {max_len}"),
+            ));
+        }
     }
     if schema.get("format").and_then(Value::as_str) == Some("date-time") {
         validate_canonical_utc_timestamp(text)
@@ -2017,43 +2018,43 @@ fn validate_number_instance(
     if num.as_f64().is_none_or(|n| !n.is_finite()) {
         return Err(SchemaValidationError::new(path, "number must be finite"));
     }
-    if let Some(min_num) = schema.get("minimum").and_then(Value::as_number)
-        && compare_json_numbers(num, min_num) == Some(std::cmp::Ordering::Less)
-    {
-        return Err(SchemaValidationError::new(
-            path,
-            format!("number {num} is less than minimum {min_num}"),
-        ));
+    if let Some(min_num) = schema.get("minimum").and_then(Value::as_number) {
+        if compare_json_numbers(num, min_num) == Some(std::cmp::Ordering::Less) {
+            return Err(SchemaValidationError::new(
+                path,
+                format!("number {num} is less than minimum {min_num}"),
+            ));
+        }
     }
-    if let Some(max_num) = schema.get("maximum").and_then(Value::as_number)
-        && compare_json_numbers(num, max_num) == Some(std::cmp::Ordering::Greater)
-    {
-        return Err(SchemaValidationError::new(
-            path,
-            format!("number {num} exceeds maximum {max_num}"),
-        ));
+    if let Some(max_num) = schema.get("maximum").and_then(Value::as_number) {
+        if compare_json_numbers(num, max_num) == Some(std::cmp::Ordering::Greater) {
+            return Err(SchemaValidationError::new(
+                path,
+                format!("number {num} exceeds maximum {max_num}"),
+            ));
+        }
     }
-    if let Some(ex_min) = schema.get("exclusiveMinimum").and_then(Value::as_number)
-        && matches!(
+    if let Some(ex_min) = schema.get("exclusiveMinimum").and_then(Value::as_number) {
+        if matches!(
             compare_json_numbers(num, ex_min),
             Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-        )
-    {
-        return Err(SchemaValidationError::new(
-            path,
-            format!("number {num} must be strictly greater than {ex_min}"),
-        ));
+        ) {
+            return Err(SchemaValidationError::new(
+                path,
+                format!("number {num} must be strictly greater than {ex_min}"),
+            ));
+        }
     }
-    if let Some(ex_max) = schema.get("exclusiveMaximum").and_then(Value::as_number)
-        && matches!(
+    if let Some(ex_max) = schema.get("exclusiveMaximum").and_then(Value::as_number) {
+        if matches!(
             compare_json_numbers(num, ex_max),
             Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-        )
-    {
-        return Err(SchemaValidationError::new(
-            path,
-            format!("number {num} must be strictly less than {ex_max}"),
-        ));
+        ) {
+            return Err(SchemaValidationError::new(
+                path,
+                format!("number {num} must be strictly less than {ex_max}"),
+            ));
+        }
     }
     Ok(())
 }
