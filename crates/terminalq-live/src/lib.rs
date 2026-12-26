@@ -6,6 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adapters;
+pub mod cache;
+pub mod http_client;
 pub mod portfolio_ingest;
 pub mod portfolio_store;
 pub mod watchlist_ingest;
@@ -17,6 +20,25 @@ pub const CRATE_NAME: &str = "terminalq-live";
 /// and watchlist files (2 MiB).
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 
+pub use adapters::{
+    AdapterRequestContext, DEFAULT_MARKET_QUOTES_PROVIDER_ID, DEFAULT_OHLCV_CACHE_TTL,
+    DEFAULT_OHLCV_FRESHNESS_WINDOW, DEFAULT_QUOTE_CACHE_TTL, DEFAULT_QUOTE_FRESHNESS_WINDOW,
+    EvidenceCacheStatus, EvidenceEnvelope, EvidenceFreshnessStatus, LiveProviderEndpointKind,
+    LiveProviderKind, LiveProviderStatus, MarketQuote, MarketQuoteComparison, MarketQuoteError,
+    MarketQuoteParseError, MarketQuotesAdapter, MarketQuotesProviderConfig, OhlcvBar, OhlcvSeries,
+    ProviderAuth, parse_ohlcv_1y_json, parse_quote_json,
+};
+pub use cache::{
+    AdapterCacheKey, AuthPartitionedCache, CacheError, CacheLookup, DEFAULT_MAX_CACHE_ENTRIES,
+    RevocationBus, RevocationEvent, RevocationReason,
+};
+pub use http_client::{
+    BoundedHttpClient, BoundedHttpResponse, DEFAULT_CONNECT_TIMEOUT, DEFAULT_INITIAL_BACKOFF,
+    DEFAULT_MAX_BACKOFF, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_MAX_RETRIES, DEFAULT_TOTAL_DEADLINE,
+    HttpClientConfig, HttpConfigError, HttpTransportError, QueryParam, ReadOnlyMethod,
+    ReadOnlyRequest, RequestHeader, canonicalize_sanitized_query, format_sanitized_query,
+    sanitize_url_locator, validate_request_url,
+};
 pub use portfolio_ingest::{
     IngestError, PortfolioIngestFormat, PortfolioIngestOptions, ValidatedPortfolioBook,
     ValidatedTargetMix, ValidationIssue, ingest_portfolio_file, ingest_target_mix_file,
