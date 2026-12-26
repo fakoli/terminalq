@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use terminalq_domain::approval::{
@@ -26,13 +27,14 @@ use terminalq_domain::bot::{
 use terminalq_domain::bot_run::{BotRunId, ExecutionGeneration, TurnId};
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::Revision;
-use terminalq_domain::policy::contains_sensitive_marker;
+use terminalq_domain::policy::{ServiceScope, contains_sensitive_marker};
 use terminalq_domain::room::{ResourceId, RoomId};
 
 use crate::tools::authority::{
     ApprovalVerifier, AuthorityDenial, AuthorityDenialReason, AuthoritySnapshot,
-    DisclosureAuthorityCheck, DisclosureDenial, EffectiveAuthority, ExecutionAuthorityCheck,
-    VerifiedDisclosure, evaluate_disclosure_authority, evaluate_execution_authority,
+    DisclosureAuthorityCheck, DisclosureDenial, EffectiveAuthority, EvidenceStatusResolver,
+    ExecutionAuthorityCheck, FailClosedEvidenceStatusResolver, VerifiedDisclosure,
+    evaluate_disclosure_authority, evaluate_execution_authority,
 };
 use crate::tools::canonical_args::{
     CanonicalArgsError, CanonicalizedArgs, MAX_SAFE_INPUT_SUMMARY_LEN,
@@ -288,6 +290,7 @@ impl std::error::Error for BrokerDenial {}
 pub struct QueuedToolInvocation {
     proposal: ProposedToolInvocation,
     manifest_key: ToolManifestKey,
+    required_scopes: BTreeSet<ServiceScope>,
     service_dependencies: BTreeSet<String>,
     canonical_args: CanonicalizedArgs,
     queued_authority: EffectiveAuthority,
@@ -341,6 +344,8 @@ pub struct ExecutedToolInvocation {
     execution_generation: ExecutionGeneration,
     policy_revision: Revision,
     manifest_key: ToolManifestKey,
+    is_derived_calculation: bool,
+    required_scopes: BTreeSet<ServiceScope>,
     service_dependencies: BTreeSet<String>,
     canonical_args_digest: CanonicalArgsDigest,
     target_resource_id: ResourceId,
@@ -411,11 +416,11 @@ pub enum DisclosureOutcome {
 ///
 /// Implemented by [`ReadOnlySuiteWorker`] for in-process deterministic read-only
 /// tool execution and by `ContainerWorkerBackend` (T310) for container-isolated
-/// worker dispatch.
+/// worker dispatch. No lock on `ToolManifestRegistry` is held when `dispatch`
+/// executes.
 pub trait ToolWorkerDispatcher: Send + Sync {
     fn dispatch(
         &self,
-        registry: &ToolManifestRegistry,
         manifest: &ToolManifest,
         request: &ToolInvocationRequest,
         effective_authority: &EffectiveAuthority,
@@ -424,25 +429,37 @@ pub trait ToolWorkerDispatcher: Send + Sync {
 
 /// Default read-only worker adapter bridging [`ReadOnlyToolSuite`] into
 /// [`ToolBroker`].
+///
+/// Clones a point-in-time snapshot of the registry and immediately releases the
+/// read lock before executing the handler so emergency manifest disablement
+/// never blocks on in-flight tool execution.
 pub struct ReadOnlySuiteWorker {
     suite: Arc<ReadOnlyToolSuite>,
+    registry: Arc<RwLock<ToolManifestRegistry>>,
 }
 
 impl ReadOnlySuiteWorker {
-    pub fn new(suite: Arc<ReadOnlyToolSuite>) -> Self {
-        Self { suite }
+    pub fn new(suite: Arc<ReadOnlyToolSuite>, registry: Arc<RwLock<ToolManifestRegistry>>) -> Self {
+        Self { suite, registry }
     }
 }
 
 impl ToolWorkerDispatcher for ReadOnlySuiteWorker {
     fn dispatch(
         &self,
-        registry: &ToolManifestRegistry,
-        _manifest: &ToolManifest,
+        manifest: &ToolManifest,
         request: &ToolInvocationRequest,
         _effective_authority: &EffectiveAuthority,
     ) -> Result<EvidenceEnvelope, ToolExecutionError> {
-        self.suite.execute(registry, request)
+        let registry_snapshot = self
+            .registry
+            .read()
+            .map_err(|_| ToolExecutionError::EnvelopeInvalid {
+                key: manifest.key(),
+                reason: "tool manifest registry lock unavailable".to_owned(),
+            })?
+            .clone();
+        self.suite.execute(&registry_snapshot, request)
     }
 }
 
@@ -470,12 +487,15 @@ pub struct ToolBroker {
     registry: Arc<RwLock<ToolManifestRegistry>>,
     approval_verifier: Arc<dyn ApprovalVerifier>,
     worker: Arc<dyn ToolWorkerDispatcher>,
+    evidence_status_resolver: Arc<dyn EvidenceStatusResolver>,
 }
 
 impl ToolBroker {
     /// Constructs a new `ToolBroker` backed by an operator-managed
     /// [`ToolManifestRegistry`], an injectable [`ApprovalVerifier`], and an
-    /// injectable [`ToolWorkerDispatcher`].
+    /// injectable [`ToolWorkerDispatcher`]. Defaults to
+    /// [`FailClosedEvidenceStatusResolver`] so unverified derived calculation
+    /// inputs never downgrade to `Room` visibility.
     pub fn new(
         registry: Arc<RwLock<ToolManifestRegistry>>,
         approval_verifier: Arc<dyn ApprovalVerifier>,
@@ -485,6 +505,96 @@ impl ToolBroker {
             registry,
             approval_verifier,
             worker,
+            evidence_status_resolver: Arc::new(FailClosedEvidenceStatusResolver),
+        }
+    }
+
+    /// Configures an authoritative [`EvidenceStatusResolver`] used to verify
+    /// derived calculation input visibility and detect post-dispatch evidence
+    /// revocation before disclosure.
+    pub fn with_evidence_status_resolver(
+        mut self,
+        resolver: Arc<dyn EvidenceStatusResolver>,
+    ) -> Self {
+        self.evidence_status_resolver = resolver;
+        self
+    }
+
+    fn resolve_manifest_snapshot(
+        &self,
+        key: &ToolManifestKey,
+    ) -> Result<ToolManifest, BrokerDenialKind> {
+        let registry_guard = self
+            .registry
+            .read()
+            .map_err(|_| BrokerDenialKind::RegistryUnavailable)?;
+        registry_guard
+            .resolve_for_dispatch(key)
+            .cloned()
+            .map_err(BrokerDenialKind::Manifest)
+    }
+
+    /// Resolves effective `(visibility, revoked)` fail-closed against the
+    /// authoritative [`EvidenceStatusResolver`].
+    ///
+    /// For derived calculations (`ToolEffectClass::DerivedCalculation` or any
+    /// envelope carrying `calculation_lineage`), every `input_evidence_id` must
+    /// be authoritatively proven non-revoked and `Room`-visible before the
+    /// result may retain `Room` visibility; unverified inputs default fail-closed
+    /// to `PrivateOwner`, and any revoked evidence forces
+    /// `RedactedAfterRevocation`.
+    fn resolve_effective_evidence_state(
+        &self,
+        envelope: &EvidenceEnvelope,
+        is_derived_calculation: bool,
+    ) -> (EvidenceVisibility, bool) {
+        let mut visibility = envelope.visibility;
+        let mut revoked =
+            envelope.revoked || visibility == EvidenceVisibility::RedactedAfterRevocation;
+
+        if let Some(status) = self
+            .evidence_status_resolver
+            .status_for(&envelope.evidence_id)
+        {
+            if status.revoked || status.visibility == EvidenceVisibility::RedactedAfterRevocation {
+                return (EvidenceVisibility::RedactedAfterRevocation, true);
+            }
+            visibility = visibility.most_restrictive(status.visibility);
+        }
+
+        if is_derived_calculation || envelope.calculation_lineage.is_some() {
+            match &envelope.calculation_lineage {
+                None => {
+                    visibility = visibility.most_restrictive(EvidenceVisibility::PrivateOwner);
+                }
+                Some(lineage) => {
+                    for input_id in &lineage.input_evidence_ids {
+                        match self.evidence_status_resolver.status_for(input_id) {
+                            None => {
+                                visibility =
+                                    visibility.most_restrictive(EvidenceVisibility::PrivateOwner);
+                            }
+                            Some(status) => {
+                                if status.revoked
+                                    || status.visibility
+                                        == EvidenceVisibility::RedactedAfterRevocation
+                                {
+                                    revoked = true;
+                                    visibility = EvidenceVisibility::RedactedAfterRevocation;
+                                    break;
+                                }
+                                visibility = visibility.most_restrictive(status.visibility);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if revoked {
+            (EvidenceVisibility::RedactedAfterRevocation, true)
+        } else {
+            (visibility, false)
         }
     }
 
@@ -499,8 +609,7 @@ impl ToolBroker {
     ) -> QueueOutcome {
         let key = ToolManifestKey::new(proposal.tool_id.clone(), proposal.tool_version.clone());
 
-        if validate_canonical_utc_timestamp(&proposal.requested_at).is_err()
-            || !is_valid_epoch_ms(proposal.requested_at_epoch_ms)
+        if validate_timestamp_pair(&proposal.requested_at, proposal.requested_at_epoch_ms).is_err()
         {
             return QueueOutcome::Denied(Box::new(build_pre_canonical_denial(
                 &proposal,
@@ -512,35 +621,21 @@ impl ToolBroker {
             )));
         }
 
-        let registry_guard = match self.registry.read() {
-            Ok(guard) => guard,
-            Err(_) => {
-                return QueueOutcome::Denied(Box::new(build_pre_canonical_denial(
-                    &proposal,
-                    snapshot,
-                    &key,
-                    BrokerCheckPhase::Queueing,
-                    BrokerDenialKind::RegistryUnavailable,
-                    &proposal.requested_at,
-                )));
-            }
-        };
-
-        let manifest = match registry_guard.resolve_for_dispatch(&key) {
+        let manifest = match self.resolve_manifest_snapshot(&key) {
             Ok(manifest) => manifest,
-            Err(err) => {
+            Err(denial_kind) => {
                 return QueueOutcome::Denied(Box::new(build_pre_canonical_denial(
                     &proposal,
                     snapshot,
                     &key,
                     BrokerCheckPhase::Queueing,
-                    BrokerDenialKind::Manifest(err),
+                    denial_kind,
                     &proposal.requested_at,
                 )));
             }
         };
 
-        let canonical_args = match canonicalize_and_validate_args(manifest, &proposal.raw_args) {
+        let canonical_args = match canonicalize_and_validate_args(&manifest, &proposal.raw_args) {
             Ok(args) => args,
             Err(err) => {
                 return QueueOutcome::Denied(Box::new(build_pre_canonical_denial(
@@ -555,7 +650,7 @@ impl ToolBroker {
         };
 
         let check = ExecutionAuthorityCheck {
-            manifest,
+            manifest: &manifest,
             canonical_args_digest: canonical_args.digest(),
             target_resource_id: &proposal.target_resource_id,
             requested_destination: &proposal.requested_destination,
@@ -572,14 +667,11 @@ impl ToolBroker {
             match evaluate_execution_authority(&check, snapshot, self.approval_verifier.as_ref()) {
                 Ok(authority) => authority,
                 Err(denial) => {
-                    return QueueOutcome::Denied(Box::new(build_post_canonical_denial(
+                    return QueueOutcome::Denied(Box::new(build_queue_authority_denial(
                         &proposal,
                         snapshot,
                         &canonical_args,
-                        BrokerCheckPhase::Queueing,
                         BrokerDenialKind::Authority(denial),
-                        &proposal.requested_at,
-                        None,
                     )));
                 }
             };
@@ -616,11 +708,13 @@ impl ToolBroker {
             completed_at: None,
         };
 
+        let required_scopes = manifest.required_scopes().clone();
         let service_dependencies = manifest.service_dependencies().clone();
 
         QueueOutcome::Queued(Box::new(QueuedToolInvocation {
             proposal,
             manifest_key: key,
+            required_scopes,
             service_dependencies,
             canonical_args,
             queued_authority: effective_authority,
@@ -635,7 +729,8 @@ impl ToolBroker {
     /// worker.
     ///
     /// Any change or invalidation between queueing and execution refuses
-    /// worker dispatch and emits a sanitized denied receipt.
+    /// worker dispatch and emits a sanitized denied receipt attributed to the
+    /// queued invocation.
     pub fn dispatch_queued(
         &self,
         queued: QueuedToolInvocation,
@@ -643,129 +738,87 @@ impl ToolBroker {
         now_rfc3339: &str,
         now_epoch_ms: u64,
     ) -> DispatchOutcome {
-        let parsed_now = match validate_canonical_utc_timestamp(now_rfc3339) {
+        let parsed_now = match validate_timestamp_pair(now_rfc3339, now_epoch_ms) {
             Ok(dt) => dt,
-            Err(_) => {
-                return DispatchOutcome::Denied(Box::new(build_post_canonical_denial(
-                    &queued.proposal,
-                    live_snapshot,
-                    &queued.canonical_args,
-                    BrokerCheckPhase::PreExecutionRecheck,
+            Err(()) => {
+                return DispatchOutcome::Denied(Box::new(build_pre_exec_denial(
+                    &queued,
                     BrokerDenialKind::InvalidTimestamp,
-                    now_rfc3339,
-                    next_revision(queued.receipt.revision),
+                    &queued.receipt.requested_at,
                 )));
             }
         };
         let parsed_requested = validate_canonical_utc_timestamp(&queued.proposal.requested_at);
-        if !is_valid_epoch_ms(now_epoch_ms)
-            || now_epoch_ms < queued.proposal.requested_at_epoch_ms
+        if now_epoch_ms < queued.proposal.requested_at_epoch_ms
             || parsed_requested.is_ok_and(|req_dt| parsed_now < req_dt)
         {
-            return DispatchOutcome::Denied(Box::new(build_post_canonical_denial(
-                &queued.proposal,
-                live_snapshot,
-                &queued.canonical_args,
-                BrokerCheckPhase::PreExecutionRecheck,
+            return DispatchOutcome::Denied(Box::new(build_pre_exec_denial(
+                &queued,
                 BrokerDenialKind::InvalidTimestamp,
-                now_rfc3339,
-                next_revision(queued.receipt.revision),
+                &queued.receipt.requested_at,
             )));
         }
 
         // Verify live delegation still refers to the exact same run, room, bot
         // and initiating principal that queued the invocation.
-        if live_snapshot.delegation.run_id() != queued.receipt.run_id()
+        if live_snapshot.delegation.run_id() != &queued.receipt.run_id
             || live_snapshot.delegation.initiating_user().id()
                 != &queued.queued_authority.initiating_user_id
         {
-            return DispatchOutcome::Denied(Box::new(build_post_canonical_denial(
-                &queued.proposal,
-                live_snapshot,
-                &queued.canonical_args,
-                BrokerCheckPhase::PreExecutionRecheck,
+            return DispatchOutcome::Denied(Box::new(build_pre_exec_denial(
+                &queued,
                 BrokerDenialKind::Authority(AuthorityDenial::new(
                     AuthorityDenialReason::DelegationInactive,
                 )),
                 now_rfc3339,
-                next_revision(queued.receipt.revision),
             )));
         }
         if live_snapshot.delegation.acting_bot_id() != &queued.queued_authority.acting_bot_id
             || live_snapshot.delegation.acting_bot_version()
                 != queued.queued_authority.acting_bot_version
         {
-            return DispatchOutcome::Denied(Box::new(build_post_canonical_denial(
-                &queued.proposal,
-                live_snapshot,
-                &queued.canonical_args,
-                BrokerCheckPhase::PreExecutionRecheck,
+            return DispatchOutcome::Denied(Box::new(build_pre_exec_denial(
+                &queued,
                 BrokerDenialKind::Authority(AuthorityDenial::new(
                     AuthorityDenialReason::BotIdentityMismatch,
                 )),
                 now_rfc3339,
-                next_revision(queued.receipt.revision),
             )));
         }
         if live_snapshot.delegation.room_id() != &queued.queued_authority.room_id {
-            return DispatchOutcome::Denied(Box::new(build_post_canonical_denial(
-                &queued.proposal,
-                live_snapshot,
-                &queued.canonical_args,
-                BrokerCheckPhase::PreExecutionRecheck,
+            return DispatchOutcome::Denied(Box::new(build_pre_exec_denial(
+                &queued,
                 BrokerDenialKind::Authority(AuthorityDenial::new(
                     AuthorityDenialReason::RoomMismatch,
                 )),
                 now_rfc3339,
-                next_revision(queued.receipt.revision),
             )));
         }
         if live_snapshot.delegation.execution_generation() != queued.receipt.execution_generation {
-            return DispatchOutcome::Denied(Box::new(build_post_canonical_denial(
-                &queued.proposal,
-                live_snapshot,
-                &queued.canonical_args,
-                BrokerCheckPhase::PreExecutionRecheck,
+            return DispatchOutcome::Denied(Box::new(build_pre_exec_denial(
+                &queued,
                 BrokerDenialKind::Authority(AuthorityDenial::new(
                     AuthorityDenialReason::StaleExecutionGeneration,
                 )),
                 now_rfc3339,
-                next_revision(queued.receipt.revision),
             )));
         }
 
-        let registry_guard = match self.registry.read() {
-            Ok(guard) => guard,
-            Err(_) => {
-                return DispatchOutcome::Denied(Box::new(build_post_canonical_denial(
-                    &queued.proposal,
-                    live_snapshot,
-                    &queued.canonical_args,
-                    BrokerCheckPhase::PreExecutionRecheck,
-                    BrokerDenialKind::RegistryUnavailable,
-                    now_rfc3339,
-                    next_revision(queued.receipt.revision),
-                )));
-            }
-        };
-
-        let manifest = match registry_guard.resolve_for_dispatch(&queued.manifest_key) {
+        // Resolve and clone manifest, immediately releasing the registry read lock
+        // before approval verification and worker dispatch.
+        let manifest = match self.resolve_manifest_snapshot(&queued.manifest_key) {
             Ok(manifest) => manifest,
-            Err(err) => {
-                return DispatchOutcome::Denied(Box::new(build_post_canonical_denial(
-                    &queued.proposal,
-                    live_snapshot,
-                    &queued.canonical_args,
-                    BrokerCheckPhase::PreExecutionRecheck,
-                    BrokerDenialKind::Manifest(err),
+            Err(denial_kind) => {
+                return DispatchOutcome::Denied(Box::new(build_pre_exec_denial(
+                    &queued,
+                    denial_kind,
                     now_rfc3339,
-                    next_revision(queued.receipt.revision),
                 )));
             }
         };
 
         let check = ExecutionAuthorityCheck {
-            manifest,
+            manifest: &manifest,
             canonical_args_digest: queued.canonical_args.digest(),
             target_resource_id: &queued.proposal.target_resource_id,
             requested_destination: &queued.proposal.requested_destination,
@@ -785,14 +838,10 @@ impl ToolBroker {
         ) {
             Ok(authority) => authority,
             Err(denial) => {
-                return DispatchOutcome::Denied(Box::new(build_post_canonical_denial(
-                    &queued.proposal,
-                    live_snapshot,
-                    &queued.canonical_args,
-                    BrokerCheckPhase::PreExecutionRecheck,
+                return DispatchOutcome::Denied(Box::new(build_pre_exec_denial(
+                    &queued,
                     BrokerDenialKind::Authority(denial),
                     now_rfc3339,
-                    next_revision(queued.receipt.revision),
                 )));
             }
         };
@@ -801,7 +850,7 @@ impl ToolBroker {
         let invocation_request = ToolInvocationRequest {
             call_id: queued.proposal.call_id.clone(),
             evidence_id: queued.proposal.evidence_id.clone(),
-            run_id: live_snapshot.delegation.run_id().clone(),
+            run_id: queued.receipt.run_id.clone(),
             tool_id: queued.manifest_key.tool_id.clone(),
             tool_version: queued.manifest_key.version.clone(),
             execution_mode: queued.proposal.execution_mode,
@@ -814,61 +863,60 @@ impl ToolBroker {
             .as_ref()
             .map(|approved| approved.status);
 
-        let envelope = match self.worker.dispatch(
-            &registry_guard,
-            manifest,
-            &invocation_request,
-            &live_authority,
-        ) {
-            Ok(envelope) => envelope,
-            Err(error) => {
-                let failure_code = worker_error_code(&error);
-                let receipt = SanitizedToolCallReceipt {
-                    tool_call_id: queued.proposal.call_id.clone(),
-                    run_id: live_snapshot.delegation.run_id().clone(),
-                    turn_id: live_snapshot.delegation.turn_id().clone(),
-                    room_id: live_authority.room_id.clone(),
-                    bot_id: live_authority.acting_bot_id.clone(),
-                    bot_version: live_authority.acting_bot_version,
-                    tool_id: queued.manifest_key.tool_id.clone(),
-                    tool_version: queued.manifest_key.version.clone(),
-                    status: ToolCallStatus::Failed,
-                    revision: next_revision(queued.receipt.revision)
-                        .unwrap_or(queued.receipt.revision),
-                    execution_generation: live_snapshot.delegation.execution_generation(),
-                    execution_mode: queued.proposal.execution_mode,
-                    canonical_args_digest: queued.canonical_args.digest().clone(),
-                    safe_input_summary: queued.canonical_args.safe_input_summary().to_owned(),
-                    outcome_summary: Some(format!(
-                        "worker execution failed at {}: {failure_code}",
-                        BrokerCheckPhase::WorkerExecution.as_str()
-                    )),
-                    approval_id: queued.proposal.execution_approval_id.clone(),
-                    approval_status,
-                    disclosure_approval_id: None,
-                    denial_phase: None,
-                    denial_code: None,
-                    evidence_ids: Vec::new(),
-                    warnings: Vec::new(),
-                    requested_at: queued.proposal.requested_at.clone(),
-                    started_at: Some(now_rfc3339.to_owned()),
-                    completed_at: Some(now_rfc3339.to_owned()),
-                };
-                return DispatchOutcome::WorkerFailed {
-                    receipt: Box::new(receipt),
-                    error: Box::new(error),
-                };
-            }
-        };
+        let mut envelope =
+            match self
+                .worker
+                .dispatch(&manifest, &invocation_request, &live_authority)
+            {
+                Ok(envelope) => envelope,
+                Err(error) => {
+                    let failure_code = worker_error_code(&error);
+                    let receipt = SanitizedToolCallReceipt {
+                        tool_call_id: queued.proposal.call_id.clone(),
+                        run_id: queued.receipt.run_id.clone(),
+                        turn_id: queued.receipt.turn_id.clone(),
+                        room_id: live_authority.room_id.clone(),
+                        bot_id: live_authority.acting_bot_id.clone(),
+                        bot_version: live_authority.acting_bot_version,
+                        tool_id: queued.manifest_key.tool_id.clone(),
+                        tool_version: queued.manifest_key.version.clone(),
+                        status: ToolCallStatus::Failed,
+                        revision: next_revision(queued.receipt.revision)
+                            .unwrap_or(queued.receipt.revision),
+                        execution_generation: queued.receipt.execution_generation,
+                        execution_mode: queued.proposal.execution_mode,
+                        canonical_args_digest: queued.canonical_args.digest().clone(),
+                        safe_input_summary: queued.canonical_args.safe_input_summary().to_owned(),
+                        outcome_summary: Some(format!(
+                            "worker execution failed at {}: {failure_code}",
+                            BrokerCheckPhase::WorkerExecution.as_str()
+                        )),
+                        approval_id: queued.proposal.execution_approval_id.clone(),
+                        approval_status,
+                        disclosure_approval_id: None,
+                        denial_phase: None,
+                        denial_code: None,
+                        evidence_ids: Vec::new(),
+                        warnings: Vec::new(),
+                        requested_at: queued.proposal.requested_at.clone(),
+                        started_at: Some(now_rfc3339.to_owned()),
+                        completed_at: Some(now_rfc3339.to_owned()),
+                    };
+                    return DispatchOutcome::WorkerFailed {
+                        receipt: Box::new(receipt),
+                        error: Box::new(error),
+                    };
+                }
+            };
 
         // Defense in depth: verify worker output still satisfies envelope
         // identity, schema, and R014 invariants even for custom worker backends.
-        if let Err(error) = verify_worker_envelope(manifest, &invocation_request, &envelope) {
+        if let Err(error) = verify_worker_envelope(&manifest, &invocation_request, &envelope) {
             let failure_code = worker_error_code(&error);
             let receipt = SanitizedToolCallReceipt {
                 tool_call_id: queued.proposal.call_id.clone(),
-                run_id: live_snapshot.delegation.run_id().clone(),
-                turn_id: live_snapshot.delegation.turn_id().clone(),
+                run_id: queued.receipt.run_id.clone(),
+                turn_id: queued.receipt.turn_id.clone(),
                 room_id: live_authority.room_id.clone(),
                 bot_id: live_authority.acting_bot_id.clone(),
                 bot_version: live_authority.acting_bot_version,
@@ -876,7 +924,7 @@ impl ToolBroker {
                 tool_version: queued.manifest_key.version.clone(),
                 status: ToolCallStatus::Failed,
                 revision: next_revision(queued.receipt.revision).unwrap_or(queued.receipt.revision),
-                execution_generation: live_snapshot.delegation.execution_generation(),
+                execution_generation: queued.receipt.execution_generation,
                 execution_mode: queued.proposal.execution_mode,
                 canonical_args_digest: queued.canonical_args.digest().clone(),
                 safe_input_summary: queued.canonical_args.safe_input_summary().to_owned(),
@@ -901,6 +949,21 @@ impl ToolBroker {
             };
         }
 
+        // Authoritatively clamp envelope visibility against the evidence status
+        // resolver so caller-supplied input_visibility="room" on derived
+        // calculations can never downgrade private or unverified inputs.
+        let is_derived_calculation = manifest.effect_class().is_derived_calculation();
+        let (effective_visibility, effective_revoked) =
+            self.resolve_effective_evidence_state(&envelope, is_derived_calculation);
+        envelope.visibility = effective_visibility;
+        if effective_revoked {
+            envelope.revoked = true;
+            if envelope.redacted_reason.is_none() {
+                envelope.redacted_reason =
+                    Some("source evidence revoked before publication".to_owned());
+            }
+        }
+
         let safe_warnings: Vec<String> = envelope
             .warnings
             .iter()
@@ -910,8 +973,8 @@ impl ToolBroker {
 
         let receipt = SanitizedToolCallReceipt {
             tool_call_id: queued.proposal.call_id.clone(),
-            run_id: live_snapshot.delegation.run_id().clone(),
-            turn_id: live_snapshot.delegation.turn_id().clone(),
+            run_id: queued.receipt.run_id.clone(),
+            turn_id: queued.receipt.turn_id.clone(),
             room_id: live_authority.room_id.clone(),
             bot_id: live_authority.acting_bot_id.clone(),
             bot_version: live_authority.acting_bot_version,
@@ -919,7 +982,7 @@ impl ToolBroker {
             tool_version: queued.manifest_key.version.clone(),
             status: ToolCallStatus::Completed,
             revision: next_revision(queued.receipt.revision).unwrap_or(queued.receipt.revision),
-            execution_generation: live_snapshot.delegation.execution_generation(),
+            execution_generation: queued.receipt.execution_generation,
             execution_mode: queued.proposal.execution_mode,
             canonical_args_digest: queued.canonical_args.digest().clone(),
             safe_input_summary: queued.canonical_args.safe_input_summary().to_owned(),
@@ -940,15 +1003,17 @@ impl ToolBroker {
         };
 
         DispatchOutcome::Executed(Box::new(ExecutedToolInvocation {
-            run_id: live_snapshot.delegation.run_id().clone(),
-            turn_id: live_snapshot.delegation.turn_id().clone(),
+            run_id: queued.receipt.run_id,
+            turn_id: queued.receipt.turn_id,
             room_id: live_authority.room_id,
             bot_id: live_authority.acting_bot_id,
             bot_version: live_authority.acting_bot_version,
             initiating_user_id: live_authority.initiating_user_id,
-            execution_generation: live_snapshot.delegation.execution_generation(),
+            execution_generation: queued.receipt.execution_generation,
             policy_revision: live_authority.policy_revision,
             manifest_key: queued.manifest_key,
+            is_derived_calculation,
+            required_scopes: queued.required_scopes,
             service_dependencies: queued.service_dependencies,
             canonical_args_digest: queued.canonical_args.digest().clone(),
             target_resource_id: queued.proposal.target_resource_id,
@@ -961,8 +1026,10 @@ impl ToolBroker {
         }))
     }
 
-    /// Phase 3 (Pre-Disclosure Recheck): verifies authorization immediately
-    /// before releasing a completed tool result to `target_audience`.
+    /// Phase 3 (Pre-Disclosure Recheck): verifies manifest enablement,
+    /// authoritative evidence revocation/visibility, live 6-layer authority and
+    /// separate disclosure authorization immediately before releasing a
+    /// completed tool result to `target_audience`.
     ///
     /// When the tool read private data (`EvidenceVisibility::PrivateOwner`)
     /// with read permission only, attempting to publish into a room
@@ -978,29 +1045,42 @@ impl ToolBroker {
         disclosed_at: &str,
         disclosed_at_epoch_ms: u64,
     ) -> DisclosureOutcome {
-        let parsed_disclosed = match validate_canonical_utc_timestamp(disclosed_at) {
+        let parsed_disclosed = match validate_timestamp_pair(disclosed_at, disclosed_at_epoch_ms) {
             Ok(dt) => dt,
-            Err(_) => {
+            Err(()) => {
                 return DisclosureOutcome::Denied(Box::new(build_disclosure_denial(
                     executed,
                     disclosure_approval_id,
                     BrokerDenialKind::InvalidTimestamp,
-                    disclosed_at,
+                    &executed.executed_at_rfc3339,
                 )));
             }
         };
         let parsed_executed = validate_canonical_utc_timestamp(&executed.executed_at_rfc3339);
-        if !is_valid_epoch_ms(disclosed_at_epoch_ms)
-            || disclosed_at_epoch_ms < executed.executed_at_epoch_ms
+        if disclosed_at_epoch_ms < executed.executed_at_epoch_ms
             || parsed_executed.is_ok_and(|exec_dt| parsed_disclosed < exec_dt)
         {
             return DisclosureOutcome::Denied(Box::new(build_disclosure_denial(
                 executed,
                 disclosure_approval_id,
                 BrokerDenialKind::InvalidTimestamp,
+                &executed.executed_at_rfc3339,
+            )));
+        }
+
+        // Re-verify the operator manifest has not been disabled since dispatch.
+        if let Err(denial_kind) = self.resolve_manifest_snapshot(&executed.manifest_key) {
+            return DisclosureOutcome::Denied(Box::new(build_disclosure_denial(
+                executed,
+                disclosure_approval_id,
+                denial_kind,
                 disclosed_at,
             )));
         }
+
+        // Re-query authoritative evidence visibility and post-dispatch revocation.
+        let (effective_visibility, effective_revoked) = self
+            .resolve_effective_evidence_state(&executed.envelope, executed.is_derived_calculation);
 
         let check = DisclosureAuthorityCheck {
             run_id: &executed.run_id,
@@ -1011,12 +1091,13 @@ impl ToolBroker {
             execution_generation: executed.execution_generation,
             expected_policy_revision: executed.policy_revision,
             tool_key: &executed.manifest_key,
+            required_scopes: &executed.required_scopes,
             service_dependencies: &executed.service_dependencies,
             canonical_args_digest: &executed.canonical_args_digest,
             target_resource_id: &executed.target_resource_id,
             effective_destination: &executed.effective_destination,
-            envelope_visibility: executed.envelope.visibility,
-            envelope_revoked: executed.envelope.revoked,
+            envelope_visibility: effective_visibility,
+            envelope_revoked: effective_revoked,
             execution_approval_id: executed.execution_approval_id.as_ref(),
             target_audience: &target_audience,
             disclosure_approval_id: disclosure_approval_id.as_ref(),
@@ -1039,6 +1120,9 @@ impl ToolBroker {
             }
         };
 
+        let mut envelope = executed.envelope.clone();
+        envelope.visibility = effective_visibility;
+
         let mut receipt = executed.receipt.clone();
         receipt.revision = next_revision(receipt.revision).unwrap_or(receipt.revision);
         receipt.disclosure_approval_id = verified
@@ -1054,7 +1138,7 @@ impl ToolBroker {
         ));
 
         DisclosureOutcome::Disclosed(Box::new(DisclosedToolResult {
-            envelope: executed.envelope.clone(),
+            envelope,
             receipt,
             disclosure: verified,
             disclosed_at: disclosed_at.to_owned(),
@@ -1109,12 +1193,6 @@ impl ToolBroker {
             DisclosureOutcome::Disclosed(result) => BrokerExecutionOutcome::Disclosed(result),
             DisclosureOutcome::Denied(denial) => BrokerExecutionOutcome::Denied(denial),
         }
-    }
-}
-
-impl SanitizedToolCallReceipt {
-    fn run_id(&self) -> &BotRunId {
-        &self.run_id
     }
 }
 
@@ -1180,8 +1258,8 @@ fn build_pre_canonical_denial(
     let code = kind.code();
     let digest = rejected_args_digest(key, &proposal.raw_args, code);
     let safe_input_summary = build_rejected_input_summary(key, code);
-    let safe_timestamp = sanitize_receipt_timestamp(completed_at);
-    let safe_requested_at = sanitize_receipt_timestamp(&proposal.requested_at);
+    let safe_requested_at = sanitize_receipt_timestamp(&proposal.requested_at, None);
+    let safe_timestamp = sanitize_receipt_timestamp(completed_at, Some(&safe_requested_at));
 
     let receipt = SanitizedToolCallReceipt {
         tool_call_id: proposal.call_id.clone(),
@@ -1218,18 +1296,14 @@ fn build_pre_canonical_denial(
     }
 }
 
-fn build_post_canonical_denial(
+fn build_queue_authority_denial(
     proposal: &ProposedToolInvocation,
     snapshot: &AuthoritySnapshot,
     canonical_args: &CanonicalizedArgs,
-    phase: BrokerCheckPhase,
     kind: BrokerDenialKind,
-    completed_at: &str,
-    revision: Option<Revision>,
 ) -> BrokerDenial {
     let code = kind.code();
-    let safe_timestamp = sanitize_receipt_timestamp(completed_at);
-    let safe_requested_at = sanitize_receipt_timestamp(&proposal.requested_at);
+    let safe_requested_at = sanitize_receipt_timestamp(&proposal.requested_at, None);
 
     let receipt = SanitizedToolCallReceipt {
         tool_call_id: proposal.call_id.clone(),
@@ -1241,26 +1315,76 @@ fn build_post_canonical_denial(
         tool_id: proposal.tool_id.clone(),
         tool_version: proposal.tool_version.clone(),
         status: ToolCallStatus::Denied,
-        revision: revision.unwrap_or_else(initial_revision),
+        revision: initial_revision(),
         execution_generation: snapshot.delegation.execution_generation(),
         execution_mode: proposal.execution_mode,
         canonical_args_digest: canonical_args.digest().clone(),
         safe_input_summary: canonical_args.safe_input_summary().to_owned(),
-        outcome_summary: Some(format!("denied at {}: {code}", phase.as_str())),
+        outcome_summary: Some(format!(
+            "denied at {}: {code}",
+            BrokerCheckPhase::Queueing.as_str()
+        )),
         approval_id: proposal.execution_approval_id.clone(),
         approval_status: None,
         disclosure_approval_id: None,
-        denial_phase: Some(phase),
+        denial_phase: Some(BrokerCheckPhase::Queueing),
         denial_code: Some(code.to_owned()),
         evidence_ids: Vec::new(),
         warnings: Vec::new(),
-        requested_at: safe_requested_at,
+        requested_at: safe_requested_at.clone(),
+        started_at: None,
+        completed_at: Some(safe_requested_at),
+    };
+
+    BrokerDenial {
+        phase: BrokerCheckPhase::Queueing,
+        kind,
+        receipt,
+    }
+}
+
+fn build_pre_exec_denial(
+    queued: &QueuedToolInvocation,
+    kind: BrokerDenialKind,
+    completed_at: &str,
+) -> BrokerDenial {
+    let code = kind.code();
+    let safe_timestamp =
+        sanitize_receipt_timestamp(completed_at, Some(&queued.receipt.requested_at));
+
+    let receipt = SanitizedToolCallReceipt {
+        tool_call_id: queued.receipt.tool_call_id.clone(),
+        run_id: queued.receipt.run_id.clone(),
+        turn_id: queued.receipt.turn_id.clone(),
+        room_id: queued.receipt.room_id.clone(),
+        bot_id: queued.receipt.bot_id.clone(),
+        bot_version: queued.receipt.bot_version,
+        tool_id: queued.manifest_key.tool_id.clone(),
+        tool_version: queued.manifest_key.version.clone(),
+        status: ToolCallStatus::Denied,
+        revision: next_revision(queued.receipt.revision).unwrap_or(queued.receipt.revision),
+        execution_generation: queued.receipt.execution_generation,
+        execution_mode: queued.receipt.execution_mode,
+        canonical_args_digest: queued.canonical_args.digest().clone(),
+        safe_input_summary: queued.canonical_args.safe_input_summary().to_owned(),
+        outcome_summary: Some(format!(
+            "denied at {}: {code}",
+            BrokerCheckPhase::PreExecutionRecheck.as_str()
+        )),
+        approval_id: queued.proposal.execution_approval_id.clone(),
+        approval_status: None,
+        disclosure_approval_id: None,
+        denial_phase: Some(BrokerCheckPhase::PreExecutionRecheck),
+        denial_code: Some(code.to_owned()),
+        evidence_ids: Vec::new(),
+        warnings: Vec::new(),
+        requested_at: queued.receipt.requested_at.clone(),
         started_at: None,
         completed_at: Some(safe_timestamp),
     };
 
     BrokerDenial {
-        phase,
+        phase: BrokerCheckPhase::PreExecutionRecheck,
         kind,
         receipt,
     }
@@ -1273,7 +1397,8 @@ fn build_disclosure_denial(
     completed_at: &str,
 ) -> BrokerDenial {
     let code = kind.code();
-    let safe_timestamp = sanitize_receipt_timestamp(completed_at);
+    let safe_timestamp =
+        sanitize_receipt_timestamp(completed_at, Some(&executed.executed_at_rfc3339));
 
     let receipt = SanitizedToolCallReceipt {
         tool_call_id: executed.receipt.tool_call_id.clone(),
@@ -1331,6 +1456,18 @@ fn is_valid_epoch_ms(epoch_ms: u64) -> bool {
     epoch_ms > 0 && epoch_ms <= i64::MAX as u64
 }
 
+fn validate_timestamp_pair(rfc3339: &str, epoch_ms: u64) -> Result<DateTime<Utc>, ()> {
+    if !is_valid_epoch_ms(epoch_ms) {
+        return Err(());
+    }
+    let parsed = validate_canonical_utc_timestamp(rfc3339).map_err(|_| ())?;
+    let parsed_ms = u64::try_from(parsed.timestamp_millis()).map_err(|_| ())?;
+    if parsed_ms != epoch_ms {
+        return Err(());
+    }
+    Ok(parsed)
+}
+
 fn initial_revision() -> Revision {
     Revision::new(1).expect("revision 1 is always valid")
 }
@@ -1339,9 +1476,15 @@ fn next_revision(current: Revision) -> Option<Revision> {
     current.checked_next().ok()
 }
 
-fn sanitize_receipt_timestamp(raw: &str) -> String {
+fn sanitize_receipt_timestamp(raw: &str, monotonic_fallback: Option<&str>) -> String {
     if validate_canonical_utc_timestamp(raw).is_ok() {
         raw.to_owned()
+    } else if let Some(fallback) = monotonic_fallback {
+        if validate_canonical_utc_timestamp(fallback).is_ok() {
+            fallback.to_owned()
+        } else {
+            "1970-01-01T00:00:00Z".to_owned()
+        }
     } else {
         "1970-01-01T00:00:00Z".to_owned()
     }

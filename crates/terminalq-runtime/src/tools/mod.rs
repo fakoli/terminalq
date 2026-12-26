@@ -14,11 +14,12 @@ pub mod readonly;
 pub use authority::{
     ApprovalVerificationError, ApprovalVerifier, AuthorityDenial, AuthorityDenialReason,
     AuthoritySnapshot, BotAuthority, DenyAllApprovalVerifier, DisclosureAuthorityCheck,
-    DisclosureDenial, DisclosureDenialReason, EffectiveAuthority, ExecutionAuthorityCheck,
-    InMemoryApprovalVerifier, InitiatingDelegation, InitiatingDelegationSpec, RoomAuthority,
-    ServiceAuthority, ServiceBindingGrant, ToolGrant, ToolGrantSet, VerifiedApproval,
-    VerifiedDisclosure, evaluate_disclosure_authority, evaluate_execution_authority,
-    required_capabilities_for_manifest,
+    DisclosureDenial, DisclosureDenialReason, EffectiveAuthority, EvidenceRecordStatus,
+    EvidenceStatusResolver, ExecutionAuthorityCheck, FailClosedEvidenceStatusResolver,
+    InMemoryApprovalVerifier, InMemoryEvidenceStatusResolver, InitiatingDelegation,
+    InitiatingDelegationSpec, RoomAuthority, ServiceAuthority, ServiceBindingGrant, ToolGrant,
+    ToolGrantSet, VerifiedApproval, VerifiedDisclosure, evaluate_disclosure_authority,
+    evaluate_execution_authority, required_capabilities_for_manifest,
 };
 pub use broker::{
     AuthoritySnapshotProvider, BrokerCheckPhase, BrokerDenial, BrokerDenialKind,

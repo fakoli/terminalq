@@ -35,7 +35,7 @@ use terminalq_domain::policy::{
 use terminalq_domain::room::{ResourceId, Room, RoomId};
 use terminalq_domain::room_policy::RoomStatus;
 
-use crate::tools::evidence::EvidenceVisibility;
+use crate::tools::evidence::{EvidenceId, EvidenceVisibility};
 use crate::tools::manifest::{ToolEffectClass, ToolManifest, ToolManifestKey};
 use crate::tools::readonly::{
     TOOL_ID_DETERMINISTIC_CALCULATE, TOOL_ID_DOCUMENT_RETRIEVE, TOOL_ID_PORTFOLIO_INSPECT,
@@ -1344,6 +1344,86 @@ fn map_approval_verification_error(err: ApprovalVerificationError) -> AuthorityD
 }
 
 // ---------------------------------------------------------------------------
+// Authoritative evidence visibility & post-dispatch revocation lookup seam
+// ---------------------------------------------------------------------------
+
+/// Authoritative visibility and revocation status of an evidence item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvidenceRecordStatus {
+    pub visibility: EvidenceVisibility,
+    pub revoked: bool,
+}
+
+/// Injectable authoritative evidence visibility and revocation lookup seam.
+///
+/// Used by `ToolBroker` to:
+/// 1. Verify every `calculation_lineage.input_evidence_ids` entry so caller-
+///    supplied `input_visibility: "room"` on derived calculations can never
+///    downgrade private-origin or unverified/revoked inputs to `Room`.
+/// 2. Detect post-dispatch revocation of produced or input evidence
+///    immediately before disclosure.
+pub trait EvidenceStatusResolver: Send + Sync {
+    fn status_for(&self, evidence_id: &EvidenceId) -> Option<EvidenceRecordStatus>;
+}
+
+/// Fail-closed default [`EvidenceStatusResolver`] that treats every unknown
+/// evidence reference as unverified (`None`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FailClosedEvidenceStatusResolver;
+
+impl EvidenceStatusResolver for FailClosedEvidenceStatusResolver {
+    fn status_for(&self, _evidence_id: &EvidenceId) -> Option<EvidenceRecordStatus> {
+        None
+    }
+}
+
+/// Thread-safe in-memory [`EvidenceStatusResolver`] for deterministic tests
+/// and local runtimes.
+#[derive(Debug, Default)]
+pub struct InMemoryEvidenceStatusResolver {
+    records: Mutex<BTreeMap<EvidenceId, EvidenceRecordStatus>>,
+}
+
+impl InMemoryEvidenceStatusResolver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers or updates the authoritative visibility and revocation state
+    /// of an evidence item.
+    pub fn set_status(&self, evidence_id: EvidenceId, status: EvidenceRecordStatus) {
+        if let Ok(mut guard) = self.records.lock() {
+            guard.insert(evidence_id, status);
+        }
+    }
+
+    /// Marks an evidence item revoked so pre-disclosure checks withhold it.
+    pub fn revoke(&self, evidence_id: &EvidenceId) {
+        if let Ok(mut guard) = self.records.lock() {
+            guard.insert(
+                evidence_id.clone(),
+                EvidenceRecordStatus {
+                    visibility: EvidenceVisibility::RedactedAfterRevocation,
+                    revoked: true,
+                },
+            );
+        }
+    }
+}
+
+impl EvidenceStatusResolver for InMemoryEvidenceStatusResolver {
+    fn status_for(&self, evidence_id: &EvidenceId) -> Option<EvidenceRecordStatus> {
+        match self.records.lock() {
+            Ok(guard) => guard.get(evidence_id).copied(),
+            Err(_) => Some(EvidenceRecordStatus {
+                visibility: EvidenceVisibility::RedactedAfterRevocation,
+                revoked: true,
+            }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Pre-disclosure recheck authorization (separate from read-only execution)
 // ---------------------------------------------------------------------------
 
@@ -1445,6 +1525,7 @@ pub struct DisclosureAuthorityCheck<'a> {
     pub execution_generation: ExecutionGeneration,
     pub expected_policy_revision: Revision,
     pub tool_key: &'a ToolManifestKey,
+    pub required_scopes: &'a BTreeSet<ServiceScope>,
     pub service_dependencies: &'a BTreeSet<String>,
     pub canonical_args_digest: &'a CanonicalArgsDigest,
     pub target_resource_id: &'a ResourceId,
@@ -1483,9 +1564,24 @@ pub fn evaluate_disclosure_authority(
     let room = &snapshot.room;
     let bot = &snapshot.bot;
 
-    if !delegation.is_active() || delegation.initiating_user().id() != check.initiating_user_id {
+    if !delegation.is_active()
+        || delegation.initiating_user().id() != check.initiating_user_id
+        || delegation.run_id() != check.run_id
+    {
         return Err(DisclosureDenial::new(
             DisclosureDenialReason::AuthorityChanged(AuthorityDenialReason::DelegationInactive),
+        ));
+    }
+    if delegation.room_id() != check.room_id {
+        return Err(DisclosureDenial::new(
+            DisclosureDenialReason::AuthorityChanged(AuthorityDenialReason::RoomMismatch),
+        ));
+    }
+    if delegation.acting_bot_id() != check.bot_id
+        || delegation.acting_bot_version() != check.bot_version
+    {
+        return Err(DisclosureDenial::new(
+            DisclosureDenialReason::AuthorityChanged(AuthorityDenialReason::BotIdentityMismatch),
         ));
     }
     if delegation.execution_generation() != snapshot.active_run_generation
@@ -1508,7 +1604,29 @@ pub fn evaluate_disclosure_authority(
         ));
     }
 
-    // Re-verify all required service bindings remain active and owned.
+    // Re-verify explicit tool grant and exact granted version remain intact.
+    let Some(tool_grant) = snapshot.tool_grants.get(&check.tool_key.tool_id) else {
+        return Err(DisclosureDenial::new(
+            DisclosureDenialReason::AuthorityChanged(AuthorityDenialReason::ToolGrantMissing),
+        ));
+    };
+    if !tool_grant
+        .allowed_versions
+        .contains(&check.tool_key.version)
+    {
+        return Err(DisclosureDenial::new(
+            DisclosureDenialReason::AuthorityChanged(AuthorityDenialReason::ToolVersionNotGranted),
+        ));
+    }
+
+    // Re-verify all required service bindings remain active, owned, and still
+    // grant every required scope across all layers.
+    let mut service_granted_scopes = BTreeSet::new();
+    if !check.required_scopes.is_empty() && check.service_dependencies.is_empty() {
+        return Err(DisclosureDenial::new(
+            DisclosureDenialReason::AuthorityChanged(AuthorityDenialReason::ServiceBindingMissing),
+        ));
+    }
     for dep in check.service_dependencies {
         let Some(binding) = snapshot.service.get(dep) else {
             return Err(DisclosureDenial::new(
@@ -1528,6 +1646,51 @@ pub fn evaluate_disclosure_authority(
             return Err(DisclosureDenial::new(
                 DisclosureDenialReason::AuthorityChanged(
                     AuthorityDenialReason::ServiceOwnershipMismatch,
+                ),
+            ));
+        }
+        for scope in &binding.granted_scopes {
+            if scope.is_supported_read_only() && !scope.is_forbidden_write_scope() {
+                service_granted_scopes.insert(scope.clone());
+            }
+        }
+    }
+    for scope in check.required_scopes {
+        if scope.is_forbidden_write_scope() || !scope.is_supported_read_only() {
+            return Err(DisclosureDenial::new(
+                DisclosureDenialReason::AuthorityChanged(
+                    AuthorityDenialReason::ForbiddenOrUnsupportedScope,
+                ),
+            ));
+        }
+        if !delegation.delegated_scopes().contains(scope) {
+            return Err(DisclosureDenial::new(
+                DisclosureDenialReason::AuthorityChanged(
+                    AuthorityDenialReason::DelegationScopeDenied,
+                ),
+            ));
+        }
+        if !service_granted_scopes.contains(scope) {
+            return Err(DisclosureDenial::new(
+                DisclosureDenialReason::AuthorityChanged(AuthorityDenialReason::ServiceScopeDenied),
+            ));
+        }
+        if !room.allowed_scopes.contains(scope) {
+            return Err(DisclosureDenial::new(
+                DisclosureDenialReason::AuthorityChanged(
+                    AuthorityDenialReason::RoomPolicyScopeDenied,
+                ),
+            ));
+        }
+        if !bot.allowed_scopes.contains(scope) {
+            return Err(DisclosureDenial::new(
+                DisclosureDenialReason::AuthorityChanged(AuthorityDenialReason::BotScopeDenied),
+            ));
+        }
+        if !tool_grant.granted_scopes.contains(scope) {
+            return Err(DisclosureDenial::new(
+                DisclosureDenialReason::AuthorityChanged(
+                    AuthorityDenialReason::ToolGrantScopeDenied,
                 ),
             ));
         }
@@ -1618,6 +1781,29 @@ pub fn evaluate_disclosure_authority(
 
             let effective_bot = bot.effective_permissions();
             if !delegation
+                .delegated_tools()
+                .contains(&check.tool_key.tool_id)
+            {
+                return Err(DisclosureDenial::new(
+                    DisclosureDenialReason::AuthorityChanged(
+                        AuthorityDenialReason::DelegationToolDenied,
+                    ),
+                ));
+            }
+            if !room.allowed_tools.contains(&check.tool_key.tool_id) {
+                return Err(DisclosureDenial::new(
+                    DisclosureDenialReason::AuthorityChanged(
+                        AuthorityDenialReason::RoomPolicyToolDenied,
+                    ),
+                ));
+            }
+            if !effective_bot.can_use_tool(&check.tool_key.tool_id) {
+                return Err(DisclosureDenial::new(
+                    DisclosureDenialReason::AuthorityChanged(AuthorityDenialReason::BotToolDenied),
+                ));
+            }
+
+            if !delegation
                 .delegated_capabilities()
                 .contains(&BotCapability::PublishContribution)
             {
@@ -1646,7 +1832,7 @@ pub fn evaluate_disclosure_authority(
             }
 
             // Room-scoped evidence may publish once live membership, policy
-            // revision and publish capability pass.
+            // revision, tool grants, scopes and publish capability pass.
             if check.envelope_visibility == EvidenceVisibility::Room {
                 return Ok(VerifiedDisclosure {
                     target_audience: check.target_audience.clone(),
@@ -1671,23 +1857,6 @@ pub fn evaluate_disclosure_authority(
             if !bot.allow_room_disclosure {
                 return Err(DisclosureDenial::new(
                     DisclosureDenialReason::BotDisclosureDenied,
-                ));
-            }
-            let Some(tool_grant) = snapshot.tool_grants.get(&check.tool_key.tool_id) else {
-                return Err(DisclosureDenial::new(
-                    DisclosureDenialReason::AuthorityChanged(
-                        AuthorityDenialReason::ToolGrantMissing,
-                    ),
-                ));
-            };
-            if !tool_grant
-                .allowed_versions
-                .contains(&check.tool_key.version)
-            {
-                return Err(DisclosureDenial::new(
-                    DisclosureDenialReason::AuthorityChanged(
-                        AuthorityDenialReason::ToolVersionNotGranted,
-                    ),
                 ));
             }
             if !tool_grant.allow_room_disclosure {

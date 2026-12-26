@@ -29,17 +29,19 @@ use terminalq_domain::policy::{PrincipalRole, ServiceScope};
 use terminalq_domain::room::{ResourceId, Room, RoomId};
 use terminalq_domain::room_policy::RoomStatus;
 use terminalq_runtime::tools::{
-    AuthorityDenialReason, AuthoritySnapshot, AuthoritySnapshotProvider, BotAuthority,
-    BrokerCheckPhase, BrokerDenialKind, BrokerExecutionOutcome, CacheStatus,
-    DisclosureDenialReason, DisclosureOutcome, DispatchOutcome, DocumentRecord, EffectiveAuthority,
-    EvidenceEnvelope, EvidenceId, EvidenceSourceKind, EvidenceVisibility, ExecutionMode,
-    INITIAL_READONLY_TOOL_VERSION, InMemoryApprovalVerifier, InMemoryDocumentProvider,
-    InitiatingDelegation, InitiatingDelegationSpec, ProposedToolInvocation, QueueOutcome,
-    ReadOnlySuiteWorker, ReadOnlyToolSuite, RoomAuthority, ServiceAuthority, ServiceBindingGrant,
+    ApprovalVerificationError, ApprovalVerifier, AuthorityDenialReason, AuthoritySnapshot,
+    AuthoritySnapshotProvider, BotAuthority, BrokerCheckPhase, BrokerDenialKind,
+    BrokerExecutionOutcome, CacheStatus, DisclosureDenialReason, DisclosureOutcome,
+    DispatchOutcome, DocumentRecord, EffectiveAuthority, EvidenceEnvelope, EvidenceId,
+    EvidenceRecordStatus, EvidenceSourceKind, EvidenceStatusResolver, EvidenceVisibility,
+    ExecutionMode, INITIAL_READONLY_TOOL_VERSION, InMemoryApprovalVerifier,
+    InMemoryDocumentProvider, InMemoryEvidenceStatusResolver, InitiatingDelegation,
+    InitiatingDelegationSpec, ProposedToolInvocation, QueueOutcome, ReadOnlySuiteWorker,
+    ReadOnlyToolSuite, RoomAuthority, ServiceAuthority, ServiceBindingGrant,
     StaticPortfolioProvider, TOOL_ID_DETERMINISTIC_CALCULATE, TOOL_ID_DOCUMENT_RETRIEVE,
     TOOL_ID_PORTFOLIO_INSPECT, ToolBroker, ToolCallId, ToolCallStatus, ToolExecutionError,
     ToolGrant, ToolGrantSet, ToolInvocationRequest, ToolManifest, ToolManifestKey,
-    ToolManifestRegistry, ToolWorkerDispatcher, compute_canonical_args_digest,
+    ToolManifestRegistry, ToolWorkerDispatcher, VerifiedApproval, compute_canonical_args_digest,
     document_retrieve_manifest_spec, register_initial_readonly_manifests,
 };
 
@@ -84,9 +86,9 @@ struct CountingWorker {
 }
 
 impl CountingWorker {
-    fn new(suite: Arc<ReadOnlyToolSuite>) -> Self {
+    fn new(suite: Arc<ReadOnlyToolSuite>, registry: Arc<RwLock<ToolManifestRegistry>>) -> Self {
         Self {
-            inner: ReadOnlySuiteWorker::new(suite),
+            inner: ReadOnlySuiteWorker::new(suite, registry),
             dispatch_count: AtomicUsize::new(0),
             observed_inputs: Mutex::new(Vec::new()),
         }
@@ -104,7 +106,6 @@ impl CountingWorker {
 impl ToolWorkerDispatcher for CountingWorker {
     fn dispatch(
         &self,
-        registry: &ToolManifestRegistry,
         manifest: &ToolManifest,
         request: &ToolInvocationRequest,
         effective_authority: &EffectiveAuthority,
@@ -114,8 +115,7 @@ impl ToolWorkerDispatcher for CountingWorker {
             .lock()
             .unwrap()
             .push(request.input.clone());
-        self.inner
-            .dispatch(registry, manifest, request, effective_authority)
+        self.inner.dispatch(manifest, request, effective_authority)
     }
 }
 
@@ -189,7 +189,7 @@ fn build_broker_harness() -> BrokerHarness {
         doc_provider,
         portfolio_provider,
     ));
-    let worker = Arc::new(CountingWorker::new(suite));
+    let worker = Arc::new(CountingWorker::new(suite, Arc::clone(&registry)));
     let verifier = Arc::new(InMemoryApprovalVerifier::new());
     let broker = ToolBroker::new(
         Arc::clone(&registry),
@@ -481,6 +481,48 @@ fn broker_canonicalizes_args_validates_schema_and_sanitizes_secret_bearing_rejec
     assert!(!serialized.contains("sk-live-secret-999999"));
     assert!(!serialized.contains("/home/alice/private.pem"));
     assert!(!serialized.contains("api_key"));
+    // Sensitive-marker unknown tool_id (e.g. "api_key_reader") must STILL yield
+    // a sanitized denied receipt with tool_id redacted in safe_input_summary.
+    let sensitive_tool_proposal = ProposedToolInvocation {
+        call_id: ToolCallId::parse("tc_sensitive_tool").unwrap(),
+        evidence_id: EvidenceId::parse("ev_sensitive_tool").unwrap(),
+        tool_id: tool_id("api_key_reader"),
+        tool_version: tool_ver("1.0.0"),
+        target_resource_id: ResourceId::parse("res_any").unwrap(),
+        raw_args: json!({ "query": "hello" }),
+        execution_mode: ExecutionMode::Synthetic,
+        requested_destination: ProcessingDestination::local_default(),
+        execution_disclosure_audience: DisclosureAudience::Room(h.room_id.clone()),
+        execution_approval_id: None,
+        require_approval: false,
+        additional_required_capabilities: BTreeSet::new(),
+        requested_at: T0_RFC3339.to_owned(),
+        requested_at_epoch_ms: T0_MS,
+    };
+    let sensitive_denial = match h
+        .broker
+        .queue_invocation(sensitive_tool_proposal, &h.snapshot)
+    {
+        QueueOutcome::Denied(d) => *d,
+        QueueOutcome::Queued(_) => panic!("unknown sensitive tool_id must fail closed"),
+    };
+    assert!(
+        sensitive_denial.receipt.is_sanitized(),
+        "receipt with sensitive-marker tool_id must pass is_sanitized()"
+    );
+    assert!(
+        sensitive_denial
+            .receipt
+            .safe_input_summary
+            .contains("[redacted]"),
+        "sensitive-marker tool_id must be redacted in safe_input_summary"
+    );
+    assert!(
+        !sensitive_denial
+            .receipt
+            .safe_input_summary
+            .contains("api_key")
+    );
     assert_eq!(h.worker.dispatches(), 1);
 }
 
@@ -497,6 +539,24 @@ fn broker_rejects_unknown_unapproved_and_disabled_manifests_fail_closed() {
         .register_unapproved(&h.owner, spec_v2, T0_RFC3339)
         .unwrap();
 
+    // Disable an approved version 1.0.0 of deterministic_calculate.
+    let calc_key = ToolManifestKey::parse(
+        TOOL_ID_DETERMINISTIC_CALCULATE,
+        INITIAL_READONLY_TOOL_VERSION,
+    )
+    .unwrap();
+    h.registry
+        .write()
+        .unwrap()
+        .disable(
+            &h.operator,
+            &calc_key,
+            rev(1),
+            "operator maintenance window",
+            T0_RFC3339,
+        )
+        .unwrap();
+
     for (call_id, tid, ver, expected_code) in [
         (
             "tc_unknown",
@@ -509,6 +569,12 @@ fn broker_rejects_unknown_unapproved_and_disabled_manifests_fail_closed() {
             TOOL_ID_DOCUMENT_RETRIEVE,
             "2.0.0",
             "manifest_unapproved_tool_version",
+        ),
+        (
+            "tc_disabled",
+            TOOL_ID_DETERMINISTIC_CALCULATE,
+            INITIAL_READONLY_TOOL_VERSION,
+            "manifest_disabled_tool_version",
         ),
     ] {
         let prop = ProposedToolInvocation {
@@ -723,7 +789,7 @@ fn pre_execution_recheck_refuses_dispatch_on_membership_policy_service_manifest_
                 h.verifier.revoke(&appr).unwrap();
                 (T1_RFC3339, T1_MS)
             }
-            _ => ("2026-01-10T09:20:00Z", EXPIRES_MS + 1_000),
+            _ => ("2026-01-10T09:15:01Z", EXPIRES_MS + 1_000),
         };
 
         let denial = match h
@@ -792,7 +858,9 @@ fn pre_execution_recheck_refuses_dispatch_on_membership_policy_service_manifest_
         assert_eq!(h.worker.dispatches(), 0);
     }
 
-    // Case 6: Stale execution generation or backwards clock fails closed.
+    // Case 6: Stale execution generation, mismatched delegation attribution,
+    // RFC 3339 vs epoch_ms mismatch, and backwards clock all fail closed with
+    // properly attributed, monotonic sanitized receipts.
     {
         let h = build_broker_harness();
         let appr = approve_invocation(
@@ -805,7 +873,13 @@ fn pre_execution_recheck_refuses_dispatch_on_membership_policy_service_manifest_
             rev(1),
         );
         let queued = match h.broker.queue_invocation(
-            portfolio_proposal("tc_gen_1", "ev_gen_1", args, Some(appr), h.owner.id()),
+            portfolio_proposal(
+                "tc_gen_1",
+                "ev_gen_1",
+                args.clone(),
+                Some(appr.clone()),
+                h.owner.id(),
+            ),
             &h.snapshot,
         ) {
             QueueOutcome::Queued(q) => *q,
@@ -822,6 +896,123 @@ fn pre_execution_recheck_refuses_dispatch_on_membership_policy_service_manifest_
             AuthorityDenialReason::StaleExecutionGeneration.as_str()
         );
         assert!(denial.receipt.is_sanitized());
+        assert_eq!(h.worker.dispatches(), 0);
+
+        // Mismatched delegation in live_snapshot must attribute the denial
+        // receipt to the queued invocation, NOT the mismatched live delegation.
+        let queued_mismatch = match h.broker.queue_invocation(
+            portfolio_proposal(
+                "tc_mismatch_1",
+                "ev_mismatch_1",
+                args.clone(),
+                Some(appr.clone()),
+                h.owner.id(),
+            ),
+            &h.snapshot,
+        ) {
+            QueueOutcome::Queued(q) => *q,
+            QueueOutcome::Denied(d) => panic!("queueing failed: {d}"),
+        };
+        let mut swapped = h.snapshot.clone();
+        swapped.delegation = InitiatingDelegation::new(InitiatingDelegationSpec {
+            acting_bot_principal: h.bot_p.clone(),
+            acting_bot_id: BotId::parse("bot_other").unwrap(),
+            acting_bot_version: BotVersion::new(2).unwrap(),
+            initiating_user: h.owner.clone(),
+            initiating_session_id: "sess_other".to_owned(),
+            initiating_role: PrincipalRole::Owner,
+            room_id: RoomId::parse("rm_other").unwrap(),
+            turn_id: TurnId::parse("trn_other").unwrap(),
+            run_id: BotRunId::parse("run_other").unwrap(),
+            execution_generation: ExecutionGeneration::new(9).unwrap(),
+            delegated_capabilities: h.snapshot.delegation.delegated_capabilities().clone(),
+            delegated_tools: h.snapshot.delegation.delegated_tools().clone(),
+            delegated_scopes: h.snapshot.delegation.delegated_scopes().clone(),
+            processing_policy: ProcessingPolicy::local_default(),
+            allow_room_disclosure: false,
+            active: true,
+        })
+        .unwrap();
+        let mismatch_denial =
+            match h
+                .broker
+                .dispatch_queued(queued_mismatch, &swapped, T1_RFC3339, T1_MS)
+            {
+                DispatchOutcome::Denied(d) => *d,
+                other => panic!("expected delegation mismatch denial, got {other:?}"),
+            };
+        assert_eq!(mismatch_denial.receipt.run_id, h.run_id);
+        assert_eq!(mismatch_denial.receipt.room_id, h.room_id);
+        assert_eq!(
+            mismatch_denial.receipt.bot_id,
+            BotId::parse("bot_wire").unwrap()
+        );
+        assert_eq!(mismatch_denial.receipt.bot_version, BotVersion::initial());
+        assert_eq!(
+            mismatch_denial.receipt.execution_generation,
+            ExecutionGeneration::initial()
+        );
+        assert!(mismatch_denial.receipt.is_sanitized());
+
+        // Backwards clock at dispatch fails closed and keeps completed_at >= requested_at.
+        let queued_backwards = match h.broker.queue_invocation(
+            portfolio_proposal(
+                "tc_backwards_1",
+                "ev_backwards_1",
+                args.clone(),
+                Some(appr.clone()),
+                h.owner.id(),
+            ),
+            &h.snapshot,
+        ) {
+            QueueOutcome::Queued(q) => *q,
+            QueueOutcome::Denied(d) => panic!("queueing failed: {d}"),
+        };
+        let backwards_denial = match h.broker.dispatch_queued(
+            queued_backwards,
+            &h.snapshot,
+            "2026-01-10T08:59:59Z",
+            T0_MS - 1_000,
+        ) {
+            DispatchOutcome::Denied(d) => *d,
+            other => panic!("expected backwards clock denial, got {other:?}"),
+        };
+        assert_eq!(backwards_denial.kind.code(), "invalid_timestamp");
+        assert_eq!(
+            backwards_denial.receipt.completed_at.as_deref(),
+            Some(T0_RFC3339),
+            "invalid dispatch timestamp must fall back monotonically to requested_at"
+        );
+        assert!(backwards_denial.receipt.is_sanitized());
+
+        // RFC 3339 vs epoch_ms disagreement fails closed.
+        let queued_ts_skew = match h.broker.queue_invocation(
+            portfolio_proposal(
+                "tc_ts_skew_1",
+                "ev_ts_skew_1",
+                args,
+                Some(appr),
+                h.owner.id(),
+            ),
+            &h.snapshot,
+        ) {
+            QueueOutcome::Queued(q) => *q,
+            QueueOutcome::Denied(d) => panic!("queueing failed: {d}"),
+        };
+        let skew_denial = match h.broker.dispatch_queued(
+            queued_ts_skew,
+            &h.snapshot,
+            T1_RFC3339,
+            T0_MS, // disagrees with T1_RFC3339
+        ) {
+            DispatchOutcome::Denied(d) => *d,
+            other => panic!("expected RFC3339/epoch_ms mismatch denial, got {other:?}"),
+        };
+        assert_eq!(skew_denial.kind.code(), "invalid_timestamp");
+        assert_eq!(
+            skew_denial.receipt.completed_at.as_deref(),
+            Some(T0_RFC3339)
+        );
         assert_eq!(h.worker.dispatches(), 0);
     }
 }
@@ -1271,4 +1462,410 @@ fn private_document_and_private_derived_calculation_also_require_separate_room_d
         }
         other => panic!("expected membership removal before disclosure to deny, got {other:?}"),
     }
+}
+
+#[test]
+fn spoofed_room_input_visibility_on_derived_calculation_cannot_bypass_private_disclosure_gate() {
+    let h = build_broker_harness();
+    let resolver = Arc::new(InMemoryEvidenceStatusResolver::new());
+    resolver.set_status(
+        EvidenceId::parse("ev_pf_priv").unwrap(),
+        EvidenceRecordStatus {
+            visibility: EvidenceVisibility::PrivateOwner,
+            revoked: false,
+        },
+    );
+    resolver.set_status(
+        EvidenceId::parse("ev_room_verified").unwrap(),
+        EvidenceRecordStatus {
+            visibility: EvidenceVisibility::Room,
+            revoked: false,
+        },
+    );
+
+    // 1. Default FailClosedEvidenceStatusResolver clamps spoofed input_visibility="room"
+    // to PrivateOwner when input evidence is unverified.
+    let spoofed_prop = ProposedToolInvocation {
+        call_id: ToolCallId::parse("tc_spoof_calc_1").unwrap(),
+        evidence_id: EvidenceId::parse("ev_spoof_calc_1").unwrap(),
+        tool_id: tool_id(TOOL_ID_DETERMINISTIC_CALCULATE),
+        tool_version: tool_ver(INITIAL_READONLY_TOOL_VERSION),
+        target_resource_id: ResourceId::parse("res_calc_spoof").unwrap(),
+        raw_args: json!({
+            "operation": "move_approximation",
+            "input_evidence_ids": ["ev_pf_priv"],
+            "as_of": "2026-01-10T08:30:00Z",
+            "input_visibility": "room",
+            "pts_tenths": 15,
+            "total_value_cents": 10_000_000
+        }),
+        execution_mode: ExecutionMode::Synthetic,
+        requested_destination: ProcessingDestination::local_default(),
+        execution_disclosure_audience: DisclosureAudience::Room(h.room_id.clone()),
+        execution_approval_id: None,
+        require_approval: false,
+        additional_required_capabilities: BTreeSet::new(),
+        requested_at: T0_RFC3339.to_owned(),
+        requested_at_epoch_ms: T0_MS,
+    };
+    let queued = match h.broker.queue_invocation(spoofed_prop.clone(), &h.snapshot) {
+        QueueOutcome::Queued(q) => *q,
+        QueueOutcome::Denied(d) => panic!("queueing failed: {d}"),
+    };
+    let executed = match h
+        .broker
+        .dispatch_queued(queued, &h.snapshot, T1_RFC3339, T1_MS)
+    {
+        DispatchOutcome::Executed(e) => *e,
+        other => panic!("expected execution to succeed, got {other:?}"),
+    };
+    assert_eq!(
+        executed.visibility(),
+        EvidenceVisibility::PrivateOwner,
+        "unverified derived calculation inputs must clamp fail-closed to PrivateOwner"
+    );
+    match h.broker.authorize_disclosure(
+        &executed,
+        DisclosureAudience::Room(h.room_id.clone()),
+        None,
+        &h.snapshot,
+        T2_RFC3339,
+        T2_MS,
+    ) {
+        DisclosureOutcome::Denied(d) => {
+            assert_eq!(d.phase, BrokerCheckPhase::PreDisclosureRecheck);
+            assert!(d.receipt.is_sanitized());
+        }
+        DisclosureOutcome::Disclosed(_) => {
+            panic!("spoofed input_visibility='room' must NEVER bypass private disclosure gate")
+        }
+    }
+
+    // 2. Broker with authoritative InMemoryEvidenceStatusResolver:
+    //    - private input ev_pf_priv with spoofed input_visibility="room" STILL blocks room disclosure
+    //    - verified Room input ev_room_verified allows room disclosure
+    let resolved_broker = ToolBroker::new(
+        Arc::clone(&h.registry),
+        Arc::clone(&h.verifier) as Arc<dyn ApprovalVerifier>,
+        Arc::clone(&h.worker) as Arc<dyn ToolWorkerDispatcher>,
+    )
+    .with_evidence_status_resolver(Arc::clone(&resolver) as Arc<dyn EvidenceStatusResolver>);
+
+    let queued_priv = match resolved_broker.queue_invocation(spoofed_prop, &h.snapshot) {
+        QueueOutcome::Queued(q) => *q,
+        QueueOutcome::Denied(d) => panic!("queueing failed: {d}"),
+    };
+    let exec_priv =
+        match resolved_broker.dispatch_queued(queued_priv, &h.snapshot, T1_RFC3339, T1_MS) {
+            DispatchOutcome::Executed(e) => *e,
+            other => panic!("expected execution, got {other:?}"),
+        };
+    assert_eq!(exec_priv.visibility(), EvidenceVisibility::PrivateOwner);
+    assert!(matches!(
+        resolved_broker.authorize_disclosure(
+            &exec_priv,
+            DisclosureAudience::Room(h.room_id.clone()),
+            None,
+            &h.snapshot,
+            T2_RFC3339,
+            T2_MS,
+        ),
+        DisclosureOutcome::Denied(_)
+    ));
+
+    let verified_room_prop = ProposedToolInvocation {
+        call_id: ToolCallId::parse("tc_verified_room_calc").unwrap(),
+        evidence_id: EvidenceId::parse("ev_verified_room_calc").unwrap(),
+        tool_id: tool_id(TOOL_ID_DETERMINISTIC_CALCULATE),
+        tool_version: tool_ver(INITIAL_READONLY_TOOL_VERSION),
+        target_resource_id: ResourceId::parse("res_calc_room").unwrap(),
+        raw_args: json!({
+            "operation": "move_approximation",
+            "input_evidence_ids": ["ev_room_verified"],
+            "as_of": "2026-01-10T08:30:00Z",
+            "input_visibility": "room",
+            "pts_tenths": 15,
+            "total_value_cents": 10_000_000
+        }),
+        execution_mode: ExecutionMode::Synthetic,
+        requested_destination: ProcessingDestination::local_default(),
+        execution_disclosure_audience: DisclosureAudience::Room(h.room_id.clone()),
+        execution_approval_id: None,
+        require_approval: false,
+        additional_required_capabilities: BTreeSet::new(),
+        requested_at: T0_RFC3339.to_owned(),
+        requested_at_epoch_ms: T0_MS,
+    };
+    let queued_room = match resolved_broker.queue_invocation(verified_room_prop, &h.snapshot) {
+        QueueOutcome::Queued(q) => *q,
+        QueueOutcome::Denied(d) => panic!("queueing failed: {d}"),
+    };
+    let exec_room =
+        match resolved_broker.dispatch_queued(queued_room, &h.snapshot, T1_RFC3339, T1_MS) {
+            DispatchOutcome::Executed(e) => *e,
+            other => panic!("expected execution, got {other:?}"),
+        };
+    assert_eq!(exec_room.visibility(), EvidenceVisibility::Room);
+    match resolved_broker.authorize_disclosure(
+        &exec_room,
+        DisclosureAudience::Room(h.room_id.clone()),
+        None,
+        &h.snapshot,
+        T2_RFC3339,
+        T2_MS,
+    ) {
+        DisclosureOutcome::Disclosed(res) => {
+            assert_eq!(res.envelope.visibility, EvidenceVisibility::Room);
+            assert!(res.receipt.is_sanitized());
+        }
+        DisclosureOutcome::Denied(d) => {
+            panic!("authoritatively verified Room inputs should disclose cleanly: {d}")
+        }
+    }
+}
+
+#[test]
+fn authorize_disclosure_rechecks_manifest_disablement_tool_grants_and_post_dispatch_revocation() {
+    let h = build_broker_harness();
+    let resolver = Arc::new(InMemoryEvidenceStatusResolver::new());
+    let broker = ToolBroker::new(
+        Arc::clone(&h.registry),
+        Arc::clone(&h.verifier) as Arc<dyn ApprovalVerifier>,
+        Arc::clone(&h.worker) as Arc<dyn ToolWorkerDispatcher>,
+    )
+    .with_evidence_status_resolver(Arc::clone(&resolver) as Arc<dyn EvidenceStatusResolver>);
+
+    let prop = ProposedToolInvocation {
+        call_id: ToolCallId::parse("tc_post_disp").unwrap(),
+        evidence_id: EvidenceId::parse("ev_post_disp").unwrap(),
+        tool_id: tool_id(TOOL_ID_DOCUMENT_RETRIEVE),
+        tool_version: tool_ver(INITIAL_READONLY_TOOL_VERSION),
+        target_resource_id: ResourceId::parse("res_doc_room_memo").unwrap(),
+        raw_args: json!({ "document_id": "doc_room_memo" }),
+        execution_mode: ExecutionMode::Synthetic,
+        requested_destination: ProcessingDestination::local_default(),
+        execution_disclosure_audience: DisclosureAudience::Room(h.room_id.clone()),
+        execution_approval_id: None,
+        require_approval: false,
+        additional_required_capabilities: BTreeSet::new(),
+        requested_at: T0_RFC3339.to_owned(),
+        requested_at_epoch_ms: T0_MS,
+    };
+    let queued = match broker.queue_invocation(prop, &h.snapshot) {
+        QueueOutcome::Queued(q) => *q,
+        QueueOutcome::Denied(d) => panic!("queueing failed: {d}"),
+    };
+    let executed = match broker.dispatch_queued(queued, &h.snapshot, T1_RFC3339, T1_MS) {
+        DispatchOutcome::Executed(e) => *e,
+        other => panic!("expected execution, got {other:?}"),
+    };
+
+    // 1. Backwards clock at disclosure fails closed and preserves completed_at >= executed_at.
+    match broker.authorize_disclosure(
+        &executed,
+        DisclosureAudience::Room(h.room_id.clone()),
+        None,
+        &h.snapshot,
+        T0_RFC3339,
+        T0_MS,
+    ) {
+        DisclosureOutcome::Denied(d) => {
+            assert_eq!(d.kind.code(), "invalid_timestamp");
+            assert_eq!(d.receipt.completed_at.as_deref(), Some(T1_RFC3339));
+            assert!(d.receipt.is_sanitized());
+        }
+        DisclosureOutcome::Disclosed(_) => panic!("backwards disclosure clock must fail closed"),
+    }
+
+    // 2. Removing tool grant before disclosure denies even Room-scoped evidence.
+    let mut no_grant = h.snapshot.clone();
+    no_grant
+        .tool_grants
+        .remove(&tool_id(TOOL_ID_DOCUMENT_RETRIEVE));
+    match broker.authorize_disclosure(
+        &executed,
+        DisclosureAudience::Room(h.room_id.clone()),
+        None,
+        &no_grant,
+        T2_RFC3339,
+        T2_MS,
+    ) {
+        DisclosureOutcome::Denied(d) => {
+            assert_eq!(
+                d.kind.code(),
+                AuthorityDenialReason::ToolGrantMissing.as_str()
+            );
+            assert!(d.receipt.is_sanitized());
+        }
+        DisclosureOutcome::Disclosed(_) => panic!("revoked tool grant must block disclosure"),
+    }
+
+    // 3. Post-dispatch evidence revocation denies disclosure fail-closed.
+    resolver.revoke(executed.evidence_id());
+    match broker.authorize_disclosure(
+        &executed,
+        DisclosureAudience::Room(h.room_id.clone()),
+        None,
+        &h.snapshot,
+        T2_RFC3339,
+        T2_MS,
+    ) {
+        DisclosureOutcome::Denied(d) => {
+            assert_eq!(
+                d.kind.code(),
+                DisclosureDenialReason::EvidenceRevoked.as_str()
+            );
+            assert!(d.receipt.is_sanitized());
+        }
+        DisclosureOutcome::Disclosed(_) => panic!("revoked evidence must never disclose"),
+    }
+
+    // Clear revocation, then disable the manifest before disclosure -> denied!
+    resolver.set_status(
+        executed.evidence_id().clone(),
+        EvidenceRecordStatus {
+            visibility: EvidenceVisibility::Room,
+            revoked: false,
+        },
+    );
+    let doc_key =
+        ToolManifestKey::parse(TOOL_ID_DOCUMENT_RETRIEVE, INITIAL_READONLY_TOOL_VERSION).unwrap();
+    h.registry
+        .write()
+        .unwrap()
+        .disable(
+            &h.operator,
+            &doc_key,
+            rev(1),
+            "post-dispatch pause",
+            T2_RFC3339,
+        )
+        .unwrap();
+    match broker.authorize_disclosure(
+        &executed,
+        DisclosureAudience::Room(h.room_id.clone()),
+        None,
+        &h.snapshot,
+        T2_RFC3339,
+        T2_MS,
+    ) {
+        DisclosureOutcome::Denied(d) => {
+            assert_eq!(d.kind.code(), "manifest_disabled_tool_version");
+            assert!(d.receipt.is_sanitized());
+        }
+        DisclosureOutcome::Disclosed(_) => {
+            panic!("disabling manifest before disclosure must block disclosure")
+        }
+    }
+}
+
+#[test]
+fn broker_does_not_hold_registry_read_lock_across_approval_verifier_or_worker_dispatch() {
+    let h = build_broker_harness();
+
+    struct WriteProbingApprovalVerifier {
+        inner: Arc<InMemoryApprovalVerifier>,
+        registry: Arc<RwLock<ToolManifestRegistry>>,
+        write_probes: AtomicUsize,
+    }
+
+    impl ApprovalVerifier for WriteProbingApprovalVerifier {
+        fn verify_approval(
+            &self,
+            approval_id: &ApprovalId,
+            invocation: &terminalq_domain::approval::ApprovalInvocation,
+            expected_owner: &PrincipalId,
+        ) -> Result<VerifiedApproval, ApprovalVerificationError> {
+            let _guard = self
+                .registry
+                .try_write()
+                .expect("registry read lock must NOT be held during verify_approval");
+            self.write_probes.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .verify_approval(approval_id, invocation, expected_owner)
+        }
+
+        fn verify_and_consume_approval(
+            &self,
+            approval_id: &ApprovalId,
+            invocation: &terminalq_domain::approval::ApprovalInvocation,
+            expected_owner: &PrincipalId,
+        ) -> Result<VerifiedApproval, ApprovalVerificationError> {
+            let _guard = self
+                .registry
+                .try_write()
+                .expect("registry read lock must NOT be held during verify_and_consume_approval");
+            self.write_probes.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .verify_and_consume_approval(approval_id, invocation, expected_owner)
+        }
+    }
+
+    struct WriteProbingWorker {
+        inner: Arc<CountingWorker>,
+        registry: Arc<RwLock<ToolManifestRegistry>>,
+        write_probes: AtomicUsize,
+    }
+
+    impl ToolWorkerDispatcher for WriteProbingWorker {
+        fn dispatch(
+            &self,
+            manifest: &ToolManifest,
+            request: &ToolInvocationRequest,
+            effective_authority: &EffectiveAuthority,
+        ) -> Result<EvidenceEnvelope, ToolExecutionError> {
+            {
+                let _guard = self
+                    .registry
+                    .try_write()
+                    .expect("registry read lock must NOT be held during worker dispatch");
+                self.write_probes.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.dispatch(manifest, request, effective_authority)
+        }
+    }
+
+    let probing_verifier = Arc::new(WriteProbingApprovalVerifier {
+        inner: Arc::clone(&h.verifier),
+        registry: Arc::clone(&h.registry),
+        write_probes: AtomicUsize::new(0),
+    });
+    let probing_worker = Arc::new(WriteProbingWorker {
+        inner: Arc::clone(&h.worker),
+        registry: Arc::clone(&h.registry),
+        write_probes: AtomicUsize::new(0),
+    });
+    let broker = ToolBroker::new(
+        Arc::clone(&h.registry),
+        Arc::clone(&probing_verifier) as Arc<dyn ApprovalVerifier>,
+        Arc::clone(&probing_worker) as Arc<dyn ToolWorkerDispatcher>,
+    );
+
+    let target = ResourceId::parse("res_pf_owner_primary").unwrap();
+    let args = json!({ "portfolio_id": "pf_owner_primary" });
+    let digest = compute_canonical_args_digest(&args).unwrap();
+    let appr = approve_invocation(
+        &h,
+        "apr_nolock_1",
+        TOOL_ID_PORTFOLIO_INSPECT,
+        &digest,
+        &target,
+        DisclosureAudience::PrivateOwner(h.owner.id().clone()),
+        rev(1),
+    );
+
+    let queued = match broker.queue_invocation(
+        portfolio_proposal("tc_nolock", "ev_nolock", args, Some(appr), h.owner.id()),
+        &h.snapshot,
+    ) {
+        QueueOutcome::Queued(q) => *q,
+        QueueOutcome::Denied(d) => panic!("queueing failed: {d}"),
+    };
+    let executed = match broker.dispatch_queued(queued, &h.snapshot, T1_RFC3339, T1_MS) {
+        DispatchOutcome::Executed(e) => *e,
+        other => panic!("expected execution without deadlock, got {other:?}"),
+    };
+    assert!(executed.receipt().is_sanitized());
+    assert!(probing_verifier.write_probes.load(Ordering::SeqCst) >= 3);
+    assert_eq!(probing_worker.write_probes.load(Ordering::SeqCst), 1);
 }

@@ -63,7 +63,6 @@ fn tool_ver(s: &str) -> ToolVersion {
 }
 
 struct AuthFixture {
-    operator: Principal,
     owner: Principal,
     other_human: Principal,
     bot_p: Principal,
@@ -218,7 +217,6 @@ fn build_fixture() -> AuthFixture {
     };
 
     AuthFixture {
-        operator,
         owner,
         other_human,
         bot_p,
@@ -327,16 +325,22 @@ fn canonical_args_normalizes_key_order_negative_zero_validates_schema_and_saniti
     assert!(!canon_a.safe_input_summary().contains("pf_alpha"));
     assert!(!canon_a.safe_input_summary().contains("NVDA"));
 
-    // Negative zero normalizes identically to positive zero.
-    let neg_zero = json!({ "b": -0.0, "a": { "z": 1, "m": -0.0 } });
-    let pos_zero = json!({ "a": { "m": 0.0, "z": 1 }, "b": 0.0 });
+    // Key-sorting and numeric parity with harness::sha256_canonical_json
+    // (including -0.0) so approval digests always agree across runtime layers.
+    let neg_zero_a = json!({ "b": -0.0, "a": { "z": 1, "m": -0.0 } });
+    let neg_zero_b = json!({ "a": { "m": -0.0, "z": 1 }, "b": -0.0 });
     assert_eq!(
-        compute_canonical_args_digest(&neg_zero).unwrap(),
-        compute_canonical_args_digest(&pos_zero).unwrap()
+        compute_canonical_args_digest(&neg_zero_a).unwrap(),
+        compute_canonical_args_digest(&neg_zero_b).unwrap()
     );
     assert_eq!(
-        canonicalize_value(&neg_zero).unwrap(),
-        canonicalize_value(&pos_zero).unwrap()
+        compute_canonical_args_digest(&neg_zero_a).unwrap().as_str(),
+        sha256_canonical_json(&neg_zero_a).as_str(),
+        "canonical digest must match harness::sha256_canonical_json even on -0.0"
+    );
+    assert_eq!(
+        canonicalize_value(&neg_zero_a).unwrap(),
+        canonicalize_value(&neg_zero_b).unwrap()
     );
 
     // Fail-closed rejections: non-object root, schema violation, control chars,
@@ -418,8 +422,6 @@ fn six_layer_intersection_denies_when_any_single_layer_lacks_authority() {
         now_epoch_ms: NOW_EPOCH_MS,
         consume_approval: false,
     };
-    let make_check = |appr: Option<&'static ApprovalId>| appr;
-    let _ = make_check;
     let eval_with = |appr: Option<&ApprovalId>,
                      consume: bool,
                      snap: &AuthoritySnapshot,
@@ -845,6 +847,7 @@ fn pre_disclosure_recheck_blocks_private_read_from_room_without_separate_disclos
     );
 
     let dest = ProcessingDestination::local_default();
+    let required_scopes = manifest.required_scopes().clone();
     let deps = manifest.service_dependencies().clone();
     let key = manifest.key();
     let room_audience = DisclosureAudience::Room(fx.room_id.clone());
@@ -859,12 +862,13 @@ fn pre_disclosure_recheck_blocks_private_read_from_room_without_separate_disclos
         let check = DisclosureAuthorityCheck {
             run_id: &fx.run_id,
             room_id: &fx.room_id,
-            bot_id: snapshot.bot.definition.bot_id(),
-            bot_version: snapshot.bot.definition.version(),
+            bot_id: fx.snapshot.bot.definition.bot_id(),
+            bot_version: fx.snapshot.bot.definition.version(),
             initiating_user_id: fx.owner.id(),
             execution_generation: ExecutionGeneration::initial(),
             expected_policy_revision: rev(1),
             tool_key: &key,
+            required_scopes: &required_scopes,
             service_dependencies: &deps,
             canonical_args_digest: canon.digest(),
             target_resource_id: &fx.target,
@@ -1067,6 +1071,144 @@ fn pre_disclosure_recheck_blocks_private_read_from_room_without_separate_disclos
         DisclosureDenialReason::EvidenceRevoked
     );
 
+    // Swapping an active delegation from another run, room, or bot (same user
+    // and execution generation) must fail closed in evaluate_disclosure_authority.
+    {
+        let mut wrong_run_snap = fx.snapshot.clone();
+        wrong_run_snap.delegation = InitiatingDelegation::new(InitiatingDelegationSpec {
+            acting_bot_principal: fx.bot_p.clone(),
+            acting_bot_id: BotId::parse("bot_analyst").unwrap(),
+            acting_bot_version: BotVersion::initial(),
+            initiating_user: fx.owner.clone(),
+            initiating_session_id: "sess_other".to_owned(),
+            initiating_role: PrincipalRole::Owner,
+            room_id: fx.room_id.clone(),
+            turn_id: TurnId::parse("trn_other").unwrap(),
+            run_id: BotRunId::parse("run_other").unwrap(),
+            execution_generation: ExecutionGeneration::initial(),
+            delegated_capabilities: fx.snapshot.delegation.delegated_capabilities().clone(),
+            delegated_tools: fx.snapshot.delegation.delegated_tools().clone(),
+            delegated_scopes: fx.snapshot.delegation.delegated_scopes().clone(),
+            processing_policy: ProcessingPolicy::local_default(),
+            allow_room_disclosure: true,
+            active: true,
+        })
+        .unwrap();
+        assert_eq!(
+            eval_disclosure(
+                &room_audience,
+                None,
+                EvidenceVisibility::Room,
+                false,
+                &wrong_run_snap,
+            )
+            .unwrap_err()
+            .reason,
+            DisclosureDenialReason::AuthorityChanged(AuthorityDenialReason::DelegationInactive)
+        );
+
+        let mut wrong_room_snap = fx.snapshot.clone();
+        wrong_room_snap.delegation = InitiatingDelegation::new(InitiatingDelegationSpec {
+            acting_bot_principal: fx.bot_p.clone(),
+            acting_bot_id: BotId::parse("bot_analyst").unwrap(),
+            acting_bot_version: BotVersion::initial(),
+            initiating_user: fx.owner.clone(),
+            initiating_session_id: "sess_other".to_owned(),
+            initiating_role: PrincipalRole::Owner,
+            room_id: RoomId::parse("rm_other").unwrap(),
+            turn_id: TurnId::parse("trn_1").unwrap(),
+            run_id: fx.run_id.clone(),
+            execution_generation: ExecutionGeneration::initial(),
+            delegated_capabilities: fx.snapshot.delegation.delegated_capabilities().clone(),
+            delegated_tools: fx.snapshot.delegation.delegated_tools().clone(),
+            delegated_scopes: fx.snapshot.delegation.delegated_scopes().clone(),
+            processing_policy: ProcessingPolicy::local_default(),
+            allow_room_disclosure: true,
+            active: true,
+        })
+        .unwrap();
+        assert_eq!(
+            eval_disclosure(
+                &room_audience,
+                None,
+                EvidenceVisibility::Room,
+                false,
+                &wrong_room_snap,
+            )
+            .unwrap_err()
+            .reason,
+            DisclosureDenialReason::AuthorityChanged(AuthorityDenialReason::RoomMismatch)
+        );
+
+        let mut wrong_bot_snap = fx.snapshot.clone();
+        wrong_bot_snap.delegation = InitiatingDelegation::new(InitiatingDelegationSpec {
+            acting_bot_principal: fx.bot_p.clone(),
+            acting_bot_id: BotId::parse("bot_imposter").unwrap(),
+            acting_bot_version: BotVersion::initial(),
+            initiating_user: fx.owner.clone(),
+            initiating_session_id: "sess_other".to_owned(),
+            initiating_role: PrincipalRole::Owner,
+            room_id: fx.room_id.clone(),
+            turn_id: TurnId::parse("trn_1").unwrap(),
+            run_id: fx.run_id.clone(),
+            execution_generation: ExecutionGeneration::initial(),
+            delegated_capabilities: fx.snapshot.delegation.delegated_capabilities().clone(),
+            delegated_tools: fx.snapshot.delegation.delegated_tools().clone(),
+            delegated_scopes: fx.snapshot.delegation.delegated_scopes().clone(),
+            processing_policy: ProcessingPolicy::local_default(),
+            allow_room_disclosure: true,
+            active: true,
+        })
+        .unwrap();
+        assert_eq!(
+            eval_disclosure(
+                &room_audience,
+                None,
+                EvidenceVisibility::Room,
+                false,
+                &wrong_bot_snap,
+            )
+            .unwrap_err()
+            .reason,
+            DisclosureDenialReason::AuthorityChanged(AuthorityDenialReason::BotIdentityMismatch)
+        );
+    }
+
+    // Revoking a required scope or tool grant before disclosure fails closed even on Room visibility.
+    {
+        let mut scope_removed = fx.snapshot.clone();
+        scope_removed.room.allowed_scopes.clear();
+        assert_eq!(
+            eval_disclosure(
+                &room_audience,
+                None,
+                EvidenceVisibility::Room,
+                false,
+                &scope_removed,
+            )
+            .unwrap_err()
+            .reason,
+            DisclosureDenialReason::AuthorityChanged(AuthorityDenialReason::RoomPolicyScopeDenied)
+        );
+
+        let mut grant_removed = fx.snapshot.clone();
+        grant_removed
+            .tool_grants
+            .remove(&tool_id(TOOL_ID_PORTFOLIO_INSPECT));
+        assert_eq!(
+            eval_disclosure(
+                &room_audience,
+                None,
+                EvidenceVisibility::Room,
+                false,
+                &grant_removed,
+            )
+            .unwrap_err()
+            .reason,
+            DisclosureDenialReason::AuthorityChanged(AuthorityDenialReason::ToolGrantMissing)
+        );
+    }
+
     // Verify InMemoryApprovalVerifier directly enforces owner mismatch.
     let check_inv = ApprovalInvocation {
         run_id: fx.run_id.clone(),
@@ -1085,5 +1227,4 @@ fn pre_disclosure_recheck_blocks_private_read_from_room_without_separate_disclos
             .verify_approval(&exec_approval_id, &check_inv, fx.other_human.id())
             .is_err()
     );
-    let _ = fx.operator;
 }

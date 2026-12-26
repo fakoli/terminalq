@@ -2,13 +2,13 @@
 //! digesting and safe summary generation for `ToolBroker` (R006, R007).
 //!
 //! All argument payloads must be closed JSON objects bounded in byte size and
-//! nesting depth. Canonicalization recursively sorts object keys and
-//! normalizes `-0.0` to `0.0` so semantically identical proposals produce
-//! identical `CanonicalArgsDigest` bindings for single-use approvals.
+//! nesting depth. Canonicalization recursively sorts object keys matching
+//! `crate::harness::sha256_canonical_json` so semantically identical proposals
+//! produce identical `CanonicalArgsDigest` bindings for single-use approvals.
 
 use std::fmt;
 
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use terminalq_domain::approval::CanonicalArgsDigest;
 use terminalq_domain::policy::contains_sensitive_marker;
@@ -105,7 +105,7 @@ pub struct CanonicalizedArgs {
 }
 
 impl CanonicalizedArgs {
-    /// Canonicalized JSON object (recursively key-sorted, `-0.0` normalized).
+    /// Canonicalized JSON object (recursively key-sorted).
     pub fn canonical_value(&self) -> &Value {
         &self.canonical_value
     }
@@ -131,8 +131,8 @@ impl CanonicalizedArgs {
     }
 }
 
-/// Recursively canonicalizes a JSON value (sorted object keys, normalized `-0.0`),
-/// enforcing depth, size, and control-character safety bounds.
+/// Recursively canonicalizes a JSON value (sorted object keys), enforcing
+/// depth, size, and control-character safety bounds.
 pub fn canonicalize_value(value: &Value) -> Result<Value, CanonicalArgsError> {
     let mut estimated_bytes = 0usize;
     preflight_bounds(value, "$", 0, &mut estimated_bytes)?;
@@ -210,27 +210,28 @@ pub fn canonicalize_and_validate_args(
 }
 
 /// Builds a bounded, credential-free structural input summary (`1..=500` chars)
-/// containing only tool identity, sanitized top-level key names with JSON type
-/// tags, and the leading digest prefix — never raw argument values.
+/// containing only sanitized tool identity, sanitized top-level key names with
+/// JSON type tags, and the leading digest prefix — never raw argument values.
 pub fn build_safe_input_summary(
     key: &ToolManifestKey,
     canonical_value: &Value,
     digest: &CanonicalArgsDigest,
 ) -> String {
+    let safe_key_label = format_safe_manifest_key(key);
     let digest_prefix = &digest.as_str()[..12];
-    let prefix = format!("tool={key} keys=[");
+    let prefix = format!("tool={safe_key_label} keys=[");
     let suffix = format!("] sha256={digest_prefix}");
 
     let Some(obj) = canonical_value.as_object() else {
         return truncate_to_chars(
-            &format!("tool={key} root=non_object sha256={digest_prefix}"),
+            &format!("tool={safe_key_label} root=non_object sha256={digest_prefix}"),
             MAX_SAFE_INPUT_SUMMARY_LEN,
         );
     };
 
     if obj.is_empty() {
         return truncate_to_chars(
-            &format!("tool={key} keys=[] sha256={digest_prefix}"),
+            &format!("tool={safe_key_label} keys=[] sha256={digest_prefix}"),
             MAX_SAFE_INPUT_SUMMARY_LEN,
         );
     }
@@ -290,7 +291,8 @@ pub fn rejected_args_digest(
 /// Builds a safe bounded input summary when arguments were rejected prior to
 /// validation or when the manifest itself was rejected.
 pub fn build_rejected_input_summary(key: &ToolManifestKey, reason_code: &str) -> String {
-    let summary = format!("tool={key} rejected={reason_code}");
+    let safe_key_label = format_safe_manifest_key(key);
+    let summary = format!("tool={safe_key_label} rejected={reason_code}");
     truncate_to_chars(&summary, MAX_SAFE_INPUT_SUMMARY_LEN)
 }
 
@@ -393,22 +395,8 @@ fn canonicalize_node(value: &Value) -> Value {
             Value::Object(sorted)
         }
         Value::Array(items) => Value::Array(items.iter().map(canonicalize_node).collect()),
-        Value::Number(num) => Value::Number(normalize_json_number(num)),
         other => other.clone(),
     }
-}
-
-fn normalize_json_number(num: &Number) -> Number {
-    if num.is_f64() {
-        if let Some(f) = num.as_f64() {
-            if f == 0.0 && f.is_sign_negative() {
-                if let Some(zero) = Number::from_f64(0.0) {
-                    return zero;
-                }
-            }
-        }
-    }
-    num.clone()
 }
 
 fn sha256_digest_bytes(bytes: &[u8]) -> CanonicalArgsDigest {
@@ -420,6 +408,27 @@ fn sha256_digest_bytes(bytes: &[u8]) -> CanonicalArgsDigest {
     }
     CanonicalArgsDigest::parse(hex)
         .expect("SHA-256 hex digest is always 64 lowercase hexadecimal characters")
+}
+
+fn format_safe_manifest_key(key: &ToolManifestKey) -> String {
+    let safe_tool_id = sanitize_key_label(key.tool_id.as_str());
+    let safe_version = sanitize_version_label(key.version.as_str());
+    format!("{safe_tool_id}@{safe_version}")
+}
+
+fn sanitize_version_label(version: &str) -> String {
+    if version.trim().is_empty()
+        || version.len() > 64
+        || contains_sensitive_marker(version)
+        || contains_personal_path_or_userinfo(version)
+        || !version
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '+' | '-'))
+    {
+        "[redacted]".to_owned()
+    } else {
+        version.to_owned()
+    }
 }
 
 fn sanitize_key_label(name: &str) -> String {
