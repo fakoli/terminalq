@@ -14,15 +14,18 @@ name = "tq"
 path = "src/main.rs"
 
 [dependencies]
+chrono.workspace = true
 libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 terminalq-api = { path = "../terminalq-api" }
 terminalq-domain = { path = "../terminalq-domain" }
+terminalq-live = { path = "../terminalq-live" }
 terminalq-runtime = { path = "../terminalq-runtime" }
 terminalq-store = { path = "../terminalq-store" }
 tokio.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 sqlx.workspace = true

@@ -26,7 +26,7 @@ pub use portfolio_ingest::{
 pub use portfolio_store::{
     BindingAccessMode, ImportPortfolioRequest, LIVE_PORTFOLIO_OPERATION, LIVE_PORTFOLIO_ROOM_ID,
     LiveBookQueryState, LivePortfolioStore, LivePortfolioStoreError, PersistedPortfolioImport,
-    PortfolioImportReceipt, PortfolioServiceBinding,
+    PortfolioImportReceipt, PortfolioServiceBinding, validate_vault_ref,
 };
 pub use watchlist_ingest::{
     ValidatedWatchlist, WatchlistEntry, WatchlistPriority, ingest_watchlist_file,

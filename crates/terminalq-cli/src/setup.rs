@@ -16,7 +16,7 @@ pub struct SetupReport {
     pub existing_state_preserved: bool,
 }
 
-fn reject_unsafe_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn reject_unsafe_dir(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -109,7 +109,7 @@ fn reject_unsafe_file(path: &Path) -> io::Result<()> {
     }
 }
 
-fn create_private_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     reject_unsafe_dir(path)?;
     #[cfg(unix)]
     {
@@ -138,7 +138,7 @@ fn open_nofollow(path: &Path, directory: bool) -> io::Result<fs::File> {
     options.open(path)
 }
 
-fn tighten_dir_permissions(path: &Path) -> io::Result<()> {
+pub(crate) fn tighten_dir_permissions(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
