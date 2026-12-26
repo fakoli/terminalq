@@ -12,6 +12,7 @@ pub mod idempotency;
 pub mod migrations;
 pub mod preferences;
 pub mod provision;
+pub mod room_lifecycle;
 pub mod startup;
 pub mod tx;
 
