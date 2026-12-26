@@ -111,6 +111,12 @@ fn unique_base_dir(tag: &str) -> TempDirGuard {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create test base dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 test base dir");
+    }
     TempDirGuard(dir)
 }
 
@@ -1076,6 +1082,95 @@ async fn worker_root_custody_refuses_symlinks_and_permissive_dirs_before_spawn()
         tmp_mode_before,
         "/tmp permissions must never be modified"
     );
+
+    // 4b. Non-existent AND existing 0700 workdir_root beneath an intermediate symlink
+    //     ancestor must fail closed BEFORE spawning any subprocess.
+    let real_parent = base.0.join("real-parent");
+    std::fs::create_dir(&real_parent).expect("create real parent");
+    std::fs::set_permissions(&real_parent, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 real parent");
+    let existing_child_root = real_parent.join("existing-0700-child");
+    std::fs::create_dir(&existing_child_root).expect("create existing child root");
+    std::fs::set_permissions(&existing_child_root, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 existing child root");
+    let symlink_parent = base.0.join("symlink-parent");
+    symlink(&real_parent, &symlink_parent).expect("create symlink parent");
+
+    for (call_id, candidate_root) in [
+        (
+            "tc_t805_sym_anc_missing",
+            symlink_parent.join("missing-child"),
+        ),
+        (
+            "tc_t805_sym_anc_existing",
+            symlink_parent.join("existing-0700-child"),
+        ),
+    ] {
+        let runner_sym_anc = panic_on_spawn_runner();
+        let backend_sym_anc = ContainerWorkerBackend::new(
+            ContainerWorkerBackendConfig::for_platform(HostPlatform::Linux)
+                .with_preferred_runtimes(vec![ContainerRuntimeKind::Docker])
+                .with_workdir_root(&candidate_root),
+            Arc::clone(&runner_sym_anc) as Arc<dyn ContainerCommandRunner>,
+        );
+        let err_sym_anc = backend_sym_anc
+            .execute(sample_worker_spec(call_id), WorkerCancellationToken::new())
+            .await
+            .expect_err("workdir_root beneath symlink ancestor must fail closed");
+        assert!(matches!(
+            err_sym_anc,
+            IsolationError::IsolationUnavailable {
+                reason: IsolationUnavailableReason::EphemeralWorkdirFailed,
+                ..
+            }
+        ));
+        assert_eq!(runner_sym_anc.spawn_count(), 0);
+    }
+
+    // 4c. Workdir root (existing 0700 or non-existent) beneath a group/world-writable
+    //     non-sticky parent directory (0777) must fail closed BEFORE spawning any subprocess.
+    let writable_parent = base.0.join("writable-parent-0777");
+    std::fs::create_dir(&writable_parent).expect("create writable parent");
+    let existing_under_writable = writable_parent.join("existing-0700-root");
+    std::fs::create_dir(&existing_under_writable).expect("create existing 0700 root");
+    std::fs::set_permissions(
+        &existing_under_writable,
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .expect("chmod 0700 child");
+    std::fs::set_permissions(&writable_parent, std::fs::Permissions::from_mode(0o777))
+        .expect("chmod 0777 parent");
+
+    for (call_id, candidate_root) in [
+        (
+            "tc_t805_writable_anc_missing",
+            writable_parent.join("missing-root"),
+        ),
+        (
+            "tc_t805_writable_anc_existing",
+            existing_under_writable.clone(),
+        ),
+    ] {
+        let runner_writable_anc = panic_on_spawn_runner();
+        let backend_writable_anc = ContainerWorkerBackend::new(
+            ContainerWorkerBackendConfig::for_platform(HostPlatform::Linux)
+                .with_preferred_runtimes(vec![ContainerRuntimeKind::Docker])
+                .with_workdir_root(&candidate_root),
+            Arc::clone(&runner_writable_anc) as Arc<dyn ContainerCommandRunner>,
+        );
+        let err_writable_anc = backend_writable_anc
+            .execute(sample_worker_spec(call_id), WorkerCancellationToken::new())
+            .await
+            .expect_err("workdir_root beneath 0777 non-sticky parent must fail closed");
+        assert!(matches!(
+            err_writable_anc,
+            IsolationError::IsolationUnavailable {
+                reason: IsolationUnavailableReason::EphemeralWorkdirFailed,
+                ..
+            }
+        ));
+        assert_eq!(runner_writable_anc.spawn_count(), 0);
+    }
 
     // 5. Fresh non-existent private workdir_root creates non-symlink 0700 root & parent
     //    owned by the current user and succeeds.

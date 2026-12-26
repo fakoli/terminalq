@@ -534,9 +534,6 @@ pub(crate) fn truncate_fenced_block_to_budget(
                     best = Some((block, omitted));
                     lo = mid.saturating_add(1);
                 } else {
-                    if mid == 0 {
-                        break;
-                    }
                     hi = mid - 1;
                 }
             }

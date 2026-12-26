@@ -649,6 +649,42 @@ fn verify_unix_dir_custody(
     )
 }
 
+#[cfg(unix)]
+fn verify_unix_ancestor_custody_values(
+    is_dir: bool,
+    owner_uid: u32,
+    expected_uid: u32,
+    mode: u32,
+) -> Result<(), IsolationUnavailableReason> {
+    if !is_dir {
+        return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+    }
+    let no_group_or_world_write = (mode & 0o022) == 0;
+    if owner_uid == expected_uid && no_group_or_world_write {
+        return Ok(());
+    }
+    let sticky = (mode & 0o1000) != 0;
+    if owner_uid == 0 && (no_group_or_world_write || sticky) {
+        return Ok(());
+    }
+    Err(IsolationUnavailableReason::EphemeralWorkdirFailed)
+}
+
+#[cfg(unix)]
+fn verify_unix_ancestor_custody(
+    meta: &std::fs::Metadata,
+    expected_uid: u32,
+) -> Result<(), IsolationUnavailableReason> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    verify_unix_ancestor_custody_values(
+        meta.is_dir(),
+        meta.uid(),
+        expected_uid,
+        meta.permissions().mode(),
+    )
+}
+
 fn is_shared_os_temp_root(path: &Path) -> bool {
     if path == std::env::temp_dir() {
         return true;
@@ -727,56 +763,74 @@ fn default_private_workdir_root() -> PathBuf {
     }
 }
 
-/// Read-only preflight check run before probing or launching any subprocess so
-/// symlinked, foreign-owned, or permissive worker roots fail closed immediately
-/// without touching pre-existing directories or spawning child processes.
+/// Read-only preflight check run before probing or launching any container-runtime
+/// subprocess so symlinked, foreign-owned, or permissive worker roots (and any
+/// symlinked or unsafe existing ancestor directory up to `/`) fail closed
+/// immediately without touching pre-existing directories.
+///
+/// On Linux, effective UID discovery reads `/proc/self` without spawning any
+/// process; on non-`/proc` Unix hosts, UID discovery falls back to `/usr/bin/id -u`
+/// once (cached for process lifetime).
 fn preflight_workdir_root(root: &Path) -> Result<(), IsolationUnavailableReason> {
     validate_workdir_root_path(root)?;
+
+    let existing_root_meta = match std::fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+            }
+            Some(meta)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return Err(IsolationUnavailableReason::EphemeralWorkdirFailed),
+    };
 
     #[cfg(unix)]
     let expected_uid =
         current_effective_uid().ok_or(IsolationUnavailableReason::EphemeralWorkdirFailed)?;
 
-    match std::fs::symlink_metadata(root) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
-            }
-            #[cfg(unix)]
-            verify_unix_dir_custody(&meta, expected_uid)?;
-            Ok(())
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            // Walk up to the nearest existing ancestor and verify it is a valid
-            // directory (refusing symlinks except OS-level `/tmp` or `/var`).
-            let mut cursor = root.parent();
-            while let Some(ancestor) = cursor {
-                match std::fs::symlink_metadata(ancestor) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() {
-                            if !is_allowed_os_symlink_ancestor(ancestor) {
-                                return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
-                            }
-                            let target_meta = std::fs::metadata(ancestor)
-                                .map_err(|_| IsolationUnavailableReason::EphemeralWorkdirFailed)?;
-                            if !target_meta.is_dir() {
-                                return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
-                            }
-                        } else if !meta.is_dir() {
-                            return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
-                        }
-                        return Ok(());
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        cursor = ancestor.parent();
-                    }
-                    Err(_) => return Err(IsolationUnavailableReason::EphemeralWorkdirFailed),
-                }
-            }
-            Err(IsolationUnavailableReason::EphemeralWorkdirFailed)
-        }
-        Err(_) => Err(IsolationUnavailableReason::EphemeralWorkdirFailed),
+    if let Some(meta) = existing_root_meta {
+        #[cfg(unix)]
+        verify_unix_dir_custody(&meta, expected_uid)?;
+        #[cfg(not(unix))]
+        let _ = meta;
     }
+
+    // Walk EVERY existing ancestor up to `/` for BOTH existing and non-existing
+    // roots, refusing intermediate symlinks (except OS-level `/tmp` or `/var`)
+    // and rejecting foreign-owned or group/world-writable non-sticky ancestors.
+    let mut found_existing_ancestor = false;
+    let mut cursor = root.parent();
+    while let Some(ancestor) = cursor {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                found_existing_ancestor = true;
+                let dir_meta = if meta.file_type().is_symlink() {
+                    if !is_allowed_os_symlink_ancestor(ancestor) {
+                        return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+                    }
+                    std::fs::metadata(ancestor)
+                        .map_err(|_| IsolationUnavailableReason::EphemeralWorkdirFailed)?
+                } else {
+                    meta
+                };
+                if !dir_meta.is_dir() {
+                    return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+                }
+                #[cfg(unix)]
+                verify_unix_ancestor_custody(&dir_meta, expected_uid)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(IsolationUnavailableReason::EphemeralWorkdirFailed),
+        }
+        cursor = ancestor.parent();
+    }
+
+    if !found_existing_ancestor {
+        return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+    }
+
+    Ok(())
 }
 
 fn create_private_dir_atomic(
@@ -785,20 +839,27 @@ fn create_private_dir_atomic(
 ) -> Result<(), IsolationUnavailableReason> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
         let mut builder = std::fs::DirBuilder::new();
         builder.mode(0o700);
-        match builder.create(path) {
-            Ok(()) => {
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|_| IsolationUnavailableReason::EphemeralWorkdirFailed)?;
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        let created = match builder.create(path) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
             Err(_) => return Err(IsolationUnavailableReason::EphemeralWorkdirFailed),
-        }
+        };
         let meta = std::fs::symlink_metadata(path)
             .map_err(|_| IsolationUnavailableReason::EphemeralWorkdirFailed)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != expected_uid {
+            return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+        }
+        if created && (meta.permissions().mode() & 0o777) != 0o700 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .map_err(|_| IsolationUnavailableReason::EphemeralWorkdirFailed)?;
+            let post_meta = std::fs::symlink_metadata(path)
+                .map_err(|_| IsolationUnavailableReason::EphemeralWorkdirFailed)?;
+            return verify_unix_dir_custody(&post_meta, expected_uid);
+        }
         verify_unix_dir_custody(&meta, expected_uid)
     }
     #[cfg(not(unix))]
@@ -828,13 +889,7 @@ fn ensure_private_workdir_root(
         current_effective_uid().ok_or(IsolationUnavailableReason::EphemeralWorkdirFailed)?;
 
     match std::fs::symlink_metadata(root) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
-            }
-            #[cfg(unix)]
-            verify_unix_dir_custody(&meta, expected_uid)?;
-        }
+        Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             // Collect only the non-existent suffix so we NEVER chmod pre-existing
             // parent directories such as `/tmp`.
@@ -935,17 +990,42 @@ impl EphemeralWorkdir {
                             let _ = std::fs::remove_dir_all(&parent);
                             return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
                         }
-                        if std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
-                            .is_err()
-                        {
-                            let _ = std::fs::remove_dir_all(&parent);
-                            return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
-                        }
                         let parent_meta = std::fs::symlink_metadata(&parent).map_err(|_| {
                             let _ = std::fs::remove_dir_all(&parent);
                             IsolationUnavailableReason::EphemeralWorkdirFailed
                         })?;
-                        if verify_unix_dir_custody(&parent_meta, verified_root.expected_uid)
+                        if parent_meta.file_type().is_symlink()
+                            || !parent_meta.is_dir()
+                            || parent_meta.uid() != verified_root.expected_uid
+                        {
+                            let _ = std::fs::remove_dir_all(&parent);
+                            return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+                        }
+                        if (parent_meta.permissions().mode() & 0o777) != 0o700 {
+                            if std::fs::set_permissions(
+                                &parent,
+                                std::fs::Permissions::from_mode(0o700),
+                            )
+                            .is_err()
+                            {
+                                let _ = std::fs::remove_dir_all(&parent);
+                                return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+                            }
+                            let rechecked_parent_meta = std::fs::symlink_metadata(&parent)
+                                .map_err(|_| {
+                                    let _ = std::fs::remove_dir_all(&parent);
+                                    IsolationUnavailableReason::EphemeralWorkdirFailed
+                                })?;
+                            if verify_unix_dir_custody(
+                                &rechecked_parent_meta,
+                                verified_root.expected_uid,
+                            )
+                            .is_err()
+                            {
+                                let _ = std::fs::remove_dir_all(&parent);
+                                return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+                            }
+                        } else if verify_unix_dir_custody(&parent_meta, verified_root.expected_uid)
                             .is_err()
                         {
                             let _ = std::fs::remove_dir_all(&parent);
@@ -973,12 +1053,6 @@ impl EphemeralWorkdir {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                        if std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o777))
-                            .is_err()
-                        {
-                            let _ = std::fs::remove_dir_all(&parent);
-                            return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
-                        }
                         let work_meta = std::fs::symlink_metadata(&work).map_err(|_| {
                             let _ = std::fs::remove_dir_all(&parent);
                             IsolationUnavailableReason::EphemeralWorkdirFailed
@@ -989,6 +1063,29 @@ impl EphemeralWorkdir {
                         {
                             let _ = std::fs::remove_dir_all(&parent);
                             return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+                        }
+                        if (work_meta.permissions().mode() & 0o777) != 0o777 {
+                            if std::fs::set_permissions(
+                                &work,
+                                std::fs::Permissions::from_mode(0o777),
+                            )
+                            .is_err()
+                            {
+                                let _ = std::fs::remove_dir_all(&parent);
+                                return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+                            }
+                            let post_work_meta =
+                                std::fs::symlink_metadata(&work).map_err(|_| {
+                                    let _ = std::fs::remove_dir_all(&parent);
+                                    IsolationUnavailableReason::EphemeralWorkdirFailed
+                                })?;
+                            if post_work_meta.file_type().is_symlink()
+                                || !post_work_meta.is_dir()
+                                || post_work_meta.uid() != verified_root.expected_uid
+                            {
+                                let _ = std::fs::remove_dir_all(&parent);
+                                return Err(IsolationUnavailableReason::EphemeralWorkdirFailed);
+                            }
                         }
                     }
 
@@ -2363,6 +2460,49 @@ mod tests {
         let root = default_private_workdir_root();
         assert_ne!(root, std::env::temp_dir().join("terminalq-workers"));
         assert!(validate_workdir_root_path(&root).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_ancestor_custody_accepts_private_or_sticky_root_and_rejects_writable_non_sticky() {
+        // Owned by current user with no group/world write bits.
+        assert_eq!(
+            verify_unix_ancestor_custody_values(true, 1000, 1000, 0o40700),
+            Ok(())
+        );
+        assert_eq!(
+            verify_unix_ancestor_custody_values(true, 1000, 1000, 0o40755),
+            Ok(())
+        );
+        // Owned by root without group/world write (`/`, `/var`) or with sticky bit (`/tmp`).
+        assert_eq!(
+            verify_unix_ancestor_custody_values(true, 0, 1000, 0o40755),
+            Ok(())
+        );
+        assert_eq!(
+            verify_unix_ancestor_custody_values(true, 0, 1000, 0o41777),
+            Ok(())
+        );
+        // Non-directory, foreign non-root owner, or group/world-writable non-sticky rejected.
+        assert_eq!(
+            verify_unix_ancestor_custody_values(false, 1000, 1000, 0o100700),
+            Err(IsolationUnavailableReason::EphemeralWorkdirFailed)
+        );
+        assert_eq!(
+            verify_unix_ancestor_custody_values(true, 2000, 1000, 0o40755),
+            Err(IsolationUnavailableReason::EphemeralWorkdirFailed)
+        );
+        for bad_mode in [0o40777, 0o40775, 0o40770, 0o40702, 0o41777] {
+            assert_eq!(
+                verify_unix_ancestor_custody_values(true, 1000, 1000, bad_mode),
+                Err(IsolationUnavailableReason::EphemeralWorkdirFailed),
+                "user-owned writable ancestor mode {bad_mode:o} must be rejected"
+            );
+        }
+        assert_eq!(
+            verify_unix_ancestor_custody_values(true, 0, 1000, 0o40777),
+            Err(IsolationUnavailableReason::EphemeralWorkdirFailed)
+        );
     }
 
     #[test]

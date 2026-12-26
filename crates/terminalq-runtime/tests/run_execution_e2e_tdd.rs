@@ -130,6 +130,12 @@ impl TestDb {
             std::env::temp_dir().join(format!("tq-run-e2e-{label}-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 test temp dir");
+        }
         let db_path = dir.join("store.sqlite");
         let pool = startup::open_local(&db_path, false)
             .await
