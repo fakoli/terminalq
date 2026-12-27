@@ -1,4 +1,26 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+
+import {
+  analyzeMentionDraft,
+  applyMentionSelection,
+  buildAskSubmitPayload,
+  buildMentionAutocompleteOptions,
+  buildMessagePreviewRequest,
+  composeStarterDraft,
+  filterMentionAutocompleteOptions,
+  findActiveMentionQuery,
+  formatParticipantMentionHandle,
+  type ActiveMentionQuery,
+  type AskZoneSubmitPayload,
+  type MentionAutocompleteOption,
+  type MentionDraftAnalysis,
+  type WireMessagePreviewRequest,
+  type WireMessagePreviewResult,
+  type WireParentMessageSummary,
+  type WireParticipant,
+  type WireResolvedRecipient,
+  type WireStarterPrompt,
+} from "../nightwire/mentions";
 
 import {
   ApiPayloadError,
@@ -281,7 +303,7 @@ function isRoomMessagePreviewResultShape(value: unknown): value is RoomMessagePr
         "display_filter_ignored",
         "estimated_bot_runs",
       ],
-      ["parent_summary"],
+      ["parent_summary", "unknown_mentions", "convened_via_desk"],
     ) &&
     isIdentifier(value.room_id) &&
     isSafeIntegerAtLeast(value.roster_revision, 0) &&
@@ -295,7 +317,9 @@ function isRoomMessagePreviewResultShape(value: unknown): value is RoomMessagePr
     typeof value.broadcast_bound_exceeded === "boolean" &&
     value.display_filter_ignored === true &&
     isSafeIntegerAtLeast(value.estimated_bot_runs, 0) &&
-    (value.parent_summary === undefined || isParentMessageSummaryShape(value.parent_summary))
+    (value.parent_summary === undefined || isParentMessageSummaryShape(value.parent_summary)) &&
+    (value.unknown_mentions === undefined || isStringArray(value.unknown_mentions)) &&
+    (value.convened_via_desk === undefined || typeof value.convened_via_desk === "boolean")
   );
 }
 
@@ -862,6 +886,7 @@ function serializeAddressing(addressing: AddressingSelection): string {
     selected_principal_ids: addressing.selected_principal_ids ?? [],
     mention_handles: addressing.mention_handles ?? [],
     broadcast_confirmed: Boolean(addressing.broadcast_confirmed),
+    desk_convened: Boolean(addressing.desk_convened),
   });
 }
 
@@ -1056,6 +1081,9 @@ export function useAddressingPreview({
           ...(addressing.mode === "broadcast"
             ? { broadcast_confirmed: effectiveBroadcastConfirmed }
             : {}),
+          ...(addressing.desk_convened !== undefined
+            ? { desk_convened: addressing.desk_convened }
+            : {}),
         },
         ...(filterIds && filterIds.length > 0
           ? { active_display_filter_principal_ids: [...filterIds] }
@@ -1133,6 +1161,7 @@ export function useAddressingPreview({
       addressing.mode,
       addressing.selected_principal_ids,
       addressing.mention_handles,
+      addressing.desk_convened,
       resolvedTransport,
     ],
   );
@@ -1265,6 +1294,9 @@ export function useAddressingPreview({
           ? { mention_handles: [...addressing.mention_handles] }
           : {}),
         ...(addressing.mode === "broadcast" ? { broadcast_confirmed: broadcastConfirmed } : {}),
+        ...(addressing.desk_convened !== undefined
+          ? { desk_convened: addressing.desk_convened }
+          : {}),
       },
       starter_id: starterId,
       expected_roster_revision: preview.roster_revision,
@@ -1550,10 +1582,12 @@ export function useRoomComposerController({
   }, [roomId, isControlled]);
 
   const mentionHandles = extractComposerMentionHandles(draft);
+  const deskConvened = mentionHandles.some((handle) => handle.toLowerCase() === "@desk");
   const addressing: AddressingSelection = {
     mode,
     ...(mode === "explicit_selection" ? { selected_principal_ids: [...selectedBotIds] } : {}),
     ...(mentionHandles.length > 0 ? { mention_handles: mentionHandles } : {}),
+    ...(deskConvened ? { desk_convened: true } : {}),
   };
 
   const isReadOnlyRoom = policy.room_status !== "active";
@@ -1696,5 +1730,665 @@ export function useRoomComposerController({
     submitCurrentDraft,
     handleSubmit,
     handleTextareaKeyDown,
+  };
+}
+
+export interface AskZoneControllerReplyTarget {
+  readonly contribution_id: string;
+  readonly author_name: string;
+  readonly excerpt?: string | null;
+  readonly restricted_by_history_boundary?: boolean;
+}
+
+export interface AskZoneNormalizedReplyTarget {
+  readonly contribution_id: string;
+  readonly author_name: string;
+  readonly excerpt: string | null;
+  readonly restricted_by_history_boundary: boolean;
+}
+
+export interface AskZoneResolvedResponderChip {
+  readonly id: string;
+  readonly label: string;
+}
+
+export interface AskZoneResponderPreviewModel {
+  readonly visible: boolean;
+  readonly source: "server" | "local-fallback";
+  readonly deskConvened: boolean;
+  readonly responders: readonly AskZoneResolvedResponderChip[];
+  readonly unknownMentions: readonly string[];
+  readonly ambiguousMentions: readonly string[];
+  readonly displayFilterIgnored: true;
+  readonly filterLabel: string;
+  readonly loading: boolean;
+}
+
+export interface AskZonePreviewTransport {
+  previewMessage(
+    roomId: string,
+    request: WireMessagePreviewRequest,
+  ): Promise<WireMessagePreviewResult>;
+}
+
+export interface UseAskZoneControllerOptions {
+  readonly participants: readonly WireParticipant[];
+  readonly value?: string;
+  readonly onValueChange?: (nextValue: string) => void;
+  readonly inputRef?: { current: HTMLInputElement | null };
+  readonly onInputElement?: (element: HTMLInputElement | null) => void;
+  readonly onSubmit: (payload: AskZoneSubmitPayload) => boolean | void | Promise<boolean | void>;
+  readonly replyTarget?: AskZoneControllerReplyTarget | WireParentMessageSummary | null;
+  readonly onClearReply?: () => void;
+  readonly roomId?: string | null;
+  readonly previewResult?: WireMessagePreviewResult | null;
+  readonly onPreviewAddressing?: (
+    request: WireMessagePreviewRequest,
+  ) => Promise<WireMessagePreviewResult>;
+  readonly previewTransport?: AskZonePreviewTransport | null;
+  readonly previewDebounceMs: number;
+  readonly hasActiveFilter: boolean;
+  readonly activeFilterLabel?: string | null;
+  readonly activeDisplayFilterPrincipalIds?: readonly string[];
+  readonly onClearFilter?: () => void;
+  readonly isSubmitting: boolean;
+  readonly disabled: boolean;
+  readonly maxLength: number;
+}
+
+const MAX_ASK_REPLY_EXCERPT_CHARS = 88;
+
+function isAskTypingElement(element: Element | null): boolean {
+  if (!element || !(element instanceof HTMLElement)) {
+    return false;
+  }
+  const tagName = element.tagName;
+  if (tagName === "INPUT" || tagName === "TEXTAREA" || tagName === "SELECT") {
+    return true;
+  }
+  return element.isContentEditable;
+}
+
+function truncateAskSnippet(text: string | null | undefined): string | null {
+  if (!text) {
+    return null;
+  }
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (!normalized) {
+    return null;
+  }
+  if (normalized.length <= MAX_ASK_REPLY_EXCERPT_CHARS) {
+    return normalized;
+  }
+  return `${normalized.slice(0, MAX_ASK_REPLY_EXCERPT_CHARS - 1).trimEnd()}…`;
+}
+
+function normalizeAskReplyTarget(
+  target: AskZoneControllerReplyTarget | WireParentMessageSummary | null | undefined,
+): AskZoneNormalizedReplyTarget | null {
+  if (!target) {
+    return null;
+  }
+  if ("author_name" in target) {
+    return {
+      contribution_id: target.contribution_id,
+      author_name: target.author_name.trim() || "Unknown",
+      excerpt: truncateAskSnippet(target.excerpt),
+      restricted_by_history_boundary: Boolean(target.restricted_by_history_boundary),
+    };
+  }
+  return {
+    contribution_id: target.contribution_id,
+    author_name: target.author?.display_name?.trim() || "Earlier message",
+    excerpt: truncateAskSnippet(target.excerpt),
+    restricted_by_history_boundary: target.restricted_by_history_boundary,
+  };
+}
+
+function formatAskServerRecipientLabel(
+  recipient: WireResolvedRecipient,
+  participants: readonly WireParticipant[],
+): string {
+  const matched = participants.find(
+    (participant) => participant.principal_id === recipient.principal_id,
+  );
+  if (matched) {
+    return formatParticipantMentionHandle(matched);
+  }
+  if (recipient.handle?.trim()) {
+    const cleaned = recipient.handle.trim().replace(/^@+/, "");
+    return `@${cleaned.toUpperCase()}`;
+  }
+  return `@${recipient.display_name.trim().toUpperCase()}`;
+}
+
+function buildAskResponderPreviewModel(
+  analysis: MentionDraftAnalysis,
+  serverPreview: WireMessagePreviewResult | null,
+  participants: readonly WireParticipant[],
+  activeFilterLabel: string | null | undefined,
+  hasActiveFilter: boolean,
+  previewLoading: boolean,
+): AskZoneResponderPreviewModel {
+  const filterLabel = activeFilterLabel?.trim()
+    ? activeFilterLabel.trim().toUpperCase()
+    : hasActiveFilter
+      ? "ACTIVE FILTER"
+      : "ALL MESSAGES";
+
+  if (serverPreview) {
+    const deskConvened = Boolean(serverPreview.convened_via_desk || analysis.deskConvened);
+    const serverResponders: AskZoneResolvedResponderChip[] = serverPreview.responders.map(
+      (recipient) => ({
+        id: recipient.principal_id,
+        label: formatAskServerRecipientLabel(recipient, participants),
+      }),
+    );
+    const activeBotRoster: AskZoneResolvedResponderChip[] = participants
+      .filter((participant) => participant.kind === "bot" && participant.status !== "removed")
+      .map((bot) => ({
+        id: bot.principal_id,
+        label: formatParticipantMentionHandle(bot),
+      }));
+
+    const responders =
+      deskConvened && serverResponders.length === 0 ? activeBotRoster : serverResponders;
+    const unknownMentions = serverPreview.unknown_mentions ?? [];
+    const ambiguousMentions = serverPreview.ambiguous_mentions ?? [];
+    const visible =
+      deskConvened ||
+      responders.length > 0 ||
+      unknownMentions.length > 0 ||
+      ambiguousMentions.length > 0;
+
+    return {
+      visible,
+      source: "server",
+      deskConvened,
+      responders,
+      unknownMentions,
+      ambiguousMentions,
+      displayFilterIgnored: true,
+      filterLabel,
+      loading: previewLoading,
+    };
+  }
+
+  const responders: AskZoneResolvedResponderChip[] = analysis.responders.map((bot) => ({
+    id: bot.principal_id,
+    label: formatParticipantMentionHandle(bot),
+  }));
+  const visible =
+    analysis.deskConvened ||
+    responders.length > 0 ||
+    analysis.unknownMentions.length > 0 ||
+    analysis.ambiguousMentions.length > 0;
+
+  return {
+    visible,
+    source: "local-fallback",
+    deskConvened: analysis.deskConvened,
+    responders,
+    unknownMentions: analysis.unknownMentions,
+    ambiguousMentions: analysis.ambiguousMentions,
+    displayFilterIgnored: true,
+    filterLabel,
+    loading: previewLoading,
+  };
+}
+
+export function useAskZoneController({
+  participants,
+  value,
+  onValueChange,
+  inputRef,
+  onInputElement,
+  onSubmit,
+  replyTarget = null,
+  onClearReply,
+  roomId = null,
+  previewResult,
+  onPreviewAddressing,
+  previewTransport = null,
+  previewDebounceMs,
+  hasActiveFilter,
+  activeFilterLabel = null,
+  activeDisplayFilterPrincipalIds,
+  onClearFilter,
+  isSubmitting,
+  disabled,
+  maxLength,
+}: UseAskZoneControllerOptions) {
+  const internalInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+  const previewSeqRef = useRef(0);
+  const displayFilterIdsRef = useRef(activeDisplayFilterPrincipalIds);
+  displayFilterIdsRef.current = activeDisplayFilterPrincipalIds;
+
+  const isControlled = value !== undefined;
+  const [uncontrolledDraft, setUncontrolledDraft] = useState("");
+  const currentDraft = isControlled ? value : uncontrolledDraft;
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [cursorPosition, setCursorPosition] = useState<number | null>(null);
+  const [mentionDismissedAtText, setMentionDismissedAtText] = useState<string | null>(null);
+  const [activeMentionIndex, setActiveMentionIndex] = useState(0);
+  const [fetchedPreview, setFetchedPreview] = useState<WireMessagePreviewResult | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+
+  const normalizedReply = useMemo(() => normalizeAskReplyTarget(replyTarget), [replyTarget]);
+
+  const allMentionOptions = useMemo(
+    () => buildMentionAutocompleteOptions(participants),
+    [participants],
+  );
+
+  const activeMentionQuery: ActiveMentionQuery | null = useMemo(() => {
+    if (disabled || mentionDismissedAtText === currentDraft) {
+      return null;
+    }
+    return findActiveMentionQuery(currentDraft, cursorPosition ?? currentDraft.length);
+  }, [currentDraft, cursorPosition, disabled, mentionDismissedAtText]);
+
+  const filteredMentionOptions = useMemo(() => {
+    if (!activeMentionQuery) {
+      return [];
+    }
+    return filterMentionAutocompleteOptions(allMentionOptions, activeMentionQuery.query);
+  }, [activeMentionQuery, allMentionOptions]);
+
+  const mentionMenuOpen = Boolean(activeMentionQuery && filteredMentionOptions.length > 0);
+
+  useEffect(() => {
+    setActiveMentionIndex(0);
+  }, [activeMentionQuery?.query, filteredMentionOptions.length]);
+
+  const localAnalysis = useMemo(
+    () => analyzeMentionDraft(currentDraft, participants),
+    [currentDraft, participants],
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const isServerPreviewControlled = previewResult !== undefined;
+  const hasServerPreviewChannel = Boolean(
+    !isServerPreviewControlled && (onPreviewAddressing || (previewTransport && roomId)),
+  );
+  const previewSignature = `${roomId ?? ""}|${currentDraft}|${normalizedReply?.contribution_id ?? ""}`;
+
+  useEffect(() => {
+    if (!hasServerPreviewChannel || disabled) {
+      return;
+    }
+    const trimmed = currentDraft.trim();
+    if (!trimmed || (!localAnalysis.hasAnyMentions && !normalizedReply)) {
+      previewSeqRef.current += 1;
+      setFetchedPreview(null);
+      setPreviewLoading(false);
+      return;
+    }
+
+    const requestSeq = ++previewSeqRef.current;
+    let cancelled = false;
+    setFetchedPreview(null);
+    setPreviewLoading(true);
+
+    const requestBody = buildMessagePreviewRequest(trimmed, participants, {
+      parentContributionId: normalizedReply?.contribution_id ?? null,
+      activeDisplayFilterPrincipalIds: displayFilterIdsRef.current,
+    });
+
+    const runPreview = () => {
+      const promise = onPreviewAddressing
+        ? onPreviewAddressing(requestBody)
+        : previewTransport!.previewMessage(roomId!, requestBody);
+
+      void Promise.resolve(promise)
+        .then((result) => {
+          if (!mountedRef.current || cancelled || previewSeqRef.current !== requestSeq) {
+            return;
+          }
+          setFetchedPreview(result);
+          setPreviewLoading(false);
+        })
+        .catch(() => {
+          if (!mountedRef.current || cancelled || previewSeqRef.current !== requestSeq) {
+            return;
+          }
+          setPreviewLoading(false);
+        });
+    };
+
+    if (previewDebounceMs <= 0) {
+      runPreview();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const timer = globalThis.setTimeout(runPreview, previewDebounceMs);
+    return () => {
+      cancelled = true;
+      globalThis.clearTimeout(timer);
+    };
+    // Intentionally excludes activeFilterLabel and activeDisplayFilterPrincipalIds:
+    // changing presentation filters must never re-query or alter addressing.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    hasServerPreviewChannel,
+    disabled,
+    previewSignature,
+    previewDebounceMs,
+    onPreviewAddressing,
+    previewTransport,
+    participants,
+    localAnalysis.hasAnyMentions,
+  ]);
+
+  const effectiveServerPreview = isServerPreviewControlled ? previewResult : fetchedPreview;
+
+  const responderPreview = useMemo(
+    () =>
+      buildAskResponderPreviewModel(
+        localAnalysis,
+        effectiveServerPreview ?? null,
+        participants,
+        activeFilterLabel,
+        hasActiveFilter,
+        previewLoading,
+      ),
+    [
+      localAnalysis,
+      effectiveServerPreview,
+      participants,
+      activeFilterLabel,
+      hasActiveFilter,
+      previewLoading,
+    ],
+  );
+
+  const handleInputElement = useCallback(
+    (element: HTMLInputElement | null) => {
+      internalInputRef.current = element;
+      if (inputRef) {
+        inputRef.current = element;
+      }
+      onInputElement?.(element);
+    },
+    [inputRef, onInputElement],
+  );
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) {
+        return;
+      }
+
+      if (
+        event.key === "/" &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !isAskTypingElement(document.activeElement)
+      ) {
+        const targetInput = internalInputRef.current;
+        if (!disabled && targetInput) {
+          event.preventDefault();
+          targetInput.focus();
+        }
+        return;
+      }
+
+      if (event.key === "Escape" && !(document.activeElement instanceof HTMLSelectElement)) {
+        if (mentionMenuOpen) {
+          event.preventDefault();
+          setMentionDismissedAtText(currentDraft);
+          return;
+        }
+        if (normalizedReply && onClearReply) {
+          event.preventDefault();
+          onClearReply();
+          return;
+        }
+        if (hasActiveFilter && onClearFilter) {
+          event.preventDefault();
+          onClearFilter();
+        }
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [
+    disabled,
+    hasActiveFilter,
+    onClearFilter,
+    mentionMenuOpen,
+    currentDraft,
+    normalizedReply,
+    onClearReply,
+  ]);
+
+  const handleDraftChange = useCallback(
+    (nextValue: string, selectionStart?: number | null) => {
+      if (localError !== null) {
+        setLocalError(null);
+      }
+      setMentionDismissedAtText(null);
+      setCursorPosition(selectionStart ?? nextValue.length);
+      if (!isControlled) {
+        setUncontrolledDraft(nextValue);
+      }
+      onValueChange?.(nextValue);
+    },
+    [isControlled, localError, onValueChange],
+  );
+
+  const handleSelectMention = useCallback(
+    (option: MentionAutocompleteOption) => {
+      if (!activeMentionQuery) {
+        return;
+      }
+      const { nextText, nextCursor } = applyMentionSelection(
+        currentDraft,
+        activeMentionQuery,
+        option.handle,
+      );
+      setMentionDismissedAtText(null);
+      setCursorPosition(nextCursor);
+      if (!isControlled) {
+        setUncontrolledDraft(nextText);
+      }
+      onValueChange?.(nextText);
+
+      const targetInput = internalInputRef.current;
+      if (targetInput) {
+        targetInput.focus();
+        if (typeof targetInput.setSelectionRange === "function") {
+          globalThis.queueMicrotask(() => {
+            try {
+              targetInput.setSelectionRange(nextCursor, nextCursor);
+            } catch {
+              // Ignore selection failures on detached/unsupported inputs.
+            }
+          });
+        }
+      }
+    },
+    [activeMentionQuery, currentDraft, isControlled, onValueChange],
+  );
+
+  const handleInputKeyDown = useCallback(
+    (event: {
+      key: string;
+      nativeEvent: { isComposing: boolean };
+      preventDefault(): void;
+      stopPropagation(): void;
+    }) => {
+      if (event.nativeEvent.isComposing) {
+        return;
+      }
+
+      if (mentionMenuOpen && filteredMentionOptions.length > 0) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          setActiveMentionIndex((previous) => (previous + 1) % filteredMentionOptions.length);
+          return;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          setActiveMentionIndex(
+            (previous) =>
+              (previous - 1 + filteredMentionOptions.length) % filteredMentionOptions.length,
+          );
+          return;
+        }
+        if (event.key === "Enter" || event.key === "Tab") {
+          event.preventDefault();
+          const chosen =
+            filteredMentionOptions[
+              Math.min(activeMentionIndex, filteredMentionOptions.length - 1)
+            ];
+          if (chosen) {
+            handleSelectMention(chosen);
+          }
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          setMentionDismissedAtText(currentDraft);
+          return;
+        }
+      }
+
+      if (event.key === "Escape" && normalizedReply && onClearReply) {
+        event.preventDefault();
+        event.stopPropagation();
+        onClearReply();
+      }
+    },
+    [
+      mentionMenuOpen,
+      filteredMentionOptions,
+      activeMentionIndex,
+      handleSelectMention,
+      currentDraft,
+      normalizedReply,
+      onClearReply,
+    ],
+  );
+
+  const handleFormSubmit = useCallback(
+    (event: { preventDefault(): void }) => {
+      event.preventDefault();
+      if (disabled || isSubmitting) {
+        return;
+      }
+
+      const trimmed = currentDraft.trim();
+      if (!trimmed) {
+        return;
+      }
+
+      if (Array.from(trimmed).length > maxLength) {
+        setLocalError(`Prompt must be ${maxLength} characters or fewer.`);
+        return;
+      }
+
+      setLocalError(null);
+      const payload = buildAskSubmitPayload(
+        trimmed,
+        null,
+        participants,
+        normalizedReply?.contribution_id ?? null,
+      );
+
+      void Promise.resolve()
+        .then(() => onSubmit(payload))
+        .then((accepted) => {
+          if (mountedRef.current && !isControlled && accepted === true) {
+            setUncontrolledDraft((current) => (current === currentDraft ? "" : current));
+            setCursorPosition(0);
+          }
+        })
+        .catch(() => {
+          // Preserve pending draft on rejected submission; caller surfaces RFC 9457 error via `error` prop.
+        });
+    },
+    [
+      disabled,
+      isSubmitting,
+      currentDraft,
+      maxLength,
+      participants,
+      normalizedReply,
+      onSubmit,
+      isControlled,
+    ],
+  );
+
+  const handleStarterClick = useCallback(
+    (starter: WireStarterPrompt, event: { shiftKey: boolean }) => {
+      if (disabled || isSubmitting) {
+        return;
+      }
+      setLocalError(null);
+      const composedPrompt = composeStarterDraft(starter);
+      const actionMode = starter.action_mode ?? "submit";
+
+      if (actionMode === "populate_draft" || event.shiftKey) {
+        handleDraftChange(composedPrompt, composedPrompt.length);
+        const targetInput = internalInputRef.current;
+        if (targetInput) {
+          targetInput.focus();
+          if (typeof targetInput.setSelectionRange === "function") {
+            globalThis.queueMicrotask(() => {
+              try {
+                targetInput.setSelectionRange(composedPrompt.length, composedPrompt.length);
+              } catch {
+                // Ignore selection failures on detached/unsupported inputs.
+              }
+            });
+          }
+        }
+        return;
+      }
+
+      const payload = buildAskSubmitPayload(
+        composedPrompt,
+        starter.starter_id,
+        participants,
+        normalizedReply?.contribution_id ?? null,
+      );
+      void Promise.resolve()
+        .then(() => onSubmit(payload))
+        .catch(() => {
+          // Preserve pending draft on error.
+        });
+    },
+    [disabled, isSubmitting, handleDraftChange, participants, normalizedReply, onSubmit],
+  );
+
+  return {
+    draft: currentDraft,
+    localError,
+    replyTarget: normalizedReply,
+    mentionMenuOpen,
+    mentionOptions: filteredMentionOptions,
+    activeMentionIndex,
+    responderPreview,
+    handleInputElement,
+    handleDraftChange,
+    handleInputKeyDown,
+    handleSelectMention,
+    handleFormSubmit,
+    handleStarterClick,
   };
 }

@@ -1,11 +1,15 @@
-import { useCallback, useEffect, useRef, useState, type FormEventHandler } from "react";
+import type { FormEventHandler, KeyboardEventHandler, MouseEvent } from "react";
 
-import {
-  buildAskSubmitPayload,
-  type AskZoneSubmitPayload,
-  type WireParticipant,
-  type WireProblem,
-  type WireStarterPrompt,
+import { useAskZoneController } from "../hooks/useAddressingPreview";
+import type {
+  AskZoneSubmitPayload,
+  MentionAutocompleteOption,
+  WireMessagePreviewRequest,
+  WireMessagePreviewResult,
+  WireParentMessageSummary,
+  WireParticipant,
+  WireProblem,
+  WireStarterPrompt,
 } from "./mentions";
 
 export type { AskZoneSubmitPayload, WireStarterPrompt, WireProblem };
@@ -13,6 +17,44 @@ export type AskZoneMode = "synthetic" | "live";
 
 export interface AskInputRef {
   current: HTMLInputElement | null;
+}
+
+export interface AskReplyTarget {
+  readonly contribution_id: string;
+  readonly author_name: string;
+  readonly excerpt?: string | null;
+  readonly restricted_by_history_boundary?: boolean;
+}
+
+export interface AskNormalizedReplyTarget {
+  readonly contribution_id: string;
+  readonly author_name: string;
+  readonly excerpt: string | null;
+  readonly restricted_by_history_boundary: boolean;
+}
+
+export interface AskResolvedResponderChip {
+  readonly id: string;
+  readonly label: string;
+}
+
+export interface AskResponderPreviewModel {
+  readonly visible: boolean;
+  readonly source: "server" | "local-fallback";
+  readonly deskConvened: boolean;
+  readonly responders: readonly AskResolvedResponderChip[];
+  readonly unknownMentions: readonly string[];
+  readonly ambiguousMentions: readonly string[];
+  readonly displayFilterIgnored: true;
+  readonly filterLabel: string;
+  readonly loading: boolean;
+}
+
+export interface AskPreviewTransport {
+  previewMessage(
+    roomId: string,
+    request: WireMessagePreviewRequest,
+  ): Promise<WireMessagePreviewResult>;
 }
 
 export interface AskZoneProps {
@@ -24,6 +66,8 @@ export interface AskZoneProps {
   readonly participants?: readonly WireParticipant[];
   /** Operating mode controlling the right-hand hint copy (`authored demo scenarios` vs `live desk`). */
   readonly mode?: AskZoneMode;
+  /** Optional room profile hint for shared vs personal composer guidance. */
+  readonly roomPolicyMode?: "personal" | "shared";
   /** Controlled draft value; omit for uncontrolled local draft state. */
   readonly value?: string;
   /** Controlled draft change handler. */
@@ -33,13 +77,33 @@ export interface AskZoneProps {
   /** Optional callback ref receiving the underlying ask input element. */
   readonly onInputElement?: (element: HTMLInputElement | null) => void;
   /**
-   * Submission handler invoked for form submit and scenario chip clicks.
+   * Submission handler invoked for form submit and `action_mode: "submit"` starter chip clicks.
    * Return `true` (or resolve to `true`) to clear an uncontrolled draft on accepted submission;
    * returning `false`, rejecting, or leaving `undefined` preserves the pending draft.
    */
   readonly onSubmit: (payload: AskZoneSubmitPayload) => boolean | void | Promise<boolean | void>;
+  /** Optional active reply target rendered as a `↳ Replying to <author>: "<snippet>"` banner above the input. */
+  readonly replyTarget?: AskReplyTarget | WireParentMessageSummary | null;
+  /** Callback invoked when the user clears the active reply target via `×` or `Escape`. */
+  readonly onClearReply?: () => void;
+  /** Active room identifier used with `previewTransport` for server addressing previews. */
+  readonly roomId?: string | null;
+  /** Controlled server `RoomMessagePreviewResult` from `POST /api/v1/rooms/{room_id}/messages/preview`. */
+  readonly previewResult?: WireMessagePreviewResult | null;
+  /** Optional callback invoking `POST /api/v1/rooms/{room_id}/messages/preview`. */
+  readonly onPreviewAddressing?: (
+    request: WireMessagePreviewRequest,
+  ) => Promise<WireMessagePreviewResult>;
+  /** Optional typed preview transport for server addressing preview. */
+  readonly previewTransport?: AskPreviewTransport | null;
+  /** Debounce interval in milliseconds for server addressing preview calls (defaults to 150ms). */
+  readonly previewDebounceMs?: number;
   /** True when a DeskRail agent filter is currently active (enables `Escape` to clear filter). */
   readonly hasActiveFilter?: boolean;
+  /** Optional human-readable active display filter label (e.g. `VIGIL`); display-only, never alters responders. */
+  readonly activeFilterLabel?: string | null;
+  /** Optional display filter principal_ids echoed to preview for server audit only (`display_filter_ignored: true`). */
+  readonly activeDisplayFilterPrincipalIds?: readonly string[];
   /** Callback invoked on `Escape` when `hasActiveFilter` is true; never wipes the draft text. */
   readonly onClearFilter?: () => void;
   /** True while a submission request is in flight (disables submit button with `aria-busy`). */
@@ -50,27 +114,22 @@ export interface AskZoneProps {
   readonly error?: WireProblem | null;
   /** Maximum prompt length in Unicode scalar characters (defaults to 4000, matching OpenAPI/server). */
   readonly maxLength?: number;
-  /** Optional prefix scoping the input and inline error IDs. */
+  /** Optional submit button label (defaults to `File` for backwards compatibility). */
+  readonly submitLabel?: string;
+  /** Optional input placeholder text. */
+  readonly placeholder?: string;
+  /** Optional prefix scoping the input, listbox, preview, and inline error IDs. */
   readonly idPrefix?: string;
 }
 
 const DEFAULT_MAX_PROMPT_LENGTH = 4000;
-
-function isTypingElement(element: Element | null): boolean {
-  if (!element || !(element instanceof HTMLElement)) {
-    return false;
-  }
-  const tagName = element.tagName;
-  if (tagName === "INPUT" || tagName === "TEXTAREA" || tagName === "SELECT") {
-    return true;
-  }
-  return element.isContentEditable;
-}
+const DEFAULT_PREVIEW_DEBOUNCE_MS = 150;
 
 export interface AskZoneViewProps {
   readonly starters: readonly WireStarterPrompt[];
   readonly activeStarterId: string | null;
   readonly mode: AskZoneMode;
+  readonly roomPolicyMode?: "personal" | "shared";
   readonly draft: string;
   readonly disabled: boolean;
   readonly isSubmitting: boolean;
@@ -78,16 +137,31 @@ export interface AskZoneViewProps {
   readonly localError: string | null;
   readonly inputId: string;
   readonly errorId: string;
+  readonly mentionListboxId: string;
+  readonly submitLabel: string;
+  readonly placeholder: string;
+  readonly replyTarget: AskNormalizedReplyTarget | null;
+  readonly mentionMenuOpen: boolean;
+  readonly mentionOptions: readonly MentionAutocompleteOption[];
+  readonly activeMentionIndex: number;
+  readonly responderPreview: AskResponderPreviewModel;
   readonly onInputElement: (element: HTMLInputElement | null) => void;
-  readonly onDraftChange: (nextValue: string) => void;
+  readonly onDraftChange: (nextValue: string, selectionStart?: number | null) => void;
+  readonly onInputKeyDown: KeyboardEventHandler<HTMLInputElement>;
+  readonly onSelectMention: (option: MentionAutocompleteOption) => void;
+  readonly onClearReply?: () => void;
   readonly onFormSubmit: FormEventHandler<HTMLElement>;
-  readonly onStarterClick: (starter: WireStarterPrompt) => void;
+  readonly onStarterClick: (
+    starter: WireStarterPrompt,
+    event: MouseEvent<HTMLButtonElement>,
+  ) => void;
 }
 
 export function AskZoneView({
   starters,
   activeStarterId,
   mode,
+  roomPolicyMode,
   draft,
   disabled,
   isSubmitting,
@@ -95,31 +169,215 @@ export function AskZoneView({
   localError,
   inputId,
   errorId,
+  mentionListboxId,
+  submitLabel,
+  placeholder,
+  replyTarget,
+  mentionMenuOpen,
+  mentionOptions,
+  activeMentionIndex,
+  responderPreview,
   onInputElement,
   onDraftChange,
+  onInputKeyDown,
+  onSelectMention,
+  onClearReply,
   onFormSubmit,
   onStarterClick,
 }: AskZoneViewProps) {
   const hasProblem = Boolean(error || localError);
-  const modeHint = mode === "live" ? "live desk" : "authored demo scenarios";
+  const hasEditableStarters = starters.some(
+    (starter) => starter.action_mode === "populate_draft",
+  );
+  const modeHint =
+    roomPolicyMode === "shared" || hasEditableStarters
+      ? "Shared room: mentions-only · starters edit first"
+      : roomPolicyMode === "personal"
+        ? "Personal desk: @desk convenes thread + Brief"
+        : mode === "live"
+          ? "live desk"
+          : "authored demo scenarios";
+
+  const activeOption =
+    mentionMenuOpen && mentionOptions.length > 0
+      ? mentionOptions[Math.min(activeMentionIndex, mentionOptions.length - 1)]
+      : null;
+  const activeOptionDomId = activeOption
+    ? `${mentionListboxId}-${activeOption.id}`
+    : undefined;
 
   return (
-    <div className="nightwire-ask-zone">
+    <div className="nightwire-ask-zone ask-zone">
+      {mentionMenuOpen && mentionOptions.length > 0 ? (
+        <div
+          className="nightwire-mention-popover mention-popover"
+          data-mention-popover="open"
+        >
+          <div className="nightwire-mention-pop-head mention-pop-head" aria-hidden="true">
+            <span className="nightwire-micro">ROUTE TO SPECIALIST · ↑/↓ ENTER</span>
+            <span className="nightwire-micro">ESC CLOSE</span>
+          </div>
+          <div
+            id={mentionListboxId}
+            role="listbox"
+            aria-label="Mention a specialist or room desk"
+          >
+            {mentionOptions.map((option, index) => {
+              const isSelected = index === activeMentionIndex;
+              return (
+                <button
+                  key={option.id}
+                  id={`${mentionListboxId}-${option.id}`}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  tabIndex={-1}
+                  className={
+                    isSelected
+                      ? "nightwire-mention-opt mention-opt is-active"
+                      : "nightwire-mention-opt mention-opt"
+                  }
+                  data-pick-mention={option.handle}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => onSelectMention(option)}
+                >
+                  <span className="nightwire-mention-opt-handle">{option.handle}</span>
+                  <span className="nightwire-mention-opt-role mention-opt-role">
+                    {option.role}
+                  </span>
+                  <span className="nightwire-mention-opt-tag mention-opt-tag">
+                    {option.tag}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
+      {replyTarget ? (
+        <div
+          className="nightwire-reply-preview reply-preview"
+          role="status"
+          aria-label={`Replying to ${replyTarget.author_name}`}
+          data-reply-target-id={replyTarget.contribution_id}
+        >
+          <span className="nightwire-reply-preview-text reply-preview-text">
+            {replyTarget.restricted_by_history_boundary ? (
+              <>↳ Replying to earlier message (restricted by history boundary)</>
+            ) : (
+              <>
+                ↳ Replying to <strong>{replyTarget.author_name}</strong>
+                {replyTarget.excerpt ? <>: &ldquo;{replyTarget.excerpt}&rdquo;</> : null}
+              </>
+            )}
+          </span>
+          {onClearReply ? (
+            <button
+              type="button"
+              className="nightwire-reply-clear mini-btn"
+              aria-label="Cancel reply"
+              onClick={onClearReply}
+            >
+              ×
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {responderPreview.visible ? (
+        <div
+          className="nightwire-mention-preview mention-preview"
+          role="status"
+          aria-live="polite"
+          aria-label="Addressing preview"
+          data-preview-source={responderPreview.source}
+          data-display-filter-ignored="true"
+          data-desk-convened={responderPreview.deskConvened ? "true" : "false"}
+        >
+          <div className="nightwire-mention-preview-l mention-preview-l">
+            <span className="nightwire-micro nightwire-mention-preview-label">
+              RESPONDERS:
+            </span>
+            {responderPreview.deskConvened ? (
+              <span
+                className="nightwire-mp-chip mp-chip is-desk"
+                data-desk-convened-chip="true"
+              >
+                @DESK (THREAD + BRIEF)
+              </span>
+            ) : null}
+            {responderPreview.responders.map((responder) => (
+              <span
+                key={responder.id}
+                className="nightwire-mp-chip mp-chip"
+                data-responder-chip={responder.id}
+              >
+                {responder.label}
+              </span>
+            ))}
+            {responderPreview.unknownMentions.map((unknownHandle) => (
+              <span
+                key={`unknown-${unknownHandle}`}
+                className="nightwire-mp-chip mp-chip is-warn"
+                data-unknown-mention={unknownHandle}
+              >
+                UNKNOWN {unknownHandle} · IGNORED
+              </span>
+            ))}
+            {responderPreview.ambiguousMentions.map((ambiguousHandle) => (
+              <span
+                key={`ambiguous-${ambiguousHandle}`}
+                className="nightwire-mp-chip mp-chip is-warn"
+                data-ambiguous-mention={ambiguousHandle}
+              >
+                AMBIGUOUS {ambiguousHandle}
+              </span>
+            ))}
+          </div>
+          <span
+            className="nightwire-mp-filter mp-filter"
+            data-display-filter-status="unchanged"
+          >
+            FILTER UNCHANGED ({responderPreview.filterLabel})
+          </span>
+        </div>
+      ) : null}
+
       {starters.length > 0 ? (
-        <div className="nightwire-chips" role="group" aria-label="Authored scenarios">
+        <div className="nightwire-chips starter-row" role="group" aria-label="Authored scenarios">
           <span className="nightwire-micro nightwire-chips-label">Scenario</span>
           {starters.map((starter) => {
             const isActive = activeStarterId === starter.starter_id;
+            const actionMode = starter.action_mode ?? "submit";
+            const isEditableStarter = actionMode === "populate_draft";
+            const alreadyPrefixed = /^edit\b/i.test(starter.label.trim());
+            const chipClasses = [
+              "nightwire-chip",
+              "starter-chip",
+              isActive ? "is-on" : "",
+              isEditableStarter ? "is-edit" : "",
+            ]
+              .filter(Boolean)
+              .join(" ");
+
             return (
               <button
                 key={starter.starter_id}
                 type="button"
-                className={isActive ? "nightwire-chip is-on" : "nightwire-chip"}
+                className={chipClasses}
                 aria-pressed={isActive}
                 disabled={disabled || isSubmitting}
                 data-starter-id={starter.starter_id}
-                onClick={() => onStarterClick(starter)}
+                data-action-mode={actionMode}
+                title={
+                  isEditableStarter
+                    ? "Populates an editable draft before sending"
+                    : "Click to submit, or Shift+Click to edit before sending"
+                }
+                onClick={(event) => onStarterClick(starter, event)}
               >
+                {isEditableStarter && !alreadyPrefixed ? "EDIT · " : null}
                 {starter.label}
               </button>
             );
@@ -127,7 +385,7 @@ export function AskZoneView({
         </div>
       ) : null}
 
-      <form className="nightwire-ask" onSubmit={onFormSubmit} autoComplete="off">
+      <form className="nightwire-ask ask-row" onSubmit={onFormSubmit} autoComplete="off">
         <label className="nightwire-sr-only" htmlFor={inputId}>
           Ask the desk
         </label>
@@ -137,9 +395,21 @@ export function AskZoneView({
           className="nightwire-ask-input"
           type="text"
           value={draft}
-          onChange={(event) => onDraftChange(event.target.value)}
-          placeholder="Ask the desk — or @risk, @macro, @quill"
+          onChange={(event) => {
+            const nextVal = event.target.value;
+            const caret =
+              document.activeElement === event.target &&
+              typeof event.target.selectionStart === "number"
+                ? event.target.selectionStart
+                : nextVal.length;
+            onDraftChange(nextVal, caret);
+          }}
+          onKeyDown={onInputKeyDown}
+          placeholder={placeholder}
           aria-label="Ask the desk"
+          aria-autocomplete="list"
+          aria-controls={mentionMenuOpen && mentionOptions.length > 0 ? mentionListboxId : undefined}
+          aria-activedescendant={activeOptionDomId}
           aria-invalid={hasProblem || undefined}
           aria-describedby={hasProblem ? errorId : undefined}
           disabled={disabled}
@@ -150,7 +420,7 @@ export function AskZoneView({
           disabled={disabled || isSubmitting}
           aria-busy={isSubmitting || undefined}
         >
-          File{" "}
+          {submitLabel}{" "}
           <span className="nightwire-ask-kbd" aria-hidden="true">
             ↵
           </span>
@@ -195,156 +465,82 @@ export function AskZone({
   activeStarterId = null,
   participants = [],
   mode = "synthetic",
+  roomPolicyMode,
   value,
   onValueChange,
   inputRef,
   onInputElement,
   onSubmit,
+  replyTarget = null,
+  onClearReply,
+  roomId = null,
+  previewResult,
+  onPreviewAddressing,
+  previewTransport = null,
+  previewDebounceMs = DEFAULT_PREVIEW_DEBOUNCE_MS,
   hasActiveFilter = false,
+  activeFilterLabel = null,
+  activeDisplayFilterPrincipalIds,
   onClearFilter,
   isSubmitting = false,
   disabled = false,
   error = null,
   maxLength = DEFAULT_MAX_PROMPT_LENGTH,
+  submitLabel = "File",
+  placeholder = "Ask the desk — or @desk, @VIGIL, @MARA, @QUILL",
   idPrefix = "nightwire",
 }: AskZoneProps) {
-  const inputId = `${idPrefix}-ask-input`;
-  const errorId = `${idPrefix}-ask-error`;
-  const internalInputRef = useRef<HTMLInputElement | null>(null);
-  const mountedRef = useRef(true);
-
-  const isControlled = value !== undefined;
-  const [uncontrolledDraft, setUncontrolledDraft] = useState("");
-  const [localError, setLocalError] = useState<string | null>(null);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  const handleInputElement = useCallback(
-    (element: HTMLInputElement | null) => {
-      internalInputRef.current = element;
-      if (inputRef) {
-        inputRef.current = element;
-      }
-      onInputElement?.(element);
-    },
-    [inputRef, onInputElement],
-  );
-
-  // Global keyboard shortcuts: `/` focuses input when not typing; `Escape` clears active agent filter without wiping text.
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) {
-        return;
-      }
-
-      if (
-        event.key === "/" &&
-        !event.ctrlKey &&
-        !event.metaKey &&
-        !event.altKey &&
-        !isTypingElement(document.activeElement)
-      ) {
-        const targetInput = internalInputRef.current;
-        if (!disabled && targetInput) {
-          event.preventDefault();
-          targetInput.focus();
-        }
-        return;
-      }
-
-      if (
-        event.key === "Escape" &&
-        hasActiveFilter &&
-        onClearFilter &&
-        !(document.activeElement instanceof HTMLSelectElement)
-      ) {
-        event.preventDefault();
-        onClearFilter();
-      }
-    };
-
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [disabled, hasActiveFilter, onClearFilter]);
-
-  const handleDraftChange = (nextValue: string) => {
-    if (localError !== null) {
-      setLocalError(null);
-    }
-    if (!isControlled) {
-      setUncontrolledDraft(nextValue);
-    }
-    onValueChange?.(nextValue);
-  };
-
-  const handleFormSubmit: FormEventHandler<HTMLElement> = (event) => {
-    event.preventDefault();
-    if (disabled || isSubmitting) {
-      return;
-    }
-
-    const currentDraft = isControlled ? value : uncontrolledDraft;
-    const trimmed = currentDraft.trim();
-    if (!trimmed) {
-      return;
-    }
-
-    if (Array.from(trimmed).length > maxLength) {
-      setLocalError(`Prompt must be ${maxLength} characters or fewer.`);
-      return;
-    }
-
-    setLocalError(null);
-    const payload = buildAskSubmitPayload(trimmed, null, participants);
-
-    void Promise.resolve()
-      .then(() => onSubmit(payload))
-      .then((accepted) => {
-        if (mountedRef.current && !isControlled && accepted === true) {
-          setUncontrolledDraft((current) => (current === currentDraft ? "" : current));
-        }
-      })
-      .catch(() => {
-        // Preserve pending draft on rejected submission; caller surfaces RFC 9457 error via `error` prop.
-      });
-  };
-
-  const handleStarterClick = (starter: WireStarterPrompt) => {
-    if (disabled || isSubmitting) {
-      return;
-    }
-    setLocalError(null);
-    const payload = buildAskSubmitPayload(starter.prompt, starter.starter_id, participants);
-    void Promise.resolve()
-      .then(() => onSubmit(payload))
-      .catch(() => {
-        // Preserve pending draft on error.
-      });
-  };
+  const controller = useAskZoneController({
+    participants,
+    value,
+    onValueChange,
+    inputRef,
+    onInputElement,
+    onSubmit,
+    replyTarget,
+    onClearReply,
+    roomId,
+    previewResult,
+    onPreviewAddressing,
+    previewTransport,
+    previewDebounceMs,
+    hasActiveFilter,
+    activeFilterLabel,
+    activeDisplayFilterPrincipalIds,
+    onClearFilter,
+    isSubmitting,
+    disabled,
+    maxLength,
+  });
 
   return (
     <AskZoneView
       starters={starters}
       activeStarterId={activeStarterId}
       mode={mode}
-      draft={isControlled ? value : uncontrolledDraft}
+      roomPolicyMode={roomPolicyMode}
+      draft={controller.draft}
       disabled={disabled}
       isSubmitting={isSubmitting}
       error={error}
-      localError={localError}
-      inputId={inputId}
-      errorId={errorId}
-      onInputElement={handleInputElement}
-      onDraftChange={handleDraftChange}
-      onFormSubmit={handleFormSubmit}
-      onStarterClick={handleStarterClick}
+      localError={controller.localError}
+      inputId={`${idPrefix}-ask-input`}
+      errorId={`${idPrefix}-ask-error`}
+      mentionListboxId={`${idPrefix}-mention-listbox`}
+      submitLabel={submitLabel}
+      placeholder={placeholder}
+      replyTarget={controller.replyTarget}
+      mentionMenuOpen={controller.mentionMenuOpen}
+      mentionOptions={controller.mentionOptions}
+      activeMentionIndex={controller.activeMentionIndex}
+      responderPreview={controller.responderPreview}
+      onInputElement={controller.handleInputElement}
+      onDraftChange={controller.handleDraftChange}
+      onInputKeyDown={controller.handleInputKeyDown}
+      onSelectMention={controller.handleSelectMention}
+      onClearReply={onClearReply}
+      onFormSubmit={controller.handleFormSubmit}
+      onStarterClick={controller.handleStarterClick}
     />
   );
 }

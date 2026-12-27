@@ -40,6 +40,7 @@ import {
   type WireParticipant,
   type WireProblem,
   type WireProblemFieldError,
+  type WireRebriefComparisonSummary,
   type WireSnapshotCounts,
   type WireStarterPrompt,
   type WireVerdictArtifact,
@@ -120,6 +121,7 @@ export interface NightWireWorkspaceSnapshot {
   readonly counts: WireSnapshotCounts;
   readonly filing?: WireFilingProgress;
   readonly starters?: readonly WireStarterPrompt[];
+  readonly rebrief_comparisons?: readonly WireRebriefComparisonSummary[];
   readonly generated_at: string;
 }
 
@@ -944,6 +946,7 @@ export function NightWireWorkspacePresentation({
                       verdicts={allVerdicts}
                       contributions={snapshot?.contributions ?? []}
                       evidence={snapshot?.evidence ?? []}
+                      rebriefComparisons={snapshot?.rebrief_comparisons ?? []}
                     />
 
                     <LedeCard
@@ -978,6 +981,7 @@ export function NightWireWorkspacePresentation({
           </div>
 
           <AskZone
+            roomId={roomId}
             starters={snapshot?.starters ?? []}
             activeStarterId={activeStarterId}
             participants={participants}
@@ -987,6 +991,10 @@ export function NightWireWorkspacePresentation({
             onInputElement={onAskInputElement}
             onSubmit={onAskSubmit}
             hasActiveFilter={effectiveSelectedAgentId !== null}
+            activeFilterLabel={activeFilterLabel}
+            activeDisplayFilterPrincipalIds={
+              effectiveSelectedAgentId ? [effectiveSelectedAgentId] : []
+            }
             onClearFilter={onClearFilter}
             isSubmitting={desk.isSubmitting || retryingSubmission}
             disabled={isFirstPaintLoading || isRoomUnavailable || snapshot === null}

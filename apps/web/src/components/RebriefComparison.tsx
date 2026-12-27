@@ -1,5 +1,137 @@
 import { useEffect, useId, useRef, useState } from "react";
 
+import type { components } from "../api/schema";
+
+export type RebriefDeltaFieldKey =
+  | "mandate"
+  | "stance"
+  | "move"
+  | "window"
+  | "cap_breach"
+  | "dissent";
+
+export interface RebriefDeltaRow {
+  readonly field_key: RebriefDeltaFieldKey;
+  readonly field_label: string;
+  readonly previous_value: string;
+  readonly current_value: string;
+  readonly changed: boolean;
+  readonly delta_badge?: string | null;
+}
+
+export interface RebriefComparisonSummary {
+  readonly comparison_id: string;
+  readonly room_id: string;
+  readonly previous_briefing_artifact_id: string;
+  readonly current_briefing_artifact_id: string;
+  readonly previous_version: number;
+  readonly current_version: number;
+  readonly mandate_artifact_id: string;
+  readonly rows: readonly RebriefDeltaRow[];
+  readonly created_at: string;
+}
+
+type AssertRebriefAssignable<Source, Target> = Source extends Target ? true : never;
+export type RebriefSchemaContractChecks = readonly [
+  AssertRebriefAssignable<components["schemas"]["RebriefDeltaRow"], RebriefDeltaRow>,
+  AssertRebriefAssignable<
+    components["schemas"]["RebriefComparisonSummary"],
+    RebriefComparisonSummary
+  >,
+];
+
+export interface RebriefDeltaTableProps {
+  /** Authoritative server-computed row-aligned delta summary (zero client-side math). */
+  readonly summary: RebriefComparisonSummary;
+  /** Optional accessible caption/label override for the delta table. */
+  readonly ariaLabel?: string;
+}
+
+/**
+ * Renders a server-computed `RebriefComparisonSummary` (`v(N-1) -> vN`) as a
+ * crisp tabular-nums comparison table with `delta_badge` pills for changed rows.
+ * Performs zero client-side domain arithmetic.
+ */
+export function RebriefDeltaTable({ summary, ariaLabel }: RebriefDeltaTableProps) {
+  const tableLabel =
+    ariaLabel ??
+    `Mandate re-brief delta v${summary.previous_version} to v${summary.current_version}`;
+
+  return (
+    <div
+      className="nightwire-rebrief-delta-wrap"
+      data-rebrief-comparison-id={summary.comparison_id}
+      data-previous-version={summary.previous_version}
+      data-current-version={summary.current_version}
+    >
+      <table
+        className="nightwire-delta-table delta-table"
+        aria-label={tableLabel}
+        style={{ fontVariantNumeric: "tabular-nums" }}
+      >
+        <thead>
+          <tr>
+            <th scope="col">Field</th>
+            <th scope="col">v{summary.previous_version} (Preserved)</th>
+            <th scope="col">v{summary.current_version} (Re-briefed)</th>
+            <th scope="col" aria-label="Delta">
+              Δ
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {summary.rows.map((row) => {
+            const badgeText =
+              row.delta_badge && row.delta_badge.trim().length > 0
+                ? row.delta_badge.trim()
+                : row.changed
+                  ? "CHG"
+                  : null;
+            return (
+              <tr
+                key={row.field_key}
+                className={row.changed ? "is-changed" : "is-unchanged"}
+                data-delta-field={row.field_key}
+                data-delta-changed={row.changed ? "true" : "false"}
+              >
+                <th scope="row" className="nightwire-delta-key delta-key">
+                  {row.field_label}
+                </th>
+                <td className={row.changed ? "nightwire-delta-old delta-old" : "nightwire-delta-new delta-new"}>
+                  {row.previous_value}
+                </td>
+                <td
+                  className={
+                    row.changed
+                      ? "nightwire-delta-new delta-new is-amber"
+                      : "nightwire-delta-new delta-new"
+                  }
+                >
+                  {row.current_value}
+                </td>
+                <td className="nightwire-delta-badge-cell">
+                  {badgeText ? (
+                    <span
+                      className="nightwire-delta-flag delta-flag"
+                      data-delta-badge={badgeText}
+                    >
+                      {badgeText}
+                    </span>
+                  ) : (
+                    <span className="nightwire-delta-unchanged" aria-label="Unchanged">
+                      —
+                    </span>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export interface RebriefMandateVersion {
   readonly artifact_id: string;
   readonly version: number;
@@ -90,6 +222,8 @@ export interface RebriefPendingRetryKey {
 export interface RebriefComparisonProps {
   readonly mandateVersions: readonly RebriefMandateVersion[];
   readonly syntheses: readonly RebriefSynthesisSnapshot[];
+  /** Server-computed row-aligned v(N-1) -> vN comparison table (zero client-side math). */
+  readonly deltaSummary?: RebriefComparisonSummary | null;
   readonly roomRevision?: number;
   readonly roomReadOnly?: boolean;
   readonly canTriggerRebrief?: boolean;
@@ -315,8 +449,9 @@ function renderVerdictSummary(
 }
 
 export function RebriefComparisonView({
-  mandateVersions,
-  syntheses,
+  mandateVersions = [],
+  syntheses = [],
+  deltaSummary = null,
   roomReadOnly = false,
   canTriggerRebrief = true,
   rebriefPending = false,
@@ -441,6 +576,17 @@ export function RebriefComparisonView({
     currentMandate !== null;
 
   if (sortedMandates.length === 0 && sortedSyntheses.length === 0) {
+    if (deltaSummary) {
+      return (
+        <section
+          className="tq-rebrief nightwire-rebrief-bar rebrief-bar"
+          aria-label={`Mandate re-brief comparison v${deltaSummary.previous_version} to v${deltaSummary.current_version}`}
+          data-testid="rebrief-comparison"
+        >
+          <RebriefDeltaTable summary={deltaSummary} />
+        </section>
+      );
+    }
     return (
       <section className="tq-inspector-section" aria-label="Versioned re-brief comparison">
         <h3 className="tq-inspector-section-title">Mandate versions &amp; re-briefs</h3>
@@ -591,6 +737,12 @@ export function RebriefComparisonView({
             </div>
           ) : null}
 
+          {deltaSummary ? (
+            <div className="nightwire-rebrief-bar rebrief-bar">
+              <RebriefDeltaTable summary={deltaSummary} />
+            </div>
+          ) : null}
+
           {fieldDiffs.length > 0 || extraServerChangedInputs.length > 0 ? (
             <div aria-label="Changed mandate inputs">
               <span className="tq-verdict-label">Changed inputs</span>
@@ -735,15 +887,13 @@ export function RebriefComparison(props: RebriefComparisonProps) {
     if (!request || lastConsumedFocusRequestIdRef.current === request.requestId) {
       return;
     }
-    const resolvedId = resolveFocusedSynthesisId(
-      request.artifactId,
-      props.mandateVersions,
-      props.syntheses,
-    );
+    const mandates = props.mandateVersions ?? [];
+    const synthesisList = props.syntheses ?? [];
+    const resolvedId = resolveFocusedSynthesisId(request.artifactId, mandates, synthesisList);
     if (!resolvedId) {
       return;
     }
-    const matched = props.syntheses.find((item) => item.artifact_id === resolvedId);
+    const matched = synthesisList.find((item) => item.artifact_id === resolvedId);
     if (!matched) {
       return;
     }
