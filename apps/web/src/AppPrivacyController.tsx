@@ -366,9 +366,27 @@ function buildCitationFromMemory(memory: PanelMemoryItem): PanelMemoryCitation {
   };
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
+
+function isVisibleFocusable(element: HTMLElement): boolean {
+  if (element.hasAttribute("disabled")) {
+    return false;
+  }
+  if (element.getAttribute("aria-hidden") === "true") {
+    return false;
+  }
+  if (element.closest("[hidden]")) {
+    return false;
+  }
+  return true;
+}
+
 interface AppPrivacyDrawerInnerProps extends AppPrivacyDrawerViewProps {
   readonly baseId: string;
   readonly drawerHeadingId: string;
+  readonly onDrawerContainerRef: (element: HTMLElement | null) => void;
+  readonly onDrawerKeyDown: (event: KeyboardEvent<HTMLElement>) => void;
   readonly onTabButtonRef: (tab: PrivacyDrawerTab, element: HTMLButtonElement | null) => void;
   readonly onTabKeyDown: (index: number) => (event: KeyboardEvent<HTMLButtonElement>) => void;
 }
@@ -464,6 +482,8 @@ function AppPrivacyDrawerInner({
   onCloseDrawer,
   onSelectTab,
   onCloseButtonRef,
+  onDrawerContainerRef,
+  onDrawerKeyDown,
   onTabButtonRef,
   onTabKeyDown,
 }: AppPrivacyDrawerInnerProps) {
@@ -496,6 +516,7 @@ function AppPrivacyDrawerInner({
       }}
     >
       <div
+        ref={onDrawerContainerRef}
         id={drawerPanelId}
         role="dialog"
         aria-modal="true"
@@ -504,12 +525,7 @@ function AppPrivacyDrawerInner({
         data-scoped-room-id={activeRoomId ?? ""}
         data-scoped-room-revision={String(effectiveRevision)}
         style={DRAWER_CONTAINER_STYLE}
-        onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            event.preventDefault();
-            onCloseDrawer();
-          }
-        }}
+        onKeyDown={onDrawerKeyDown}
       >
         <div style={DRAWER_HEADER_STYLE}>
           <div style={{ minWidth: 0 }}>
@@ -961,12 +977,55 @@ function AppPrivacyDrawerInner({
 export function AppPrivacyDrawerView(props: AppPrivacyDrawerViewProps) {
   const baseId = useId();
   const drawerHeadingId = useId();
+  const drawerContainerRef = useRef<HTMLElement | null>(null);
   const tabRefs = useRef<Partial<Record<PrivacyDrawerTab, HTMLButtonElement | null>>>({});
 
-  const { onPendingDisclosureCountChange, pendingDisclosureCount } = props;
+  const { onPendingDisclosureCountChange, pendingDisclosureCount, onCloseDrawer } = props;
   useEffect(() => {
     onPendingDisclosureCountChange?.(pendingDisclosureCount);
   }, [onPendingDisclosureCountChange, pendingDisclosureCount]);
+
+  const handleDrawerContainerRef = useCallback((node: HTMLElement | null) => {
+    drawerContainerRef.current = node;
+  }, []);
+
+  const handleDrawerKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLElement>) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        onCloseDrawer();
+        return;
+      }
+      if (event.key === "Tab") {
+        const container = drawerContainerRef.current;
+        if (!container) {
+          return;
+        }
+        const focusables = Array.from(
+          container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter(isVisibleFocusable);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          return;
+        }
+        const first = focusables[0]!;
+        const last = focusables[focusables.length - 1]!;
+        const active =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        if (event.shiftKey) {
+          if (!active || active === first || !container.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !container.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    },
+    [onCloseDrawer],
+  );
 
   const handleTabButtonRef = useCallback(
     (tab: PrivacyDrawerTab, node: HTMLButtonElement | null) => {
@@ -1002,6 +1061,8 @@ export function AppPrivacyDrawerView(props: AppPrivacyDrawerViewProps) {
       {...props}
       baseId={baseId}
       drawerHeadingId={drawerHeadingId}
+      onDrawerContainerRef={handleDrawerContainerRef}
+      onDrawerKeyDown={handleDrawerKeyDown}
       onTabButtonRef={handleTabButtonRef}
       onTabKeyDown={handleTabKeyDown}
     />

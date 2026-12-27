@@ -56,6 +56,7 @@ export type RoomsAuthorizationLossReason = "unauthorized" | "forbidden";
 
 export interface UseRoomsWorkspaceOptions {
   readonly principalId: Identifier | null;
+  readonly baseUrl?: string;
   readonly initialRooms?: readonly RoomSummary[];
   readonly initialActiveRoomId?: Identifier | null;
   readonly roomsClient?: RoomsApiClient;
@@ -225,6 +226,7 @@ function authLossReasonFromError(error: unknown): RoomsAuthorizationLossReason |
 
 export function useRoomsWorkspace({
   principalId,
+  baseUrl,
   initialRooms = [],
   initialActiveRoomId,
   roomsClient,
@@ -234,8 +236,10 @@ export function useRoomsWorkspace({
 }: UseRoomsWorkspaceOptions): RoomsWorkspaceState {
   const onAuthorizationLostRef = useRef(onAuthorizationLost);
   onAuthorizationLostRef.current = onAuthorizationLost;
-  const defaultClientRef = useRef<RoomsApiClient | null>(null);
-  const resolvedClient = roomsClient ?? (defaultClientRef.current ??= createRoomsApiClient());
+  const resolvedClient = useMemo(
+    () => roomsClient ?? createRoomsApiClient(baseUrl ? { baseUrl } : undefined),
+    [baseUrl, roomsClient],
+  );
 
   const [ownerPrincipalId, setOwnerPrincipalId] = useState<Identifier | null>(principalId);
   const [rooms, setRooms] = useState<readonly RoomSummary[]>(() =>

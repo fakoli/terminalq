@@ -102,6 +102,8 @@ export interface RoomsRailViewProps extends RoomsRailProps {
   readonly onRoomsFocus?: FocusEventHandler<HTMLElement>;
   readonly onRoomsBlur?: FocusEventHandler<HTMLElement>;
   readonly onRosterKeyDown?: KeyboardEventHandler<HTMLElement>;
+  readonly onRailTabButtonRef?: (tab: "desk" | "rooms", element: HTMLButtonElement | null) => void;
+  readonly onFocusRailTab?: (tab: "desk" | "rooms") => void;
 }
 
 const ZERO_UNREAD: RailUnreadCounts = {
@@ -297,6 +299,8 @@ export function RoomsRailView({
   onRoomsFocus,
   onRoomsBlur,
   onRosterKeyDown,
+  onRailTabButtonRef,
+  onFocusRailTab,
 }: RoomsRailViewProps) {
   const humanPresenceById = new Map<string, RailHumanPresenceEntry>();
   for (const entry of presence?.human_presence ?? []) {
@@ -339,20 +343,30 @@ export function RoomsRailView({
   };
 
   const handleRailTabKeyDown: KeyboardEventHandler<HTMLButtonElement> = (event) => {
+    let nextTab: "desk" | "rooms" | null = null;
     if (
       event.key === "ArrowRight" ||
       event.key === "ArrowLeft" ||
       event.key === "ArrowDown" ||
       event.key === "ArrowUp"
     ) {
-      event.preventDefault();
-      handleChooseRailTab(resolvedRailTab === "desk" ? "rooms" : "desk");
+      nextTab = resolvedRailTab === "desk" ? "rooms" : "desk";
     } else if (event.key === "Home") {
-      event.preventDefault();
-      handleChooseRailTab("desk");
+      nextTab = "desk";
     } else if (event.key === "End") {
+      nextTab = "rooms";
+    }
+    if (nextTab !== null) {
       event.preventDefault();
-      handleChooseRailTab("rooms");
+      handleChooseRailTab(nextTab);
+      if (onFocusRailTab) {
+        onFocusRailTab(nextTab);
+      } else {
+        const targetId = `${railBaseId}-tab-${nextTab}`;
+        event.currentTarget.parentElement
+          ?.querySelector<HTMLButtonElement>(`button[id="${targetId}"]`)
+          ?.focus();
+      }
     }
   };
 
@@ -743,6 +757,7 @@ export function RoomsRailView({
             <div className="nightwire-rail-tablist" role="tablist" aria-label="Left rail mode">
               <button
                 id={`${railBaseId}-tab-desk`}
+                ref={(node) => onRailTabButtonRef?.("desk", node)}
                 type="button"
                 role="tab"
                 className="nightwire-rail-tab"
@@ -756,6 +771,7 @@ export function RoomsRailView({
               </button>
               <button
                 id={`${railBaseId}-tab-rooms`}
+                ref={(node) => onRailTabButtonRef?.("rooms", node)}
                 type="button"
                 role="tab"
                 className="nightwire-rail-tab"
@@ -820,6 +836,18 @@ export function RoomsRail(props: RoomsRailProps) {
   const roomsListRef = useRef<HTMLElement | null>(null);
   const rosterListRef = useRef<HTMLElement | null>(null);
   const focusedRoomRef = useRef<string | null>(null);
+  const railTabRefs = useRef<Partial<Record<"desk" | "rooms", HTMLButtonElement | null>>>({});
+
+  const handleRailTabButtonRef = useCallback(
+    (tab: "desk" | "rooms", element: HTMLButtonElement | null) => {
+      railTabRefs.current[tab] = element;
+    },
+    [],
+  );
+
+  const handleFocusRailTab = useCallback((tab: "desk" | "rooms") => {
+    railTabRefs.current[tab]?.focus();
+  }, []);
 
   const handleRoomsListElement = useCallback((element: HTMLElement | null) => {
     roomsListRef.current = element;
@@ -893,6 +921,8 @@ export function RoomsRail(props: RoomsRailProps) {
       onRoomsFocus={handleRoomFocus}
       onRoomsBlur={handleRoomBlur}
       onRosterKeyDown={handleRosterKeyDown}
+      onRailTabButtonRef={handleRailTabButtonRef}
+      onFocusRailTab={handleFocusRailTab}
     />
   );
 }

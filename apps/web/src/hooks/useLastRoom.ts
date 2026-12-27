@@ -53,6 +53,7 @@ export interface UseLastRoomOptions {
   readonly principalId?: string | null;
   readonly fetchImplementation?: FetchImplementation;
   readonly onAuthorizationLost?: (reason: LastRoomAuthorizationLossReason) => void;
+  readonly onResolvedPrincipal?: (principalId: string | null) => void;
 }
 
 export type LastRoomState =
@@ -134,6 +135,7 @@ async function get(
 interface RestoreLastRoomResult {
   readonly state: LastRoomState;
   readonly authLossReason: LastRoomAuthorizationLossReason | null;
+  readonly resolvedPrincipalId: string | null;
 }
 
 async function restoreLastRoom(
@@ -147,16 +149,25 @@ async function restoreLastRoom(
       return {
         state: safeState("unauthorized", UNAUTHORIZED_NOTICE),
         authLossReason: preferencesResponse.status === 401 ? "unauthorized" : "forbidden",
+        resolvedPrincipalId: null,
       };
     }
     if (!preferencesResponse.ok) {
-      return { state: safeState("error", ERROR_NOTICE), authLossReason: null };
+      return {
+        state: safeState("error", ERROR_NOTICE),
+        authLossReason: null,
+        resolvedPrincipalId: null,
+      };
     }
 
     const rawPreferences = await readBoundedResponseText(preferencesResponse);
     const preferences: unknown = JSON.parse(rawPreferences);
     if (!hasPreferenceShape(preferences)) {
-      return { state: safeState("error", ERROR_NOTICE), authLossReason: null };
+      return {
+        state: safeState("error", ERROR_NOTICE),
+        authLossReason: null,
+        resolvedPrincipalId: null,
+      };
     }
 
     if (
@@ -166,8 +177,11 @@ async function restoreLastRoom(
       return {
         state: safeState("unauthorized", UNAUTHORIZED_NOTICE),
         authLossReason: "forbidden",
+        resolvedPrincipalId: null,
       };
     }
+
+    const resolvedPrincipalId = preferences.principal_id as string;
 
     if (
       preferences.last_selected_status === "none" &&
@@ -177,6 +191,7 @@ async function restoreLastRoom(
       return {
         state: { status: "empty", roomId: null, snapshot: null, notice: null },
         authLossReason: null,
+        resolvedPrincipalId,
       };
     }
 
@@ -187,12 +202,21 @@ async function restoreLastRoom(
         return {
           state: safeState("unavailable", UNAVAILABLE_NOTICE),
           authLossReason: null,
+          resolvedPrincipalId,
         };
       }
       if (typeof notice !== "string" || notice.length === 0) {
-        return { state: safeState("error", ERROR_NOTICE), authLossReason: null };
+        return {
+          state: safeState("error", ERROR_NOTICE),
+          authLossReason: null,
+          resolvedPrincipalId,
+        };
       }
-      return { state: safeState("unavailable", notice), authLossReason: null };
+      return {
+        state: safeState("unavailable", notice),
+        authLossReason: null,
+        resolvedPrincipalId,
+      };
     }
 
     const roomId = preferences.last_selected_room_id;
@@ -201,7 +225,11 @@ async function restoreLastRoom(
       !isIdentifier(roomId) ||
       preferences.unavailable_notice !== null
     ) {
-      return { state: safeState("error", ERROR_NOTICE), authLossReason: null };
+      return {
+        state: safeState("error", ERROR_NOTICE),
+        authLossReason: null,
+        resolvedPrincipalId,
+      };
     }
 
     const snapshotResponse = await get(
@@ -213,16 +241,22 @@ async function restoreLastRoom(
       return {
         state: safeState("unauthorized", UNAUTHORIZED_NOTICE),
         authLossReason: snapshotResponse.status === 401 ? "unauthorized" : "forbidden",
+        resolvedPrincipalId: null,
       };
     }
     if (snapshotResponse.status === 404) {
       return {
         state: safeState("unavailable", UNAVAILABLE_NOTICE),
         authLossReason: null,
+        resolvedPrincipalId,
       };
     }
     if (!snapshotResponse.ok) {
-      return { state: safeState("error", ERROR_NOTICE), authLossReason: null };
+      return {
+        state: safeState("error", ERROR_NOTICE),
+        authLossReason: null,
+        resolvedPrincipalId,
+      };
     }
 
     let parsedSnapshot: ApiRoomSnapshot;
@@ -230,7 +264,11 @@ async function restoreLastRoom(
       const rawSnapshot = await readBoundedResponseText(snapshotResponse);
       parsedSnapshot = parseNightWireSnapshotText(rawSnapshot, roomId);
     } catch {
-      return { state: safeState("error", ERROR_NOTICE), authLossReason: null };
+      return {
+        state: safeState("error", ERROR_NOTICE),
+        authLossReason: null,
+        resolvedPrincipalId,
+      };
     }
 
     return {
@@ -241,16 +279,23 @@ async function restoreLastRoom(
         notice: null,
       },
       authLossReason: null,
+      resolvedPrincipalId,
     };
   } catch {
-    return { state: safeState("error", ERROR_NOTICE), authLossReason: null };
+    return {
+      state: safeState("error", ERROR_NOTICE),
+      authLossReason: null,
+      resolvedPrincipalId: null,
+    };
   }
 }
 
 export function useLastRoom(options: UseLastRoomOptions = {}): LastRoomState {
-  const { principalId, fetchImplementation, onAuthorizationLost } = options;
+  const { principalId, fetchImplementation, onAuthorizationLost, onResolvedPrincipal } = options;
   const onAuthorizationLostRef = useRef(onAuthorizationLost);
   onAuthorizationLostRef.current = onAuthorizationLost;
+  const onResolvedPrincipalRef = useRef(onResolvedPrincipal);
+  onResolvedPrincipalRef.current = onResolvedPrincipal;
 
   const [state, setState] = useState<LastRoomState>(() =>
     principalId === null ? safeState("unauthorized", UNAUTHORIZED_NOTICE) : LOADING,
@@ -271,6 +316,7 @@ export function useLastRoom(options: UseLastRoomOptions = {}): LastRoomState {
 
   useEffect(() => {
     if (principalId === null) {
+      onResolvedPrincipalRef.current?.(null);
       return;
     }
 
@@ -285,6 +331,7 @@ export function useLastRoom(options: UseLastRoomOptions = {}): LastRoomState {
       if (!active || controller.signal.aborted) {
         return;
       }
+      onResolvedPrincipalRef.current?.(result.resolvedPrincipalId);
       setState(result.state);
       if (result.authLossReason !== null) {
         onAuthorizationLostRef.current?.(result.authLossReason);

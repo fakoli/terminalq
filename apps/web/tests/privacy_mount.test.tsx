@@ -10,6 +10,7 @@ import nightWireSnapshotRaw from "../../../contracts/examples/night-wire-snapsho
 import goldenPreferences from "../../../contracts/examples/preferences.json";
 import goldenSession from "../../../contracts/examples/session.json";
 import { App } from "../src/App";
+import { TerminalQApp } from "../src/TerminalQApp";
 
 const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -365,7 +366,23 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
   it("mounts visible masthead PRIVACY [N], 4 room-scoped tabs, Escape focus restoration, dual-mode DESK/ROOMS rail, split SPEC -> BOT SPEC inspector, and room switching into RoomsWorkspaceLayout", async () => {
     const sseStreams: Array<{ readonly close: () => void }> = [];
     const privacyPolicyRequests: string[] = [];
-    const generalSnapshot = makeGeneralRoomSnapshot();
+    const generalSnapshotBase = makeGeneralRoomSnapshot();
+    const generalSnapshot = {
+      ...generalSnapshotBase,
+      participants: [
+        ...generalSnapshotBase.participants,
+        {
+          principal_id: "prn_atlas_bot",
+          kind: "bot" as const,
+          display_name: "Atlas",
+          handle: "@atlas",
+          role: "bot" as const,
+          specialty: "desk chief",
+          status: "active" as const,
+          joined_at: "2026-12-22T20:01:30Z",
+        },
+      ],
+    };
 
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -813,6 +830,595 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
       expect(screen.queryByText("HOLD & TRIM")).toBeNull();
       expect(screen.getByText("Sign in to reopen your saved room.")).toBeTruthy();
     });
+
+    for (const stream of sseStreams) {
+      stream.close();
+    }
+  });
+
+  it("keeps the session active on room-level 404 (not_found) so the user can switch rooms without full-session lockout (F1)", async () => {
+    const onAuthLost = vi.fn();
+    const sseStreams: Array<{ readonly close: () => void }> = [];
+
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+
+      if (url.endsWith("/preferences")) {
+        return jsonResponse(goldenPreferences, 200);
+      }
+      if (url.endsWith("/session")) {
+        return jsonResponse(goldenSession, 200);
+      }
+      if (url.endsWith("/rooms")) {
+        return jsonResponse(
+          {
+            rooms: [
+              {
+                room_id: "room_night_wire",
+                title: "Night Wire",
+                profile: "night_wire",
+                revision: 8,
+                role: "owner",
+                room_role: "owner",
+                room_kind: "persistent",
+                room_status: "active",
+                participant_count: 6,
+                contribution_count: 6,
+                last_selected: true,
+                updated_at: "2026-12-22T22:42:11Z",
+              },
+              {
+                room_id: "room_missing_nw",
+                title: "Archived Desk",
+                profile: "night_wire",
+                revision: 3,
+                role: "owner",
+                room_role: "owner",
+                room_kind: "persistent",
+                room_status: "active",
+                participant_count: 2,
+                contribution_count: 0,
+                last_selected: false,
+                updated_at: "2026-12-22T22:42:11Z",
+              },
+            ],
+          },
+          200,
+        );
+      }
+      if (url.endsWith("/rooms/room_night_wire/snapshot")) {
+        return jsonResponse(nightWireSnapshotRaw, 200);
+      }
+      if (url.endsWith("/rooms/room_night_wire")) {
+        return jsonResponse(makeRoomDetail("room_night_wire", "Night Wire", "night_wire", 8), 200);
+      }
+      if (url.endsWith("/rooms/room_missing_nw/snapshot")) {
+        return jsonResponse({ detail: "Room not found" }, 404);
+      }
+      if (url.endsWith("/rooms/room_missing_nw")) {
+        return jsonResponse(
+          makeRoomDetail("room_missing_nw", "Archived Desk", "night_wire", 3),
+          200,
+        );
+      }
+      if (url.includes("/draft")) {
+        return jsonResponse({ draft: null }, 200);
+      }
+      if (url.includes("/presence")) {
+        return jsonResponse(
+          {
+            room_id: "room_night_wire",
+            durable: false,
+            human_presence: [],
+            bot_availability: [],
+            captured_at: "2026-12-22T22:42:11Z",
+          },
+          200,
+        );
+      }
+      if (url.includes("/events")) {
+        const stream = createControlledSseResponse();
+        sseStreams.push(stream);
+        return stream.response;
+      }
+      if (url.includes("/bots")) {
+        return jsonResponse({ items: [] }, 200);
+      }
+      if (url.includes("/runs")) {
+        return jsonResponse({ room_id: "room_night_wire", items: [] }, 200);
+      }
+      if (url.includes("/tool-calls")) {
+        return jsonResponse({ items: [] }, 200);
+      }
+      if (url.includes("/me/approvals")) {
+        return jsonResponse({ principal_id: "prn_owner_human", items: [] }, 200);
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App productName="TerminalQ" onAuthorizationLost={onAuthLost} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
+    });
+
+    // Switch to the 404 room via the ROOMS tab
+    fireEvent.click(await screen.findByRole("tab", { name: /ROOMS · 2/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Archived Desk/i }));
+
+    // 404 notifies onAuthorizationLost("not_found") WITHOUT triggering unauthorized sign-in lockout
+    await waitFor(() => {
+      expect(onAuthLost).toHaveBeenCalledWith("not_found");
+    });
+    expect(screen.queryByText("Sign in to reopen your saved room.")).toBeNull();
+
+    // User can immediately switch back to the healthy Night Wire room from the left rail
+    fireEvent.click(screen.getByRole("tab", { name: /ROOMS · 2/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Night Wire/i }));
+    await waitFor(() => {
+      expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
+    });
+
+    for (const stream of sseStreams) {
+      stream.close();
+    }
+  });
+
+  it("scopes multi-room state to the authenticated non-owner member principal (never owner_principal_id) and forwards nightWireOptions.baseUrl to /rooms (F2, F3)", async () => {
+    const sseStreams: Array<{ readonly close: () => void }> = [];
+    const requestedUrls: string[] = [];
+    const customBaseUrl = "http://127.0.0.1:8787/api/v1";
+    const memberPrincipalId = "prn_member_analyst";
+    const generalSnapshotBase = makeGeneralRoomSnapshot();
+    const generalSnapshot = {
+      ...generalSnapshotBase,
+      participants: [
+        ...generalSnapshotBase.participants,
+        {
+          principal_id: "prn_atlas_bot",
+          kind: "bot" as const,
+          display_name: "Atlas",
+          handle: "@atlas",
+          role: "bot" as const,
+          specialty: "desk chief",
+          status: "active" as const,
+          joined_at: "2026-12-22T20:01:30Z",
+        },
+      ],
+    };
+
+    const memberPreferences = {
+      ...goldenPreferences,
+      principal_id: memberPrincipalId,
+    };
+    const memberSession = {
+      ...goldenSession,
+      principal: {
+        ...goldenSession.principal,
+        principal_id: memberPrincipalId,
+        display_name: "Analyst Member",
+      },
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requestedUrls.push(url);
+
+      if (url.endsWith("/preferences")) {
+        return jsonResponse(memberPreferences, 200);
+      }
+      if (url.endsWith("/session")) {
+        return jsonResponse(memberSession, 200);
+      }
+      if (url === `${customBaseUrl}/rooms`) {
+        return jsonResponse(
+          {
+            rooms: [
+              {
+                room_id: "room_night_wire",
+                title: "Night Wire",
+                profile: "night_wire",
+                revision: 8,
+                role: "member",
+                room_role: "member",
+                room_kind: "persistent",
+                room_status: "active",
+                participant_count: 6,
+                contribution_count: 6,
+                last_selected: true,
+                updated_at: "2026-12-22T22:42:11Z",
+              },
+              {
+                room_id: "room_war_room",
+                title: "NVDA Print War-Room",
+                profile: "general",
+                revision: 12,
+                role: "member",
+                room_role: "member",
+                room_kind: "persistent",
+                room_status: "active",
+                participant_count: 2,
+                contribution_count: 1,
+                last_selected: false,
+                updated_at: "2026-12-22T22:43:00Z",
+              },
+            ],
+          },
+          200,
+        );
+      }
+      if (url.endsWith("/rooms/room_night_wire/snapshot")) {
+        return jsonResponse(nightWireSnapshotRaw, 200);
+      }
+      if (url.endsWith("/rooms/room_war_room/snapshot")) {
+        return jsonResponse(generalSnapshot, 200);
+      }
+      if (url.endsWith("/rooms/room_night_wire")) {
+        return jsonResponse(makeRoomDetail("room_night_wire", "Night Wire", "night_wire", 8), 200);
+      }
+      if (url.endsWith("/rooms/room_war_room")) {
+        return jsonResponse(
+          makeRoomDetail("room_war_room", "NVDA Print War-Room", "general", 12),
+          200,
+        );
+      }
+      if (url.includes("/draft")) {
+        return jsonResponse({ draft: null }, 200);
+      }
+      if (url.includes("/presence")) {
+        const roomId = url.includes("room_war_room") ? "room_war_room" : "room_night_wire";
+        return jsonResponse(
+          {
+            room_id: roomId,
+            durable: false,
+            human_presence: [],
+            bot_availability: [],
+            captured_at: "2026-12-22T22:42:11Z",
+          },
+          200,
+        );
+      }
+      if (url.includes("/events")) {
+        const stream = createControlledSseResponse();
+        sseStreams.push(stream);
+        return stream.response;
+      }
+      if (url.includes("/bots")) {
+        return jsonResponse({ items: [] }, 200);
+      }
+      if (url.includes("/runs")) {
+        const roomId = url.includes("room_war_room") ? "room_war_room" : "room_night_wire";
+        return jsonResponse({ room_id: roomId, items: [] }, 200);
+      }
+      if (url.includes("/tool-calls")) {
+        return jsonResponse({ items: [] }, 200);
+      }
+      if (url.includes("/me/approvals")) {
+        return jsonResponse({ principal_id: memberPrincipalId, items: [] }, 200);
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const activeContexts: Array<{
+      readonly roomId: string | null;
+      readonly principalId: string | null;
+    }> = [];
+
+    // Render TerminalQApp directly with enableMultiRoom to verify onActiveRoomChange principalId + baseUrl forwarding
+    render(
+      <TerminalQApp
+        productName="TerminalQ"
+        enableMultiRoom={true}
+        nightWireOptions={{ baseUrl: customBaseUrl }}
+        onActiveRoomChange={(ctx) => {
+          activeContexts.push({ roomId: ctx.roomId, principalId: ctx.principalId });
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
+      expect(requestedUrls).toContain(`${customBaseUrl}/rooms`);
+    });
+
+    // Never falls back to owner_principal_id ("prn_owner_human") for a non-owner member!
+    await waitFor(() => {
+      expect(activeContexts.some((ctx) => ctx.principalId === memberPrincipalId)).toBe(true);
+    });
+    expect(activeContexts.some((ctx) => ctx.principalId === "prn_owner_human")).toBe(false);
+
+    // Switch into general room and verify RoomsWorkspaceRoomView also reports memberPrincipalId, never owner_principal_id
+    fireEvent.click(screen.getByRole("tab", { name: /ROOMS · 2/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /NVDA Print War-Room/i }));
+    await screen.findByTestId("rooms-workspace-layout");
+
+    await waitFor(() => {
+      expect(
+        activeContexts.some(
+          (ctx) => ctx.roomId === "room_war_room" && ctx.principalId === memberPrincipalId,
+        ),
+      ).toBe(true);
+    });
+    expect(activeContexts.some((ctx) => ctx.principalId === "prn_owner_human")).toBe(false);
+
+    for (const stream of sseStreams) {
+      stream.close();
+    }
+  });
+
+  it("traps Tab/Shift+Tab focus inside modal Privacy Drawer, moves DOM focus on arrow/Home/End in rail & inspector tablists, and avoids unrelated bot fallback on missing SPEC (F4, F5, F7)", async () => {
+    const sseStreams: Array<{ readonly close: () => void }> = [];
+    const generalSnapshotBase = makeGeneralRoomSnapshot();
+    const generalSnapshot = {
+      ...generalSnapshotBase,
+      participants: [
+        ...generalSnapshotBase.participants,
+        {
+          principal_id: "prn_atlas_bot",
+          kind: "bot" as const,
+          display_name: "Atlas",
+          handle: "@atlas",
+          role: "bot" as const,
+          specialty: "desk chief",
+          status: "active" as const,
+          joined_at: "2026-12-22T20:01:30Z",
+        },
+      ],
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+
+      if (url.endsWith("/preferences")) {
+        return jsonResponse(goldenPreferences, 200);
+      }
+      if (url.endsWith("/session")) {
+        return jsonResponse(goldenSession, 200);
+      }
+      if (url.endsWith("/rooms")) {
+        return jsonResponse(
+          {
+            rooms: [
+              {
+                room_id: "room_night_wire",
+                title: "Night Wire",
+                profile: "night_wire",
+                revision: 8,
+                role: "owner",
+                room_role: "owner",
+                room_kind: "persistent",
+                room_status: "active",
+                participant_count: 6,
+                contribution_count: 6,
+                last_selected: true,
+                updated_at: "2026-12-22T22:42:11Z",
+              },
+              {
+                room_id: "room_war_room",
+                title: "NVDA Print War-Room",
+                profile: "general",
+                revision: 12,
+                role: "owner",
+                room_role: "owner",
+                room_kind: "persistent",
+                room_status: "active",
+                participant_count: 2,
+                contribution_count: 1,
+                last_selected: false,
+                updated_at: "2026-12-22T22:43:00Z",
+              },
+            ],
+          },
+          200,
+        );
+      }
+      if (url.endsWith("/rooms/room_night_wire/snapshot")) {
+        return jsonResponse(nightWireSnapshotRaw, 200);
+      }
+      if (url.endsWith("/rooms/room_war_room/snapshot")) {
+        return jsonResponse(generalSnapshot, 200);
+      }
+      if (url.endsWith("/rooms/room_night_wire")) {
+        return jsonResponse(makeRoomDetail("room_night_wire", "Night Wire", "night_wire", 8), 200);
+      }
+      if (url.endsWith("/rooms/room_war_room")) {
+        return jsonResponse(
+          makeRoomDetail("room_war_room", "NVDA Print War-Room", "general", 12),
+          200,
+        );
+      }
+      if (url.includes("/draft")) {
+        return jsonResponse({ draft: null }, 200);
+      }
+      if (url.includes("/presence")) {
+        const roomId = url.includes("room_war_room") ? "room_war_room" : "room_night_wire";
+        return jsonResponse(
+          {
+            room_id: roomId,
+            durable: false,
+            human_presence: [],
+            bot_availability: [],
+            captured_at: "2026-12-22T22:42:11Z",
+          },
+          200,
+        );
+      }
+      if (url.includes("/events")) {
+        const stream = createControlledSseResponse();
+        sseStreams.push(stream);
+        return stream.response;
+      }
+      if (url.includes("/bots")) {
+        // Only VIGIL has a runtime capability spec; ATLAS is intentionally absent to verify F7.
+        const roomId = url.includes("room_war_room") ? "room_war_room" : "room_night_wire";
+        return jsonResponse({ items: [makeBotSummary(roomId)] }, 200);
+      }
+      if (url.includes("/runs")) {
+        const roomId = url.includes("room_war_room") ? "room_war_room" : "room_night_wire";
+        return jsonResponse({ room_id: roomId, items: [] }, 200);
+      }
+      if (url.includes("/tool-calls")) {
+        return jsonResponse({ items: [] }, 200);
+      }
+      if (url.includes("/me/approvals")) {
+        return jsonResponse({ principal_id: "prn_owner_human", items: [] }, 200);
+      }
+      if (url.includes("/me/services")) {
+        return jsonResponse(
+          { principal_id: "prn_owner_human", items: [], next_cursor: null, total: 0 },
+          200,
+        );
+      }
+      if (url.includes("/me/disclosures")) {
+        return jsonResponse(
+          {
+            principal_id: "prn_owner_human",
+            items: [],
+            pending_count: 0,
+            next_cursor: null,
+            total: 0,
+          },
+          200,
+        );
+      }
+      if (url.includes("/memories/suggestions")) {
+        return jsonResponse(
+          {
+            principal_id: "prn_owner_human",
+            items: [],
+            pending_count: 0,
+            next_cursor: null,
+            total: 0,
+          },
+          200,
+        );
+      }
+      if (url.includes("/memories")) {
+        return jsonResponse(goldenMemories, 200);
+      }
+      if (url.includes("/me/deletions")) {
+        return jsonResponse(
+          {
+            principal_id: "prn_owner_human",
+            items: [],
+            outstanding_count: 0,
+            completed_count: 0,
+            backup_retention_days: 14,
+            backup_retention_notice: "Encrypted local backups follow a 14-day rolling window.",
+            next_cursor: null,
+            total: 0,
+          },
+          200,
+        );
+      }
+      if (url.includes("/privacy-policy")) {
+        return jsonResponse(makeRoomPrivacyPolicy("room_night_wire", 2), 200);
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App productName="TerminalQ" />);
+
+    await waitFor(() => {
+      expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
+    });
+
+    // F5 (DeskRail): ArrowRight/Home/End move both selection and DOM focus between DESK and ROOMS tabs
+    const deskTab = await screen.findByRole("tab", { name: /DESK · 5/i });
+    const roomsTab = await screen.findByRole("tab", { name: /ROOMS · 2/i });
+    deskTab.focus();
+    fireEvent.keyDown(deskTab, { key: "ArrowRight" });
+    expect(roomsTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(roomsTab);
+
+    fireEvent.keyDown(roomsTab, { key: "Home" });
+    expect(deskTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(deskTab);
+
+    fireEvent.keyDown(deskTab, { key: "End" });
+    expect(roomsTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(roomsTab);
+
+    fireEvent.keyDown(roomsTab, { key: "ArrowLeft" });
+    expect(deskTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(deskTab);
+
+    // F5 (NightWireWorkspace right inspector): ArrowRight/Home/End move both selection and DOM focus
+    const briefTab = screen.getByRole("tab", { name: /^BRIEF$/i });
+    const botSpecTab = screen.getByRole("tab", { name: /^BOT SPEC$/i });
+    briefTab.focus();
+    fireEvent.keyDown(briefTab, { key: "ArrowRight" });
+    expect(botSpecTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(botSpecTab);
+
+    fireEvent.keyDown(botSpecTab, { key: "Home" });
+    expect(briefTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(briefTab);
+
+    // F7 (NightWireWorkspace): clicking SPEC for ATLAS (no runtime spec loaded) must NOT fall back to VIGIL's spec
+    const atlasSpecBtn = screen.getByRole("button", { name: "Inspect ATLAS bot spec" });
+    fireEvent.click(atlasSpecBtn);
+    const nightwireSpecPanel = await screen.findByTestId("nightwire-bot-spec-panel");
+    expect(within(nightwireSpecPanel).getByText("ATLAS")).toBeTruthy();
+    expect(
+      within(nightwireSpecPanel).queryByText("connector.brokerage_lots.read_tax_basis"),
+    ).toBeNull();
+
+    // F4 (Privacy Drawer): Tab on last focusable wraps to first, Shift+Tab on first wraps to last
+    const mastheadPrivacyBtn = screen.getByTestId("masthead-privacy-button");
+    fireEvent.click(mastheadPrivacyBtn);
+    const drawer = await screen.findByTestId("privacy-drawer");
+    await waitFor(() => expect(screen.getByTestId("services-panel")).toBeTruthy());
+
+    const focusableSelector =
+      'a[href], button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
+    const focusables = Array.from(drawer.querySelectorAll<HTMLElement>(focusableSelector)).filter(
+      (el) => !el.hasAttribute("disabled") && el.getAttribute("aria-hidden") !== "true" && !el.closest("[hidden]"),
+    );
+    expect(focusables.length).toBeGreaterThanOrEqual(2);
+    const firstFocusable = focusables[0]!;
+    const lastFocusable = focusables[focusables.length - 1]!;
+
+    firstFocusable.focus();
+    fireEvent.keyDown(drawer, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(lastFocusable);
+
+    fireEvent.keyDown(drawer, { key: "Tab" });
+    expect(document.activeElement).toBe(firstFocusable);
+
+    // Close via toggle button click (F6 pure updater -> focus restores cleanly via effect)
+    fireEvent.click(screen.getByTestId("privacy-drawer-close"));
+    expect(screen.queryByTestId("privacy-drawer")).toBeNull();
+    expect(document.activeElement).toBe(mastheadPrivacyBtn);
+
+    // F5 (RoomsRail inside RoomsWorkspaceLayout): ArrowRight/Home/End move selection + DOM focus
+    fireEvent.click(roomsTab);
+    fireEvent.click(await screen.findByRole("button", { name: /NVDA Print War-Room/i }));
+    await screen.findByTestId("rooms-workspace-layout");
+
+    const roomsRailDeskTab = screen.getByRole("tab", { name: /DESK · 2/i });
+    const roomsRailRoomsTab = screen.getByRole("tab", { name: /ROOMS · 2/i });
+    roomsRailDeskTab.focus();
+    fireEvent.keyDown(roomsRailDeskTab, { key: "ArrowRight" });
+    expect(roomsRailRoomsTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(roomsRailRoomsTab);
+
+    fireEvent.keyDown(roomsRailRoomsTab, { key: "Home" });
+    expect(roomsRailDeskTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(roomsRailDeskTab);
+
+    // F7 (RoomInspector): clicking SPEC for Atlas (missing runtime spec) shows targeted empty notice without falling back to Vigil
+    fireEvent.click(screen.getByRole("button", { name: "Inspect Atlas bot spec" }));
+    const roomsSpecPanel = await screen.findByTestId("inspector-bot-spec-panel");
+    expect(
+      within(roomsSpecPanel).getByText("No runtime capability spec loaded for prn_atlas_bot."),
+    ).toBeTruthy();
+    expect(
+      within(roomsSpecPanel).queryByText("connector.brokerage_lots.read_tax_basis"),
+    ).toBeNull();
 
     for (const stream of sseStreams) {
       stream.close();

@@ -1,7 +1,7 @@
 import "./styles/tokens.css";
 import "./styles/global.css";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import type { MastheadPrivacyTriggerProps } from "./AppPrivacyController";
 import type {
@@ -104,6 +104,7 @@ export interface TerminalQAppViewProps {
   readonly nightWireOptions?: NightWireAppOptions;
   readonly enableMultiRoom?: boolean;
   readonly principalId?: string | null;
+  readonly resolvedPrincipalId?: string | null;
   readonly privacyTrigger?: MastheadPrivacyTriggerProps;
   readonly onActiveRoomChange?: (context: ActiveRoomContext) => void;
   readonly onPendingApprovalCountChange?: (count: number) => void;
@@ -731,6 +732,7 @@ function buildDeskRailRooms(
 interface RoomsWorkspaceRoomViewProps extends SharedRoomsBridgeProps, SharedRuntimeBridgeProps {
   readonly productName: string;
   readonly activeRoomId: string;
+  readonly principalId?: string | null;
   readonly deskSnapshot: NightWireWorkspaceSnapshot | null;
   readonly deskSession: NightWireWorkspaceSession | null;
   readonly currentBriefing: WireBriefingArtifact | null;
@@ -752,6 +754,7 @@ interface RoomsWorkspaceRoomViewProps extends SharedRoomsBridgeProps, SharedRunt
 function RoomsWorkspaceRoomView({
   productName,
   activeRoomId,
+  principalId,
   rooms,
   activeRoomDetail,
   activeMembers,
@@ -820,10 +823,7 @@ function RoomsWorkspaceRoomView({
   const activeRoomExpiresAt =
     activeDetail?.policy.expires_at ?? activeSummary?.expires_at ?? null;
   const activePrincipalId =
-    deskSession?.principal.principal_id ??
-    deskSnapshot?.room.owner_principal_id ??
-    activeDetail?.room.owner_principal_id ??
-    fallbackRoom.owner_principal_id;
+    deskSession?.principal.principal_id ?? principalId ?? null;
 
   useEffect(() => {
     onActiveRoomChange?.({
@@ -934,7 +934,7 @@ function RoomsWorkspaceRoomView({
 interface RoomsWorkspaceRoomHostProps extends SharedRoomsBridgeProps, SharedRuntimeBridgeProps {
   readonly productName: string;
   readonly activeRoomId: string;
-  readonly principalId: string | null;
+  readonly principalId?: string | null;
   readonly initialSnapshot: NightWireWorkspaceSnapshot | null;
   readonly fallbackRoom: FallbackRoomDescriptor;
   readonly nightWireOptions?: NightWireAppOptions;
@@ -981,7 +981,7 @@ interface MultiRoomWorkspaceViewProps extends SharedRoomsBridgeProps, SharedRunt
   readonly initialRoomId: string;
   readonly initialSnapshot: NonNullable<LastRoomState["snapshot"]>;
   readonly initialIsNightWireEnriched: boolean;
-  readonly principalId: string | null;
+  readonly principalId?: string | null;
   readonly assetState?: ShellAssetState;
   readonly nightWireOptions?: NightWireAppOptions;
   readonly privacyTrigger?: MastheadPrivacyTriggerProps;
@@ -1274,7 +1274,7 @@ interface MultiRoomRuntimeHostProps extends SharedRoomsBridgeProps {
   readonly initialRoomId: string;
   readonly initialSnapshot: NonNullable<LastRoomState["snapshot"]>;
   readonly initialIsNightWireEnriched: boolean;
-  readonly principalId: string | null;
+  readonly principalId?: string | null;
   readonly assetState?: ShellAssetState;
   readonly nightWireOptions?: NightWireAppOptions;
   readonly privacyTrigger?: MastheadPrivacyTriggerProps;
@@ -1323,7 +1323,9 @@ interface MultiRoomWorkspaceHostProps {
   readonly initialRoomId: string;
   readonly initialSnapshot: NonNullable<LastRoomState["snapshot"]>;
   readonly initialIsNightWireEnriched: boolean;
-  readonly principalId: string | null;
+  readonly principalId?: string | null;
+  readonly resolvedPrincipalId: string | null;
+  readonly sessionPrincipalId: string | null;
   readonly assetState?: ShellAssetState;
   readonly nightWireOptions?: NightWireAppOptions;
   readonly privacyTrigger?: MastheadPrivacyTriggerProps;
@@ -1338,6 +1340,8 @@ function MultiRoomWorkspaceHost({
   initialSnapshot,
   initialIsNightWireEnriched,
   principalId,
+  resolvedPrincipalId,
+  sessionPrincipalId,
   assetState,
   nightWireOptions,
   privacyTrigger,
@@ -1345,9 +1349,20 @@ function MultiRoomWorkspaceHost({
   onPendingApprovalCountChange,
   onAuthorizationLost,
 }: MultiRoomWorkspaceHostProps) {
-  const effectivePrincipalId = principalId ?? initialSnapshot.room.owner_principal_id;
+  const roomsPrincipalId =
+    principalId === null
+      ? null
+      : (principalId ??
+        nightWireOptions?.initialSession?.principal.principal_id ??
+        resolvedPrincipalId ??
+        sessionPrincipalId ??
+        null);
+  const deskPrincipalId: string | null | undefined =
+    principalId === null ? null : (roomsPrincipalId ?? undefined);
+
   const roomsState = useRoomsWorkspace({
-    principalId: effectivePrincipalId,
+    principalId: roomsPrincipalId,
+    baseUrl: nightWireOptions?.baseUrl,
     initialActiveRoomId: initialRoomId,
     autoLoad: true,
     onAuthorizationLost,
@@ -1359,7 +1374,7 @@ function MultiRoomWorkspaceHost({
       initialRoomId={initialRoomId}
       initialSnapshot={initialSnapshot}
       initialIsNightWireEnriched={initialIsNightWireEnriched}
-      principalId={effectivePrincipalId}
+      principalId={deskPrincipalId}
       rooms={roomsState.rooms}
       activeRoomId={roomsState.activeRoomId}
       activeRoomDetail={roomsState.activeRoomDetail}
@@ -1387,6 +1402,68 @@ function MultiRoomWorkspaceHost({
   );
 }
 
+interface MultiRoomPrincipalResolverProps {
+  readonly productName: string;
+  readonly initialRoomId: string;
+  readonly initialSnapshot: NonNullable<LastRoomState["snapshot"]>;
+  readonly initialIsNightWireEnriched: boolean;
+  readonly principalId?: string | null;
+  readonly resolvedPrincipalId: string | null;
+  readonly assetState?: ShellAssetState;
+  readonly nightWireOptions?: NightWireAppOptions;
+  readonly privacyTrigger?: MastheadPrivacyTriggerProps;
+  readonly onActiveRoomChange?: (context: ActiveRoomContext) => void;
+  readonly onPendingApprovalCountChange?: (count: number) => void;
+  readonly onAuthorizationLost?: (reason: AppAuthorizationLossReason) => void;
+}
+
+function MultiRoomPrincipalResolver({
+  productName,
+  initialRoomId,
+  initialSnapshot,
+  initialIsNightWireEnriched,
+  principalId,
+  resolvedPrincipalId,
+  assetState,
+  nightWireOptions,
+  privacyTrigger,
+  onActiveRoomChange,
+  onPendingApprovalCountChange,
+  onAuthorizationLost,
+}: MultiRoomPrincipalResolverProps) {
+  const [sessionPrincipalId, setSessionPrincipalId] = useState<string | null>(null);
+
+  const handleActiveRoomChange = useCallback(
+    (context: ActiveRoomContext) => {
+      if (context.principalId !== null) {
+        setSessionPrincipalId((current) =>
+          current === context.principalId ? current : context.principalId,
+        );
+      }
+      onActiveRoomChange?.(context);
+    },
+    [onActiveRoomChange],
+  );
+
+  return (
+    <MultiRoomWorkspaceHost
+      productName={productName}
+      initialRoomId={initialRoomId}
+      initialSnapshot={initialSnapshot}
+      initialIsNightWireEnriched={initialIsNightWireEnriched}
+      principalId={principalId}
+      resolvedPrincipalId={resolvedPrincipalId}
+      sessionPrincipalId={sessionPrincipalId}
+      assetState={assetState}
+      nightWireOptions={nightWireOptions}
+      privacyTrigger={privacyTrigger}
+      onActiveRoomChange={handleActiveRoomChange}
+      onPendingApprovalCountChange={onPendingApprovalCountChange}
+      onAuthorizationLost={onAuthorizationLost}
+    />
+  );
+}
+
 export function TerminalQAppView({
   productName,
   state,
@@ -1394,6 +1471,7 @@ export function TerminalQAppView({
   nightWireOptions,
   enableMultiRoom = false,
   principalId,
+  resolvedPrincipalId = null,
   privacyTrigger,
   onActiveRoomChange,
   onPendingApprovalCountChange,
@@ -1403,12 +1481,13 @@ export function TerminalQAppView({
     if (enableMultiRoom) {
       const isEnriched = isNightWireWorkspaceSnapshot(state.snapshot, state.roomId);
       return (
-        <MultiRoomWorkspaceHost
+        <MultiRoomPrincipalResolver
           productName={productName}
           initialRoomId={state.roomId}
           initialSnapshot={state.snapshot}
           initialIsNightWireEnriched={isEnriched}
-          principalId={principalId ?? null}
+          principalId={principalId}
+          resolvedPrincipalId={resolvedPrincipalId}
           assetState={assetState}
           nightWireOptions={nightWireOptions}
           privacyTrigger={privacyTrigger}
@@ -1464,19 +1543,27 @@ export interface TerminalQAppProps {
   readonly onAuthorizationLost?: (reason: AppAuthorizationLossReason) => void;
 }
 
-export function TerminalQApp({
+interface TerminalQAppHostProps extends TerminalQAppProps {
+  readonly resolvedPrincipalId: string | null;
+  readonly onResolvedPrincipal: (principalId: string | null) => void;
+}
+
+function TerminalQAppHost({
   productName,
   nightWireOptions,
   enableMultiRoom = false,
   principalId,
+  resolvedPrincipalId,
+  onResolvedPrincipal,
   privacyTrigger,
   onActiveRoomChange,
   onPendingApprovalCountChange,
   onAuthorizationLost,
-}: TerminalQAppProps) {
+}: TerminalQAppHostProps) {
   const state = useLastRoom({
     principalId,
     onAuthorizationLost,
+    onResolvedPrincipal,
   });
   const assetState = useShellAssets();
   return (
@@ -1487,10 +1574,22 @@ export function TerminalQApp({
       nightWireOptions={nightWireOptions}
       enableMultiRoom={enableMultiRoom}
       principalId={principalId}
+      resolvedPrincipalId={resolvedPrincipalId}
       privacyTrigger={privacyTrigger}
       onActiveRoomChange={onActiveRoomChange}
       onPendingApprovalCountChange={onPendingApprovalCountChange}
       onAuthorizationLost={onAuthorizationLost}
+    />
+  );
+}
+
+export function TerminalQApp(props: TerminalQAppProps) {
+  const [resolvedPrincipalId, setResolvedPrincipalId] = useState<string | null>(null);
+  return (
+    <TerminalQAppHost
+      {...props}
+      resolvedPrincipalId={resolvedPrincipalId}
+      onResolvedPrincipal={setResolvedPrincipalId}
     />
   );
 }

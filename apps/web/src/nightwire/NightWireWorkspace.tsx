@@ -336,6 +336,8 @@ export interface NightWireWorkspacePresentationProps {
   readonly sideTab: "brief" | "bot_spec";
   readonly inspectedBotPrincipalId: string | null;
   readonly onSelectSideTab: (tab: "brief" | "bot_spec") => void;
+  readonly onSideTabButtonRef?: (tab: "brief" | "bot_spec", element: HTMLButtonElement | null) => void;
+  readonly onFocusSideTab?: (tab: "brief" | "bot_spec") => void;
   readonly onInspectBotSpec: (principalId: string) => void;
   readonly externalPanelErrors?: NightWirePanelErrors;
   readonly externalRetryingPanels?: NightWireRetryingPanels;
@@ -654,6 +656,8 @@ export function NightWireWorkspacePresentation({
   sideTab,
   inspectedBotPrincipalId,
   onSelectSideTab,
+  onSideTabButtonRef,
+  onFocusSideTab,
   onInspectBotSpec,
   externalPanelErrors,
   externalRetryingPanels,
@@ -885,20 +889,30 @@ export function NightWireWorkspacePresentation({
   const hasSideInspectorTabs = bots !== undefined || rooms !== undefined;
   const effectiveSideTab: "brief" | "bot_spec" = hasSideInspectorTabs ? sideTab : "brief";
   const handleSideTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    let nextTab: "brief" | "bot_spec" | null = null;
     if (
       event.key === "ArrowRight" ||
       event.key === "ArrowLeft" ||
       event.key === "ArrowDown" ||
       event.key === "ArrowUp"
     ) {
-      event.preventDefault();
-      onSelectSideTab(effectiveSideTab === "brief" ? "bot_spec" : "brief");
+      nextTab = effectiveSideTab === "brief" ? "bot_spec" : "brief";
     } else if (event.key === "Home") {
-      event.preventDefault();
-      onSelectSideTab("brief");
+      nextTab = "brief";
     } else if (event.key === "End") {
+      nextTab = "bot_spec";
+    }
+    if (nextTab !== null) {
       event.preventDefault();
-      onSelectSideTab("bot_spec");
+      onSelectSideTab(nextTab);
+      if (onFocusSideTab) {
+        onFocusSideTab(nextTab);
+      } else {
+        const targetId = `${sideTabsId}-tab-${nextTab}`;
+        event.currentTarget.parentElement
+          ?.querySelector<HTMLButtonElement>(`button[id="${targetId}"]`)
+          ?.focus();
+      }
     }
   };
 
@@ -1115,6 +1129,7 @@ export function NightWireWorkspacePresentation({
             <div className="nightwire-side-tabs" role="tablist" aria-label="Right inspector mode">
               <button
                 id={`${sideTabsId}-tab-brief`}
+                ref={(node) => onSideTabButtonRef?.("brief", node)}
                 type="button"
                 role="tab"
                 className="nightwire-side-tab"
@@ -1128,6 +1143,7 @@ export function NightWireWorkspacePresentation({
               </button>
               <button
                 id={`${sideTabsId}-tab-bot_spec`}
+                ref={(node) => onSideTabButtonRef?.("bot_spec", node)}
                 type="button"
                 role="tab"
                 className="nightwire-side-tab"
@@ -1237,7 +1253,7 @@ export function NightWireWorkspacePresentation({
                             bot.bot_id === inspectedBotPrincipalId,
                         )
                       : availableBots;
-                    const displayBots = focusedBots.length > 0 ? focusedBots : availableBots;
+                    const displayBots = focusedBots;
 
                     if (displayBots.length === 0) {
                       const matchedParticipant = inspectedBotPrincipalId
@@ -1365,6 +1381,7 @@ export function NightWireWorkspaceView({
   const dismissedUnsupportedIdRef = useRef<string | null>(null);
 
   const sideTabsId = useId();
+  const sideTabRefs = useRef<Partial<Record<"brief" | "bot_spec", HTMLButtonElement | null>>>({});
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [selectedBriefingId, setSelectedBriefingId] = useState<string | null>(null);
   const [sideTab, setSideTab] = useState<"brief" | "bot_spec">("brief");
@@ -1992,8 +2009,7 @@ export function NightWireWorkspaceView({
   // Report live room metadata (roomId, title, revision, principalId) to the root shell.
   const activeSnapshotRoomTitle = desk.snapshot?.room.title ?? null;
   const activeSnapshotRoomRevision = desk.snapshot?.room.revision ?? desk.revision ?? 1;
-  const activeSessionPrincipalId =
-    desk.session?.principal.principal_id ?? desk.snapshot?.room.owner_principal_id ?? null;
+  const activeSessionPrincipalId = desk.session?.principal.principal_id ?? null;
 
   useEffect(() => {
     if (!onActiveRoomChange || !roomId) {
@@ -2019,6 +2035,17 @@ export function NightWireWorkspaceView({
     setSideTab("bot_spec");
   };
 
+  const handleSideTabButtonRef = (
+    tab: "brief" | "bot_spec",
+    element: HTMLButtonElement | null,
+  ) => {
+    sideTabRefs.current[tab] = element;
+  };
+
+  const handleFocusSideTab = (tab: "brief" | "bot_spec") => {
+    sideTabRefs.current[tab]?.focus();
+  };
+
   return (
     <NightWireWorkspacePresentation
       productName={productName}
@@ -2038,6 +2065,8 @@ export function NightWireWorkspaceView({
       sideTab={sideTab}
       inspectedBotPrincipalId={inspectedBotPrincipalId}
       onSelectSideTab={setSideTab}
+      onSideTabButtonRef={handleSideTabButtonRef}
+      onFocusSideTab={handleFocusSideTab}
       onInspectBotSpec={handleInspectBotSpec}
       externalPanelErrors={panelErrors}
       externalRetryingPanels={retryingPanels}

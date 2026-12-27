@@ -964,7 +964,7 @@ export function RoomInspectorView({
                         bot.bot_id === selectedBotPrincipalId,
                     )
                   : availableBots;
-                const displayBots = focusedBots.length > 0 ? focusedBots : availableBots;
+                const displayBots = focusedBots;
 
                 if (displayBots.length === 0) {
                   return (

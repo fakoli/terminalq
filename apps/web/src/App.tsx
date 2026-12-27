@@ -1,4 +1,4 @@
-import { useCallback, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import {
   AppPrivacyController,
@@ -64,6 +64,7 @@ interface AppShellViewProps {
   readonly onCloseDrawer: () => void;
   readonly onSelectTab: (tab: PrivacyDrawerTab) => void;
   readonly onToggleButtonRef: (node: HTMLButtonElement | null) => void;
+  readonly onRestoreFocusToToggle: () => void;
   readonly onCloseButtonRef: (node: HTMLButtonElement | null) => void;
   readonly onActiveRoomChange: (nextRoom: ActiveRoomContext) => void;
   readonly onPendingDisclosureCountChange: (count: number) => void;
@@ -72,6 +73,10 @@ interface AppShellViewProps {
     reason: AppAuthorizationLossReason | PrivacyControllerAuthLossReason,
   ) => void;
 }
+
+const SESSION_AUTH_LOSS_REASONS: ReadonlySet<
+  AppAuthorizationLossReason | PrivacyControllerAuthLossReason
+> = new Set(["unauthorized", "forbidden", "identity_changed", "authorization_changed"]);
 
 function normalizeInitialPrivacyTab(tab: InitialPrivacyDrawerTab): PrivacyDrawerTab {
   if (tab === "disclosures") {
@@ -100,12 +105,22 @@ function AppShellView({
   onCloseDrawer,
   onSelectTab,
   onToggleButtonRef,
+  onRestoreFocusToToggle,
   onCloseButtonRef,
   onActiveRoomChange,
   onPendingDisclosureCountChange,
   onPendingApprovalCountChange,
   onAuthorizationLost,
 }: AppShellViewProps) {
+  const wasDrawerOpenRef = useRef(drawerOpen);
+
+  useEffect(() => {
+    if (wasDrawerOpenRef.current && !drawerOpen) {
+      onRestoreFocusToToggle();
+    }
+    wasDrawerOpenRef.current = drawerOpen;
+  }, [drawerOpen, onRestoreFocusToToggle]);
+
   const effectiveRoomId = authLost ? null : (liveRoom?.roomId ?? privacyRoomId);
   const effectiveRoomTitle = authLost ? null : (liveRoom?.roomTitle ?? null);
   const effectiveRoomRevision =
@@ -185,6 +200,10 @@ export function App({
     toggleButtonRef.current = node;
   }, []);
 
+  const handleRestoreFocusToToggle = useCallback(() => {
+    toggleButtonRef.current?.focus();
+  }, []);
+
   const handleCloseButtonRef = useCallback((node: HTMLButtonElement | null) => {
     if (node && node !== closeButtonRef.current) {
       node.focus();
@@ -194,17 +213,10 @@ export function App({
 
   const closeDrawer = useCallback(() => {
     setDrawerOpen(false);
-    toggleButtonRef.current?.focus();
   }, []);
 
   const handleToggleDrawer = useCallback(() => {
-    setDrawerOpen((currentlyOpen) => {
-      if (currentlyOpen) {
-        toggleButtonRef.current?.focus();
-        return false;
-      }
-      return true;
-    });
+    setDrawerOpen((currentlyOpen) => !currentlyOpen);
   }, []);
 
   const handleActiveRoomChange = useCallback((nextRoom: ActiveRoomContext) => {
@@ -226,11 +238,13 @@ export function App({
 
   const handleAuthorizationLost = useCallback(
     (reason: AppAuthorizationLossReason | PrivacyControllerAuthLossReason) => {
-      setAuthLost(true);
-      setLiveRoom(null);
-      setDrawerOpen(false);
-      setPendingDisclosureCount(0);
-      setPendingApprovalCount(0);
+      if (SESSION_AUTH_LOSS_REASONS.has(reason)) {
+        setAuthLost(true);
+        setLiveRoom(null);
+        setDrawerOpen(false);
+        setPendingDisclosureCount(0);
+        setPendingApprovalCount(0);
+      }
       onAuthorizationLost?.(reason);
     },
     [onAuthorizationLost],
@@ -257,6 +271,7 @@ export function App({
       onCloseDrawer={closeDrawer}
       onSelectTab={setActiveTab}
       onToggleButtonRef={handleToggleButtonRef}
+      onRestoreFocusToToggle={handleRestoreFocusToToggle}
       onCloseButtonRef={handleCloseButtonRef}
       onActiveRoomChange={handleActiveRoomChange}
       onPendingDisclosureCountChange={setPendingDisclosureCount}

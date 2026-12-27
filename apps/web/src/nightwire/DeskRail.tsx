@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useCallback, useId, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 
 export type DeskRailActivityStatus =
@@ -207,12 +207,16 @@ interface DeskRailViewProps extends DeskRailProps {
   readonly railBaseId: string;
   readonly uncontrolledRailTab: "desk" | "rooms";
   readonly onUncontrolledRailTabChange: (tab: "desk" | "rooms") => void;
+  readonly onRailTabButtonRef: (tab: "desk" | "rooms", element: HTMLButtonElement | null) => void;
+  readonly onFocusRailTab: (tab: "desk" | "rooms") => void;
 }
 
 function DeskRailView({
   railBaseId,
   uncontrolledRailTab,
   onUncontrolledRailTabChange,
+  onRailTabButtonRef,
+  onFocusRailTab,
   participants,
   filedCount,
   agentCount,
@@ -265,20 +269,23 @@ function DeskRailView({
   };
 
   const handleRailTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    let nextTab: "desk" | "rooms" | null = null;
     if (
       event.key === "ArrowRight" ||
       event.key === "ArrowLeft" ||
       event.key === "ArrowDown" ||
       event.key === "ArrowUp"
     ) {
-      event.preventDefault();
-      handleChooseRailTab(resolvedRailTab === "desk" ? "rooms" : "desk");
+      nextTab = resolvedRailTab === "desk" ? "rooms" : "desk";
     } else if (event.key === "Home") {
-      event.preventDefault();
-      handleChooseRailTab("desk");
+      nextTab = "desk";
     } else if (event.key === "End") {
+      nextTab = "rooms";
+    }
+    if (nextTab !== null) {
       event.preventDefault();
-      handleChooseRailTab("rooms");
+      handleChooseRailTab(nextTab);
+      onFocusRailTab(nextTab);
     }
   };
 
@@ -469,6 +476,7 @@ function DeskRailView({
             <div className="nightwire-rail-tablist" role="tablist" aria-label="Left rail mode">
               <button
                 id={`${railBaseId}-tab-desk`}
+                ref={(node) => onRailTabButtonRef("desk", node)}
                 type="button"
                 role="tab"
                 className="nightwire-rail-tab"
@@ -482,6 +490,7 @@ function DeskRailView({
               </button>
               <button
                 id={`${railBaseId}-tab-rooms`}
+                ref={(node) => onRailTabButtonRef("rooms", node)}
                 type="button"
                 role="tab"
                 className="nightwire-rail-tab"
@@ -558,6 +567,18 @@ function DeskRailView({
 export function DeskRail(props: DeskRailProps) {
   const railBaseId = useId();
   const [uncontrolledRailTab, setUncontrolledRailTab] = useState<"desk" | "rooms">("desk");
+  const railTabRefs = useRef<Partial<Record<"desk" | "rooms", HTMLButtonElement | null>>>({});
+
+  const handleRailTabButtonRef = useCallback(
+    (tab: "desk" | "rooms", element: HTMLButtonElement | null) => {
+      railTabRefs.current[tab] = element;
+    },
+    [],
+  );
+
+  const handleFocusRailTab = useCallback((tab: "desk" | "rooms") => {
+    railTabRefs.current[tab]?.focus();
+  }, []);
 
   return (
     <DeskRailView
@@ -565,6 +586,8 @@ export function DeskRail(props: DeskRailProps) {
       railBaseId={railBaseId}
       uncontrolledRailTab={uncontrolledRailTab}
       onUncontrolledRailTabChange={setUncontrolledRailTab}
+      onRailTabButtonRef={handleRailTabButtonRef}
+      onFocusRailTab={handleFocusRailTab}
     />
   );
 }
