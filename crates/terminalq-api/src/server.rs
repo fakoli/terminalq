@@ -699,21 +699,40 @@ fn escape_html(value: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// Renders the server-injected `#terminalq-runtime-status` element for the HTML shell.
+///
+/// When the server is healthy and `startup_stage == "ready"`, the element remains in the DOM
+/// with `hidden` and `style="display:none"` so it occupies zero layout height (overriding the
+/// `#terminalq-runtime-status { display: flex }` stylesheet rule and keeping the top masthead
+/// flush at `y = 0`) while preserving `data-mode`, `data-status`, and status metadata.
+/// When the server is degraded, unconfigured, or not yet ready, the banner renders visibly
+/// with `role="status"` and `aria-live="polite"`.
+pub fn render_runtime_status_banner(report: &HealthReport) -> String {
+    let mode = report.mode.as_str();
+    let status = report.html_status_label();
+    let is_ready = matches!(report.status, HealthStatus::Ok)
+        && matches!(report.startup_stage, HealthStartupStage::Ready);
+    let remediation = report
+        .primary_remediation()
+        .map(|message| format!("<p>Unconfigured: {}</p>", escape_html(message)))
+        .unwrap_or_default();
+    let hidden_attrs = if is_ready {
+        " hidden style=\"display:none\""
+    } else {
+        ""
+    };
+    format!(
+        "<div id=\"terminalq-runtime-status\" data-mode=\"{mode}\" data-status=\"{status}\" role=\"status\" aria-live=\"polite\"{hidden_attrs}><p>Mode: {mode}</p><p>Status: {status}</p>{remediation}</div>"
+    )
+}
+
 async fn web_index(
     config: AppConfig,
     live: LiveDependencies,
     remote_bootstrap_enabled: bool,
 ) -> impl IntoResponse {
     let report = compute_report(config, live).await;
-    let mode = report.mode.as_str();
-    let status = report.html_status_label();
-    let remediation = report
-        .primary_remediation()
-        .map(|message| format!("<p>Unconfigured: {}</p>", escape_html(message)))
-        .unwrap_or_default();
-    let runtime_status = format!(
-        "<aside id=\"terminalq-runtime-status\" data-mode=\"{mode}\" data-status=\"{status}\" aria-live=\"polite\"><p>Mode: {mode}</p><p>Status: {status}</p>{remediation}</aside>"
-    );
+    let runtime_status = render_runtime_status_banner(&report);
     let scripts = if remote_bootstrap_enabled {
         format!("{BOOTSTRAP_RELAY_SCRIPT}{REMOTE_BOOTSTRAP_SCRIPT}")
     } else {
