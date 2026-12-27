@@ -1628,46 +1628,103 @@ enum ClassifiedSubject {
     UnknownTicker(String),
 }
 
+struct ClauseToken<'a> {
+    trimmed: &'a str,
+    had_trailing_dot: bool,
+    followed_by_colon: bool,
+    preceded_by_paren_break: bool,
+}
+
+fn scan_clause_tokens(clause: &str) -> Vec<ClauseToken<'_>> {
+    let bytes = clause.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut tokens = Vec::new();
+    let mut saw_paren_since_last_token = false;
+
+    while i < len {
+        let ch = bytes[i];
+        if ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'.' | b'-') {
+            let start = i;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'-'))
+            {
+                i += 1;
+            }
+            let raw = &clause[start..i];
+            let had_trailing_dot = raw.ends_with('.');
+            let trimmed = raw.trim_matches(|c: char| matches!(c, '.' | '-'));
+            // Check whether `:` immediately follows this token (allowing ASCII spaces).
+            let mut after = i;
+            while after < len && bytes[after] == b' ' {
+                after += 1;
+            }
+            let followed_by_colon = after < len && bytes[after] == b':';
+            if !trimmed.is_empty() {
+                tokens.push(ClauseToken {
+                    trimmed,
+                    had_trailing_dot,
+                    followed_by_colon,
+                    preceded_by_paren_break: saw_paren_since_last_token,
+                });
+                saw_paren_since_last_token = false;
+            }
+        } else {
+            if matches!(ch, b'(' | b')') {
+                saw_paren_since_last_token = true;
+            }
+            i += 1;
+        }
+    }
+    tokens
+}
+
 fn extract_nearest_subject_before(
     before_clause: &str,
     authority: &GroundingAuthority,
 ) -> Option<String> {
-    let mut last_known: Option<String> = None;
-    let mut last_unknown: Option<String> = None;
-    for raw in
-        before_clause.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '-'))
-    {
-        let trimmed = raw.trim_matches(|c: char| matches!(c, '.' | '-'));
-        if trimmed.is_empty() {
-            continue;
+    let mut nearest_subject: Option<String> = None;
+    let mut allow_field_label = false;
+
+    for tok in scan_clause_tokens(before_clause) {
+        if tok.preceded_by_paren_break {
+            allow_field_label = false;
         }
-        let lower = trimmed.to_ascii_lowercase();
+        let lower = tok.trimmed.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "while" | "whereas" | "although" | "but" | "versus" | "vs"
+            "while" | "whereas" | "although" | "but" | "versus" | "vs" | "and" | "or"
         ) {
-            last_known = None;
-            last_unknown = None;
+            nearest_subject = None;
+            allow_field_label = false;
             continue;
         }
-        if let Some(classified) = classify_subject_token(trimmed, authority) {
+        if let Some(classified) =
+            classify_subject_token(tok.trimmed, tok.had_trailing_dot, authority)
+        {
             match classified {
                 ClassifiedSubject::Known(subj) => {
-                    last_known = Some(subj);
-                    last_unknown = None;
+                    nearest_subject = Some(subj);
+                    allow_field_label = true;
                 }
                 ClassifiedSubject::UnknownTicker(subj) => {
-                    // Never allow an unknown heuristic uppercase word (such as
-                    // `PRICE` or `YIELD` in `"AAPL PRICE: $224.18"`) to overwrite
-                    // an already-matched `known_subject` in the same clause.
-                    if last_known.is_none() {
-                        last_unknown = Some(subj);
+                    // Structural uppercase heading label: an unknown uppercase word
+                    // immediately followed by `:` directly after an active subject
+                    // (e.g. `"AAPL PRICE: $224.18"`, `"DGS10 YIELD: 4.24%"`,
+                    // `"AAPL MARKER: $224.18"`) is a field label rather than a ticker.
+                    // Any conjunction or parenthetical break (`"AAPL (NVDA: $224.18)"`,
+                    // `"AAPL and NVDA: $224.18"`) disables field-label skipping.
+                    if tok.followed_by_colon && allow_field_label && nearest_subject.is_some() {
+                        allow_field_label = false;
+                        continue;
                     }
+                    nearest_subject = Some(subj);
+                    allow_field_label = false;
                 }
             }
         }
     }
-    last_known.or(last_unknown)
+    nearest_subject
 }
 
 fn extract_first_subject_after(
@@ -1675,18 +1732,11 @@ fn extract_first_subject_after(
     authority: &GroundingAuthority,
 ) -> Option<String> {
     let mut words_seen = 0_usize;
-    let mut first_unknown: Option<String> = None;
-    for raw in
-        after_clause.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '-'))
-    {
-        let trimmed = raw.trim_matches(|c: char| matches!(c, '.' | '-'));
-        if trimmed.is_empty() {
-            continue;
-        }
-        let lower = trimmed.to_ascii_lowercase();
+    for tok in scan_clause_tokens(after_clause) {
+        let lower = tok.trimmed.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "while" | "whereas" | "although" | "but" | "versus" | "vs" | "and"
+            "while" | "whereas" | "although" | "but" | "versus" | "vs" | "and" | "or"
         ) {
             break;
         }
@@ -1694,21 +1744,24 @@ fn extract_first_subject_after(
         if words_seen > 4 {
             break;
         }
-        if let Some(classified) = classify_subject_token(trimmed, authority) {
+        if let Some(classified) =
+            classify_subject_token(tok.trimmed, tok.had_trailing_dot, authority)
+        {
             match classified {
-                ClassifiedSubject::Known(subj) => return Some(subj),
-                ClassifiedSubject::UnknownTicker(subj) => {
-                    if first_unknown.is_none() {
-                        first_unknown = Some(subj);
-                    }
+                ClassifiedSubject::Known(subj) | ClassifiedSubject::UnknownTicker(subj) => {
+                    return Some(subj);
                 }
             }
         }
     }
-    first_unknown
+    None
 }
 
-fn classify_subject_token(raw: &str, authority: &GroundingAuthority) -> Option<ClassifiedSubject> {
+fn classify_subject_token(
+    raw: &str,
+    had_trailing_dot: bool,
+    authority: &GroundingAuthority,
+) -> Option<ClassifiedSubject> {
     if raw.is_empty() || raw.len() > 16 {
         return None;
     }
@@ -1733,9 +1786,16 @@ fn classify_subject_token(raw: &str, authority: &GroundingAuthority) -> Option<C
     if authority.known_subjects.contains(raw) {
         return Some(ClassifiedSubject::Known(raw.to_string()));
     }
-    // 2. Detect unknown dotted/hyphenated equity class-share tickers (e.g. `BRK.B`, `BF-B`).
+    // 2. Detect unknown dotted/hyphenated equity class-share tickers (e.g. `BRK.B`, `BF-B`)
+    //    while excluding dotted abbreviations (`U.S.`, `U.K.`, `E.U.`, `A.M.`, `P.M.`, `E.G.`, `I.E.`).
     if let Some((prefix, suffix)) = raw.split_once('.').or_else(|| raw.split_once('-')) {
-        let valid_class_share = (1..=5).contains(&prefix.len())
+        if is_dotted_abbreviation(raw) {
+            return None;
+        }
+        if had_trailing_dot && prefix.len() == 1 && suffix.len() == 1 {
+            return None;
+        }
+        let valid_class_share = (2..=5).contains(&prefix.len())
             && (1..=2).contains(&suffix.len())
             && prefix.bytes().all(|b| b.is_ascii_uppercase())
             && suffix.bytes().all(|b| b.is_ascii_uppercase());
@@ -1745,9 +1805,8 @@ fn classify_subject_token(raw: &str, authority: &GroundingAuthority) -> Option<C
         return None;
     }
     // 3. Detect unknown uppercase equity tickers (2..=5 pure uppercase letters)
-    //    excluding common financial/domain acronyms, prose labels, and Night Wire
-    //    callsigns so attributing AAPL's price to an unrelated ticker like "NVDA"
-    //    fails closed without falsely triggering on prose labels like "PRICE".
+    //    excluding unambiguous financial/domain acronyms and Night Wire callsigns
+    //    (never excluding real public NYSE/NASDAQ tickers like `NET` or `SPOT`).
     if (2..=5).contains(&raw.len())
         && raw.bytes().all(|b| b.is_ascii_uppercase())
         && !is_non_ticker_acronym(raw)
@@ -1755,6 +1814,10 @@ fn classify_subject_token(raw: &str, authority: &GroundingAuthority) -> Option<C
         return Some(ClassifiedSubject::UnknownTicker(raw.to_string()));
     }
     None
+}
+
+fn is_dotted_abbreviation(token: &str) -> bool {
+    matches!(token, "U.S" | "U.K" | "E.U" | "A.M" | "P.M" | "E.G" | "I.E")
 }
 
 fn is_non_ticker_acronym(token: &str) -> bool {
@@ -1791,10 +1854,6 @@ fn is_non_ticker_acronym(token: &str) -> bool {
             | "CPI"
             | "PCE"
             | "PPI"
-            | "PE"
-            | "PB"
-            | "PS"
-            | "EV"
             | "ROE"
             | "ROA"
             | "FCF"
@@ -1805,11 +1864,9 @@ fn is_non_ticker_acronym(token: &str) -> bool {
             | "CTO"
             | "COO"
             | "IPO"
-            | "MA"
             | "OK"
             | "WARN"
             | "FLAG"
-            | "CASH"
             | "NA"
             | "UTC"
             | "GMT"
@@ -1834,115 +1891,35 @@ fn is_non_ticker_acronym(token: &str) -> bool {
             | "JSON"
             | "HTTP"
             | "API"
-            | "AI"
-            | "IT"
-            | "OR"
-            | "IN"
-            | "ON"
-            | "AT"
-            | "BY"
-            | "TO"
-            | "OF"
-            | "AS"
-            | "IS"
-            | "NO"
-            | "SO"
-            | "UP"
-            | "IF"
             | "VS"
             | "PRICE"
             | "YIELD"
-            | "HOLD"
             | "CLOSE"
-            | "OPEN"
-            | "HIGH"
-            | "LOW"
             | "TRIM"
-            | "BUY"
-            | "SELL"
-            | "LONG"
-            | "SHORT"
-            | "RISK"
-            | "RATE"
-            | "RATES"
-            | "DEBT"
-            | "BOND"
-            | "BONDS"
-            | "STOCK"
-            | "VALUE"
-            | "TOTAL"
             | "DELTA"
+            | "STALE"
+            | "FRESH"
+            | "MACRO"
+            | "INDEX"
+            | "RATES"
+            | "BONDS"
+            | "DEBT"
+            | "RISK"
             | "LIMIT"
             | "RANGE"
             | "DAILY"
-            | "FRESH"
-            | "STALE"
-            | "NOTE"
+            | "TOTAL"
+            | "VALUE"
+            | "GROSS"
+            | "FLOOR"
             | "BRIEF"
             | "ALERT"
-            | "CHECK"
             | "LEVEL"
             | "GRADE"
             | "SCORE"
-            | "INDEX"
-            | "MACRO"
-            | "BOOK"
-            | "FUND"
-            | "FUNDS"
-            | "REAL"
-            | "NET"
-            | "GROSS"
-            | "FREE"
-            | "CORE"
-            | "BASE"
-            | "PEAK"
-            | "FLOOR"
-            | "DATA"
-            | "FEED"
             | "FEEDS"
-            | "FILE"
             | "FILED"
-            | "FORM"
-            | "ITEM"
-            | "LINE"
-            | "LIST"
-            | "PART"
-            | "PLAN"
-            | "POST"
-            | "PULL"
-            | "PUSH"
-            | "RULE"
-            | "SIZE"
-            | "SPOT"
-            | "SWAP"
-            | "TERM"
-            | "TIME"
-            | "TYPE"
-            | "UNIT"
-            | "VIEW"
-            | "WEEK"
-            | "YEAR"
-            | "ZERO"
-            | "FOR"
-            | "FROM"
-            | "HAS"
-            | "HAVE"
-            | "NEW"
-            | "NOT"
-            | "NOW"
-            | "OUT"
-            | "OVER"
-            | "PER"
-            | "PRE"
-            | "PRO"
-            | "RAW"
-            | "SET"
-            | "SUB"
-            | "THE"
-            | "TOP"
-            | "USE"
-            | "VIA"
-            | "WITH"
+            | "STOCK"
     )
 }
 
@@ -2064,13 +2041,35 @@ fn is_non_quantitative_label(token: &str, prev_lower: &str) -> bool {
     {
         return true;
     }
-    // Tenor / horizon tags: 1Y, 2Y, 5Y, 10Y, 30Y, 1D, 30D.
+    // Tenor / horizon tags: 1Y, 2Y, 5Y, 10Y, 30Y, 1D, 30D, and hyphenated tenors
+    // such as 10-year, 2-year, 30-day, 10-yr, 6-month.
     if upper.len() >= 2
         && upper.len() <= 4
         && matches!(upper.as_bytes().last(), Some(b'Y' | b'D'))
         && upper[..upper.len() - 1].bytes().all(|b| b.is_ascii_digit())
     {
         return true;
+    }
+    if let Some((num_part, unit_part)) = upper.split_once('-') {
+        if (1..=3).contains(&num_part.len())
+            && num_part.bytes().all(|b| b.is_ascii_digit())
+            && matches!(
+                unit_part,
+                "YEAR"
+                    | "YEARS"
+                    | "YR"
+                    | "YRS"
+                    | "MONTH"
+                    | "MONTHS"
+                    | "MO"
+                    | "WEEK"
+                    | "WEEKS"
+                    | "DAY"
+                    | "DAYS"
+            )
+        {
+            return true;
+        }
     }
     // Strict uppercase FRED / series identifier codes (e.g., DGS10, DGS2, DFF, CPIAUCSL)
     // without hyphens so hyphenated numeric expressions like "cap-29.9%" or "AAPL-999" are never masked.

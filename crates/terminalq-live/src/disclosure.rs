@@ -1448,11 +1448,20 @@ impl DisclosureBarrier {
         }
 
         // Step 6: Atomically re-verify and durably consume the single-use approval,
-        // then run a final synchronous post-consumption revocation & room-audience
-        // gate so any revocation occurring during the async consumption await
-        // still blocks publication fail-closed.
+        // then run a final post-consumption durable SQLite + in-memory revocation
+        // and room-audience gate so any revocation occurring during the async
+        // consumption await still blocks publication fail-closed.
         match self.verifier.verify_and_consume_approval(&check_req).await {
             Ok(approval) => {
+                if let Err(denied) = self
+                    .check_durable_live_cache_bus(ctx, ReauthorizationStage::PrePersistence)
+                    .await
+                {
+                    return DisclosureGateOutcome::BlockedByRevocation {
+                        stage: denied.stage,
+                        reason: denied.reason,
+                    };
+                }
                 if let Err(denied) = self.check_stage(
                     ctx,
                     ReauthorizationStage::PrePersistence,

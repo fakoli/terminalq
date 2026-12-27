@@ -37,14 +37,16 @@ use terminalq_live::adapters::{
 };
 use terminalq_live::{
     AdapterCacheKey, BoundedHttpClient, ConflictLedgerConfig, DenyAllDisclosureVerifier,
-    DisclosureBarrier, DisclosureGateOutcome, GroundingAuthority, GroundingDiscrepancy,
-    HttpClientConfig, LedgerArtifactStatus, LiveAccessContext, LiveObservationBatch, NumericUnit,
-    RevocationBus, RevocationReason, RevocationStoreError, SqliteRevocationStore,
-    aggregate_conflict_ledger, extract_numeric_tokens, parse_dispatch_draft_from_contribution,
-    validate_dispatch_draft,
+    DisclosureBarrier, DisclosureCheckRequest, DisclosureDenial, DisclosureFuture,
+    DisclosureGateOutcome, DisclosureVerifier, GroundingAuthority, GroundingDiscrepancy,
+    HttpClientConfig, InMemoryDisclosureRecord, InMemoryDisclosureVerifier, LedgerArtifactStatus,
+    LiveAccessContext, LiveObservationBatch, NumericUnit, RevocationBus, RevocationReason,
+    RevocationStoreError, SqliteRevocationStore, VerifiedDisclosureApproval,
+    aggregate_conflict_ledger, compute_disclosure_content_sha256, extract_numeric_tokens,
+    parse_dispatch_draft_from_contribution, validate_dispatch_draft,
 };
 use terminalq_runtime::revocation_bus::{
-    DisclosureAudienceScope, RevocationBus as RuntimeRevocationBus,
+    DisclosureAudienceScope, ReauthorizationStage, RevocationBus as RuntimeRevocationBus,
     RevocationReason as RuntimeRevocationReason, WorkAuthorization,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1418,4 +1420,234 @@ fn grounding_handles_uppercase_prose_labels_and_one_letter_or_dotted_tickers() {
             rep.discrepancies
         );
     }
+}
+
+// ===========================================================================
+// Round 3 Regressions (F1, F2, F3, F4): Nearest-ticker precedence, dotted
+// abbreviations, real public tickers (NET/SPOT), and Step 6 TOCTOU revocation
+// ===========================================================================
+
+#[test]
+fn grounding_enforces_nearest_ticker_precedence_dotted_abbreviations_and_public_tickers() {
+    let now = ts("2026-12-20T18:00:00Z");
+    let obs_time = ts("2026-12-20T17:55:00Z");
+
+    // Only AAPL ($224.18) and DGS10 (4.24%) are authorized; NVDA, NET, SPOT, BF.B are absent.
+    let mut batch = LiveObservationBatch::new();
+    batch.quotes.push(quote_envelope(
+        "ev_quote_aapl_r3",
+        "market_quotes",
+        "AAPL",
+        224.18,
+        obs_time,
+        now,
+    ));
+
+    let fred_payload =
+        parse_fred_series_json(real_fred_dgs10_with_holidays(), "DGS10", now).expect("parse FRED");
+    batch.macro_series.push(EvidenceEnvelope {
+        evidence_id: "ev_fred_dgs10_r3".to_string(),
+        provider_id: "fred_macro".to_string(),
+        provider_kind: LiveProviderKind::MacroFred,
+        source_name: "St. Louis Fed FRED".to_string(),
+        source_kind: EvidenceSourceKind::MarketData,
+        locator: "https://api.stlouisfed.org/fred/series/observations".to_string(),
+        query: "file_type=json&series_id=DGS10".to_string(),
+        observation_time: Some(fred_payload.observation_time),
+        retrieved_at: now,
+        freshness_status: EvidenceFreshnessStatus::Fresh,
+        cache_status: EvidenceCacheStatus::LiveFetch,
+        staleness_seconds: Some(66 * 3600),
+        diagnostic_code: None,
+        diagnostic_summary: None,
+        payload: Some(fred_payload),
+    });
+
+    let ledger = aggregate_conflict_ledger(&batch, &ConflictLedgerConfig::default(), now)
+        .expect("aggregate ledger");
+    let mandate = MandateConfig::new(RiskBand::Balanced, Horizon::TenYear, Coverage::Us);
+    let auth = GroundingAuthority::from_live_context(&batch, &ledger, mandate, None, false)
+        .expect("build grounding authority");
+
+    // F1 + F3: All cross-ticker bypass patterns (including absent NVDA, NET, SPOT) MUST FAIL CLOSED.
+    for bypass_sentence in [
+        "AAPL rose and NVDA trades at $224.18.",
+        "AAPL lagged NVDA at $224.18.",
+        "AAPL (NVDA): $224.18.",
+        "$224.18 for NVDA on AAPL news.",
+        "NET trades at $224.18.",
+        "SPOT trades at $224.18.",
+    ] {
+        let draft = parse_dispatch_draft_from_contribution(
+            NightWireAgent::Mara,
+            &json!({
+                "summary": bypass_sentence,
+                "observations": ["DGS10 YIELD: 4.24%."],
+                "interpretations": ["STANCE: neutral"],
+                "citations": ["ev_quote_aapl_r3", "ev_fred_dgs10_r3"]
+            }),
+            false,
+            None,
+        )
+        .expect("parse bypass draft");
+        let rep = validate_dispatch_draft(&draft, &auth);
+        assert!(
+            !rep.passed,
+            "cross-ticker bypass {bypass_sentence:?} must be rejected"
+        );
+        assert!(
+            rep.discrepancies.iter().any(|d| matches!(
+                d,
+                GroundingDiscrepancy::UngroundedNumber { raw_token, .. } if raw_token == "$224.18"
+            )),
+            "expected UngroundedNumber($224.18) for {bypass_sentence:?}, got {:?}",
+            rep.discrepancies
+        );
+    }
+
+    // F1 + F2: Structural field labels (`AAPL PRICE:`, `DGS10 YIELD:`) and dotted
+    // geographic/time abbreviations (`U.S.`) MUST PASS!
+    let valid_draft = parse_dispatch_draft_from_contribution(
+        NightWireAgent::Mara,
+        &json!({
+            "summary": "AAPL PRICE: $224.18; DGS10 YIELD: 4.24%.",
+            "observations": [
+                "U.S. 10-year yield is 4.24%.",
+                "Rate is 4.24% in U.S. markets."
+            ],
+            "interpretations": ["STANCE: neutral"],
+            "citations": ["ev_quote_aapl_r3", "ev_fred_dgs10_r3"]
+        }),
+        false,
+        None,
+    )
+    .expect("parse valid draft");
+    let valid_rep = validate_dispatch_draft(&valid_draft, &auth);
+    assert!(
+        valid_rep.passed,
+        "uppercase field labels and U.S. abbreviation must pass: {:?}",
+        valid_rep.discrepancies
+    );
+}
+
+struct OutOfBandRevokingVerifier {
+    inner: InMemoryDisclosureVerifier,
+    revocation_store: SqliteRevocationStore,
+    binding_to_revoke: String,
+    owner_principal_id: String,
+}
+
+impl DisclosureVerifier for OutOfBandRevokingVerifier {
+    fn verify_approval<'a>(
+        &'a self,
+        request: &'a DisclosureCheckRequest,
+    ) -> DisclosureFuture<'a, Result<VerifiedDisclosureApproval, DisclosureDenial>> {
+        self.inner.verify_approval(request)
+    }
+
+    fn verify_and_consume_approval<'a>(
+        &'a self,
+        request: &'a DisclosureCheckRequest,
+    ) -> DisclosureFuture<'a, Result<VerifiedDisclosureApproval, DisclosureDenial>> {
+        Box::pin(async move {
+            let approval = self.inner.verify_and_consume_approval(request).await?;
+            // Simulate an out-of-band SQLite revocation landing during async consumption await.
+            sqlx::query(
+                "INSERT OR REPLACE INTO live_revoked_bindings (binding_id, owner_principal_id, revoked_at)
+                 VALUES (?, ?, '2026-12-20T18:01:00Z')",
+            )
+            .bind(&self.binding_to_revoke)
+            .bind(&self.owner_principal_id)
+            .execute(self.revocation_store.pool())
+            .await
+            .expect("insert out-of-band revocation during consume");
+            Ok(approval)
+        })
+    }
+}
+
+#[tokio::test]
+async fn disclosure_barrier_step6_blocks_out_of_band_sqlite_revocation_during_consume() {
+    let dir = TempDir::new("disclosure-step6-toctou");
+    let db_path = dir.file("revocations.sqlite3");
+    let now = ts("2026-12-20T18:00:00Z");
+    let expires_at = ts("2026-12-20T19:00:00Z");
+
+    let store = SqliteRevocationStore::open(&db_path)
+        .await
+        .expect("open durable revocation store");
+    let live_bus = store.open_live_bus().await.expect("open hydrated live bus");
+
+    let owner = principal("usr_owner_1");
+    let bot = BotId::parse("bot_vigil").expect("bot id");
+    let room = RoomId::parse("room_night_wire").expect("room id");
+    let binding_id = "bnd_step6_toctou".to_string();
+    let summary = "Private portfolio summary for room publication.";
+    let digest = compute_disclosure_content_sha256(summary);
+
+    let inner = InMemoryDisclosureVerifier::new();
+    inner.insert(InMemoryDisclosureRecord {
+        disclosure_id: "disc_step6_1".to_string(),
+        owner_principal_id: owner.clone(),
+        requester_bot_id: bot.clone(),
+        source_binding_id: binding_id.clone(),
+        source_run_id: "run_step6_1".to_string(),
+        destination_room_id: room.clone(),
+        audience_scope: DisclosureAudienceScope::RoomMembers,
+        proposed_summary: summary.to_string(),
+        content_sha256: digest,
+        policy_version: 1,
+        approved: true,
+        non_recallable_acknowledged: true,
+        decider_principal_id: Some(owner.clone()),
+        expires_at,
+        consumed: false,
+    });
+
+    let verifier = Arc::new(OutOfBandRevokingVerifier {
+        inner,
+        revocation_store: store,
+        binding_to_revoke: binding_id.clone(),
+        owner_principal_id: owner.as_str().to_string(),
+    });
+    let barrier =
+        DisclosureBarrier::new(RuntimeRevocationBus::new(), verifier).with_live_cache_bus(live_bus);
+
+    let ctx = LiveAccessContext {
+        operation_id: "op_step6_1".to_string(),
+        owner_principal_id: owner,
+        acting_bot_id: bot,
+        room_id: room,
+        service_binding_id: Some(binding_id.clone()),
+        account_ref: None,
+        grant_id: None,
+        required_scopes: BTreeSet::new(),
+        policy_version: 1,
+        enqueued_epoch: 1,
+        now,
+    };
+
+    let outcome = barrier
+        .evaluate_publication(
+            &ctx,
+            true,
+            "run_step6_1",
+            summary,
+            DisclosureAudienceScope::RoomMembers,
+            Some("disc_step6_1"),
+        )
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            DisclosureGateOutcome::BlockedByRevocation {
+                stage: ReauthorizationStage::PrePersistence,
+                reason: RuntimeRevocationReason::ServiceBindingRevoked {
+                    binding_id: ref blocked_id,
+                    ..
+                },
+            } if blocked_id == &binding_id
+        ),
+        "out-of-band SQLite revocation during verify_and_consume_approval must block in Step 6, got {outcome:?}"
+    );
 }
