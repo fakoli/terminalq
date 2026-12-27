@@ -28,11 +28,21 @@ export interface WireTopBarProps {
   readonly threadId: string;
   /** Active presentation filter label (e.g. `VIGIL`); null/empty displays `Filter · All agents`. */
   readonly activeFilterLabel?: string | null;
+  /** Optional server-authored pinned summary pill label (e.g. `PINNED · HOLD & TRIM (v1)`). */
+  readonly pinnedLabel?: string | null;
+  /** Callback invoked when the reader clicks the header `PINNED` jump pill. */
+  readonly onJumpToPinned?: () => void;
 }
 
-export function WireTopBar({ threadId, activeFilterLabel }: WireTopBarProps) {
+export function WireTopBar({
+  threadId,
+  activeFilterLabel,
+  pinnedLabel,
+  onJumpToPinned,
+}: WireTopBarProps) {
   const normalizedThread = threadId.trim();
   const normalizedFilter = activeFilterLabel?.trim() ?? "";
+  const normalizedPin = pinnedLabel?.trim() ?? "";
 
   return (
     <div className="nightwire-wire-top">
@@ -41,6 +51,16 @@ export function WireTopBar({ threadId, activeFilterLabel }: WireTopBarProps) {
         <span className="nightwire-thread-id">
           {normalizedThread ? `THREAD ${normalizedThread}` : "THREAD —"}
         </span>
+        {normalizedPin ? (
+          <button
+            type="button"
+            className="nightwire-pin-pill"
+            data-testid="nightwire-pin-pill"
+            onClick={onJumpToPinned}
+          >
+            {normalizedPin}
+          </button>
+        ) : null}
       </div>
       <div className="nightwire-wire-top-right">
         <span className="nightwire-micro">
@@ -340,6 +360,8 @@ export interface LedeCardProps {
   readonly isConvening?: boolean;
   /** True when the lede just re-briefed after a mandate change to trigger the <=2px fade/blur animation. */
   readonly isRebriefing?: boolean;
+  /** Optional ref callback to focus/scroll the lede card from the header PINNED jump pill. */
+  readonly cardRef?: (element: HTMLElement | null) => void;
 }
 
 export interface LedeCardViewProps extends LedeCardProps {
@@ -361,6 +383,7 @@ export function LedeCardView({
   selectedBriefingId,
   isConvening = false,
   isRebriefing = false,
+  cardRef,
   localSelectedId,
   comparing,
   onSelectVersion,
@@ -513,6 +536,8 @@ export function LedeCardView({
 
   return (
     <section
+      ref={cardRef}
+      tabIndex={-1}
       className={isRebriefing ? "nightwire-lede is-rebriefing" : "nightwire-lede"}
       aria-live="polite"
       data-briefing-id={activeBriefing.artifact_id}

@@ -12,17 +12,52 @@ export const NIGHT_WIRE_DEFAULT_STARTER_ID = "str_aapl_earnings";
 export const NIGHT_WIRE_DEFAULT_PROMPT =
   "How exposed am I to AAPL into the earnings print?";
 
-export const NIGHT_WIRE_EPHEMERAL_MASK_SELECTORS = [
-  ".nightwire-session",
-  ".nightwire-thread-id",
-  ".nightwire-session-meta",
-] as const;
+/** Zero masked selectors: D003 enforces unmasked visual baselines and real geometry assertions. */
+export const NIGHT_WIRE_EPHEMERAL_MASK_SELECTORS: readonly string[] = [] as const;
 
 export const NIGHT_WIRE_PARITY_VIEWPORTS = [
   { name: "1440x900", width: 1440, height: 900, layout: "desktop" as const },
   { name: "1120x800", width: 1120, height: 800, layout: "medium" as const },
   { name: "960x720", width: 960, height: 720, layout: "medium" as const },
   { name: "390x844", width: 390, height: 844, layout: "mobile" as const },
+] as const;
+
+export const NIGHT_WIRE_BASELINE_STATES = [
+  {
+    id: "night-wire-1440x900",
+    width: 1440,
+    height: 900,
+    layout: "desktop" as const,
+    state: "default" as const,
+  },
+  {
+    id: "night-wire-1440x900-thread-expanded",
+    width: 1440,
+    height: 900,
+    layout: "desktop" as const,
+    state: "thread-expanded" as const,
+  },
+  {
+    id: "night-wire-1440x900-privacy-drawer",
+    width: 1440,
+    height: 900,
+    layout: "desktop" as const,
+    state: "privacy-drawer" as const,
+  },
+  {
+    id: "night-wire-1120x800",
+    width: 1120,
+    height: 800,
+    layout: "medium" as const,
+    state: "default" as const,
+  },
+  {
+    id: "night-wire-390x844",
+    width: 390,
+    height: 844,
+    layout: "mobile" as const,
+    state: "default" as const,
+  },
 ] as const;
 
 export function isNightWirePlaywrightConfig(configFile: string | undefined): boolean {

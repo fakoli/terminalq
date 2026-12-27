@@ -4,13 +4,20 @@ import { SourceChips } from "./LedeCard";
 import {
   formatWireUtcTimestamp,
   resolveEvidenceForIds,
+  type WireCollapsedThreadSummary,
   type WireContribution,
   type WireEvidenceItem,
   type WireParticipant,
   type WireSnapshotCounts,
 } from "./mentions";
 
-export type { WireContribution, WireEvidenceItem, WireParticipant, WireSnapshotCounts };
+export type {
+  WireCollapsedThreadSummary,
+  WireContribution,
+  WireEvidenceItem,
+  WireParticipant,
+  WireSnapshotCounts,
+};
 
 export interface DispatchStackProps {
   /** Authoritative room contributions (dispatch rows rendered in server order). */
@@ -27,6 +34,12 @@ export interface DispatchStackProps {
   readonly isConvening?: boolean;
   /** Stagger rhythm: `convene` (140 + 180ms * i) or `quiet` (60ms * i). */
   readonly staggerMode?: "convene" | "quiet";
+  /** Optional server-authored collapsed thread summary enabling Slack-style default-collapsed `@desk` threads (D001). */
+  readonly threadSummary?: WireCollapsedThreadSummary | null;
+  /** Controlled expanded state for the collapsed specialist thread (defaults to `!threadSummary.default_collapsed`). */
+  readonly threadExpanded?: boolean;
+  /** Callback invoked when the reader toggles the collapsed specialist thread bar. */
+  readonly onToggleThreadExpand?: (turnId: string) => void;
 }
 
 function resolveParticipant(
@@ -271,6 +284,9 @@ export function DispatchStack({
   filterAgent = null,
   isConvening = false,
   staggerMode = "quiet",
+  threadSummary = null,
+  threadExpanded,
+  onToggleThreadExpand,
 }: DispatchStackProps) {
   const dispatchRows = dispatches.filter((contribution) => contribution.kind === "dispatch");
 
@@ -290,6 +306,56 @@ export function DispatchStack({
       )
     : dispatchRows;
 
+  const useCollapsibleThread = Boolean(
+    threadSummary && !filterAgent && dispatchRows.length > 0,
+  );
+  const resolvedTurnId = threadSummary?.turn_id ?? "";
+  const isThreadExpanded = !useCollapsibleThread
+    ? true
+    : threadExpanded !== undefined
+      ? threadExpanded
+      : !(threadSummary?.default_collapsed ?? false);
+  const threadPanelId = resolvedTurnId
+    ? `nightwire-thread-panel-${resolvedTurnId}`
+    : "nightwire-thread-panel";
+
+  const renderDispatchSection = () => (
+    <section
+      className="nightwire-dispatch-stack"
+      aria-label="Dispatches filed"
+      aria-live="polite"
+    >
+      {visibleRows.length === 0 ? (
+        <div className="nightwire-dispatch-empty">
+          {dispatchRows.length === 0
+            ? isConvening
+              ? "The desk is reading…"
+              : "No dispatches filed yet."
+            : "No dispatches filed by this specialist in the current thread."}
+        </div>
+      ) : (
+        visibleRows.map((contribution, index) => {
+          const participant = resolveParticipant(contribution, participants);
+          const { items: evidenceItems, missingIds: missingEvidenceIds } = resolveEvidenceForIds(
+            contribution.evidence_ids,
+            evidence,
+          );
+          const staggerMs = staggerMode === "convene" ? 140 + index * 180 : index * 60;
+          return (
+            <DispatchCard
+              key={contribution.contribution_id}
+              contribution={contribution}
+              participant={participant}
+              evidenceItems={evidenceItems}
+              missingEvidenceIds={missingEvidenceIds}
+              staggerMs={staggerMs}
+            />
+          );
+        })
+      )}
+    </section>
+  );
+
   return (
     <>
       <div className="nightwire-stack-head">
@@ -299,40 +365,67 @@ export function DispatchStack({
         </span>
       </div>
 
-      <section
-        className="nightwire-dispatch-stack"
-        aria-label="Dispatches filed"
-        aria-live="polite"
-      >
-        {visibleRows.length === 0 ? (
-          <div className="nightwire-dispatch-empty">
-            {dispatchRows.length === 0
-              ? isConvening
-                ? "The desk is reading…"
-                : "No dispatches filed yet."
-              : "No dispatches filed by this specialist in the current thread."}
-          </div>
-        ) : (
-          visibleRows.map((contribution, index) => {
-            const participant = resolveParticipant(contribution, participants);
-            const { items: evidenceItems, missingIds: missingEvidenceIds } = resolveEvidenceForIds(
-              contribution.evidence_ids,
-              evidence,
-            );
-            const staggerMs = staggerMode === "convene" ? 140 + index * 180 : index * 60;
-            return (
-              <DispatchCard
-                key={contribution.contribution_id}
-                contribution={contribution}
-                participant={participant}
-                evidenceItems={evidenceItems}
-                missingEvidenceIds={missingEvidenceIds}
-                staggerMs={staggerMs}
-              />
-            );
-          })
-        )}
-      </section>
+      {useCollapsibleThread && threadSummary ? (
+        <div
+          className="nightwire-thread-wrap"
+          data-collapsed-thread="true"
+          data-turn-id={threadSummary.turn_id}
+          data-thread-expanded={isThreadExpanded ? "true" : "false"}
+        >
+          <button
+            type="button"
+            className="nightwire-thread-bar"
+            data-testid="nightwire-thread-toggle"
+            data-turn-id={threadSummary.turn_id}
+            aria-expanded={isThreadExpanded}
+            aria-controls={isThreadExpanded ? threadPanelId : undefined}
+            onClick={() => onToggleThreadExpand?.(threadSummary.turn_id)}
+          >
+            <span className="nightwire-thread-bar-left">
+              {threadSummary.participant_marks.length > 0 ? (
+                <span className="nightwire-sigil-stack" aria-hidden="true">
+                  {threadSummary.participant_marks.map((mark) => (
+                    <span
+                      key={mark.principal_id}
+                      className={
+                        mark.dissent
+                          ? "nightwire-sigil is-sm is-dissent"
+                          : "nightwire-sigil is-sm"
+                      }
+                      title={mark.callsign}
+                      data-participant-mark={mark.mark}
+                      data-mark-dissent={mark.dissent ? "true" : "false"}
+                    >
+                      {mark.mark}
+                    </span>
+                  ))}
+                </span>
+              ) : null}
+              <span className="nightwire-thread-count">{threadSummary.summary_label}</span>
+              {threadSummary.convened_display ? (
+                <span className="nightwire-micro">{threadSummary.convened_display}</span>
+              ) : null}
+              {threadSummary.dissent_count > 0 ? (
+                <span className="nightwire-thread-dissent">
+                  {threadSummary.dissent_count}{" "}
+                  {threadSummary.dissent_count === 1 ? "dissent" : "dissents"}
+                </span>
+              ) : null}
+            </span>
+            <span className="nightwire-thread-cta">
+              {isThreadExpanded ? "Hide thread ▾" : "View thread ▸"}
+            </span>
+          </button>
+
+          {isThreadExpanded ? (
+            <div id={threadPanelId} className="nightwire-thread-panel">
+              {renderDispatchSection()}
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        renderDispatchSection()
+      )}
     </>
   );
 }

@@ -378,6 +378,10 @@ main#night-wire-main:focus-visible {
   line-height: 1.4;
 }
 
+#terminalq-runtime-status[hidden] {
+  display: none;
+}
+
 #terminalq-runtime-status p {
   margin: 0;
 }
@@ -1945,7 +1949,12 @@ main#night-wire-main:focus-visible {
 
   .nw-masthead {
     height: 40px;
-    padding: 0 12px;
+    padding: 0 8px;
+    gap: 6px;
+  }
+
+  .nw-masthead-meta {
+    gap: 6px;
   }
 
   .nw-wordmark {
@@ -1953,8 +1962,21 @@ main#night-wire-main:focus-visible {
   }
 
   .nw-masthead-sub,
-  .nw-mast-session {
+  .nw-mast-session,
+  .nw-mast-clock {
     display: none;
+  }
+
+  .nw-mode-badge {
+    padding: 1px 5px;
+    letter-spacing: 0.04em;
+  }
+
+  .nw-masthead-privacy {
+    min-height: 36px;
+    height: 36px;
+    padding: 0 8px;
+    gap: 5px;
   }
 
   .nw-wire-top,

@@ -138,8 +138,8 @@ const THREE_BY_THREE_MATRIX: readonly MatrixExpectation[] = [
   },
 ];
 
-test.describe("Night Wire live interactive E2E journeys (real synthetic backend, zero MSW)", () => {
-  test("exercises all 3 scenarios x 3 risk bands with non-destructive re-briefing, preserved history comparison, and no-op mandate save", async ({
+test.describe("Night Wire v2 live interactive E2E journeys (real synthetic backend, zero MSW)", () => {
+  test("exercises all 3 scenarios x 3 risk bands with non-destructive re-briefing, row-aligned delta table, collapsed thread toggle, and no-op mandate save", async ({
     browser,
     liveSession,
   }) => {
@@ -201,10 +201,15 @@ test.describe("Night Wire live interactive E2E journeys (real synthetic backend,
         await expect(verdictStrip).toContainText(cell.expectedWindow);
         await expect(bookFlag).toContainText(cell.expectedCapSnippet);
         await expect(bookFlag).toHaveAttribute("data-cap-status", "over");
-        await expect(page.locator(".nightwire-dispatch")).toHaveCount(5);
+
+        // Each fresh briefing thread collapses specialist dispatches by default (D001).
+        const threadToggle = page.getByTestId("nightwire-thread-toggle");
+        await expect(threadToggle).toBeVisible();
+        await expect(threadToggle).toHaveAttribute("aria-expanded", "false");
+        await expect(threadToggle).toContainText("5 specialist replies");
       }
 
-      // Verify preserved briefing version history & comparison drawer (D004).
+      // Verify preserved briefing version history & row-aligned RebriefDeltaTable (T1004 / D004).
       const historyBar = page.locator(".nightwire-briefing-history");
       await expect(historyBar).toBeVisible();
       const versionButtons = historyBar.locator("button[data-briefing-version-button]");
@@ -213,12 +218,20 @@ test.describe("Night Wire live interactive E2E journeys (real synthetic backend,
 
       const currentVersionAttr = Number(await lede.getAttribute("data-briefing-version"));
       const compareBtn = historyBar.locator(".nightwire-version-compare-btn");
-      await compareBtn.click();
+      // Server rebrief_comparisons opens the row-aligned Δ table by default on current v2+.
       await expect(compareBtn).toHaveAttribute("aria-expanded", "true");
       const comparePanel = historyBar.locator(".nightwire-version-compare");
       await expect(comparePanel).toBeVisible();
       await expect(comparePanel).toContainText("HOLD THROUGH PRINT");
-      await expect(comparePanel).toContainText("DISPATCHES: 5 preserved");
+      await expect(comparePanel).toContainText("HOLD · ADD AFTER");
+
+      // Toggle Δ table closed and back open cleanly.
+      await compareBtn.click();
+      await expect(compareBtn).toHaveAttribute("aria-expanded", "false");
+      await expect(comparePanel).toHaveCount(0);
+      await compareBtn.click();
+      await expect(compareBtn).toHaveAttribute("aria-expanded", "true");
+      await expect(comparePanel).toBeVisible();
 
       // Inspect a preserved prior briefing directly, then return to current.
       const priorBtn = versionButtons.nth(1);
@@ -297,7 +310,7 @@ test.describe("Night Wire live interactive E2E journeys (real synthetic backend,
     }
   });
 
-  test("verifies book prefill, presentation-only roster filter + Escape, '/' focus, '@agent' addressing, disclosures, ledger toggle, and honest scope fallback", async ({
+  test("verifies collapsed thread toggle preservation (D001), D004 jump pill, @mention autocomplete/preview, book prefill, roster filter, disclosures, scope fallback, and multi-room live send", async ({
     browser,
   }) => {
     const isolatedSession = await launchNightWireSyntheticSession(browser, {
@@ -315,6 +328,20 @@ test.describe("Night Wire live interactive E2E journeys (real synthetic backend,
         const allButton = page.locator('.nightwire-desk button[data-agent="ALL"]');
         const vigilButton = page.locator('.nightwire-desk button[data-agent="VIGIL"]');
         const quillButton = page.locator('.nightwire-desk button[data-agent="QUILL"]');
+
+        // 0. Collapsed thread defaults to aria-expanded="false", expands on click, and preserves manual toggle across updates (D001).
+        const threadToggle = page.getByTestId("nightwire-thread-toggle");
+        await expect(threadToggle).toHaveAttribute("aria-expanded", "false");
+        await expect(page.locator(".nightwire-dispatch")).toHaveCount(0);
+        await threadToggle.click();
+        await expect(threadToggle).toHaveAttribute("aria-expanded", "true");
+        await expect(page.locator(".nightwire-dispatch")).toHaveCount(5);
+
+        // Trigger PINNED jump pill focus and verify manual expand toggle stays preserved (D001).
+        await page.getByTestId("nightwire-pin-pill").click();
+        await expect(page.locator(".nightwire-lede")).toBeFocused();
+        await expect(threadToggle).toHaveAttribute("aria-expanded", "true");
+        await expect(page.locator(".nightwire-dispatch")).toHaveCount(5);
 
         // 1. Book row clicks prefill the ask bar and focus input without auto-submitting.
         const submissionPosts: Array<{ url: string; body: unknown }> = [];
@@ -364,7 +391,6 @@ test.describe("Night Wire live interactive E2E journeys (real synthetic backend,
           "data-dissent",
           "true",
         );
-        // Server counts stay authoritative during display filtering.
         await expect(page.locator(".nightwire-stack-head")).toContainText("5 filed · 1 dissent");
         await expect(page.locator('[data-server-count="filed"]')).toHaveText("5 filed");
 
@@ -373,7 +399,6 @@ test.describe("Night Wire live interactive E2E journeys (real synthetic backend,
         await expect(allButton).toHaveAttribute("aria-pressed", "true");
         await expect(vigilButton).toHaveAttribute("aria-pressed", "false");
         await expect(page.locator(".nightwire-wire-top-right")).toHaveText("Filter · All agents");
-        await expect(page.locator(".nightwire-dispatch")).toHaveCount(5);
         await expect(askInput).toHaveValue("Brief the desk on AAPL.");
 
         // Clicking an already-selected agent toggles back to ALL DISPATCHES.
@@ -384,13 +409,22 @@ test.describe("Night Wire live interactive E2E journeys (real synthetic backend,
         expect(apiCallsDuringFilter, "Roster filter must be strictly presentation-only").toBe(0);
         trackingFilterCalls = false;
 
-        // 3. '/' focuses input; '@agent' addresses specialists independently of active visual filter (D010).
+        // 3. '/' focuses input; live '@mention' autocomplete listbox & RESPONDERS preview strip (TQ-135 / D010).
         await quillButton.click();
         await expect(quillButton).toHaveAttribute("aria-pressed", "true");
         await expect(askInput).not.toBeFocused();
 
         await page.keyboard.press("/");
         await expect(askInput).toBeFocused();
+        await askInput.fill("");
+        await askInput.type("@vig");
+        const mentionPopover = page.locator('[data-mention-popover="open"]');
+        await expect(mentionPopover).toBeVisible();
+        await mentionPopover.locator('[role="option"]').first().click();
+        await expect(page.locator(".nightwire-mention-preview")).toBeVisible();
+        await expect(page.locator(".nightwire-mention-preview")).toContainText("RESPONDERS:");
+        await expect(page.locator(".nightwire-mention-preview")).toContainText("FILTER UNCHANGED");
+
         await askInput.fill("@risk @macro How exposed am I to AAPL into the earnings print?");
         await page.keyboard.press("Enter");
 
@@ -409,7 +443,7 @@ test.describe("Night Wire live interactive E2E journeys (real synthetic backend,
         await page.keyboard.press("Escape");
         await expect(allButton).toHaveAttribute("aria-pressed", "true");
 
-        // 4. Source chips, Show query, and SHOW FULL LEDGER toggle cleanly.
+        // 4. Source chips, Show query (after expanding collapsed thread), and SHOW FULL LEDGER toggle cleanly.
         const ledeChip = page.locator(".nightwire-lede .nightwire-src-chip").first();
         await expect(ledeChip).toHaveAttribute("aria-expanded", "false");
         await ledeChip.click();
@@ -419,6 +453,10 @@ test.describe("Night Wire live interactive E2E journeys (real synthetic backend,
         await expect(ledeChip).toHaveAttribute("aria-expanded", "false");
         await expect(page.locator(".nightwire-lede .nightwire-src-details")).toHaveCount(0);
 
+        const activeToggle = page.getByTestId("nightwire-thread-toggle");
+        if ((await activeToggle.getAttribute("aria-expanded")) === "false") {
+          await activeToggle.click();
+        }
         const dispatchChip = page.locator(".nightwire-dispatch .nightwire-src-chip").first();
         await dispatchChip.click();
         await expect(dispatchChip).toHaveAttribute("aria-expanded", "true");
@@ -488,7 +526,94 @@ test.describe("Night Wire live interactive E2E journeys (real synthetic backend,
           "ready",
         );
         await expect(page.locator(".nightwire-verdict")).toContainText("REBALANCE");
-        await expect(page.locator(".nightwire-dispatch")).toHaveCount(5);
+
+        // 5b. D004 conditional auto-scroll: with VIGIL filter active so dispatch card stays expanded
+        //     across re-briefing (> 120px overflow), scroll to top, trigger mandate re-brief, and
+        //     unconditionally verify scroll position is preserved and "↓ New reply" jump pill appears & jumps.
+        await vigilButton.click();
+        await expect(vigilButton).toHaveAttribute("aria-pressed", "true");
+        // Expand a source chip so the filtered wire comfortably exceeds clientHeight + 120px before & after re-brief.
+        await page.locator(".nightwire-lede .nightwire-src-chip").first().click();
+        const preRebriefScroll = await page.evaluate(() => {
+          const scroller = document.querySelector(".nightwire-wire-scroll");
+          if (!scroller) return { overflow: 0, scrollTop: -1 };
+          scroller.scrollTo({ top: 0, behavior: "instant" });
+          scroller.dispatchEvent(new Event("scroll"));
+          return {
+            overflow: scroller.scrollHeight - scroller.clientHeight,
+            scrollTop: Math.round(scroller.scrollTop),
+          };
+        });
+        expect(
+          preRebriefScroll.overflow,
+          "Filtered wire with open source disclosure must overflow > 120px",
+        ).toBeGreaterThan(120);
+        expect(preRebriefScroll.scrollTop).toBe(0);
+
+        // Trigger real mandate re-brief while scrolled to top (isNearBottom === false).
+        await page.locator("#nightwire-mandate-risk").selectOption("conservative");
+        await expect(page.locator(".nightwire-verdict")).toContainText("CAP, THEN REBALANCE");
+
+        const jumpPill = page.getByTestId("nightwire-new-reply-pill");
+        await expect(jumpPill).toBeVisible();
+        const preservedScrollTop = await page.evaluate(
+          () => document.querySelector(".nightwire-wire-scroll")?.scrollTop ?? -1,
+        );
+        expect(preservedScrollTop, "Scroll position must stay preserved at top when scrolled up").toBe(
+          0,
+        );
+
+        // Clicking "↓ New reply" scrolls near the bottom and dismisses the pill.
+        await jumpPill.click();
+        await expect(jumpPill).toHaveCount(0);
+        await expect
+          .poll(async () =>
+            page.evaluate(() => {
+              const scroller = document.querySelector(".nightwire-wire-scroll");
+              if (!scroller) return { distance: 9999, scrollTop: 0 };
+              return {
+                distance: Math.round(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight),
+                scrollTop: Math.round(scroller.scrollTop),
+              };
+            }),
+          )
+          .toEqual(expect.objectContaining({ distance: 0 }));
+
+        // Now parked at bottom (isNearBottom === true): another re-brief auto-scrolls with zero jump pill.
+        await page.locator("#nightwire-mandate-risk").selectOption("balanced");
+        await expect(page.locator(".nightwire-verdict")).toContainText("REBALANCE");
+        await expect(jumpPill).toHaveCount(0);
+        await expect
+          .poll(async () =>
+            page.evaluate(() => {
+              const scroller = document.querySelector(".nightwire-wire-scroll");
+              if (!scroller) return 9999;
+              return Math.round(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight);
+            }),
+          )
+          .toBeLessThanOrEqual(120);
+
+        // Reset filter cleanly before multi-room journey.
+        await page.keyboard.press("Escape");
+        await expect(allButton).toHaveAttribute("aria-pressed", "true");
+
+        // 6. Multi-room creation (+ NEW) mounts RoomsWorkspaceLayout and sends a live message cleanly.
+        await page.locator(".nightwire-rail-new-btn").click();
+        const createDialog = page.getByRole("dialog", { name: /Create room/i });
+        await expect(createDialog).toBeVisible();
+        await createDialog.getByLabel(/Room title/i).fill("NVDA Print War-Room");
+        await createDialog.getByRole("button", { name: /Create room/i }).click();
+        await expect(createDialog).toHaveCount(0);
+
+        await expect(page.locator(".tq-rooms-shell")).toBeVisible();
+        await expect(page.getByTestId("masthead-privacy-button")).toBeVisible();
+        const roomComposerInput = page.locator(".tq-rooms-composer-dock textarea, .tq-rooms-composer-dock input[type='text']").first();
+        await expect(roomComposerInput).toBeVisible();
+        await roomComposerInput.fill("Checking NVDA margin guide ahead of close.");
+        await page.locator('.tq-rooms-composer-dock button[type="submit"]').click();
+        await expect(page.locator(".tq-rooms-main")).toContainText(
+          "Checking NVDA margin guide ahead of close.",
+        );
 
         expect(externalRequests).toEqual([]);
         expect(pageErrors).toEqual([]);

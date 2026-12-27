@@ -117,7 +117,23 @@ test.describe("TerminalQ browser accessibility qualification (WCAG 2.2 AA)", () 
       await page.keyboard.press("Tab");
       await expectVisibleFocusIndicator(skipLink, "skip link");
 
-      // 2. Subsequent Tabs move through the desk roster filter buttons with visible focus.
+      // 2. Next Tab reaches the visible masthead PRIVACY button; Enter opens the 4-tab drawer
+      //    and Escape closes it while restoring focus directly to the masthead trigger.
+      const privacyButton = page.getByTestId("masthead-privacy-button");
+      await page.keyboard.press("Tab");
+      await expectVisibleFocusIndicator(privacyButton, "masthead PRIVACY button");
+      await page.keyboard.press("Enter");
+      const privacyDrawer = page.getByTestId("privacy-drawer");
+      await expect(privacyDrawer).toBeVisible();
+      await expect(privacyDrawer.getByRole("tab", { name: /^SERVICES/i })).toBeVisible();
+      await expect(privacyDrawer.getByRole("tab", { name: /^MEMORY/i })).toBeVisible();
+      await expect(privacyDrawer.getByRole("tab", { name: /^ROOM PRIVACY/i })).toBeVisible();
+      await expect(privacyDrawer.getByRole("tab", { name: /^EXPORTS & PURGE/i })).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(privacyDrawer).toHaveCount(0);
+      await expectVisibleFocusIndicator(privacyButton, "masthead PRIVACY button after Escape");
+
+      // 3. Subsequent Tabs move through the desk roster filter buttons with visible focus.
       const rosterButtons = page.locator(".nw-desk-rail button.nw-agent-row");
       const allButton = rosterButtons.nth(0);
       const firstParticipantButton = rosterButtons.nth(1);

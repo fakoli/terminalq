@@ -219,4 +219,53 @@ export TERMINALQ_E2E_MAIN_HOME="${tmp_root}/home-main"
 export TERMINALQ_E2E_RESTART_HOME="${restart_home}"
 export TERMINALQ_E2E_QUALIFICATION_HOME="${qual_home}"
 
-(cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test "$@")
+has_explicit_config=0
+has_explicit_spec=0
+has_night_wire_spec=0
+has_foundation_spec=0
+has_grep=0
+for arg in "$@"; do
+  case "${arg}" in
+    -c|--config|--config=*)
+      has_explicit_config=1
+      ;;
+    -g|--grep|--grep=*|--grep-invert|--grep-invert=*)
+      has_grep=1
+      ;;
+    *night-wire-*.spec.ts|*night-wire-*.spec.ts:*)
+      has_explicit_spec=1
+      has_night_wire_spec=1
+      ;;
+    *.spec.ts|*.spec.ts:*)
+      has_explicit_spec=1
+      has_foundation_spec=1
+      ;;
+  esac
+done
+
+if [[ "${has_explicit_config}" -eq 1 ]]; then
+  (cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test "$@")
+elif [[ "${has_explicit_spec}" -eq 1 ]]; then
+  if [[ "${has_night_wire_spec}" -eq 1 && "${has_foundation_spec}" -eq 0 ]]; then
+    (cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test -c e2e/night-wire.playwright.config.ts "$@")
+  elif [[ "${has_foundation_spec}" -eq 1 && "${has_night_wire_spec}" -eq 0 ]]; then
+    (cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test "$@")
+  else
+    # Mixed explicit spec arguments across both configs: pass --pass-with-no-tests to each config.
+    (cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test --pass-with-no-tests "$@")
+    (cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test -c e2e/night-wire.playwright.config.ts --pass-with-no-tests "$@")
+  fi
+elif [[ "${has_grep}" -eq 1 ]]; then
+  # Grep filters span both configs; allow either config to match 0 tests, but fail closed if neither matches any test.
+  foundation_log="${tmp_root}/playwright-foundation.log"
+  nightwire_log="${tmp_root}/playwright-nightwire.log"
+  (cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test e2e/accessibility.spec.ts e2e/responsive-visual.spec.ts e2e/synthetic-journeys.spec.ts --pass-with-no-tests "$@") 2>&1 | tee "${foundation_log}"
+  (cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test -c e2e/night-wire.playwright.config.ts --pass-with-no-tests "$@") 2>&1 | tee "${nightwire_log}"
+  if ! grep -qE 'Running [1-9][0-9]* test' "${foundation_log}" "${nightwire_log}"; then
+    echo "error: grep filter matched 0 tests across both foundation and Night Wire E2E suites." >&2
+    exit 1
+  fi
+else
+  (cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test e2e/accessibility.spec.ts e2e/responsive-visual.spec.ts e2e/synthetic-journeys.spec.ts "$@")
+  (cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test -c e2e/night-wire.playwright.config.ts "$@")
+fi

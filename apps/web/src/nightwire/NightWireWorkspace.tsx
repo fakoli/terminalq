@@ -42,6 +42,7 @@ import {
   matchVerdictForBriefing,
   type AskZoneSubmitPayload,
   type WireBriefingArtifact,
+  type WireCollapsedThreadSummary,
   type WireContribution,
   type WireEvidenceItem,
   type WireFilingProgress,
@@ -49,6 +50,7 @@ import {
   type WireProblem,
   type WireProblemFieldError,
   type WireRebriefComparisonSummary,
+  type WireRoomPin,
   type WireSnapshotCounts,
   type WireStarterPrompt,
   type WireVerdictArtifact,
@@ -138,6 +140,8 @@ export interface NightWireWorkspaceSnapshot {
   readonly counts: WireSnapshotCounts;
   readonly filing?: WireFilingProgress;
   readonly starters?: readonly WireStarterPrompt[];
+  readonly thread_summaries?: readonly WireCollapsedThreadSummary[];
+  readonly pins?: readonly WireRoomPin[];
   readonly rebrief_comparisons?: readonly WireRebriefComparisonSummary[];
   readonly generated_at: string;
 }
@@ -344,6 +348,8 @@ export interface NightWireWorkspacePresentationProps {
   readonly externalThreadError: WireProblem | null;
   readonly selectedAgentId: string | null;
   readonly selectedBriefingId: string | null;
+  readonly expandedThreadsByTurnId: Readonly<Record<string, boolean>>;
+  readonly showNewReplyPill: boolean;
   readonly askDraft: string;
   readonly pendingQuestion: string | null;
   readonly pendingMandateLabel: string | null;
@@ -356,7 +362,13 @@ export interface NightWireWorkspacePresentationProps {
   readonly retryingSubmission: boolean;
   readonly announcement: string;
   readonly onMainElement: (element: HTMLElement | null) => void;
+  readonly onWireScrollElement: (element: HTMLElement | null) => void;
+  readonly onLedeCardElement: (element: HTMLElement | null) => void;
   readonly onAskInputElement: (element: HTMLInputElement | null) => void;
+  readonly onWireScroll: () => void;
+  readonly onToggleThreadExpand: (turnId: string) => void;
+  readonly onJumpToPinned: () => void;
+  readonly onJumpToLatestReply: () => void;
   readonly onSkipToWire: () => void;
   readonly onDismissAssetNotice: (signature: string) => void;
   readonly onSelectAgent: (principalId: string | null) => void;
@@ -664,6 +676,8 @@ export function NightWireWorkspacePresentation({
   externalThreadError,
   selectedAgentId,
   selectedBriefingId,
+  expandedThreadsByTurnId,
+  showNewReplyPill,
   askDraft,
   pendingQuestion,
   pendingMandateLabel,
@@ -676,7 +690,13 @@ export function NightWireWorkspacePresentation({
   retryingSubmission,
   announcement,
   onMainElement,
+  onWireScrollElement,
+  onLedeCardElement,
   onAskInputElement,
+  onWireScroll,
+  onToggleThreadExpand,
+  onJumpToPinned,
+  onJumpToLatestReply,
   onSkipToWire,
   onDismissAssetNotice,
   onSelectAgent,
@@ -796,6 +816,32 @@ export function NightWireWorkspacePresentation({
   const isConvening = Boolean(
     !isRebriefing && (desk.isSubmitting || hasActiveFiling(snapshot)),
   );
+
+  const activeThreadSummary: WireCollapsedThreadSummary | null =
+    !isViewingArchivedBriefing && snapshot?.thread_summaries && snapshot.thread_summaries.length > 0
+      ? activeBriefing
+        ? (snapshot.thread_summaries.find(
+            (summary) => summary.briefing_artifact_id === activeBriefing.artifact_id,
+          ) ?? null)
+        : snapshot.thread_summaries.length === 1
+          ? snapshot.thread_summaries[0]!
+          : null
+      : null;
+
+  const activeThreadExpanded = activeThreadSummary
+    ? Object.hasOwn(expandedThreadsByTurnId, activeThreadSummary.turn_id)
+      ? Boolean(expandedThreadsByTurnId[activeThreadSummary.turn_id])
+      : !activeThreadSummary.default_collapsed
+    : undefined;
+
+  const primaryPin =
+    snapshot?.pins && snapshot.pins.length > 0
+      ? (snapshot.pins.find((pin) => pin.scope === "room") ?? snapshot.pins[0]!)
+      : null;
+  const pinnedLabel = primaryPin
+    ? primaryPin.summary_pill?.trim() ||
+      (primaryPin.label?.trim() ? `PINNED · ${primaryPin.label.trim()}` : "PINNED")
+    : null;
 
   const isFirstPaintLoading = desk.status === "loading" && snapshot === null;
   const isRoomUnavailable =
@@ -982,7 +1028,16 @@ export function NightWireWorkspacePresentation({
           data-workspace-state={workspaceStateAttr}
           data-room-id={roomId ?? undefined}
         >
-          <WireTopBar threadId={sessionHandle} activeFilterLabel={activeFilterLabel} />
+          <WireTopBar
+            threadId={sessionHandle}
+            activeFilterLabel={activeFilterLabel}
+            pinnedLabel={
+              activeBriefing && !resolvedThreadError && !isIdleDesk && !isUnsupportedScope
+                ? pinnedLabel
+                : null
+            }
+            onJumpToPinned={onJumpToPinned}
+          />
 
           <div
             className="nightwire-sr-only"
@@ -994,7 +1049,11 @@ export function NightWireWorkspacePresentation({
             {announcement}
           </div>
 
-          <div className="nightwire-wire-scroll">
+          <div
+            ref={onWireScrollElement}
+            className="nightwire-wire-scroll"
+            onScroll={onWireScroll}
+          >
             {isFirstPaintLoading ? (
               <FirstPaintSkeleton />
             ) : isRoomUnavailable ? (
@@ -1077,6 +1136,7 @@ export function NightWireWorkspacePresentation({
                       selectedBriefingId={activeBriefing?.artifact_id ?? null}
                       isConvening={isConvening}
                       isRebriefing={isRebriefing}
+                      cardRef={onLedeCardElement}
                     />
                   </>
                 )}
@@ -1092,7 +1152,21 @@ export function NightWireWorkspacePresentation({
                     filterAgent={effectiveSelectedAgentId}
                     isConvening={isConvening}
                     staggerMode={isConvening ? "convene" : "quiet"}
+                    threadSummary={activeThreadSummary}
+                    threadExpanded={activeThreadExpanded}
+                    onToggleThreadExpand={onToggleThreadExpand}
                   />
+                ) : null}
+
+                {showNewReplyPill ? (
+                  <button
+                    type="button"
+                    className="nightwire-new-reply-pill"
+                    data-testid="nightwire-new-reply-pill"
+                    onClick={onJumpToLatestReply}
+                  >
+                    ↓ New reply
+                  </button>
                 ) : null}
               </>
             )}
@@ -1350,6 +1424,11 @@ export function NightWireWorkspaceView({
   const mountedRef = useRef(true);
   const roomEpochRef = useRef(0);
   const mainRef = useRef<HTMLElement | null>(null);
+  const wireScrollRef = useRef<HTMLElement | null>(null);
+  const ledeCardRef = useRef<HTMLElement | null>(null);
+  const isNearBottomRef = useRef(true);
+  const showNewReplyPillRef = useRef(false);
+  const previousContributionCountRef = useRef<number | null>(null);
   const askInputRef = useRef<HTMLInputElement | null>(null);
   const idempotencySeqRef = useRef(0);
   const latestRevisionRef = useRef<number | null>(snapshotRevision);
@@ -1384,6 +1463,10 @@ export function NightWireWorkspaceView({
   const sideTabRefs = useRef<Partial<Record<"brief" | "bot_spec", HTMLButtonElement | null>>>({});
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [selectedBriefingId, setSelectedBriefingId] = useState<string | null>(null);
+  const [expandedThreadsByTurnId, setExpandedThreadsByTurnId] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
+  const [showNewReplyPill, setShowNewReplyPill] = useState(false);
   const [sideTab, setSideTab] = useState<"brief" | "bot_spec">("brief");
   const [inspectedBotPrincipalId, setInspectedBotPrincipalId] = useState<string | null>(null);
   const [askDraft, setAskDraft] = useState("");
@@ -1476,6 +1559,11 @@ export function NightWireWorkspaceView({
     pendingQuestionTargetRevisionRef.current = null;
     setSelectedAgentId(null);
     setSelectedBriefingId(null);
+    setExpandedThreadsByTurnId({});
+    showNewReplyPillRef.current = false;
+    setShowNewReplyPill(false);
+    isNearBottomRef.current = true;
+    previousContributionCountRef.current = null;
     setSideTab("brief");
     setInspectedBotPrincipalId(null);
     setAskDraft("");
@@ -1622,8 +1710,132 @@ export function NightWireWorkspaceView({
     threadError,
   ]);
 
+  // D004 conditional auto-scroll: decide from pre-append near-bottom state (<= 120px);
+  // auto-scroll when parked near bottom, else preserve scroll position and show "↓ New reply" jump pill.
+  const contributionCount = desk.snapshot?.contributions.length ?? null;
+  useEffect(() => {
+    if (contributionCount === null) {
+      return;
+    }
+    const previousCount = previousContributionCountRef.current;
+    previousContributionCountRef.current = contributionCount;
+    if (previousCount === null || contributionCount <= previousCount) {
+      return;
+    }
+    const scroller = wireScrollRef.current;
+    if (!scroller) {
+      return;
+    }
+    if (isNearBottomRef.current) {
+      const reduced =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const targetTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      if (typeof scroller.scrollTo === "function") {
+        scroller.scrollTo({ top: targetTop, behavior: reduced ? "auto" : "smooth" });
+      } else {
+        scroller.scrollTop = targetTop;
+      }
+      isNearBottomRef.current = true;
+      showNewReplyPillRef.current = false;
+      setShowNewReplyPill(false);
+    } else if (scroller.scrollHeight > scroller.clientHeight + 120) {
+      showNewReplyPillRef.current = true;
+      setShowNewReplyPill(true);
+    } else {
+      isNearBottomRef.current = true;
+      showNewReplyPillRef.current = false;
+      setShowNewReplyPill(false);
+    }
+  }, [contributionCount]);
+
+  // Clear jump pill after any layout change (thread collapse, filter, version switch) that removes overflow.
+  useEffect(() => {
+    if (!showNewReplyPillRef.current) {
+      return;
+    }
+    const scroller = wireScrollRef.current;
+    if (scroller && scroller.scrollHeight <= scroller.clientHeight + 120) {
+      isNearBottomRef.current = true;
+      showNewReplyPillRef.current = false;
+      setShowNewReplyPill(false);
+    }
+  });
+
   const handleMainElement = (element: HTMLElement | null) => {
     mainRef.current = element;
+  };
+
+  const handleWireScrollElement = (element: HTMLElement | null) => {
+    wireScrollRef.current = element;
+  };
+
+  const handleLedeCardElement = (element: HTMLElement | null) => {
+    ledeCardRef.current = element;
+  };
+
+  const handleWireScroll = () => {
+    const scroller = wireScrollRef.current;
+    if (!scroller) {
+      return;
+    }
+    const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    const nearBottom = distanceFromBottom <= 120;
+    isNearBottomRef.current = nearBottom;
+    if (nearBottom) {
+      showNewReplyPillRef.current = false;
+      setShowNewReplyPill(false);
+    }
+  };
+
+  const handleToggleThreadExpand = (turnId: string) => {
+    setExpandedThreadsByTurnId((current) => {
+      const summary = desk.snapshot?.thread_summaries?.find((item) => item.turn_id === turnId);
+      const currentVal = Object.hasOwn(current, turnId)
+        ? Boolean(current[turnId])
+        : summary
+          ? !summary.default_collapsed
+          : false;
+      return {
+        ...current,
+        [turnId]: !currentVal,
+      };
+    });
+  };
+
+  const handleJumpToPinned = () => {
+    const card = ledeCardRef.current;
+    if (!card) {
+      return;
+    }
+    const reduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (typeof card.scrollIntoView === "function") {
+      card.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+    }
+    card.focus();
+  };
+
+  const handleJumpToLatestReply = () => {
+    const scroller = wireScrollRef.current;
+    if (scroller) {
+      const reduced =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const targetTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      if (typeof scroller.scrollTo === "function") {
+        scroller.scrollTo({ top: targetTop, behavior: reduced ? "auto" : "smooth" });
+      } else {
+        scroller.scrollTop = targetTop;
+      }
+      isNearBottomRef.current = true;
+    }
+    showNewReplyPillRef.current = false;
+    setShowNewReplyPill(false);
   };
 
   const handleAskInputElement = (element: HTMLInputElement | null) => {
@@ -2073,6 +2285,8 @@ export function NightWireWorkspaceView({
       externalThreadError={threadError}
       selectedAgentId={selectedAgentId}
       selectedBriefingId={selectedBriefingId}
+      expandedThreadsByTurnId={expandedThreadsByTurnId}
+      showNewReplyPill={showNewReplyPill}
       askDraft={askDraft}
       pendingQuestion={pendingQuestion}
       pendingMandateLabel={pendingMandateLabel}
@@ -2085,7 +2299,13 @@ export function NightWireWorkspaceView({
       retryingSubmission={retryingSubmission}
       announcement={announcement}
       onMainElement={handleMainElement}
+      onWireScrollElement={handleWireScrollElement}
+      onLedeCardElement={handleLedeCardElement}
       onAskInputElement={handleAskInputElement}
+      onWireScroll={handleWireScroll}
+      onToggleThreadExpand={handleToggleThreadExpand}
+      onJumpToPinned={handleJumpToPinned}
+      onJumpToLatestReply={handleJumpToLatestReply}
       onSkipToWire={handleSkipToWire}
       onDismissAssetNotice={handleDismissAssetNotice}
       onSelectAgent={handleSelectAgent}
