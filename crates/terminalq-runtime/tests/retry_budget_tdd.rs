@@ -10,9 +10,10 @@
 //!    dispatch when prompt tokens consume `>= remaining_tokens`.
 //! 3. `RunExecutor` + `LocalAnvilAdapter` on `RetryRequired` subtracts
 //!    `cumulative_usage` from `effective_budget` before every attempt so the
-//!    second upstream HTTP body sets `max_tokens <= 200 - estimated_prompt_tokens`,
-//!    records exact failed-request token usage, and refuses retries whose
-//!    remaining budget cannot cover prompt tokens.
+//!    second upstream HTTP body sets `max_tokens <= 800 - estimated_prompt_tokens`,
+//!    records exact failed-request token usage, preserves underlying non-`Completed`
+//!    failure categories when error paths report usage, and refuses retries whose
+//!    remaining budget cannot cover system + user prompt tokens.
 
 #![forbid(unsafe_code)]
 
@@ -1077,13 +1078,15 @@ async fn run_executor_persists_failed_request_tokens_and_blocks_retry_over_budge
         .await
         .expect("run 1 settles as failed");
     assert_eq!(res_1.run.status, BotRunState::Failed);
+    assert_eq!(res_1.run.failure_code.as_deref(), Some("invalid_output"));
     assert_eq!(
         res_1.run.budget.tokens_used, 800,
         "failed run must persist upstream tokens_used == 800"
     );
     assert_eq!(res_1.run.budget.remaining_tokens, 200);
 
-    // Run 2: RetryRequired after burning 980/1_000 tokens must refuse Attempt 2 before HTTP dispatch.
+    // Run 2: RetryRequired after burning 980/1_000 tokens must refuse Attempt 2 before HTTP dispatch
+    // with `budget_exceeded` (never falling through to `invalid_harness_request`).
     let (run_id_2, turn_id_2) =
         create_local_run(&env, "run_retry_block_02", "trn_fail_02", budget).await;
     let res_2 = executor
@@ -1091,12 +1094,142 @@ async fn run_executor_persists_failed_request_tokens_and_blocks_retry_over_budge
         .await
         .expect("run 2 settles as failed");
     assert_eq!(res_2.run.status, BotRunState::Failed);
+    assert_eq!(res_2.run.failure_code.as_deref(), Some("budget_exceeded"));
     assert_eq!(res_2.run.budget.tokens_used, 980);
     assert_eq!(res_2.run.budget.remaining_tokens, 20);
     assert_eq!(
         captured_posts.lock().await.len(),
         2,
         "run 2 attempt 2 must be blocked locally without making a third HTTP request"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn run_executor_preserves_error_category_when_failed_usage_overruns_and_reserves_system_prompt_on_retry()
+ {
+    let db = TestDb::new("error_category_and_sys_reserve").await;
+    let env = seed_local_anvil_env(&db.pool).await;
+    let captured_posts: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_for_server = Arc::clone(&captured_posts);
+    let system_prompt_tokens = estimate_chat_prompt_tokens(
+        env.bot_definition.instructions(),
+        "",
+        BotOutputType::Contribution,
+    );
+
+    let (url, server_task) = spawn_loopback_server(move |mut stream, _idx| {
+        let captured = Arc::clone(&captured_for_server);
+        async move {
+            let req = read_http_request(&mut stream).await;
+            if req.request_line.starts_with("POST /v1/chat/completions ") {
+                let body: Value = serde_json::from_slice(&req.body).expect("json body");
+                let user_prompt = body["messages"][1]["content"].as_str().unwrap_or("").to_owned();
+                let user_tokens = terminalq_runtime::context::estimate_tokens(&user_prompt);
+                let call_idx = {
+                    let mut guard = captured.lock().await;
+                    let idx = guard.len();
+                    guard.push(body);
+                    idx
+                };
+                let resp = if call_idx == 0 {
+                    // Run 1: Invalid JSON with usage (1_500) exceeding budget (1_000).
+                    // Underlying `invalid_output` failure category must be preserved (F-005).
+                    http_json_response(
+                        "200 OK",
+                        &json!({
+                            "id": "chatcmpl-overrun-err",
+                            "object": "chat.completion",
+                            "model": "anvil-local-32b",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "NOT JSON" },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "total_tokens": 1500 }
+                        }),
+                    )
+                } else {
+                    // Run 2: Narrow boundary where remaining_tokens == user_tokens + system_prompt_tokens
+                    // (fits user prompt alone, but leaves zero completion budget once system prompt is reserved).
+                    // Must fail closed in retry budgeting with `budget_exceeded` (F-004), not `invalid_harness_request`.
+                    let total_budget = 2_000u64;
+                    let target_remaining = user_tokens + system_prompt_tokens;
+                    let burned = total_budget.saturating_sub(target_remaining);
+                    http_json_response(
+                        "200 OK",
+                        &json!({
+                            "id": "chatcmpl-narrow-boundary",
+                            "object": "chat.completion",
+                            "model": "anvil-local-32b",
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "{\"summary\":\"Uncited claim.\",\"observations\":[\"Uncited claim.\"],\"interpretations\":null,\"citations\":[\"ev_missing_99\"]}"
+                                },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "total_tokens": burned }
+                        }),
+                    )
+                };
+                let _ = stream.write_all(&resp).await;
+            }
+        }
+    })
+    .await;
+
+    let adapter = Arc::new(LocalAnvilAdapter::new(LocalAnvilConfig::loopback(&url)).unwrap());
+    let executor = RunExecutor::new(
+        Arc::new(ContextAssembler::synthetic(RevocationBus::new())),
+        Arc::clone(&env.tool_registry),
+        build_tool_broker(&env.tool_registry),
+        adapter,
+        OutputValidator::new(ValidationPolicy {
+            max_correction_retries: 1,
+            ..ValidationPolicy::default()
+        }),
+        CompletionPolicy::default(),
+        env.stores.clone(),
+    );
+
+    // Run 1: Error path with over-budget usage keeps `invalid_output` (not overwritten by `budget_exceeded`).
+    let budget_1 = TurnBudget::new(30_000, 1_000, 2, 0).unwrap();
+    let (run_id_1, turn_id_1) =
+        create_local_run(&env, "run_overrun_err_01", "trn_overrun_01", budget_1).await;
+    let res_1 = executor
+        .execute_run(build_local_run_request(&env, run_id_1, turn_id_1, budget_1))
+        .await
+        .expect("run 1 settles as failed");
+    assert_eq!(res_1.run.status, BotRunState::Failed);
+    assert_eq!(
+        res_1.run.failure_code.as_deref(),
+        Some("invalid_output"),
+        "post-attempt budget check must not overwrite underlying InvalidOutput category"
+    );
+    assert_eq!(res_1.run.budget.tokens_used, 1_000);
+    assert_eq!(res_1.run.budget.remaining_tokens, 0);
+
+    // Run 2: Narrow system-prompt boundary on retry fails closed with `budget_exceeded`, zero 2nd HTTP call.
+    let budget_2 = TurnBudget::new(30_000, 2_000, 2, 0).unwrap();
+    let (run_id_2, turn_id_2) =
+        create_local_run(&env, "run_narrow_sys_02", "trn_narrow_02", budget_2).await;
+    let res_2 = executor
+        .execute_run(build_local_run_request(&env, run_id_2, turn_id_2, budget_2))
+        .await
+        .expect("run 2 settles as failed");
+    assert_eq!(res_2.run.status, BotRunState::Failed);
+    assert_eq!(
+        res_2.run.failure_code.as_deref(),
+        Some("budget_exceeded"),
+        "system-prompt reservation must fail closed with budget_exceeded instead of invalid_harness_request"
+    );
+    assert_eq!(
+        captured_posts.lock().await.len(),
+        2,
+        "run 2 attempt 2 must be refused before HTTP dispatch"
     );
 
     server_task.abort();

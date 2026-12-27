@@ -1071,9 +1071,10 @@ impl MemoryStore {
         // zero BM25 computation happens on the shared `memories_fts` table).
         let candidates = load_memory_candidates(
             &mut conn,
-            caller.initiating_user_id(),
+            caller,
             fts_expr.as_deref(),
             &filter,
+            filter.include_superseded,
         )
         .await?;
 
@@ -2616,13 +2617,8 @@ impl MemoryStore {
             now: now_iso.clone(),
             timestamp_epoch_ms: req.timestamp_epoch_ms,
         };
-        let candidates = load_memory_candidates(
-            &mut tx,
-            caller.initiating_user_id(),
-            Some(&fts_expr),
-            &list_filter,
-        )
-        .await?;
+        let candidates =
+            load_memory_candidates(&mut tx, caller, Some(&fts_expr), &list_filter, false).await?;
 
         // Step 2: Strict pre-ranking PolicyService authorization.
         let consuming_bot_id = caller
@@ -2664,42 +2660,78 @@ impl MemoryStore {
             let recall_record = authorize_memory_recall(&self.policy, caller, &item, ctx);
             if recall_record.outcome == PolicyOutcome::Allow {
                 authorized_rows.push((row, item));
-            } else if recall_record.denial_reason
-                != Some(PolicyDenialReason::CrossPrincipalAccessDenied)
-            {
-                // Record content-free denied recall audit entry only for
-                // authorized-scope denials (never cross-principal leaks).
-                let recall_id = allocate_unique_recall_id(
-                    &mut tx,
-                    item.memory_id().as_str(),
-                    item.version().get(),
-                    consuming_bot_id.as_deref(),
-                    execution_id.as_deref(),
-                    "denied",
-                    &now_iso,
-                )
-                .await?;
-                insert_recall_audit_row(
-                    &mut tx,
-                    &MemoryRecallAuditRecord {
-                        recall_id,
-                        memory_id: item.memory_id().as_str().to_owned(),
-                        owner_principal_id: item.owner_principal_id().as_str().to_owned(),
-                        memory_version: item.version().get(),
-                        consuming_bot_id: consuming_bot_id.clone(),
-                        execution_id: execution_id.clone(),
-                        room_id: req
-                            .room_id
-                            .as_ref()
-                            .map(|r| r.as_str().to_owned())
-                            .or_else(|| item.room_id().map(|r| r.as_str().to_owned())),
-                        authorization_outcome: "denied".to_owned(),
-                        policy_version: owner_policy_version,
-                        recalled_at: now_iso.clone(),
-                    },
-                )
-                .await?;
-                denied_audit_count += 1;
+            } else {
+                // Defense-in-depth: owner-scoped denials (e.g. owner-excluded,
+                // expired, superseded, or same-owner bot mismatch) are audited,
+                // whereas cross-owner rows only audit active-room policy denials
+                // (`memory_recall_enabled == false`) and never cross-owner
+                // access/membership/lifecycle/bot-scope mismatches.
+                let is_owner = item.owner_principal_id() == caller.initiating_user_id();
+                let is_active_room_recall_disabled = item.is_recallable_at(now_ms)
+                    && room_bundle.as_ref().is_some_and(|bundle| {
+                        !bundle.expired
+                            && !bundle.capture_policy.memory_recall_enabled()
+                            && bundle
+                                .room_context
+                                .role_for(caller.initiating_user_id())
+                                .is_some()
+                            && caller.bot_attribution().is_none_or(|attr| {
+                                item.room_id() == Some(attr.room_id())
+                                    && bundle.room_context.allows_bot(attr.acting_bot_id())
+                                    && item
+                                        .bot_id()
+                                        .is_none_or(|bound| bound == attr.acting_bot_id())
+                            })
+                    });
+                let should_audit_denial = if is_owner {
+                    recall_record.denial_reason
+                        != Some(PolicyDenialReason::CrossPrincipalAccessDenied)
+                } else {
+                    is_active_room_recall_disabled
+                        && !matches!(
+                            recall_record.denial_reason,
+                            Some(
+                                PolicyDenialReason::CrossPrincipalAccessDenied
+                                    | PolicyDenialReason::RoomMembershipDenied
+                                    | PolicyDenialReason::BotCrossRoomAccessDenied
+                                    | PolicyDenialReason::BotGrantRequired
+                                    | PolicyDenialReason::BotNotAuthorizedInRoom
+                            )
+                        )
+                };
+                if should_audit_denial {
+                    let recall_id = allocate_unique_recall_id(
+                        &mut tx,
+                        item.memory_id().as_str(),
+                        item.version().get(),
+                        consuming_bot_id.as_deref(),
+                        execution_id.as_deref(),
+                        "denied",
+                        &now_iso,
+                    )
+                    .await?;
+                    insert_recall_audit_row(
+                        &mut tx,
+                        &MemoryRecallAuditRecord {
+                            recall_id,
+                            memory_id: item.memory_id().as_str().to_owned(),
+                            owner_principal_id: item.owner_principal_id().as_str().to_owned(),
+                            memory_version: item.version().get(),
+                            consuming_bot_id: consuming_bot_id.clone(),
+                            execution_id: execution_id.clone(),
+                            room_id: req
+                                .room_id
+                                .as_ref()
+                                .map(|r| r.as_str().to_owned())
+                                .or_else(|| item.room_id().map(|r| r.as_str().to_owned())),
+                            authorization_outcome: "denied".to_owned(),
+                            policy_version: owner_policy_version,
+                            recalled_at: now_iso.clone(),
+                        },
+                    )
+                    .await?;
+                    denied_audit_count += 1;
+                }
             }
         }
 
@@ -3034,13 +3066,98 @@ async fn begin_immediate(
     Ok(pool.begin_with("BEGIN IMMEDIATE").await?)
 }
 
+const MEMORY_CANDIDATE_COLUMNS: &str = "\
+    m.memory_rowid, m.memory_id, m.owner_principal_id, m.subject, m.content, \
+    m.scope, m.visibility, m.author_principal_id, m.origin_evidence_ref, \
+    m.capture_method, m.confidence, m.confirmation_status, m.status, \
+    m.excluded_from_recall, m.version, m.revision, m.policy_version, \
+    m.supersedes_memory_id, m.superseded_by_memory_id, m.room_id, m.bot_id, \
+    m.recall_count, m.expires_at, m.created_at, m.updated_at";
+
+/// Shared SQL visibility, lifecycle, room-membership, and bot-scope predicate
+/// applied to both FTS5 and non-FTS5 candidate lookups before any post-filtering
+/// or denied-audit counting so cross-owner rows never leak as `denied_audit_count`
+/// oracles or write victim `memory_recall_audit` rows.
+const MEMORY_CANDIDATE_SCOPE_PREDICATE: &str = "\
+    m.status NOT IN ('forgetting', 'forgotten')
+    AND m.visibility <> 'deleted'
+    AND (
+        m.owner_principal_id = ?
+        OR (
+            m.room_id IS NOT NULL
+            AND m.scope IN ('room_shared', 'room_bot')
+            AND m.visibility <> 'restricted'
+            AND m.excluded_from_recall = 0
+            AND (m.status = 'active' OR (? = 1 AND m.status = 'superseded'))
+            AND (m.expires_at IS NULL OR julianday(m.expires_at) > julianday(?))
+            AND NOT EXISTS (
+                SELECT 1
+                FROM room_settings AS rs
+                WHERE rs.room_id = m.room_id
+                  AND (
+                      rs.room_status = 'expired'
+                      OR (
+                          rs.room_kind = 'temporary'
+                          AND rs.expires_at IS NOT NULL
+                          AND (julianday(rs.expires_at) IS NULL OR julianday(rs.expires_at) <= julianday(?))
+                      )
+                  )
+            )
+            AND (
+                ? IS NULL
+                OR (
+                    m.room_id = ?
+                    AND (m.bot_id IS NULL OR m.bot_id = ?)
+                    AND EXISTS (
+                        SELECT 1
+                        FROM room_members AS brm
+                        JOIN principals AS bp
+                          ON bp.id = brm.principal_id
+                         AND bp.kind = 'bot'
+                        LEFT JOIN room_member_details AS brmd
+                          ON brmd.room_id = brm.room_id
+                         AND brmd.principal_id = brm.principal_id
+                        WHERE brm.room_id = m.room_id
+                          AND brm.principal_id = ?
+                          AND (brmd.status IS NULL OR brmd.status = 'active')
+                    )
+                )
+            )
+            AND (
+                EXISTS (
+                    SELECT 1
+                    FROM rooms AS r
+                    WHERE r.id = m.room_id
+                      AND r.owner_principal_id = ?
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM room_members AS rm
+                    LEFT JOIN room_member_details AS rmd
+                      ON rmd.room_id = rm.room_id
+                     AND rmd.principal_id = rm.principal_id
+                    WHERE rm.room_id = m.room_id
+                      AND rm.principal_id = ?
+                      AND (rmd.status IS NULL OR rmd.status = 'active')
+                )
+            )
+        )
+    )
+    AND (? IS NULL OR m.scope = ?)
+    AND (? IS NULL OR m.room_id = ?)
+    AND (? IS NULL OR m.bot_id = ?)
+    AND (? IS NULL OR m.confirmation_status = ?)";
+
 async fn load_memory_candidates(
     conn: &mut SqliteConnection,
-    caller_principal_id: &PrincipalId,
+    caller: &ResolvedCaller,
     fts_expr: Option<&str>,
     filter: &ListMemoriesFilter,
+    allow_non_owned_superseded: bool,
 ) -> Result<Vec<MemoryRow>, MemoryStoreError> {
-    let caller_str = caller_principal_id.as_str();
+    let caller_str = caller.initiating_user_id().as_str();
+    let acting_bot_str = caller.bot_attribution().map(|a| a.acting_bot_id().as_str());
+    let bot_room_str = caller.bot_attribution().map(|a| a.room_id().as_str());
     let scope_str = filter.scope.map(MemoryScope::as_str);
     let room_str = filter.room_id.as_ref().map(RoomId::as_str);
     let bot_str = filter.bot_id.as_ref().map(BotId::as_str);
@@ -3048,114 +3165,40 @@ async fn load_memory_candidates(
         .confirmation_status
         .map(MemoryConfirmationStatus::as_str);
 
-    let rows = if let Some(expr) = fts_expr {
-        // Token-membership candidate lookup only; NO BM25 score is computed on
-        // the shared `memories_fts` table so unauthorized rows never distort ranking.
-        // Scope strictly in SQL to memories owned by the caller or non-restricted
-        // room-scoped memories in rooms where the caller is the room owner or an
-        // active member before any post-filtering or denied-audit counting.
-        sqlx::query(
-            "SELECT m.memory_rowid, m.memory_id, m.owner_principal_id, m.subject, m.content,
-                    m.scope, m.visibility, m.author_principal_id, m.origin_evidence_ref,
-                    m.capture_method, m.confidence, m.confirmation_status, m.status,
-                    m.excluded_from_recall, m.version, m.revision, m.policy_version,
-                    m.supersedes_memory_id, m.superseded_by_memory_id, m.room_id, m.bot_id,
-                    m.recall_count, m.expires_at, m.created_at, m.updated_at
+    // Token-membership candidate lookup only when `fts_expr` is set; NO BM25 score
+    // is computed on the shared `memories_fts` table so unauthorized rows never
+    // distort ranking.
+    let sql = if fts_expr.is_some() {
+        format!(
+            "SELECT {MEMORY_CANDIDATE_COLUMNS}
              FROM memories AS m
              JOIN memories_fts AS f ON f.rowid = m.memory_rowid
              WHERE memories_fts MATCH ?
-               AND m.status NOT IN ('forgetting', 'forgotten')
-               AND m.visibility <> 'deleted'
-               AND (
-                   m.owner_principal_id = ?
-                   OR (
-                       m.room_id IS NOT NULL
-                       AND m.scope IN ('room_shared', 'room_bot')
-                       AND m.visibility <> 'restricted'
-                       AND (
-                           EXISTS (
-                               SELECT 1
-                               FROM rooms AS r
-                               WHERE r.id = m.room_id
-                                 AND r.owner_principal_id = ?
-                           )
-                           OR EXISTS (
-                               SELECT 1
-                               FROM room_members AS rm
-                               LEFT JOIN room_member_details AS rmd
-                                 ON rmd.room_id = rm.room_id
-                                AND rmd.principal_id = rm.principal_id
-                               WHERE rm.room_id = m.room_id
-                                 AND rm.principal_id = ?
-                                 AND (rmd.status IS NULL OR rmd.status = 'active')
-                           )
-                       )
-                   )
-               )
-               AND (? IS NULL OR m.scope = ?)
-               AND (? IS NULL OR m.room_id = ?)
-               AND (? IS NULL OR m.bot_id = ?)
-               AND (? IS NULL OR m.confirmation_status = ?)
-             ORDER BY m.memory_rowid ASC",
+               AND {MEMORY_CANDIDATE_SCOPE_PREDICATE}
+             ORDER BY m.memory_rowid ASC"
         )
-        .bind(expr)
-        .bind(caller_str)
-        .bind(caller_str)
-        .bind(caller_str)
-        .bind(scope_str)
-        .bind(scope_str)
-        .bind(room_str)
-        .bind(room_str)
-        .bind(bot_str)
-        .bind(bot_str)
-        .bind(conf_str)
-        .bind(conf_str)
-        .fetch_all(&mut *conn)
-        .await?
     } else {
-        sqlx::query(
-            "SELECT m.memory_rowid, m.memory_id, m.owner_principal_id, m.subject, m.content,
-                    m.scope, m.visibility, m.author_principal_id, m.origin_evidence_ref,
-                    m.capture_method, m.confidence, m.confirmation_status, m.status,
-                    m.excluded_from_recall, m.version, m.revision, m.policy_version,
-                    m.supersedes_memory_id, m.superseded_by_memory_id, m.room_id, m.bot_id,
-                    m.recall_count, m.expires_at, m.created_at, m.updated_at
+        format!(
+            "SELECT {MEMORY_CANDIDATE_COLUMNS}
              FROM memories AS m
-             WHERE m.status NOT IN ('forgetting', 'forgotten')
-               AND m.visibility <> 'deleted'
-               AND (
-                   m.owner_principal_id = ?
-                   OR (
-                       m.room_id IS NOT NULL
-                       AND m.scope IN ('room_shared', 'room_bot')
-                       AND m.visibility <> 'restricted'
-                       AND (
-                           EXISTS (
-                               SELECT 1
-                               FROM rooms AS r
-                               WHERE r.id = m.room_id
-                                 AND r.owner_principal_id = ?
-                           )
-                           OR EXISTS (
-                               SELECT 1
-                               FROM room_members AS rm
-                               LEFT JOIN room_member_details AS rmd
-                                 ON rmd.room_id = rm.room_id
-                                AND rmd.principal_id = rm.principal_id
-                               WHERE rm.room_id = m.room_id
-                                 AND rm.principal_id = ?
-                                 AND (rmd.status IS NULL OR rmd.status = 'active')
-                           )
-                       )
-                   )
-               )
-               AND (? IS NULL OR m.scope = ?)
-               AND (? IS NULL OR m.room_id = ?)
-               AND (? IS NULL OR m.bot_id = ?)
-               AND (? IS NULL OR m.confirmation_status = ?)
-             ORDER BY m.updated_at DESC, m.memory_id ASC",
+             WHERE {MEMORY_CANDIDATE_SCOPE_PREDICATE}
+             ORDER BY m.updated_at DESC, m.memory_id ASC"
         )
+    };
+
+    let mut query = sqlx::query(&sql);
+    if let Some(expr) = fts_expr {
+        query = query.bind(expr);
+    }
+    let rows = query
         .bind(caller_str)
+        .bind(i64::from(allow_non_owned_superseded))
+        .bind(&filter.now)
+        .bind(&filter.now)
+        .bind(acting_bot_str)
+        .bind(bot_room_str)
+        .bind(acting_bot_str)
+        .bind(acting_bot_str)
         .bind(caller_str)
         .bind(caller_str)
         .bind(scope_str)
@@ -3167,8 +3210,7 @@ async fn load_memory_candidates(
         .bind(conf_str)
         .bind(conf_str)
         .fetch_all(&mut *conn)
-        .await?
-    };
+        .await?;
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {

@@ -12,16 +12,18 @@ use sqlx::SqlitePool;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use terminalq_domain::bot::BotId;
+use terminalq_domain::bot_run::BotRunId;
 use terminalq_domain::identity::{Principal, PrincipalId, PrincipalKind};
 use terminalq_domain::ids::Revision;
 use terminalq_domain::memory::{MemoryScope, MemoryVisibility};
 use terminalq_domain::policy::{
-    CallerIdentity, CallerResolutionInput, OperationKind, PolicyMode, PolicyService, PrincipalRole,
-    ProtectedSurface, ResolvedCaller,
+    BotActionAttribution, CallerIdentity, CallerResolutionInput, OperationKind, PolicyMode,
+    PolicyService, PrincipalRole, ProtectedSurface, ResolvedCaller,
 };
 use terminalq_domain::room::RoomId;
 use terminalq_store::memory_store::{
-    CreateMemoryRequest, MemoryRecallRequest, MemoryStore, UpdateMemoryRequest,
+    CorrectMemoryRequest, CreateMemoryRequest, MemoryRecallRequest, MemoryStore,
+    UpdateMemoryRequest,
 };
 use terminalq_store::startup;
 
@@ -29,6 +31,7 @@ static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 const T0: &str = "2026-01-15T14:00:00Z";
 const T0_MS: u64 = 1_768_485_600_000;
+const T_PAST_EXPIRY: &str = "2026-01-15T14:05:00Z";
 const T1: &str = "2026-01-15T14:10:00Z";
 const T1_MS: u64 = 1_768_486_200_000;
 
@@ -62,6 +65,8 @@ async fn boot_db(label: &str) -> TestDb {
         ("prn_owner_b", "human", "Owner Beta"),
         ("prn_peer_c", "human", "Peer Gamma"),
         ("bot_desk_wire", "bot", "Desk Wire"),
+        ("bot_risk_desk", "bot", "Risk Desk"),
+        ("bot_ungranted", "bot", "Ungranted Bot"),
     ] {
         sqlx::query(
             "INSERT INTO principals (id, kind, display_name, created_at)
@@ -111,7 +116,9 @@ async fn boot_db(label: &str) -> TestDb {
         "INSERT OR IGNORE INTO room_members (room_id, principal_id, role)
          VALUES ('room_shared_team', 'prn_owner_a', 'owner'),
                 ('room_shared_team', 'prn_owner_b', 'member'),
-                ('room_shared_team', 'prn_peer_c', 'member')",
+                ('room_shared_team', 'prn_peer_c', 'member'),
+                ('room_shared_team', 'bot_desk_wire', 'member'),
+                ('room_shared_team', 'bot_risk_desk', 'member')",
     )
     .execute(&pool)
     .await
@@ -139,6 +146,50 @@ async fn boot_db(label: &str) -> TestDb {
 
     let store = MemoryStore::new(pool.clone(), PolicyMode::Synthetic);
     TestDb { pool, store, root }
+}
+
+fn bot_caller(
+    bot_id: &str,
+    bot_name: &str,
+    initiating_user_id: &str,
+    room_id: &str,
+    run_id: &str,
+) -> ResolvedCaller {
+    let policy = PolicyService::new(PolicyMode::Synthetic);
+    let bot_principal = Principal::new(
+        PrincipalId::parse(bot_id).unwrap(),
+        PrincipalKind::Bot,
+        bot_name,
+    )
+    .unwrap();
+    let user_principal = Principal::new(
+        PrincipalId::parse(initiating_user_id).unwrap(),
+        PrincipalKind::Human,
+        "Initiating User",
+    )
+    .unwrap();
+    let attr = BotActionAttribution::new(
+        bot_principal,
+        BotId::parse(bot_id).unwrap(),
+        user_principal,
+        format!("ses_{initiating_user_id}"),
+        PrincipalRole::Member,
+        RoomId::parse(room_id).unwrap(),
+        BotRunId::parse(run_id).unwrap(),
+    )
+    .unwrap();
+    let identity = CallerIdentity::bot_action(attr);
+    let (resolved, _) = policy
+        .resolve_caller(CallerResolutionInput {
+            authenticated_session: Some(identity),
+            client_supplied_principal_ids: &[],
+            surface: ProtectedSurface::Memory,
+            operation: OperationKind::Read,
+            policy_revision: Revision::new(1).unwrap(),
+            timestamp_epoch_ms: T0_MS,
+        })
+        .expect("resolve bot caller");
+    resolved
 }
 
 fn human_caller(id: &str, name: &str, role: PrincipalRole) -> ResolvedCaller {
@@ -623,4 +674,409 @@ async fn authorized_owner_excluded_and_room_policy_denials_still_record_audit_ro
         .expect("list room policy audits");
     assert_eq!(room_audits.len(), 1);
     assert_eq!(room_audits[0].authorization_outcome, "denied");
+}
+
+#[tokio::test]
+async fn bot_caller_cross_room_and_other_bot_memories_never_leak_or_write_victim_audits() {
+    let db = boot_db("bot_isolation").await;
+    let owner_a = human_caller("prn_owner_a", "Owner Alpha", PrincipalRole::Owner);
+
+    // Second shared room where BOTH Owner Alpha and Owner Beta (plus bot_desk_wire) are members,
+    // but the bot caller is bound strictly to `room_shared_team` (NOT `room_second_shared`).
+    sqlx::query(
+        "INSERT INTO rooms (id, owner_principal_id, title, created_at)
+         VALUES ('room_second_shared', 'prn_owner_a', 'Second Shared Room', ?)",
+    )
+    .bind(T0)
+    .execute(&db.pool)
+    .await
+    .expect("seed room_second_shared");
+    sqlx::query(
+        "INSERT OR IGNORE INTO room_members (room_id, principal_id, role)
+         VALUES ('room_second_shared', 'prn_owner_a', 'owner'),
+                ('room_second_shared', 'prn_owner_b', 'member'),
+                ('room_second_shared', 'bot_desk_wire', 'member')",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("seed room_second_shared members");
+    sqlx::query(
+        "UPDATE room_privacy_policies
+         SET memory_capture_mode = 'suggest_only',
+             memory_recall_enabled = 1,
+             updated_by_principal_id = 'prn_owner_a',
+             updated_at = ?
+         WHERE room_id = 'room_second_shared'",
+    )
+    .bind(T0)
+    .execute(&db.pool)
+    .await
+    .expect("configure room_second_shared policy");
+
+    // 1. Cross-room memory owned by Owner Alpha in `room_second_shared`.
+    db.store
+        .create_memory(
+            &owner_a,
+            CreateMemoryRequest {
+                memory_id: Some("mem_bot_other_room_01".to_owned()),
+                subject: "Other room signal".to_owned(),
+                content: "Cross-room cobalt_beacon_884 note".to_owned(),
+                scope: MemoryScope::RoomShared,
+                room_id: Some(RoomId::parse("room_second_shared").unwrap()),
+                bot_id: None,
+                visibility: None,
+                origin_evidence_ref: None,
+                capture_method: None,
+                confidence: Some(1.0),
+                expires_at: None,
+                allow_bot_inferred_opt_in: false,
+                now: T0.to_owned(),
+                timestamp_epoch_ms: T0_MS,
+            },
+        )
+        .await
+        .expect("seed cross-room memory");
+
+    // 2. Other-bot memory owned by Owner Alpha in `room_shared_team` bound to `bot_risk_desk`.
+    db.store
+        .create_memory(
+            &owner_a,
+            CreateMemoryRequest {
+                memory_id: Some("mem_bot_other_bot_01".to_owned()),
+                subject: "Risk bot only signal".to_owned(),
+                content: "Risk-bot cobalt_beacon_884 directive".to_owned(),
+                scope: MemoryScope::RoomBot,
+                room_id: Some(RoomId::parse("room_shared_team").unwrap()),
+                bot_id: Some(BotId::parse("bot_risk_desk").unwrap()),
+                visibility: None,
+                origin_evidence_ref: None,
+                capture_method: None,
+                confidence: Some(1.0),
+                expires_at: None,
+                allow_bot_inferred_opt_in: false,
+                now: T0.to_owned(),
+                timestamp_epoch_ms: T0_MS,
+            },
+        )
+        .await
+        .expect("seed other-bot memory");
+
+    // 3. Authorized `room_shared` memory owned by Owner Alpha in `room_shared_team`.
+    db.store
+        .create_memory(
+            &owner_a,
+            CreateMemoryRequest {
+                memory_id: Some("mem_bot_allowed_01".to_owned()),
+                subject: "Desk shared guideline".to_owned(),
+                content: "Authorized topaz_brief_331 guideline".to_owned(),
+                scope: MemoryScope::RoomShared,
+                room_id: Some(RoomId::parse("room_shared_team").unwrap()),
+                bot_id: None,
+                visibility: None,
+                origin_evidence_ref: None,
+                capture_method: None,
+                confidence: Some(1.0),
+                expires_at: None,
+                allow_bot_inferred_opt_in: false,
+                now: T0.to_owned(),
+                timestamp_epoch_ms: T0_MS,
+            },
+        )
+        .await
+        .expect("seed authorized room memory");
+
+    let bot_b_desk = bot_caller(
+        "bot_desk_wire",
+        "Desk Wire",
+        "prn_owner_b",
+        "room_shared_team",
+        "run_bot_iso_01",
+    );
+
+    // Bot searching for other-room / other-bot token sees 0 rows, 0 denied_audit_count, 0 victim audits.
+    for room_filter in [None, Some(RoomId::parse("room_shared_team").unwrap())] {
+        let probe = db
+            .store
+            .recall_memories(
+                &bot_b_desk,
+                MemoryRecallRequest {
+                    query: "cobalt_beacon_884".to_owned(),
+                    room_id: room_filter,
+                    scope: None,
+                    limit: Some(10),
+                    execution_id: Some(BotRunId::parse("run_bot_iso_01").unwrap()),
+                    now: T1.to_owned(),
+                    timestamp_epoch_ms: T1_MS,
+                },
+            )
+            .await
+            .expect("bot cross-room/other-bot probe");
+        assert!(probe.items.is_empty());
+        assert_eq!(probe.denied_audit_count, 0);
+    }
+    assert_eq!(count_audit_rows_for_owner(&db.pool, "prn_owner_a").await, 0);
+
+    // Ungranted bot acting for Owner Beta in `room_shared_team` also gets 0 rows, 0 denied_audit_count, 0 audits.
+    let bot_b_ungranted = bot_caller(
+        "bot_ungranted",
+        "Ungranted Bot",
+        "prn_owner_b",
+        "room_shared_team",
+        "run_bot_iso_02",
+    );
+    let ungranted_probe = db
+        .store
+        .recall_memories(
+            &bot_b_ungranted,
+            MemoryRecallRequest {
+                query: "topaz_brief_331".to_owned(),
+                room_id: Some(RoomId::parse("room_shared_team").unwrap()),
+                scope: None,
+                limit: Some(10),
+                execution_id: Some(BotRunId::parse("run_bot_iso_02").unwrap()),
+                now: T1.to_owned(),
+                timestamp_epoch_ms: T1_MS,
+            },
+        )
+        .await
+        .expect("ungranted bot probe");
+    assert!(ungranted_probe.items.is_empty());
+    assert_eq!(ungranted_probe.denied_audit_count, 0);
+    assert_eq!(count_audit_rows_for_owner(&db.pool, "prn_owner_a").await, 0);
+
+    // Authorized bot acting for Owner Beta in `room_shared_team` recalls the shared memory cleanly.
+    let allowed = db
+        .store
+        .recall_memories(
+            &bot_b_desk,
+            MemoryRecallRequest {
+                query: "topaz_brief_331".to_owned(),
+                room_id: Some(RoomId::parse("room_shared_team").unwrap()),
+                scope: None,
+                limit: Some(10),
+                execution_id: Some(BotRunId::parse("run_bot_iso_03").unwrap()),
+                now: T1.to_owned(),
+                timestamp_epoch_ms: T1_MS,
+            },
+        )
+        .await
+        .expect("authorized bot recall");
+    assert_eq!(allowed.items.len(), 1);
+    assert_eq!(allowed.items[0].memory.memory_id, "mem_bot_allowed_01");
+    assert_eq!(allowed.denied_audit_count, 0);
+}
+
+#[tokio::test]
+async fn cross_owner_excluded_superseded_expired_and_expired_temp_room_never_leak() {
+    let db = boot_db("lifecycle_isolation").await;
+    let owner_a = human_caller("prn_owner_a", "Owner Alpha", PrincipalRole::Owner);
+    let owner_b = human_caller("prn_owner_b", "Owner Beta", PrincipalRole::Member);
+
+    // 1. Cross-owner excluded `room_shared` memory in active `room_shared_team`.
+    db.store
+        .create_memory(
+            &owner_a,
+            CreateMemoryRequest {
+                memory_id: Some("mem_cross_excl_01".to_owned()),
+                subject: "Excluded room note".to_owned(),
+                content: "Excluded onyx_phantom_619 entry".to_owned(),
+                scope: MemoryScope::RoomShared,
+                room_id: Some(RoomId::parse("room_shared_team").unwrap()),
+                bot_id: None,
+                visibility: None,
+                origin_evidence_ref: None,
+                capture_method: None,
+                confidence: Some(1.0),
+                expires_at: None,
+                allow_bot_inferred_opt_in: false,
+                now: T0.to_owned(),
+                timestamp_epoch_ms: T0_MS,
+            },
+        )
+        .await
+        .expect("seed cross-owner excluded");
+    db.store
+        .update_memory(
+            &owner_a,
+            "mem_cross_excl_01",
+            UpdateMemoryRequest {
+                expected_revision: Revision::new(1).unwrap(),
+                excluded_from_recall: Some(true),
+                expires_at: None,
+                scope: None,
+                room_id: None,
+                bot_id: None,
+                visibility: None,
+                confirmation_status: None,
+                now: T1.to_owned(),
+                timestamp_epoch_ms: T1_MS,
+            },
+        )
+        .await
+        .expect("exclude cross-owner memory");
+
+    // 2. Cross-owner superseded `room_shared` memory in active `room_shared_team`.
+    db.store
+        .create_memory(
+            &owner_a,
+            CreateMemoryRequest {
+                memory_id: Some("mem_cross_sup_v1".to_owned()),
+                subject: "Superseded room note".to_owned(),
+                content: "Old onyx_phantom_619 version".to_owned(),
+                scope: MemoryScope::RoomShared,
+                room_id: Some(RoomId::parse("room_shared_team").unwrap()),
+                bot_id: None,
+                visibility: None,
+                origin_evidence_ref: None,
+                capture_method: None,
+                confidence: Some(1.0),
+                expires_at: None,
+                allow_bot_inferred_opt_in: false,
+                now: T0.to_owned(),
+                timestamp_epoch_ms: T0_MS,
+            },
+        )
+        .await
+        .expect("seed cross-owner superseded v1");
+    db.store
+        .correct_memory(
+            &owner_a,
+            "mem_cross_sup_v1",
+            CorrectMemoryRequest {
+                new_memory_id: Some("mem_cross_sup_v2".to_owned()),
+                expected_revision: Revision::new(1).unwrap(),
+                corrected_subject: Some("Updated unrelated note".to_owned()),
+                corrected_content: "Replaced content without prior token.".to_owned(),
+                origin_evidence_ref: None,
+                expires_at: None,
+                now: T1.to_owned(),
+                timestamp_epoch_ms: T1_MS,
+            },
+        )
+        .await
+        .expect("supersede cross-owner memory");
+
+    // 3. Cross-owner expired `room_shared` memory in active `room_shared_team`.
+    db.store
+        .create_memory(
+            &owner_a,
+            CreateMemoryRequest {
+                memory_id: Some("mem_cross_exp_01".to_owned()),
+                subject: "Expired room note".to_owned(),
+                content: "Expired onyx_phantom_619 record".to_owned(),
+                scope: MemoryScope::RoomShared,
+                room_id: Some(RoomId::parse("room_shared_team").unwrap()),
+                bot_id: None,
+                visibility: None,
+                origin_evidence_ref: None,
+                capture_method: None,
+                confidence: Some(1.0),
+                expires_at: Some(T_PAST_EXPIRY.to_owned()),
+                allow_bot_inferred_opt_in: false,
+                now: T0.to_owned(),
+                timestamp_epoch_ms: T0_MS,
+            },
+        )
+        .await
+        .expect("seed cross-owner expired memory");
+
+    // 4. Cross-owner memory inside an expired temporary room where Owner Beta is a member.
+    sqlx::query(
+        "INSERT INTO rooms (id, owner_principal_id, title, created_at)
+         VALUES ('room_temp_expired', 'prn_owner_a', 'Expired Temp Room', ?)",
+    )
+    .bind(T0)
+    .execute(&db.pool)
+    .await
+    .expect("seed expired temp room");
+    sqlx::query(
+        "INSERT OR IGNORE INTO room_members (room_id, principal_id, role)
+         VALUES ('room_temp_expired', 'prn_owner_a', 'owner'),
+                ('room_temp_expired', 'prn_owner_b', 'member')",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("seed expired temp room members");
+    sqlx::query(
+        "UPDATE room_privacy_policies
+         SET memory_capture_mode = 'suggest_only',
+             memory_recall_enabled = 1,
+             updated_by_principal_id = 'prn_owner_a',
+             updated_at = ?
+         WHERE room_id = 'room_temp_expired'",
+    )
+    .bind(T0)
+    .execute(&db.pool)
+    .await
+    .expect("configure temp room policy before expiry");
+    db.store
+        .create_memory(
+            &owner_a,
+            CreateMemoryRequest {
+                memory_id: Some("mem_cross_temp_01".to_owned()),
+                subject: "Temp room note".to_owned(),
+                content: "Expired temp room onyx_phantom_619 entry".to_owned(),
+                scope: MemoryScope::RoomShared,
+                room_id: Some(RoomId::parse("room_temp_expired").unwrap()),
+                bot_id: None,
+                visibility: None,
+                origin_evidence_ref: None,
+                capture_method: None,
+                confidence: Some(1.0),
+                expires_at: None,
+                allow_bot_inferred_opt_in: false,
+                now: T0.to_owned(),
+                timestamp_epoch_ms: T0_MS,
+            },
+        )
+        .await
+        .expect("seed temp room memory");
+    sqlx::query(
+        "UPDATE room_settings
+         SET room_kind = 'temporary',
+             room_status = 'active',
+             backup_excluded = 1,
+             durable_memory_enabled = 0,
+             expires_at = ?,
+             updated_at = ?
+         WHERE room_id = 'room_temp_expired'",
+    )
+    .bind(T_PAST_EXPIRY)
+    .bind(T0)
+    .execute(&db.pool)
+    .await
+    .expect("mark temp room expired before T1");
+
+    for room_filter in [
+        None,
+        Some(RoomId::parse("room_shared_team").unwrap()),
+        Some(RoomId::parse("room_temp_expired").unwrap()),
+    ] {
+        let probe = db
+            .store
+            .recall_memories(
+                &owner_b,
+                MemoryRecallRequest {
+                    query: "onyx_phantom_619".to_owned(),
+                    room_id: room_filter,
+                    scope: None,
+                    limit: Some(10),
+                    execution_id: None,
+                    now: T1.to_owned(),
+                    timestamp_epoch_ms: T1_MS,
+                },
+            )
+            .await
+            .expect("cross-owner lifecycle probe");
+        assert!(probe.items.is_empty());
+        assert_eq!(
+            probe.denied_audit_count, 0,
+            "cross-owner excluded/superseded/expired/expired-temp-room memories must not leak denied_audit_count"
+        );
+    }
+    assert_eq!(
+        count_audit_rows_for_owner(&db.pool, "prn_owner_a").await,
+        0,
+        "cross-owner lifecycle denials must write zero rows to victim memory_recall_audit"
+    );
 }

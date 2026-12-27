@@ -67,7 +67,7 @@ use crate::context::{
 use crate::harness::{
     DEFAULT_MAX_PROMPT_BYTES, ExecutionRestrictions, HarnessAdapter, HarnessCancelHandle,
     HarnessExecutionRequest, HarnessStartError, NormalizedHarnessEvent, RestrictionViolation,
-    TerminalOutcomeDetail,
+    TerminalOutcomeDetail, estimate_chat_prompt_tokens,
 };
 use crate::tools::authority::{
     ApprovalVerificationError, ApprovalVerifier, EvidenceStatusResolver, VerifiedApproval,
@@ -1188,19 +1188,6 @@ impl RunExecutor {
                         // Enforce turn token, time, and tool-call budgets before each attempt
                         // and subtract cumulative usage from `effective_budget` before dispatch.
                         let effective_budget = assembled.effective_budget;
-                        if cumulative_usage.tokens_used >= effective_budget.remaining_tokens() {
-                            terminal_failure = Some(RunTerminalFailure::AuthorizationDenied {
-                                code: "budget_exceeded".to_owned(),
-                                detail: "token budget exhausted before harness dispatch".to_owned(),
-                            });
-                            break;
-                        }
-                        if cumulative_usage.elapsed_ms >= effective_budget.remaining_time_ms() {
-                            terminal_failure = Some(RunTerminalFailure::TimedOut {
-                                budget_ms: effective_budget.remaining_time_ms(),
-                            });
-                            break;
-                        }
                         let remaining_budget = match effective_budget.consume(cumulative_usage) {
                             Ok(budget) => budget,
                             Err(BotRunError::BudgetExhausted {
@@ -1220,6 +1207,19 @@ impl RunExecutor {
                                 break;
                             }
                         };
+                        if remaining_budget.remaining_tokens() == 0 {
+                            terminal_failure = Some(RunTerminalFailure::AuthorizationDenied {
+                                code: "budget_exceeded".to_owned(),
+                                detail: "token budget exhausted before harness dispatch".to_owned(),
+                            });
+                            break;
+                        }
+                        if remaining_budget.remaining_time_ms() == 0 {
+                            terminal_failure = Some(RunTerminalFailure::TimedOut {
+                                budget_ms: effective_budget.remaining_time_ms(),
+                            });
+                            break;
+                        }
 
                         let mut harness_req: HarnessExecutionRequest = assembled
                             .to_harness_request(
@@ -1234,7 +1234,15 @@ impl RunExecutor {
                         if let Some(feedback) = &correction_feedback {
                             let max_prompt_bytes =
                                 assembled.receipt.byte_budget.min(DEFAULT_MAX_PROMPT_BYTES);
-                            let remaining_turn_tokens = remaining_budget.remaining_tokens();
+                            let system_prompt_tokens = estimate_chat_prompt_tokens(
+                                request.bot_definition.instructions(),
+                                "",
+                                request.expected_output_type,
+                            );
+                            let remaining_turn_tokens = remaining_budget
+                                .remaining_tokens()
+                                .saturating_sub(system_prompt_tokens)
+                                .saturating_sub(1);
                             let max_prompt_tokens =
                                 assembled.receipt.token_budget.min(remaining_turn_tokens);
                             if let Err(failure) = append_fenced_validation_retry(
@@ -1299,29 +1307,34 @@ impl RunExecutor {
                             actual_model_id = Some(model.model_id().to_owned());
                         }
 
-                        if cumulative_usage.tokens_used > effective_budget.remaining_tokens() {
-                            terminal_failure = Some(RunTerminalFailure::AuthorizationDenied {
-                                code: "budget_exceeded".to_owned(),
-                                detail: format!(
-                                    "run consumed {} tokens, exceeding budget {}",
-                                    cumulative_usage.tokens_used,
-                                    effective_budget.remaining_tokens()
-                                ),
-                            });
-                            break;
-                        }
-                        if cumulative_usage.elapsed_ms > effective_budget.remaining_time_ms() {
-                            terminal_failure = Some(RunTerminalFailure::TimedOut {
-                                budget_ms: effective_budget.remaining_time_ms(),
-                            });
-                            break;
-                        }
-
                         match outcome.detail {
                             TerminalOutcomeDetail::Completed {
                                 output_type,
                                 payload,
                             } => {
+                                if cumulative_usage.tokens_used
+                                    > effective_budget.remaining_tokens()
+                                {
+                                    terminal_failure =
+                                        Some(RunTerminalFailure::AuthorizationDenied {
+                                            code: "budget_exceeded".to_owned(),
+                                            detail: format!(
+                                                "run consumed {} tokens, exceeding budget {}",
+                                                cumulative_usage.tokens_used,
+                                                effective_budget.remaining_tokens()
+                                            ),
+                                        });
+                                    break;
+                                }
+                                if cumulative_usage.elapsed_ms
+                                    > effective_budget.remaining_time_ms()
+                                {
+                                    terminal_failure = Some(RunTerminalFailure::TimedOut {
+                                        budget_ms: effective_budget.remaining_time_ms(),
+                                    });
+                                    break;
+                                }
+
                                 validation_attempts = attempt_index.saturating_add(1);
                                 let eval = self.validator.evaluate_attempt(
                                     attempt_index,
