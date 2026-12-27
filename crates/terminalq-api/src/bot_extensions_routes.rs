@@ -9,13 +9,13 @@ use std::collections::BTreeSet;
 use std::time::SystemTime;
 
 use axum::Router;
+use axum::extract::Request;
 use axum::extract::{Path, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::extract::Request;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -74,7 +74,10 @@ pub fn router(state: BotExtensionsRoutesState) -> Router {
             "/api/v1/bots/{bot_id}/loadout",
             get(get_bot_loadout).put(put_bot_loadout),
         )
-        .route("/api/v1/bots/{bot_id}/heartbeat/pulse", post(pulse_heartbeat))
+        .route(
+            "/api/v1/bots/{bot_id}/heartbeat/pulse",
+            post(pulse_heartbeat),
+        )
         .layer(middleware::from_fn(enforce_extensions_safety))
         .with_state(state)
 }
@@ -98,7 +101,11 @@ fn now_utc() -> DateTime<Utc> {
     DateTime::<Utc>::from(SystemTime::now())
 }
 
-fn require_session(auth: &AuthState, headers: &HeaderMap, instance: &str) -> Result<crate::auth::Session, Response> {
+fn require_session(
+    auth: &AuthState,
+    headers: &HeaderMap,
+    instance: &str,
+) -> Result<crate::auth::Session, Response> {
     let Some(session) = crate::routes::authenticated_session(auth, headers) else {
         let mut resp = ProblemDetails::unauthorized(instance).into_response();
         apply_no_store_headers(&mut resp);
@@ -109,7 +116,8 @@ fn require_session(auth: &AuthState, headers: &HeaderMap, instance: &str) -> Res
         .iter()
         .any(|claimed| claimed.trim() != session.principal.principal_id)
     {
-        let mut resp = ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response();
+        let mut resp =
+            ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response();
         apply_no_store_headers(&mut resp);
         return Err(resp);
     }
@@ -173,9 +181,16 @@ fn slugify_catalog_id(prefix: &str, name: &str) -> String {
         }
     }
     let trimmed = slug.trim_matches('_');
-    let base = if trimmed.is_empty() { "custom" } else { trimmed };
+    let base = if trimmed.is_empty() {
+        "custom"
+    } else {
+        trimmed
+    };
     let nonce = now_utc().timestamp_millis() % 100_000;
-    format!("{prefix}_{}_{nonce}", base.chars().take(36).collect::<String>())
+    format!(
+        "{prefix}_{}_{nonce}",
+        base.chars().take(36).collect::<String>()
+    )
 }
 
 fn valid_avatar_id(raw: &str) -> String {
@@ -333,7 +348,10 @@ async fn delete_skill(
         return resp;
     }
     match state.extensions.delete_skill(&id).await {
-        Ok(true) => json_ok(StatusCode::OK, &serde_json::json!({ "deleted": true, "id": id })),
+        Ok(true) => json_ok(
+            StatusCode::OK,
+            &serde_json::json!({ "deleted": true, "id": id }),
+        ),
         Ok(false) => not_found("Skill not found."),
         Err(err) => internal_err(&err),
     }
@@ -445,7 +463,10 @@ async fn delete_plugin(
         return resp;
     }
     match state.extensions.delete_plugin(&id).await {
-        Ok(true) => json_ok(StatusCode::OK, &serde_json::json!({ "deleted": true, "id": id })),
+        Ok(true) => json_ok(
+            StatusCode::OK,
+            &serde_json::json!({ "deleted": true, "id": id }),
+        ),
         Ok(false) => not_found("Plugin not found."),
         Err(err) => internal_err(&err),
     }
@@ -603,7 +624,10 @@ async fn delete_mcp(
         return resp;
     }
     match state.extensions.delete_mcp(&id).await {
-        Ok(true) => json_ok(StatusCode::OK, &serde_json::json!({ "deleted": true, "id": id })),
+        Ok(true) => json_ok(
+            StatusCode::OK,
+            &serde_json::json!({ "deleted": true, "id": id }),
+        ),
         Ok(false) => not_found("MCP server not found."),
         Err(err) => internal_err(&err),
     }
@@ -721,7 +745,11 @@ async fn build_full_bot_loadout_response(
         current_version: detail.bot.current_version,
         revision: detail.bot.revision,
         effective_tool_ids: resolved.effective_tool_ids.into_iter().collect(),
-        effective_skill_ids: resolved.effective_skills.into_iter().map(|s| s.id).collect(),
+        effective_skill_ids: resolved
+            .effective_skills
+            .into_iter()
+            .map(|s| s.id)
+            .collect(),
         effective_mcp_ids: resolved.effective_mcps.into_iter().map(|m| m.id).collect(),
         loadout: resolved.loadout,
     })
@@ -836,7 +864,10 @@ async fn put_bot_loadout(
 
     if def_changed {
         let summary_text = if next_instructions.chars().count() > 180 {
-            format!("{}…", next_instructions.chars().take(177).collect::<String>())
+            format!(
+                "{}…",
+                next_instructions.chars().take(177).collect::<String>()
+            )
         } else {
             next_instructions.clone()
         };
@@ -868,7 +899,7 @@ async fn put_bot_loadout(
             .parsed_output_types()
             .unwrap_or_default();
 
-        let Ok(operator_principal_id) = PrincipalId::parse(&session.principal.principal_id) else {
+        let Ok(operator_principal_id) = PrincipalId::parse(session.principal.principal_id) else {
             return internal_err("Invalid operator principal_id.");
         };
 
@@ -954,9 +985,10 @@ async fn put_bot_loadout(
         };
         loadout.heartbeat = BotHeartbeatConfig {
             enabled: hb.enabled,
-            interval_seconds: hb
-                .interval_seconds
-                .clamp(MIN_HEARTBEAT_INTERVAL_SECONDS, MAX_HEARTBEAT_INTERVAL_SECONDS),
+            interval_seconds: hb.interval_seconds.clamp(
+                MIN_HEARTBEAT_INTERVAL_SECONDS,
+                MAX_HEARTBEAT_INTERVAL_SECONDS,
+            ),
             prompt: hb.prompt.trim().chars().take(1_000).collect(),
             suppress_noop: hb.suppress_noop,
             status: next_status,

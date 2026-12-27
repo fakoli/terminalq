@@ -119,7 +119,8 @@ async fn send_json(
     let payload = if bytes.is_empty() {
         json!(null)
     } else {
-        serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }))
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }))
     };
     (status, cache_control, payload)
 }
@@ -131,8 +132,14 @@ async fn catalog_and_loadouts_require_auth_and_seed_starter_defaults() {
     // Unauthenticated requests are rejected fail-closed.
     let (status, _, _) = send_json(&harness.app, None, Method::GET, "/api/v1/catalog", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let (status, _, _) =
-        send_json(&harness.app, None, Method::GET, "/api/v1/bot-loadouts", None).await;
+    let (status, _, _) = send_json(
+        &harness.app,
+        None,
+        Method::GET,
+        "/api/v1/bot-loadouts",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     // Authenticated catalog returns seeded tools, skills, plugins, and MCPs with no-store.
@@ -220,7 +227,11 @@ async fn catalog_crud_and_bot_loadout_updates_persist_and_version_bot() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "create bot response: {created_bot}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create bot response: {created_bot}"
+    );
     let bot_id = created_bot["bot"]["bot_id"]
         .as_str()
         .expect("created bot_id")
@@ -317,7 +328,10 @@ async fn catalog_crud_and_bot_loadout_updates_persist_and_version_bot() {
     );
     assert_eq!(after["loadout"]["attributes"]["tool_initiative"], json!(95));
     assert_eq!(after["loadout"]["heartbeat"]["enabled"], json!(true));
-    assert_eq!(after["loadout"]["heartbeat"]["interval_seconds"], json!(300));
+    assert_eq!(
+        after["loadout"]["heartbeat"]["interval_seconds"],
+        json!(300)
+    );
     assert!(
         after["current_version"].as_u64().unwrap_or(0) > before_version,
         "editing instructions/name must publish a new immutable bot version"

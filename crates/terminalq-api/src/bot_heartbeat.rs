@@ -126,7 +126,8 @@ async fn run_due_heartbeats_tick(
             continue;
         }
         // Only run background heartbeats for active bots attached to at least one active room.
-        let Ok(Some(room_id)) = find_primary_active_room_for_bot(pool, &loadout.bot_id).await else {
+        let Ok(Some(room_id)) = find_primary_active_room_for_bot(pool, &loadout.bot_id).await
+        else {
             continue;
         };
         if !is_room_idle_for_heartbeat(pool, &room_id, now).await {
@@ -380,9 +381,9 @@ pub async fn execute_bot_heartbeat_pulse(
         .or_else(|| content_raw.trim().strip_prefix("```"))
         .map(|s| s.trim().trim_end_matches("```").trim())
         .unwrap_or(content_raw.trim());
-    let decision: Value = serde_json::from_str(cleaned).unwrap_or_else(|_| {
-        json!({ "actionable": false, "summary": "Unparseable heartbeat check", "message": "" })
-    });
+    let decision: Value = serde_json::from_str(cleaned).unwrap_or_else(
+        |_| json!({ "actionable": false, "summary": "Unparseable heartbeat check", "message": "" }),
+    );
 
     let actionable = decision
         .get("actionable")
@@ -590,14 +591,10 @@ mod tests {
         .await
         .expect("authorized bot must pass");
 
-        let non_member_err = verify_bot_heartbeat_room_authorization(
-            &pool,
-            &room_id,
-            "bot_mara",
-            "prn_mara_bot",
-        )
-        .await
-        .expect_err("non-member bot must fail closed");
+        let non_member_err =
+            verify_bot_heartbeat_room_authorization(&pool, &room_id, "bot_mara", "prn_mara_bot")
+                .await
+                .expect_err("non-member bot must fail closed");
         assert!(non_member_err.contains("not an active member"));
 
         // 3. Idle check queries `room_messages` cleanly and respects 30s human grace window.

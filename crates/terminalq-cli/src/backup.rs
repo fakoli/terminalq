@@ -567,6 +567,7 @@ impl Drop for PrivateWorkspace {
 /// every supported existing upgrade first retains and re-verifies a durable
 /// recovery artifact. A failed migration restores that artifact before startup
 /// reports failure.
+#[allow(clippy::result_large_err)]
 pub async fn initialize_application_store(
     store: &Path,
 ) -> Result<StoreInitializationReceipt, StoreInitializationError> {
@@ -591,6 +592,7 @@ pub async fn initialize_application_store(
 /// ledger, and loads owner principals all inside a single exclusive
 /// [`StoreMaintenanceLock`] scope with `busy_timeout`, preventing any unlocked write
 /// window between schema migration and ledger synchronization.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn initialize_application_store_and_sync_ledger(
     store: &Path,
 ) -> Result<(StoreInitializationReceipt, Vec<String>), StoreInitializationError> {
@@ -652,6 +654,7 @@ pub(crate) async fn initialize_application_store_and_sync_ledger(
 /// A pinned read transaction keeps the opened store observable to restore for
 /// the whole handoff, so replacement cannot interleave between initialization
 /// and server ownership.
+#[allow(clippy::result_large_err)]
 pub async fn initialize_application_store_for_runtime(
     store: &Path,
 ) -> Result<(StoreInitializationReceipt, CoordinatedStorePool), StoreInitializationError> {
@@ -754,6 +757,7 @@ pub async fn initialize_application_store_for_runtime(
     ))
 }
 
+#[allow(clippy::result_large_err)]
 async fn initialize_application_store_locked(
     store: &Path,
 ) -> Result<(StoreInitializationReceipt, OpenedStoreIdentity), StoreInitializationError> {
@@ -833,6 +837,7 @@ async fn initialize_application_store_locked(
     Ok((receipt, store_identity))
 }
 
+#[allow(clippy::result_large_err)]
 async fn initialize_upgrade_locked(
     store_identity: &OpenedStoreIdentity,
     source_version: u32,

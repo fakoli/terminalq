@@ -40,7 +40,8 @@ pub const DEFAULT_EGRESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Default total timeout for outbound bot tool/web requests.
 pub const DEFAULT_EGRESS_TOTAL_TIMEOUT: Duration = Duration::from_secs(12);
 /// Default User-Agent sent by TerminalQ live bot tools.
-pub const DEFAULT_BOT_TOOL_USER_AGENT: &str = "TerminalQ-Bot/0.1 (read-only research; +https://github.com/fakoli/terminalq)";
+pub const DEFAULT_BOT_TOOL_USER_AGENT: &str =
+    "TerminalQ-Bot/0.1 (read-only research; +https://github.com/fakoli/terminalq)";
 
 const BLOCKED_HOST_SUFFIXES: &[&str] = &[
     ".ts.net",
@@ -501,9 +502,7 @@ pub fn evaluate_url_against_policy(
             if !allowed {
                 return Err(EgressDenial::new(
                     "domain_not_allowlisted",
-                    format!(
-                        "Host '{host}' is not in this bot's allowed domains list."
-                    ),
+                    format!("Host '{host}' is not in this bot's allowed domains list."),
                 ));
             }
         }
@@ -601,7 +600,10 @@ pub async fn build_hardened_client_for_target(
     }
 
     builder.build().map_err(|_| {
-        EgressDenial::new("http_client_error", "Failed to initialize hardened HTTP client.")
+        EgressDenial::new(
+            "http_client_error",
+            "Failed to initialize hardened HTTP client.",
+        )
     })
 }
 
@@ -636,7 +638,12 @@ mod tests {
             assert!(!is_public_unicast_ip(ip), "{raw} must be blocked");
         }
 
-        let allowed = ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"];
+        let allowed = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+        ];
         for raw in allowed {
             let ip: IpAddr = raw.parse().expect("valid ip");
             assert!(is_public_unicast_ip(ip), "{raw} must be allowed");
@@ -658,14 +665,24 @@ mod tests {
     #[test]
     fn allowlist_and_denylist_match_exact_and_subdomains() {
         let allow = BotEgressPolicy::allowlist(["sec.gov", "https://fred.stlouisfed.org/graph"]);
-        assert!(evaluate_url_against_policy("https://data.sec.gov/submissions/CIK0000320193.json", &allow, false).is_ok());
+        assert!(
+            evaluate_url_against_policy(
+                "https://data.sec.gov/submissions/CIK0000320193.json",
+                &allow,
+                false
+            )
+            .is_ok()
+        );
         assert!(evaluate_url_against_policy("https://sec.gov/edgar", &allow, false).is_ok());
         assert!(evaluate_url_against_policy("https://evilsec.gov/edgar", &allow, false).is_err());
         assert!(evaluate_url_against_policy("https://example.com/", &allow, false).is_err());
 
         let deny = BotEgressPolicy::denylist(["reddit.com", "x.com"]);
         assert!(evaluate_url_against_policy("https://reuters.com/markets", &deny, false).is_ok());
-        assert!(evaluate_url_against_policy("https://old.reddit.com/r/investing", &deny, false).is_err());
+        assert!(
+            evaluate_url_against_policy("https://old.reddit.com/r/investing", &deny, false)
+                .is_err()
+        );
         assert!(evaluate_url_against_policy("https://x.com/user", &deny, false).is_err());
         assert!(evaluate_url_against_policy("https://node.example.ts.net/", &deny, false).is_err());
         assert!(evaluate_url_against_policy("http://reuters.com/markets", &deny, false).is_err());
@@ -678,7 +695,11 @@ mod tests {
             .expect_err("must block public web when internet disabled");
         assert_eq!(err.code, "internet_disabled");
 
-        assert!(evaluate_url_against_policy("http://127.0.0.1:8787/mcp", &local_only, true).is_ok());
-        assert!(evaluate_url_against_policy("http://127.0.0.1:8787/mcp", &local_only, false).is_err());
+        assert!(
+            evaluate_url_against_policy("http://127.0.0.1:8787/mcp", &local_only, true).is_ok()
+        );
+        assert!(
+            evaluate_url_against_policy("http://127.0.0.1:8787/mcp", &local_only, false).is_err()
+        );
     }
 }

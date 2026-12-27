@@ -1421,11 +1421,7 @@ fn validate_openapi_health_schema(body: &Value) -> Result<(), String> {
     ];
     let actual: BTreeSet<&str> = object.keys().map(String::as_str).collect();
     let req_set: BTreeSet<&str> = required.into_iter().collect();
-    let allowed: BTreeSet<&str> = req_set
-        .iter()
-        .copied()
-        .chain(optional.into_iter())
-        .collect();
+    let allowed: BTreeSet<&str> = req_set.iter().copied().chain(optional).collect();
     let missing: Vec<&str> = req_set.difference(&actual).copied().collect();
     let extras: Vec<&str> = actual.difference(&allowed).copied().collect();
     if !missing.is_empty() || !extras.is_empty() {

@@ -4387,9 +4387,7 @@ fn derive_friendly_handle(display_name: &str, principal_id: &str) -> String {
 }
 
 pub(crate) fn derive_member_handle(principal_id: &str) -> String {
-    let base = principal_id
-        .strip_prefix("prn_")
-        .unwrap_or(principal_id);
+    let base = principal_id.strip_prefix("prn_").unwrap_or(principal_id);
     let base = base
         .strip_suffix("_bot")
         .or_else(|| base.strip_suffix("_human"))

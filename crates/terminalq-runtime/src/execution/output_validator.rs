@@ -784,9 +784,10 @@ impl OutputValidator {
         // 1. Validate summary text safety and non-blankness.
         validate_safe_claim_text("summary", &draft.summary, &mut issues);
 
-        let conversational_no_tool_evidence = self.policy.allow_conversational_without_tool_evidence
-            && context.evidence.is_empty()
-            && output_type == BotOutputType::Contribution;
+        let conversational_no_tool_evidence =
+            self.policy.allow_conversational_without_tool_evidence
+                && context.evidence.is_empty()
+                && output_type == BotOutputType::Contribution;
 
         // 2. Validate top-level citations and build cited authorized evidence set.
         let mut cited_evidence_ids = BTreeSet::new();

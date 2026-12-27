@@ -351,8 +351,9 @@ async fn http_jsonrpc_call(
         ));
     }
 
-    let body_text = std::str::from_utf8(&bytes)
-        .map_err(|_| McpBridgeError::new("mcp_invalid_utf8", "MCP response was not valid UTF-8."))?;
+    let body_text = std::str::from_utf8(&bytes).map_err(|_| {
+        McpBridgeError::new("mcp_invalid_utf8", "MCP response was not valid UTF-8.")
+    })?;
 
     let parsed = if content_type.contains("text/event-stream") {
         parse_sse_jsonrpc_message(body_text)?
@@ -452,9 +453,7 @@ fn validate_stdio_executable_against(exe: &str, allowlist: &[&str]) -> Result<()
     if !allowed {
         return Err(McpBridgeError::new(
             "mcp_stdio_not_allowed",
-            format!(
-                "Stdio executable '{trimmed}' is not in TERMINALQ_MCP_STDIO_ALLOWLIST."
-            ),
+            format!("Stdio executable '{trimmed}' is not in TERMINALQ_MCP_STDIO_ALLOWLIST."),
         ));
     }
     Ok(())
@@ -502,11 +501,11 @@ fn stdio_exchange_with_allowlist(
     let mut child = sanitized_stdio_command_with_allowlist(config, allowlist)?
         .spawn()
         .map_err(|err| {
-        McpBridgeError::new(
-            "mcp_spawn_failed",
-            format!("Could not launch stdio MCP command: {err}"),
-        )
-    })?;
+            McpBridgeError::new(
+                "mcp_spawn_failed",
+                format!("Could not launch stdio MCP command: {err}"),
+            )
+        })?;
 
     let timeout = clamped_timeout(config.timeout_ms);
     let mut stdin = child
@@ -1036,13 +1035,14 @@ for line in sys.stdin:
         assert_eq!(unallowed_err.code, "mcp_stdio_not_allowed");
 
         // Test discovery & call using explicit allowlist helper (safe under #![forbid(unsafe_code)]).
-        let tools = stdio_discover_with_allowlist(&cfg, &["python3"])
-            .expect("allowlisted stdio discover");
+        let tools =
+            stdio_discover_with_allowlist(&cfg, &["python3"]).expect("allowlisted stdio discover");
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "echo_note");
 
-        let out = stdio_call_with_allowlist(&cfg, "echo_note", &json!({"note": "rates"}), &["python3"])
-            .expect("allowlisted stdio call");
+        let out =
+            stdio_call_with_allowlist(&cfg, "echo_note", &json!({"note": "rates"}), &["python3"])
+                .expect("allowlisted stdio call");
         assert_eq!(out.text, "ECHO:rates");
     }
 }

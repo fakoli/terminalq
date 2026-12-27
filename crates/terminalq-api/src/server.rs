@@ -693,7 +693,8 @@ pub async fn initialize_services_with_ownership_and_preferences(
         custom_executor: None,
         scheduler_config: match config.mode {
             crate::config::Mode::Live => SchedulerConfig {
-                coordinator_synthesis_policy: CoordinatorSynthesisPolicy::OnlyWhenCoordinatorPlanned,
+                coordinator_synthesis_policy:
+                    CoordinatorSynthesisPolicy::OnlyWhenCoordinatorPlanned,
                 ..SchedulerConfig::default()
             },
             crate::config::Mode::Synthetic => SchedulerConfig::default(),

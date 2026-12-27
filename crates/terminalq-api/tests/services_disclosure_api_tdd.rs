@@ -903,7 +903,7 @@ async fn services_rest_lifecycle_revocation_cache_invalidation_and_per_principal
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri(&format!("/api/v1/rooms/{room_id}/events"))
+                .uri(format!("/api/v1/rooms/{room_id}/events"))
                 .header(HOST, LOOPBACK_HOST)
                 .header(COOKIE, &h.owner_cookie)
                 .header("Last-Event-ID", "1")

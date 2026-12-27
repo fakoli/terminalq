@@ -559,21 +559,17 @@ async fn accept_invitation(
     };
     let actor_for_grant = actor.clone();
     let now_for_grant = state.now_utc_string();
-    let command = match build_accept_invitation_command(
-        invitation_id,
-        actor,
-        request,
-        now_for_grant.clone(),
-    ) {
-        Ok(command) => command,
-        Err(errors) => return ProblemDetails::validation(&instance, errors).into_response(),
-    };
+    let command =
+        match build_accept_invitation_command(invitation_id, actor, request, now_for_grant.clone())
+        {
+            Ok(command) => command,
+            Err(errors) => return ProblemDetails::validation(&instance, errors).into_response(),
+        };
     match state.store.accept_invitation(command).await {
         Ok(result) => {
             if result.member.kind == "bot"
                 && actor_for_grant.as_str() != result.member.principal_id
-            {
-                if ensure_operator_accepted_bot_room_grant(
+                && ensure_operator_accepted_bot_room_grant(
                     state.store.pool(),
                     &result.room_id,
                     &result.member.principal_id,
@@ -583,9 +579,8 @@ async fn accept_invitation(
                 )
                 .await
                 .is_err()
-                {
-                    return ProblemDetails::internal(&instance).into_response();
-                }
+            {
+                return ProblemDetails::internal(&instance).into_response();
             }
             routes::json_response(StatusCode::OK, result)
         }

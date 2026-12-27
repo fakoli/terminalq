@@ -209,10 +209,7 @@ impl BotLoadoutRecord {
             internet_enabled: false,
             egress_mode: EgressMode::Denylist,
             egress_domains: Vec::new(),
-            tool_ids: vec![
-                "document_retrieve".to_owned(),
-                LIVE_TOOL_CALC.to_owned(),
-            ],
+            tool_ids: vec!["document_retrieve".to_owned(), LIVE_TOOL_CALC.to_owned()],
             skill_ids: Vec::new(),
             plugin_ids: Vec::new(),
             mcp_ids: Vec::new(),
@@ -266,12 +263,18 @@ impl ResolvedBotLoadout {
         if attrs.depth >= 80 {
             directives.push("High Depth: Provide structured multi-factor analysis, second-order effects, and concrete catalysts.".to_owned());
         } else if attrs.depth <= 35 {
-            directives.push("Concise Mode: Keep responses crisp, direct, and limited to the core takeaway.".to_owned());
+            directives.push(
+                "Concise Mode: Keep responses crisp, direct, and limited to the core takeaway."
+                    .to_owned(),
+            );
         }
         if attrs.skepticism >= 80 {
             directives.push("High Skepticism: Actively stress-test assumptions, highlight tail risks, and surface counter-arguments.".to_owned());
         } else if attrs.skepticism <= 35 {
-            directives.push("Constructive Posture: Focus on helpful synthesis and actionable paths forward.".to_owned());
+            directives.push(
+                "Constructive Posture: Focus on helpful synthesis and actionable paths forward."
+                    .to_owned(),
+            );
         }
         if self.loadout.internet_enabled {
             let egress_desc = match self.loadout.egress_mode {
@@ -283,8 +286,12 @@ impl ResolvedBotLoadout {
                         self.loadout.egress_domains.join(", ")
                     }
                 ),
-                EgressMode::Denylist => "Internet Access enabled (public web with SSRF guard).".to_owned(),
-                EgressMode::Unrestricted => "Internet Access enabled (public web with SSRF guard).".to_owned(),
+                EgressMode::Denylist => {
+                    "Internet Access enabled (public web with SSRF guard).".to_owned()
+                }
+                EgressMode::Unrestricted => {
+                    "Internet Access enabled (public web with SSRF guard).".to_owned()
+                }
             };
             directives.push(egress_desc);
         }
@@ -521,7 +528,11 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
     updated_at TEXT NOT NULL
 );
 "#;
-        for stmt in schema_sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        for stmt in schema_sql
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             sqlx::query(stmt)
                 .execute(&self.pool)
                 .await
@@ -531,7 +542,8 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
     }
 
     async fn seed_defaults(&self) -> Result<(), String> {
-        let now = DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Secs, true);
+        let now =
+            DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Secs, true);
 
         let starter_skills = [
             (
@@ -619,14 +631,23 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
                 ],
                 vec!["skill_macro_regime", "skill_web_verification"],
                 Vec::<&str>::new(),
-                vec!["fred.stlouisfed.org", "federalreserve.gov", "finance.yahoo.com", "reuters.com"],
+                vec![
+                    "fred.stlouisfed.org",
+                    "federalreserve.gov",
+                    "finance.yahoo.com",
+                    "reuters.com",
+                ],
             ),
             (
                 "plugin_sec_research",
                 "SEC Filings Pack",
                 "fundamentals",
                 "Equips SEC EDGAR filing lookups, HTTPS page reader, local documents, and SEC Deep Read skill.",
-                vec![LIVE_TOOL_SEC_EDGAR, LIVE_TOOL_WEB_FETCH, "document_retrieve"],
+                vec![
+                    LIVE_TOOL_SEC_EDGAR,
+                    LIVE_TOOL_WEB_FETCH,
+                    "document_retrieve",
+                ],
                 vec!["skill_sec_filings"],
                 Vec::<&str>::new(),
                 vec!["sec.gov", "data.sec.gov", "www.sec.gov"],
@@ -864,7 +885,10 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
         )
         .bind(&loadout.bot_id)
         .bind(&loadout.avatar_character)
-        .bind(serde_json::to_string(&loadout.attributes.clamped()).unwrap_or_else(|_| "{}".to_owned()))
+        .bind(
+            serde_json::to_string(&loadout.attributes.clamped())
+                .unwrap_or_else(|_| "{}".to_owned()),
+        )
         .bind(i64::from(loadout.internet_enabled))
         .bind(loadout.egress_mode.as_str())
         .bind(serde_json::to_string(&loadout.egress_domains).unwrap_or_else(|_| "[]".to_owned()))
@@ -912,7 +936,10 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
         Ok(rows.into_iter().map(row_to_skill).collect())
     }
 
-    pub async fn upsert_skill(&self, record: &CatalogSkillRecord) -> Result<CatalogSkillRecord, String> {
+    pub async fn upsert_skill(
+        &self,
+        record: &CatalogSkillRecord,
+    ) -> Result<CatalogSkillRecord, String> {
         sqlx::query(
             "INSERT INTO catalog_skills \
              (id, name, category, summary, prompt_markdown, tags_json, builtin, enabled, created_at, updated_at) \
@@ -988,7 +1015,10 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
         Ok(row.map(row_to_plugin))
     }
 
-    pub async fn upsert_plugin(&self, record: &CatalogPluginRecord) -> Result<CatalogPluginRecord, String> {
+    pub async fn upsert_plugin(
+        &self,
+        record: &CatalogPluginRecord,
+    ) -> Result<CatalogPluginRecord, String> {
         sqlx::query(
             "INSERT INTO catalog_plugins \
              (id, name, category, summary, tool_ids_json, skill_ids_json, mcp_ids_json, default_domains_json, builtin, enabled, created_at, updated_at) \
@@ -1140,18 +1170,22 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
         match row {
             Some(r) => Ok(row_to_loadout(r)),
             None => {
-                let now = DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Secs, true);
+                let now = DateTime::<Utc>::from(SystemTime::now())
+                    .to_rfc3339_opts(SecondsFormat::Secs, true);
                 Ok(BotLoadoutRecord::default_for_bot(bot_id, &now))
             }
         }
     }
 
-    pub async fn upsert_bot_loadout(&self, loadout: &BotLoadoutRecord) -> Result<BotLoadoutRecord, String> {
+    pub async fn upsert_bot_loadout(
+        &self,
+        loadout: &BotLoadoutRecord,
+    ) -> Result<BotLoadoutRecord, String> {
         let normalized_domains = normalize_domain_list(loadout.egress_domains.iter().cloned());
-        let clamped_interval = loadout
-            .heartbeat
-            .interval_seconds
-            .clamp(MIN_HEARTBEAT_INTERVAL_SECONDS, MAX_HEARTBEAT_INTERVAL_SECONDS);
+        let clamped_interval = loadout.heartbeat.interval_seconds.clamp(
+            MIN_HEARTBEAT_INTERVAL_SECONDS,
+            MAX_HEARTBEAT_INTERVAL_SECONDS,
+        );
         let hb_status = if !loadout.heartbeat.enabled {
             "off"
         } else if loadout.heartbeat.status == "paused" {
@@ -1193,7 +1227,10 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
         )
         .bind(&loadout.bot_id)
         .bind(&loadout.avatar_character)
-        .bind(serde_json::to_string(&loadout.attributes.clamped()).unwrap_or_else(|_| "{}".to_owned()))
+        .bind(
+            serde_json::to_string(&loadout.attributes.clamped())
+                .unwrap_or_else(|_| "{}".to_owned()),
+        )
         .bind(i64::from(loadout.internet_enabled))
         .bind(loadout.egress_mode.as_str())
         .bind(serde_json::to_string(&normalized_domains).unwrap_or_else(|_| "[]".to_owned()))
@@ -1244,7 +1281,10 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
         )
         .bind(&default_row.bot_id)
         .bind(&default_row.avatar_character)
-        .bind(serde_json::to_string(&default_row.attributes.clamped()).unwrap_or_else(|_| "{}".to_owned()))
+        .bind(
+            serde_json::to_string(&default_row.attributes.clamped())
+                .unwrap_or_else(|_| "{}".to_owned()),
+        )
         .bind(i64::from(default_row.internet_enabled))
         .bind(default_row.egress_mode.as_str())
         .bind("[]")
@@ -1481,9 +1521,15 @@ mod tests {
 
         let reloaded = store.get_bot_loadout("bot_mara").await.expect("reload");
         assert_eq!(reloaded.egress_mode, EgressMode::Allowlist);
-        assert_eq!(reloaded.egress_domains, vec!["fred.stlouisfed.org".to_owned()]);
+        assert_eq!(
+            reloaded.egress_domains,
+            vec!["fred.stlouisfed.org".to_owned()]
+        );
         assert_eq!(reloaded.attributes.rigor, 99);
         assert_eq!(reloaded.heartbeat.noop_count, 1);
-        assert_eq!(reloaded.heartbeat.last_outcome.as_deref(), Some("noop: calm"));
+        assert_eq!(
+            reloaded.heartbeat.last_outcome.as_deref(),
+            Some("noop: calm")
+        );
     }
 }

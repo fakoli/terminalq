@@ -340,8 +340,13 @@ pub async fn execute_live_tool(
     if let Some(rest) = tool.strip_prefix("mcp:") {
         if let Some((mcp_id, mcp_tool_name)) = rest.split_once(':') {
             if let Some(cfg) = mcps.iter().find(|m| m.id == mcp_id) {
-                return match call_mcp_tool(cfg, mcp_tool_name, call.arguments.clone(), egress_policy)
-                    .await
+                return match call_mcp_tool(
+                    cfg,
+                    mcp_tool_name,
+                    call.arguments.clone(),
+                    egress_policy,
+                )
+                .await
                 {
                     Ok(out) => LiveToolExecutionOutcome {
                         tool_id: tool.to_owned(),
@@ -601,13 +606,8 @@ async fn execute_web_search(
     // Fallback to Wikipedia OpenSearch if DuckDuckGo returned no results (only if allowed by policy).
     if results.is_empty() {
         if let (Some(wiki_url), Some(Ok(_))) = (wiki_url_opt, wiki_allowed) {
-            if let Ok((_u, body)) = hardened_https_get(
-                wiki_url.as_str(),
-                policy,
-                "application/json",
-                None,
-            )
-            .await
+            if let Ok((_u, body)) =
+                hardened_https_get(wiki_url.as_str(), policy, "application/json", None).await
             {
                 if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&body) {
                     let titles = arr.get(1).and_then(Value::as_array);
@@ -616,11 +616,7 @@ async fn execute_web_search(
                     if let (Some(ts), Some(us)) = (titles, urls) {
                         for (idx, t) in ts.iter().enumerate() {
                             let title = t.as_str().unwrap_or("").to_owned();
-                            let url = us
-                                .get(idx)
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
+                            let url = us.get(idx).and_then(Value::as_str).unwrap_or("").to_owned();
                             let desc = descs
                                 .and_then(|d| d.get(idx))
                                 .and_then(Value::as_str)
@@ -676,11 +672,7 @@ async fn execute_web_fetch(
     policy: &BotEgressPolicy,
     started: Instant,
 ) -> LiveToolExecutionOutcome {
-    let raw_url = args
-        .get("url")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
+    let raw_url = args.get("url").and_then(Value::as_str).unwrap_or("").trim();
     if raw_url.is_empty() {
         return failed_outcome(
             LIVE_TOOL_WEB_FETCH,
@@ -692,7 +684,14 @@ async fn execute_web_fetch(
         );
     }
 
-    match hardened_https_get(raw_url, policy, "text/html, text/plain, application/json", None).await {
+    match hardened_https_get(
+        raw_url,
+        policy,
+        "text/html, text/plain, application/json",
+        None,
+    )
+    .await
+    {
         Ok((final_url, body)) => {
             let text = extract_readable_text(&body, MAX_EXTRACTED_PAGE_CHARS);
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -749,9 +748,8 @@ async fn execute_market_quotes(
         );
     }
 
-    let url = format!(
-        "https://query1.finance.yahoo.com/v8/finance/chart/{raw_sym}?interval=1d&range=5d"
-    );
+    let url =
+        format!("https://query1.finance.yahoo.com/v8/finance/chart/{raw_sym}?interval=1d&range=5d");
     match hardened_https_get(
         &url,
         policy,
@@ -809,8 +807,12 @@ async fn execute_market_quotes(
                         "{long_name} ({raw_sym}) on {exchange}: {p:.2} {currency} (change {delta:+.2}, {pct:+.2}% vs prior close {pc:.2} {currency})."
                     )
                 }
-                (Some(p), _) => format!("{long_name} ({raw_sym}) on {exchange}: {p:.2} {currency}."),
-                _ => format!("Quote metadata retrieved for {raw_sym}, but price field was unavailable."),
+                (Some(p), _) => {
+                    format!("{long_name} ({raw_sym}) on {exchange}: {p:.2} {currency}.")
+                }
+                _ => format!(
+                    "Quote metadata retrieved for {raw_sym}, but price field was unavailable."
+                ),
             };
 
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -890,10 +892,8 @@ async fn execute_fred_macro(
             let tail_start = obs.len().saturating_sub(6);
             let recent = &obs[tail_start..];
             let (latest_date, latest_val) = recent[recent.len() - 1];
-            let recent_lines: Vec<String> = recent
-                .iter()
-                .map(|(d, v)| format!("{d}: {v}"))
-                .collect();
+            let recent_lines: Vec<String> =
+                recent.iter().map(|(d, v)| format!("{d}: {v}")).collect();
             let content = format!(
                 "FRED series {series_id} latest observation: {latest_val} as of {latest_date}.\nRecent observations:\n{}",
                 recent_lines.join("\n")
@@ -951,20 +951,20 @@ async fn execute_sec_edgar(
 
     let sec_ua = Some("TerminalQ-Research/0.1 (research@example.test)");
     let tickers_url = "https://www.sec.gov/files/company_tickers.json";
-    let tickers_body = match hardened_https_get(tickers_url, policy, "application/json", sec_ua).await
-    {
-        Ok((_u, body)) => body,
-        Err(denial) => {
-            return failed_outcome(
-                LIVE_TOOL_SEC_EDGAR,
-                denial.code,
-                "SEC EDGAR",
-                tickers_url,
-                denial.message,
-                started,
-            );
-        }
-    };
+    let tickers_body =
+        match hardened_https_get(tickers_url, policy, "application/json", sec_ua).await {
+            Ok((_u, body)) => body,
+            Err(denial) => {
+                return failed_outcome(
+                    LIVE_TOOL_SEC_EDGAR,
+                    denial.code,
+                    "SEC EDGAR",
+                    tickers_url,
+                    denial.message,
+                    started,
+                );
+            }
+        };
 
     let Ok(tickers_json) = serde_json::from_str::<Value>(&tickers_body) else {
         return failed_outcome(
@@ -1037,8 +1037,8 @@ async fn execute_sec_edgar(
             )];
             if let (Some(fs), Some(ds)) = (forms, dates) {
                 let mut shown = 0usize;
-                for idx in 0..fs.len() {
-                    let form = fs[idx].as_str().unwrap_or("");
+                for (idx, form_val) in fs.iter().enumerate() {
+                    let form = form_val.as_str().unwrap_or("");
                     if matches!(form, "10-K" | "10-Q" | "8-K" | "20-F" | "6-K" | "DEF 14A") {
                         let date = ds.get(idx).and_then(Value::as_str).unwrap_or("unknown");
                         let acc = accessions

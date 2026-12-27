@@ -1369,7 +1369,9 @@ impl ServerRuntimeExecutor {
                 self.bot_extensions.as_ref(),
                 self.local_anvil_endpoint_url.as_deref(),
             ) {
-                if let Ok(resolved) = ext.resolve_bot_loadout(bot_definition.bot_id().as_str()).await
+                if let Ok(resolved) = ext
+                    .resolve_bot_loadout(bot_definition.bot_id().as_str())
+                    .await
                 {
                     let trigger_body = messages
                         .iter()
@@ -1397,7 +1399,10 @@ impl ServerRuntimeExecutor {
                     let should_plan_tools = has_live_web_tool
                         || has_mcp_tools
                         || (has_calc_tool && prompt_has_calculation_cue(trigger_body));
-                    if should_plan_tools && !trigger_body.trim().is_empty() && !lifecycle.is_cancelled() {
+                    if should_plan_tools
+                        && !trigger_body.trim().is_empty()
+                        && !lifecycle.is_cancelled()
+                    {
                         let mcp_configs: Vec<_> = resolved
                             .effective_mcps
                             .iter()

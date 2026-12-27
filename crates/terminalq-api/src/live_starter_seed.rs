@@ -13,6 +13,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::auth::{LOCAL_OWNER_DISPLAY_NAME, LOCAL_OWNER_PRINCIPAL_ID};
 use sqlx::SqlitePool;
 use terminalq_domain::bot::{
     BotCapability, BotId, BotOutputType, BotVersion, DEFAULT_LOCAL_ENDPOINT_ID, HarnessId,
@@ -31,7 +32,6 @@ use terminalq_store::runtime_bots::{
     ProcessingDestinationRecord, ProcessingPolicyRecord, PublishBotVersionCommand,
     RegisterBotCommand, RuntimeBotStore, RuntimeBotStoreError, UpsertBotRoomGrantCommand,
 };
-use crate::auth::{LOCAL_OWNER_DISPLAY_NAME, LOCAL_OWNER_PRINCIPAL_ID};
 
 pub const GENERAL_ASSISTANT_BOT_ID: &str = "bot_general_assistant";
 pub const GENERAL_ASSISTANT_PRINCIPAL_ID: &str = "prn_general_assistant_bot";
@@ -152,8 +152,7 @@ pub async fn ensure_live_starter_workspace(
     configured_model_id: Option<&str>,
     now_utc: &str,
 ) -> Result<LiveStarterSeedReport, String> {
-    let owner_id =
-        PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).map_err(|err| err.to_string())?;
+    let owner_id = PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).map_err(|err| err.to_string())?;
     let model_id = configured_model_id
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -261,10 +260,7 @@ pub async fn ensure_live_starter_workspace(
                 }
             }
             Err(err) => {
-                return Err(format!(
-                    "failed to seed starter bot {}: {err}",
-                    spec.bot_id
-                ));
+                return Err(format!("failed to seed starter bot {}: {err}", spec.bot_id));
             }
         }
     }
@@ -284,8 +280,7 @@ pub async fn ensure_live_starter_workspace(
 
     let assistant_principal_id =
         PrincipalId::parse(GENERAL_ASSISTANT_PRINCIPAL_ID).map_err(|err| err.to_string())?;
-    let assistant_bot_id =
-        BotId::parse(GENERAL_ASSISTANT_BOT_ID).map_err(|err| err.to_string())?;
+    let assistant_bot_id = BotId::parse(GENERAL_ASSISTANT_BOT_ID).map_err(|err| err.to_string())?;
     let reply_policy = RoomReplyPolicy::new(
         RoomReplyPolicyMode::CoordinatorOptIn,
         Some(assistant_principal_id.clone()),
@@ -335,7 +330,9 @@ pub async fn ensure_live_starter_workspace(
             updated_at: now_utc.to_owned(),
         })
         .await
-        .map_err(|err| format!("failed to grant General Assistant access to default room: {err}"))?;
+        .map_err(|err| {
+            format!("failed to grant General Assistant access to default room: {err}")
+        })?;
 
     Ok(LiveStarterSeedReport {
         bots_seeded,
@@ -402,7 +399,10 @@ async fn repair_existing_live_bot_room_grants(
                 .granted_capabilities
                 .iter()
                 .any(|c| c == "publish_contribution");
-            (read_granted && !read_denied, publish_granted && !publish_denied)
+            (
+                read_granted && !read_denied,
+                publish_granted && !publish_denied,
+            )
         } else {
             // Only backfill a missing local-only room grant when the active member
             // already holds non-empty effective room permissions (legacy pre-grant
@@ -556,13 +556,10 @@ mod tests {
             .await
             .expect("migrate test store");
 
-        let first = ensure_live_starter_workspace(
-            &pool,
-            Some("test-local-model"),
-            "2026-12-27T00:00:00Z",
-        )
-        .await
-        .expect("first seed");
+        let first =
+            ensure_live_starter_workspace(&pool, Some("test-local-model"), "2026-12-27T00:00:00Z")
+                .await
+                .expect("first seed");
         assert_eq!(first.bots_seeded, 6);
         let room_id_str = first
             .default_room_id
@@ -589,13 +586,10 @@ mod tests {
         );
 
         // Second run is strictly idempotent and does not create a duplicate room.
-        let second = ensure_live_starter_workspace(
-            &pool,
-            Some("test-local-model"),
-            "2026-12-27T00:01:00Z",
-        )
-        .await
-        .expect("second seed");
+        let second =
+            ensure_live_starter_workspace(&pool, Some("test-local-model"), "2026-12-27T00:01:00Z")
+                .await
+                .expect("second seed");
         assert_eq!(second.bots_seeded, 0);
         assert!(second.default_room_id.is_none());
 
@@ -632,13 +626,10 @@ mod tests {
         assert_eq!(initial.bots_seeded, 6);
 
         // Subsequent start with a real configured model_id upgrades untouched v1 starter bots.
-        let upgraded = ensure_live_starter_workspace(
-            &pool,
-            Some("real-local-model"),
-            "2026-12-27T00:02:00Z",
-        )
-        .await
-        .expect("upgrade seed");
+        let upgraded =
+            ensure_live_starter_workspace(&pool, Some("real-local-model"), "2026-12-27T00:02:00Z")
+                .await
+                .expect("upgrade seed");
         assert_eq!(upgraded.bots_seeded, 0);
         assert!(upgraded.default_room_id.is_none());
 
@@ -682,13 +673,10 @@ mod tests {
             .await
             .expect("migrate test store");
 
-        let seeded = ensure_live_starter_workspace(
-            &pool,
-            Some("test-local-model"),
-            "2026-12-27T00:00:00Z",
-        )
-        .await
-        .expect("initial seed");
+        let seeded =
+            ensure_live_starter_workspace(&pool, Some("test-local-model"), "2026-12-27T00:00:00Z")
+                .await
+                .expect("initial seed");
         let room_id_str = seeded.default_room_id.expect("default room");
 
         // Simulate legacy Mara attachment: active member with runtime capability names only,
@@ -713,13 +701,9 @@ mod tests {
         .expect("insert room_member_details");
 
         // Re-running startup seeding must repair Mara's grant & `"room.dispatch"` permission.
-        ensure_live_starter_workspace(
-            &pool,
-            Some("test-local-model"),
-            "2026-12-27T00:02:00Z",
-        )
-        .await
-        .expect("repair seed");
+        ensure_live_starter_workspace(&pool, Some("test-local-model"), "2026-12-27T00:02:00Z")
+            .await
+            .expect("repair seed");
 
         let bot_store = RuntimeBotStore::new(pool.clone());
         let room_id = RoomId::parse(&room_id_str).expect("valid room id");

@@ -1879,6 +1879,7 @@ impl DeletionCoordinator {
 
     /// Appends a content-free integrity-chained revocation marker for a revoked
     /// bot grant or room grant.
+    #[allow(clippy::too_many_arguments)]
     pub async fn record_grant_revocation(
         &self,
         owner_principal_id: &str,
@@ -2550,23 +2551,28 @@ impl DeletionCoordinator {
 
         let memory_tombstones: HashSet<String> = tombstones
             .iter()
-            .filter_map(|(k, d)| (*k == JournalTargetKind::SavedMemory).then(|| d.clone()))
+            .filter(|(k, _)| *k == JournalTargetKind::SavedMemory)
+            .map(|(_, d)| d.clone())
             .collect();
         let room_tombstones: HashSet<String> = tombstones
             .iter()
-            .filter_map(|(k, d)| (*k == JournalTargetKind::TemporaryRoom).then(|| d.clone()))
+            .filter(|(k, _)| *k == JournalTargetKind::TemporaryRoom)
+            .map(|(_, d)| d.clone())
             .collect();
         let binding_revocations: HashSet<String> = revocations
             .iter()
-            .filter_map(|(k, d)| (*k == JournalTargetKind::ServiceBinding).then(|| d.clone()))
+            .filter(|(k, _)| *k == JournalTargetKind::ServiceBinding)
+            .map(|(_, d)| d.clone())
             .collect();
         let bot_grant_revocations: HashSet<String> = revocations
             .iter()
-            .filter_map(|(k, d)| (*k == JournalTargetKind::BotGrant).then(|| d.clone()))
+            .filter(|(k, _)| *k == JournalTargetKind::BotGrant)
+            .map(|(_, d)| d.clone())
             .collect();
         let room_grant_revocations: HashSet<String> = revocations
             .iter()
-            .filter_map(|(k, d)| (*k == JournalTargetKind::RoomGrant).then(|| d.clone()))
+            .filter(|(k, _)| *k == JournalTargetKind::RoomGrant)
+            .map(|(_, d)| d.clone())
             .collect();
 
         let mut report = ReconciliationReport {

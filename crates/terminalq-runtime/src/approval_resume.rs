@@ -146,6 +146,7 @@ pub struct ApprovalResumeCompleted {
 }
 
 /// Outcome of dispatching an `APPROVE ONCE` auto-resume request.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalResumeDispatch {
     /// No blocked `awaiting_approval` run was eligible for automatic resumption.
@@ -161,6 +162,7 @@ pub enum ApprovalResumeDispatch {
 }
 
 /// Outcome of dispatching a disclosure `approve_once` auto-resume request.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum DisclosureResumeDispatch {
     /// Blocked run resumption settled within `inline_wait`.

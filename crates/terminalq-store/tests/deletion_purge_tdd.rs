@@ -175,19 +175,16 @@ fn resolved_human(id: &str, name: &str, role: PrincipalRole) -> ResolvedCaller {
         .0
 }
 
+type HookCallLog = Arc<Mutex<Vec<(String, DeletionSurfaceKind, Vec<String>)>>>;
+
 struct RecordingHook {
-    calls: Arc<Mutex<Vec<(String, DeletionSurfaceKind, Vec<String>)>>>,
+    calls: HookCallLog,
     fail_once: Arc<AtomicBool>,
     outcome: SurfacePurgeOutcome,
 }
 
 impl RecordingHook {
-    fn succeeding(
-        outcome: SurfacePurgeOutcome,
-    ) -> (
-        Self,
-        Arc<Mutex<Vec<(String, DeletionSurfaceKind, Vec<String>)>>>,
-    ) {
+    fn succeeding(outcome: SurfacePurgeOutcome) -> (Self, HookCallLog) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         (
             Self {
@@ -199,10 +196,7 @@ impl RecordingHook {
         )
     }
 
-    fn fail_once_then_succeed() -> (
-        Self,
-        Arc<Mutex<Vec<(String, DeletionSurfaceKind, Vec<String>)>>>,
-    ) {
+    fn fail_once_then_succeed() -> (Self, HookCallLog) {
         let calls = Arc::new(Mutex::new(Vec::new()));
         (
             Self {

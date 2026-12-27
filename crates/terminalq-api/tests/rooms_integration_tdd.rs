@@ -1617,13 +1617,8 @@ async fn sse_omits_events_below_history_boundary_and_immediately_resets_on_remov
     )
     .await;
     assert_eq!(temp2_status, StatusCode::CREATED);
-    let temp2_id = RoomId::parse(
-        temp2_created["room"]["room_id"]
-            .as_str()
-            .expect("temp2 id")
-            .to_owned(),
-    )
-    .expect("room id");
+    let temp2_id = RoomId::parse(temp2_created["room"]["room_id"].as_str().expect("temp2 id"))
+        .expect("room id");
     let temp2_exp = DateTime::parse_from_rfc3339(
         temp2_created["policy"]["expires_at"]
             .as_str()

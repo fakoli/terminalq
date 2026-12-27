@@ -146,7 +146,7 @@ async fn production_app(label: &str, schedule: Option<ProgressSchedule>) -> Prod
         std::process::id()
     ));
     let config = AppConfig::new(&root, Mode::Synthetic);
-    std::fs::create_dir_all(&config.active_root()).expect("create production synthetic root");
+    std::fs::create_dir_all(config.active_root()).expect("create production synthetic root");
     std::fs::create_dir_all(&config.live_root).expect("create production live root");
     let services = initialize_services(&config)
         .await
@@ -1219,7 +1219,7 @@ async fn disconnected_submission_request_still_finalizes_staged_progress() {
             ))
             .expect("submission request"),
     );
-    let request_task = tokio::spawn(async move { request_future.await });
+    let request_task = tokio::spawn(request_future);
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
