@@ -1379,13 +1379,15 @@ pub fn extract_numeric_tokens(
             saw_explicit_unit = true;
         } else {
             let after_ws = skip_spaces(&chars, i);
-            if let Some((matched_unit, consumed)) = match_unit_suffix(&chars, i, after_ws) {
-                if saw_currency && matched_unit != NumericUnit::Currency {
+            if let Some(matched) = match_unit_suffix(&chars, i, after_ws) {
+                if saw_currency
+                    && (matched.unit != NumericUnit::Currency || matched.is_non_usd_currency)
+                {
                     unrecognized_suffix = true;
                 }
-                unit = matched_unit;
+                unit = matched.unit;
                 saw_explicit_unit = true;
-                i = consumed;
+                i = matched.consumed;
             } else if i < len && (chars[i].is_ascii_alphabetic() || chars[i] == '_') {
                 let suffix_start = i;
                 while i < len && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
@@ -1485,14 +1487,45 @@ fn looks_like_quantitative_after_underscore(chars: &[char], start: usize) -> boo
         return true;
     }
     let after_ws = skip_spaces(chars, i);
-    match_unit_suffix(chars, i, after_ws).is_some()
+    if match_unit_suffix(chars, i, after_ws).is_some() {
+        return true;
+    }
+    if i < len && chars[i].is_ascii_alphabetic() {
+        let mut suffix_end = i;
+        while suffix_end < len
+            && (chars[suffix_end].is_ascii_alphanumeric() || chars[suffix_end] == '_')
+        {
+            suffix_end += 1;
+        }
+        let suffix_lower: String = chars[i..suffix_end]
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if starts_with_unit_prefix(&suffix_lower) {
+            return true;
+        }
+    }
+    false
+}
+
+fn starts_with_unit_prefix(suffix_lower: &str) -> bool {
+    const UNIT_PREFIXES: &[&str] = &[
+        "usd", "eur", "gbp", "dollar", "pct", "percent", "bps", "bp", "pts", "pt", "basis",
+    ];
+    UNIT_PREFIXES.iter().any(|p| suffix_lower.starts_with(p))
+}
+
+struct MatchedUnitSuffix {
+    unit: NumericUnit,
+    consumed: usize,
+    is_non_usd_currency: bool,
 }
 
 fn match_unit_suffix(
     chars: &[char],
     attached_start: usize,
     after_ws: usize,
-) -> Option<(NumericUnit, usize)> {
+) -> Option<MatchedUnitSuffix> {
     // Multi-word and single-word basis-point suffixes.
     if let Some(consumed) = match_two_words_ci(chars, after_ws, "basis", "points")
         .or_else(|| match_two_words_ci(chars, after_ws, "basis", "point"))
@@ -1500,7 +1533,11 @@ fn match_unit_suffix(
         .or_else(|| match_word_ci(chars, after_ws, "bp"))
         .or_else(|| match_word_ci(chars, after_ws, "basis"))
     {
-        return Some((NumericUnit::BasisPoints, consumed));
+        return Some(MatchedUnitSuffix {
+            unit: NumericUnit::BasisPoints,
+            consumed,
+            is_non_usd_currency: false,
+        });
     }
     // Percentage-point suffixes.
     if let Some(consumed) = match_two_words_ci(chars, after_ws, "percentage", "points")
@@ -1508,27 +1545,51 @@ fn match_unit_suffix(
         .or_else(|| match_word_ci(chars, after_ws, "pts"))
         .or_else(|| match_word_ci(chars, after_ws, "pt"))
     {
-        return Some((NumericUnit::PercentagePoints, consumed));
+        return Some(MatchedUnitSuffix {
+            unit: NumericUnit::PercentagePoints,
+            consumed,
+            is_non_usd_currency: false,
+        });
     }
     // Percent suffixes (`percent`, `pct`).
     if let Some(consumed) =
         match_word_ci(chars, after_ws, "percent").or_else(|| match_word_ci(chars, after_ws, "pct"))
     {
-        return Some((NumericUnit::Percent, consumed));
+        return Some(MatchedUnitSuffix {
+            unit: NumericUnit::Percent,
+            consumed,
+            is_non_usd_currency: false,
+        });
     }
-    // Currency suffixes (`usd`, `eur`, `gbp`, `dollars`, `dollar`).
+    // USD currency suffixes (`usd`, `dollars`, `dollar`).
     if let Some(consumed) = match_word_ci(chars, after_ws, "usd")
-        .or_else(|| match_word_ci(chars, after_ws, "eur"))
-        .or_else(|| match_word_ci(chars, after_ws, "gbp"))
         .or_else(|| match_word_ci(chars, after_ws, "dollars"))
         .or_else(|| match_word_ci(chars, after_ws, "dollar"))
     {
-        return Some((NumericUnit::Currency, consumed));
+        return Some(MatchedUnitSuffix {
+            unit: NumericUnit::Currency,
+            consumed,
+            is_non_usd_currency: false,
+        });
+    }
+    // Non-USD currency suffixes (`eur`, `gbp` — conflict with `$` prefix).
+    if let Some(consumed) =
+        match_word_ci(chars, after_ws, "eur").or_else(|| match_word_ci(chars, after_ws, "gbp"))
+    {
+        return Some(MatchedUnitSuffix {
+            unit: NumericUnit::Currency,
+            consumed,
+            is_non_usd_currency: true,
+        });
     }
     // Valuation multiple suffix (`15x`, `25.5x` — attached only).
     if after_ws == attached_start {
         if let Some(consumed) = match_word_ci(chars, attached_start, "x") {
-            return Some((NumericUnit::Scalar, consumed));
+            return Some(MatchedUnitSuffix {
+                unit: NumericUnit::Scalar,
+                consumed,
+                is_non_usd_currency: false,
+            });
         }
     }
     None
@@ -1552,35 +1613,8 @@ fn infer_clause_subject(
     // 1. Scan backwards within the current clause to find the nearest subject.
     let mut clause_start = token_start;
     while clause_start > 0 {
-        let prev = chars[clause_start - 1];
-        if matches!(prev, ';' | '!' | '?' | '\n' | '—' | '–') {
+        if is_clause_boundary(chars, clause_start - 1, token_start, true) {
             break;
-        }
-        if prev == ',' {
-            let is_thousands_sep = clause_start >= 2
-                && chars[clause_start - 2].is_ascii_digit()
-                && clause_start < chars.len()
-                && chars[clause_start].is_ascii_digit();
-            if !is_thousands_sep {
-                break;
-            }
-        }
-        if prev == '.' {
-            let dot_idx = clause_start - 1;
-            let is_decimal = dot_idx >= 1
-                && chars[dot_idx - 1].is_ascii_digit()
-                && clause_start < chars.len()
-                && chars[clause_start].is_ascii_digit();
-            let is_dotted_ticker = dot_idx >= 1
-                && chars[dot_idx - 1].is_ascii_uppercase()
-                && clause_start < chars.len()
-                && chars[clause_start].is_ascii_uppercase();
-            if !is_decimal
-                && !is_dotted_ticker
-                && !is_dotted_abbreviation_trailing_dot(chars, dot_idx)
-            {
-                break;
-            }
         }
         clause_start -= 1;
     }
@@ -1594,34 +1628,8 @@ fn infer_clause_subject(
     // following tokens in the same clause (e.g., "$224.18 for NVDA").
     let mut clause_end = token_end;
     while clause_end < chars.len() {
-        let ch = chars[clause_end];
-        if matches!(ch, ';' | '!' | '?' | '\n' | '—' | '–') {
+        if is_clause_boundary(chars, clause_end, token_start, false) {
             break;
-        }
-        if ch == ',' {
-            let is_thousands_sep = clause_end > 0
-                && chars[clause_end - 1].is_ascii_digit()
-                && clause_end + 1 < chars.len()
-                && chars[clause_end + 1].is_ascii_digit();
-            if !is_thousands_sep {
-                break;
-            }
-        }
-        if ch == '.' {
-            let is_decimal = clause_end > 0
-                && chars[clause_end - 1].is_ascii_digit()
-                && clause_end + 1 < chars.len()
-                && chars[clause_end + 1].is_ascii_digit();
-            let is_dotted_ticker = clause_end > 0
-                && chars[clause_end - 1].is_ascii_uppercase()
-                && clause_end + 1 < chars.len()
-                && chars[clause_end + 1].is_ascii_uppercase();
-            if !is_decimal
-                && !is_dotted_ticker
-                && !is_dotted_abbreviation_trailing_dot(chars, clause_end)
-            {
-                break;
-            }
         }
         clause_end += 1;
     }
@@ -1630,32 +1638,155 @@ fn infer_clause_subject(
     extract_first_subject_after(&after_str, authority)
 }
 
-fn is_dotted_abbreviation_trailing_dot(chars: &[char], dot_idx: usize) -> bool {
-    if dot_idx < 3 || chars[dot_idx] != '.' || chars[dot_idx - 2] != '.' {
+fn is_clause_boundary(
+    chars: &[char],
+    idx: usize,
+    token_start: usize,
+    scanning_backward: bool,
+) -> bool {
+    let ch = chars[idx];
+    if matches!(ch, ';' | '!' | '?' | '\n') {
+        return true;
+    }
+    if matches!(ch, '—' | '–') {
+        if scanning_backward {
+            // An appositive dash directly bridging a subject to its numeric claim
+            // (e.g. `"NVDA — $224.18."`) has only whitespace/punctuation between
+            // the dash and the token; keep scanning across it. Break when words
+            // intervene (e.g. `"AAPL rose — 10-year yield is 4.24%."`).
+            let has_intervening_word = chars[idx + 1..token_start]
+                .iter()
+                .any(|c| c.is_ascii_alphanumeric());
+            return has_intervening_word;
+        }
+        return true;
+    }
+    if ch == ',' {
+        let is_thousands_sep = idx > 0
+            && chars[idx - 1].is_ascii_digit()
+            && idx + 1 < chars.len()
+            && chars[idx + 1].is_ascii_digit();
+        return !is_thousands_sep;
+    }
+    if ch == '.' {
+        let is_decimal = idx > 0
+            && chars[idx - 1].is_ascii_digit()
+            && idx + 1 < chars.len()
+            && chars[idx + 1].is_ascii_digit();
+        let is_dotted_ticker = idx > 0
+            && chars[idx - 1].is_ascii_uppercase()
+            && idx + 1 < chars.len()
+            && chars[idx + 1].is_ascii_uppercase();
+        if is_decimal
+            || is_dotted_ticker
+            || is_interior_abbreviation_dot(chars, idx)
+            || is_non_breaking_abbreviation_dot(chars, idx)
+        {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when `chars[dot_idx] == '.'` is an interior dot inside a
+/// case-insensitive dotted abbreviation (such as `p.m.`, `a.m.`, `e.g.`, `i.e.`,
+/// `u.s.`, `u.k.`, `e.u.`, or `u.s.a.`).
+fn is_interior_abbreviation_dot(chars: &[char], dot_idx: usize) -> bool {
+    if dot_idx == 0 || dot_idx + 1 >= chars.len() || chars[dot_idx] != '.' {
         return false;
     }
-    let at_boundary =
-        dot_idx == 3 || !(chars[dot_idx - 4].is_ascii_alphanumeric() || chars[dot_idx - 4] == '_');
-    if !at_boundary {
+    if !chars[dot_idx - 1].is_ascii_alphabetic() || !chars[dot_idx + 1].is_ascii_alphabetic() {
         return false;
     }
+    // Find the trailing dot of the surrounding dotted abbreviation (1..=3 dots).
+    let mut end = dot_idx + 1;
+    while end < chars.len() && (chars[end].is_ascii_alphabetic() || chars[end] == '.') {
+        end += 1;
+    }
+    if end > dot_idx + 1 && chars[end - 1] == '.' {
+        return is_non_breaking_abbreviation_dot(chars, end - 1);
+    }
+    false
+}
+
+/// Returns `true` when `chars[dot_idx] == '.'` is the trailing dot of a
+/// non-sentence-ending abbreviation (`a.m.`, `p.m.`, `e.g.`, `i.e.`, `vs.`,
+/// `no.`, `est.`, `approx.`, or a noun/corporate abbreviation `u.s.`, `u.k.`,
+/// `e.u.`, `u.s.a.`, `inc.`, `corp.`, `co.`, `ltd.` NOT immediately followed
+/// by a numeric/currency sentence start).
+fn is_non_breaking_abbreviation_dot(chars: &[char], dot_idx: usize) -> bool {
+    if dot_idx == 0 || chars[dot_idx] != '.' {
+        return false;
+    }
+    let mut start = dot_idx;
+    while start > 0
+        && (chars[start - 1].is_ascii_alphabetic() || chars[start - 1] == '.')
+        && dot_idx - start < 10
+    {
+        start -= 1;
+    }
+    if start == dot_idx {
+        return false;
+    }
+    let abbr: String = chars[start..=dot_idx]
+        .iter()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+
+    let is_time_meridiem = matches!(abbr.as_str(), "a.m." | "p.m.");
+    let is_qualifier = is_time_meridiem
+        || matches!(
+            abbr.as_str(),
+            "e.g." | "i.e." | "vs." | "no." | "est." | "approx."
+        );
+    let is_noun_abbr = matches!(
+        abbr.as_str(),
+        "u.s." | "u.k." | "e.u." | "u.s.a." | "inc." | "corp." | "co." | "ltd."
+    );
+    if !is_qualifier && !is_noun_abbr {
+        return false;
+    }
+
+    // Left boundary check: allow a preceding digit for `a.m.`/`p.m.` (e.g. `4:00P.M.`),
+    // and require a non-alphanumeric/non-underscore boundary for all others.
+    let left_ok = if start == 0 {
+        true
+    } else if is_time_meridiem {
+        !chars[start - 1].is_ascii_alphabetic() && chars[start - 1] != '_'
+    } else {
+        !chars[start - 1].is_ascii_alphanumeric() && chars[start - 1] != '_'
+    };
+    if !left_ok {
+        return false;
+    }
+
+    if is_qualifier {
+        return true;
+    }
+
+    // Sentence-ending noun/corporate abbreviations: if the next non-whitespace
+    // character starts a numeric or currency claim (e.g. `"AAPL rose in the U.S. $224.18 for NVDA."`),
+    // treat the dot as a sentence boundary to prevent cross-sentence merges.
+    let mut next = dot_idx + 1;
+    while next < chars.len() && chars[next].is_whitespace() {
+        next += 1;
+    }
+    let Some(&next_ch) = chars.get(next) else {
+        return false;
+    };
+    let starts_numeric_claim = next_ch.is_ascii_digit() || matches!(next_ch, '$' | '€' | '£' | '¥');
+    !starts_numeric_claim
+}
+
+fn is_clause_conjunction(lower: &str) -> bool {
     matches!(
-        (chars[dot_idx - 3], chars[dot_idx - 1]),
-        ('U', 'S') | ('U', 'K') | ('E', 'U') | ('A', 'M') | ('P', 'M') | ('E', 'G') | ('I', 'E')
+        lower,
+        "while" | "whereas" | "although" | "but" | "versus" | "vs" | "and" | "or"
     )
 }
 
-enum ClassifiedSubject {
-    Known(String),
-    UnknownTicker(String),
-}
-
-struct ClauseToken<'a> {
-    trimmed: &'a str,
-    had_trailing_dot: bool,
-}
-
-fn scan_clause_tokens(clause: &str) -> Vec<ClauseToken<'_>> {
+fn scan_clause_tokens(clause: &str) -> Vec<&str> {
     let bytes = clause.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -1670,14 +1801,9 @@ fn scan_clause_tokens(clause: &str) -> Vec<ClauseToken<'_>> {
             {
                 i += 1;
             }
-            let raw = &clause[start..i];
-            let had_trailing_dot = raw.ends_with('.');
-            let trimmed = raw.trim_matches(|c: char| matches!(c, '.' | '-'));
+            let trimmed = clause[start..i].trim_matches(|c: char| matches!(c, '.' | '-'));
             if !trimmed.is_empty() {
-                tokens.push(ClauseToken {
-                    trimmed,
-                    had_trailing_dot,
-                });
+                tokens.push(trimmed);
             }
         } else {
             i += 1;
@@ -1693,22 +1819,13 @@ fn extract_nearest_subject_before(
     let mut nearest_subject: Option<String> = None;
 
     for tok in scan_clause_tokens(before_clause) {
-        let lower = tok.trimmed.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "while" | "whereas" | "although" | "but" | "versus" | "vs" | "and" | "or"
-        ) {
+        let lower = tok.to_ascii_lowercase();
+        if is_clause_conjunction(&lower) {
             nearest_subject = None;
             continue;
         }
-        if let Some(classified) =
-            classify_subject_token(tok.trimmed, tok.had_trailing_dot, authority)
-        {
-            match classified {
-                ClassifiedSubject::Known(subj) | ClassifiedSubject::UnknownTicker(subj) => {
-                    nearest_subject = Some(subj);
-                }
-            }
+        if let Some(subj) = classify_subject_token(tok, authority) {
+            nearest_subject = Some(subj);
         }
     }
     nearest_subject
@@ -1720,40 +1837,23 @@ fn extract_first_subject_after(
 ) -> Option<String> {
     let mut words_seen = 0_usize;
     for tok in scan_clause_tokens(after_clause) {
-        let lower = tok.trimmed.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "while" | "whereas" | "although" | "but" | "versus" | "vs" | "and" | "or"
-        ) {
+        let lower = tok.to_ascii_lowercase();
+        if is_clause_conjunction(&lower) {
             break;
         }
         words_seen += 1;
         if words_seen > 4 {
             break;
         }
-        if let Some(classified) =
-            classify_subject_token(tok.trimmed, tok.had_trailing_dot, authority)
-        {
-            match classified {
-                ClassifiedSubject::Known(subj) | ClassifiedSubject::UnknownTicker(subj) => {
-                    return Some(subj);
-                }
-            }
+        if let Some(subj) = classify_subject_token(tok, authority) {
+            return Some(subj);
         }
     }
     None
 }
 
-fn classify_subject_token(
-    raw: &str,
-    had_trailing_dot: bool,
-    authority: &GroundingAuthority,
-) -> Option<ClassifiedSubject> {
+fn classify_subject_token(raw: &str, authority: &GroundingAuthority) -> Option<String> {
     if raw.is_empty() || raw.len() > 16 {
-        return None;
-    }
-    let lower = raw.to_ascii_lowercase();
-    if lower.starts_with("ev_") || lower.starts_with("vlt_") {
         return None;
     }
     // Only consider strictly uppercase ASCII tokens (tickers including 1-letter
@@ -1771,23 +1871,17 @@ fn classify_subject_token(
     // 1. Check authoritative known_subjects FIRST so 1-letter (`V`, `F`, `C`, `T`)
     //    and dotted (`BRK.B`) symbols always resolve with highest priority.
     if authority.known_subjects.contains(raw) {
-        return Some(ClassifiedSubject::Known(raw.to_string()));
+        return Some(raw.to_string());
     }
-    // 2. Detect unknown dotted/hyphenated equity class-share tickers (e.g. `BRK.B`, `BF-B`)
-    //    while excluding dotted abbreviations (`U.S.`, `U.K.`, `E.U.`, `A.M.`, `P.M.`, `E.G.`, `I.E.`).
+    // 2. Detect unknown dotted/hyphenated equity class-share tickers (e.g. `BRK.B`, `BF-B`).
+    //    Requiring a 2..=5 char root automatically excludes 1-letter dotted abbreviations (`U.S`, `P.M`, `U.S.A`).
     if let Some((prefix, suffix)) = raw.split_once('.').or_else(|| raw.split_once('-')) {
-        if is_dotted_abbreviation(raw) {
-            return None;
-        }
-        if had_trailing_dot && prefix.len() == 1 && suffix.len() == 1 {
-            return None;
-        }
         let valid_class_share = (2..=5).contains(&prefix.len())
             && (1..=2).contains(&suffix.len())
             && prefix.bytes().all(|b| b.is_ascii_uppercase())
             && suffix.bytes().all(|b| b.is_ascii_uppercase());
         if valid_class_share {
-            return Some(ClassifiedSubject::UnknownTicker(raw.to_string()));
+            return Some(raw.to_string());
         }
         return None;
     }
@@ -1798,13 +1892,9 @@ fn classify_subject_token(
         && raw.bytes().all(|b| b.is_ascii_uppercase())
         && !is_non_ticker_acronym(raw)
     {
-        return Some(ClassifiedSubject::UnknownTicker(raw.to_string()));
+        return Some(raw.to_string());
     }
     None
-}
-
-fn is_dotted_abbreviation(token: &str) -> bool {
-    matches!(token, "U.S" | "U.K" | "E.U" | "A.M" | "P.M" | "E.G" | "I.E")
 }
 
 fn is_non_ticker_acronym(token: &str) -> bool {

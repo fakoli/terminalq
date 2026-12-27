@@ -1480,6 +1480,15 @@ fn grounding_enforces_nearest_ticker_precedence_dotted_abbreviations_and_public_
         "AAPL [NVDA: $224.18].",
         "NVDA U.S. price is $224.18.",
         "NVDA 4:00 P.M. quote is $224.18.",
+        "AAPL rose in the U.S. $224.18 for NVDA.",
+        "NVDA 4:00 p.m. quote is $224.18.",
+        "NVDA 4:00P.M. quote is $224.18.",
+        "NVDA e.g. $224.18.",
+        "NVDA U.S.A. price is $224.18.",
+        "NVDA Inc. trades at $224.18.",
+        "NVDA Corp. price is $224.18.",
+        "NVDA — $224.18.",
+        "NVDA – $224.18.",
         "$224.18 for NVDA on AAPL news.",
         "NET trades at $224.18.",
         "SPOT trades at $224.18.",
@@ -1519,7 +1528,8 @@ fn grounding_enforces_nearest_ticker_precedence_dotted_abbreviations_and_public_
             "summary": "AAPL PRICE: $224.18; DGS10 YIELD: 4.24%.",
             "observations": [
                 "U.S. 10-year yield is 4.24%.",
-                "Rate is 4.24% in U.S. markets."
+                "Rate is 4.24% in U.S. markets.",
+                "AAPL rose — 10-year yield is 4.24%."
             ],
             "interpretations": ["STANCE: neutral"],
             "citations": ["ev_quote_aapl_r3", "ev_fred_dgs10_r3"]
@@ -1533,6 +1543,43 @@ fn grounding_enforces_nearest_ticker_precedence_dotted_abbreviations_and_public_
         valid_rep.passed,
         "uppercase field labels and U.S. abbreviation must pass: {:?}",
         valid_rep.discrepancies
+    );
+
+    // F3 + F4: Underscore-prefixed malformed numeric suffixes (`target_50usdx`) and
+    // conflicting currency prefix/suffix (`$224.18eur`, `$224.18gbp`) MUST FAIL CLOSED!
+    let malformed_draft = parse_dispatch_draft_from_contribution(
+        NightWireAgent::Mara,
+        &json!({
+            "summary": "AAPL is $224.18eur and $224.18gbp with target_50usdx.",
+            "observations": ["DGS10 YIELD: 4.24%."],
+            "interpretations": ["STANCE: neutral"],
+            "citations": ["ev_quote_aapl_r3", "ev_fred_dgs10_r3"]
+        }),
+        false,
+        None,
+    )
+    .expect("parse malformed currency/underscore suffix draft");
+    let malformed_rep = validate_dispatch_draft(&malformed_draft, &auth);
+    assert!(!malformed_rep.passed);
+    let malformed_tokens: Vec<&str> = malformed_rep
+        .discrepancies
+        .iter()
+        .filter_map(|d| match d {
+            GroundingDiscrepancy::UngroundedNumber { raw_token, .. } => Some(raw_token.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        malformed_tokens.contains(&"$224.18eur"),
+        "expected $224.18eur rejected: {malformed_tokens:?}"
+    );
+    assert!(
+        malformed_tokens.contains(&"$224.18gbp"),
+        "expected $224.18gbp rejected: {malformed_tokens:?}"
+    );
+    assert!(
+        malformed_tokens.contains(&"50usdx"),
+        "expected target_50usdx rejected: {malformed_tokens:?}"
     );
 }
 
