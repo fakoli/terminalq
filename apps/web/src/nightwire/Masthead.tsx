@@ -1,3 +1,5 @@
+import type { MastheadPrivacyTriggerProps } from "../AppPrivacyController";
+
 export type NightWireMode = "synthetic" | "live";
 
 export interface MastheadProps {
@@ -11,6 +13,8 @@ export interface MastheadProps {
   readonly productName?: string;
   /** Optional mono wire subtitle; defaults to `PRIVATE WIRE`. */
   readonly subtitle?: string;
+  /** Optional visible masthead `PRIVACY [N]` trigger wired to the room-scoped privacy drawer. */
+  readonly privacyTrigger?: MastheadPrivacyTriggerProps;
 }
 
 const ISO_TIMESTAMP_PATTERN =
@@ -81,6 +85,7 @@ export function Masthead({
   mode,
   productName = "TerminalQ",
   subtitle = "PRIVATE WIRE",
+  privacyTrigger,
 }: MastheadProps) {
   const normalizedSession = sessionId.trim();
   const sessionLabel = normalizedSession ? `SESS ${normalizedSession}` : "SESS —";
@@ -89,6 +94,10 @@ export function Masthead({
   const openedLabel = parsedOpenedAt
     ? `opened ${pad2(parsedOpenedAt.getUTCHours())}:${pad2(parsedOpenedAt.getUTCMinutes())} UTC`
     : "opened — UTC";
+  const safePendingCount =
+    privacyTrigger && Number.isSafeInteger(privacyTrigger.pendingCount) && privacyTrigger.pendingCount > 0
+      ? privacyTrigger.pendingCount
+      : 0;
 
   return (
     <header className="nightwire-masthead" data-mode={mode}>
@@ -99,6 +108,31 @@ export function Masthead({
 
       <div className="nightwire-masthead-meta">
         <span className="nightwire-badge">{badgeLabel}</span>
+        {privacyTrigger ? (
+          <button
+            ref={privacyTrigger.buttonRef}
+            type="button"
+            className="nightwire-masthead-privacy"
+            data-testid="masthead-privacy-button"
+            aria-haspopup="dialog"
+            aria-expanded={privacyTrigger.open}
+            aria-controls={privacyTrigger.open ? privacyTrigger.controlsId : undefined}
+            onClick={privacyTrigger.onToggle}
+          >
+            <span>PRIVACY</span>{" "}
+            <span
+              className={`nightwire-masthead-privacy-count${safePendingCount === 0 ? " is-zero" : ""}`}
+              data-testid="masthead-privacy-count"
+              aria-label={
+                safePendingCount === 1
+                  ? "1 pending item"
+                  : `${safePendingCount} pending items`
+              }
+            >
+              {safePendingCount}
+            </span>
+          </button>
+        ) : null}
         <span className="nightwire-session">{sessionLabel}</span>
         <span className="nightwire-clock">
           <span className="nightwire-clock-mark" aria-hidden="true" />

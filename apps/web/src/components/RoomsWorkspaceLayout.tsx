@@ -2,6 +2,12 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, KeyboardEventHandler } from "react";
 
 import "../styles/rooms.css";
+import type { MastheadPrivacyTriggerProps } from "../AppPrivacyController";
+import type {
+  BadgeBotSummary,
+  BadgeCancelConflictNotice,
+  BadgeRuntimeBotRun,
+} from "./BotCapabilityBadge";
 import type {
   CardDisclosureDecisionInput,
   CardDisclosureProposal,
@@ -160,6 +166,14 @@ export interface RoomsWorkspaceLayoutProps {
   readonly liveAnnouncements?: readonly WorkspaceLiveAnnouncement[];
   readonly announcementBatchMs?: number;
   readonly viewportMode?: WorkspaceViewportMode;
+  readonly privacyTrigger?: MastheadPrivacyTriggerProps;
+  readonly dualModeRail?: boolean;
+  readonly bots?: readonly BadgeBotSummary[];
+  readonly activeRuns?: readonly BadgeRuntimeBotRun[];
+  readonly busyRunIds?: ReadonlySet<string>;
+  readonly cancelConflictByRunId?: Readonly<Record<string, BadgeCancelConflictNotice>>;
+  readonly onCancelRun?: (runId: string, expectedRevision?: number) => Promise<unknown> | void;
+  readonly onRefreshRuntimeState?: () => Promise<unknown> | void;
   readonly onSelectRoom: (roomId: string) => void;
   readonly onOpenCreateRoom?: () => void;
   readonly onOpenPromoteRoom?: (roomId: string) => void;
@@ -186,6 +200,7 @@ export interface RoomsWorkspaceLayoutViewProps extends RoomsWorkspaceLayoutProps
   readonly pendingRebriefKeyByScope: Readonly<Record<string, RebriefPendingRetryKey | null>>;
   readonly successfulSearchQueryByScope: Readonly<Record<string, SearchPanelQuery | null>>;
   readonly selectedPrincipalId: string | null;
+  readonly inspectedBotPrincipalId: string | null;
   readonly selectedMessage: InspectorSelectedMessage | null;
   readonly replyParent: ThreadContribution | null;
   readonly batchedLiveText: string;
@@ -206,6 +221,7 @@ export interface RoomsWorkspaceLayoutViewProps extends RoomsWorkspaceLayoutProps
   readonly onDrawerKeyDown: KeyboardEventHandler<HTMLElement>;
   readonly onSelectRoomFromWorkspace: (roomId: string) => void;
   readonly onSelectPrincipal: (principalId: string | null) => void;
+  readonly onInspectBotSpec: (principalId: string) => void;
   readonly onSelectInspectorTab: (tab: InspectorTab) => void;
   readonly onOpenInspectorToTab: (tab: InspectorTab) => void;
   readonly onHighlightEvidence: (evidenceId: string | null) => void;
@@ -673,6 +689,14 @@ export function RoomsWorkspaceLayoutView({
   readingPosition = null,
   streamStatus = "open",
   viewportMode,
+  privacyTrigger,
+  dualModeRail = false,
+  bots,
+  activeRuns,
+  busyRunIds,
+  cancelConflictByRunId,
+  onCancelRun,
+  onRefreshRuntimeState,
   detectedViewport,
   inspectorCollapsed,
   openMobileDrawer,
@@ -686,6 +710,7 @@ export function RoomsWorkspaceLayoutView({
   pendingRebriefKeyByScope,
   successfulSearchQueryByScope,
   selectedPrincipalId,
+  inspectedBotPrincipalId,
   selectedMessage,
   replyParent,
   batchedLiveText,
@@ -706,6 +731,7 @@ export function RoomsWorkspaceLayoutView({
   onDrawerKeyDown,
   onSelectRoomFromWorkspace,
   onSelectPrincipal,
+  onInspectBotSpec,
   onSelectInspectorTab,
   onOpenInspectorToTab,
   onHighlightEvidence,
@@ -875,6 +901,13 @@ export function RoomsWorkspaceLayoutView({
       missingVoices={allMissingVoices}
       book={activeRoomProfile === "night_wire" ? book : null}
       toolReceipts={toolReceipts}
+      bots={bots}
+      selectedBotPrincipalId={inspectedBotPrincipalId}
+      activeRuns={activeRuns}
+      busyRunIds={busyRunIds}
+      cancelConflictByRunId={cancelConflictByRunId}
+      onCancelRun={onCancelRun}
+      onRefreshRuntimeState={onRefreshRuntimeState}
       highlightedEvidenceId={highlightedEvidenceId}
       activeTab={inspectorTab}
       onSelectTab={onSelectInspectorTab}
@@ -898,6 +931,9 @@ export function RoomsWorkspaceLayoutView({
       presence={presence}
       selectedPrincipalId={selectedPrincipalId}
       onSelectPrincipal={onSelectPrincipal}
+      onInspectBotSpec={bots !== undefined || dualModeRail ? onInspectBotSpec : undefined}
+      inspectedBotPrincipalId={inspectedBotPrincipalId}
+      dualModeTabs={dualModeRail}
       botDissentNotes={botDissentNotes}
       onOpenCreateRoom={onOpenCreateRoom}
       onOpenPromoteRoom={onOpenPromoteRoom}
@@ -958,6 +994,32 @@ export function RoomsWorkspaceLayoutView({
           <span className="tq-rooms-mast-status" data-stream-status={streamStatus}>
             {streamStatusWords(streamStatus)}
           </span>
+
+          {privacyTrigger ? (
+            <button
+              ref={privacyTrigger.buttonRef}
+              type="button"
+              className="tq-rooms-mast-privacy"
+              data-testid="masthead-privacy-button"
+              aria-haspopup="dialog"
+              aria-expanded={privacyTrigger.open}
+              aria-controls={privacyTrigger.open ? privacyTrigger.controlsId : undefined}
+              onClick={privacyTrigger.onToggle}
+            >
+              <span>PRIVACY</span>{" "}
+              <span
+                className={`tq-rooms-mast-privacy-count${privacyTrigger.pendingCount === 0 ? " is-zero" : ""}`}
+                data-testid="masthead-privacy-count"
+                aria-label={
+                  privacyTrigger.pendingCount === 1
+                    ? "1 pending item"
+                    : `${privacyTrigger.pendingCount} pending items`
+                }
+              >
+                {privacyTrigger.pendingCount}
+              </span>
+            </button>
+          ) : null}
 
           {effectiveViewport === "mobile" ? (
             <>
@@ -1327,6 +1389,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     Readonly<Record<string, SearchPanelQuery | null>>
   >({});
   const [selectedPrincipalId, setSelectedPrincipalId] = useState<string | null>(null);
+  const [inspectedBotPrincipalId, setInspectedBotPrincipalId] = useState<string | null>(null);
   const [selectedMessage, setSelectedMessage] = useState<InspectorSelectedMessage | null>(null);
   const [replyParent, setReplyParent] = useState<ThreadContribution | null>(null);
   const [batchedLiveText, setBatchedLiveText] = useState<string>("");
@@ -1512,6 +1575,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     readOpEpochRef.current += 1;
     setInspectorTab("overview");
     setSelectedPrincipalId(null);
+    setInspectedBotPrincipalId(null);
     setSelectedMessage(null);
     setReplyParent(null);
     setHighlightedEvidenceId(null);
@@ -1950,6 +2014,11 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     setSuccessfulSearchQueryByScope((prev) => ({ ...prev, [scopeKey]: query }));
   };
 
+  const handleInspectBotSpec = (principalId: string) => {
+    setInspectedBotPrincipalId(principalId);
+    openInspectorToTab("bot_spec");
+  };
+
   return (
     <RoomsWorkspaceLayoutView
       {...props}
@@ -1967,6 +2036,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       pendingRebriefKeyByScope={pendingRebriefKeyByScope}
       successfulSearchQueryByScope={successfulSearchQueryByScope}
       selectedPrincipalId={selectedPrincipalId}
+      inspectedBotPrincipalId={inspectedBotPrincipalId}
       selectedMessage={selectedMessage}
       replyParent={replyParent}
       batchedLiveText={batchedLiveText}
@@ -1987,6 +2057,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       onDrawerKeyDown={handleDrawerKeyDown}
       onSelectRoomFromWorkspace={handleSelectRoomFromWorkspace}
       onSelectPrincipal={setSelectedPrincipalId}
+      onInspectBotSpec={handleInspectBotSpec}
       onSelectInspectorTab={setInspectorTab}
       onOpenInspectorToTab={openInspectorToTab}
       onHighlightEvidence={setHighlightedEvidenceId}

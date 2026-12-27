@@ -1,3 +1,6 @@
+import { useId, useState } from "react";
+import type { KeyboardEvent } from "react";
+
 export type DeskRailActivityStatus =
   | "ready"
   | "reading"
@@ -20,6 +23,16 @@ export interface DeskRailParticipant {
   readonly activity_status?: DeskRailActivityStatus;
 }
 
+export interface DeskRailRoomSummary {
+  readonly room_id: string;
+  readonly title: string;
+  readonly profile?: "night_wire" | "general";
+  readonly room_kind?: "persistent" | "temporary";
+  readonly room_status?: "active" | "archived" | "expired";
+  readonly unread_count?: number;
+  readonly has_draft?: boolean;
+}
+
 export interface DeskRailProps {
   /** Authoritative room participants (specialist bots are rendered as agent rows). */
   readonly participants: readonly DeskRailParticipant[];
@@ -39,6 +52,22 @@ export interface DeskRailProps {
   readonly isConvening?: boolean;
   /** True while initial desk data is loading. */
   readonly loading?: boolean;
+  /** Optional multi-room list enabling the Night Wire v2 `DESK` / `ROOMS` dual-mode rail. */
+  readonly rooms?: readonly DeskRailRoomSummary[];
+  /** Currently active room ID highlighted in the `ROOMS` tab. */
+  readonly activeRoomId?: string | null;
+  /** Callback to switch active room from the `ROOMS` tab. */
+  readonly onSelectRoom?: (roomId: string) => void;
+  /** Optional callback to open the `+ NEW` room creation dialog (rendered strictly outside `tablist`). */
+  readonly onOpenCreateRoom?: () => void;
+  /** Optional split `SPEC` callback opening the `BOT SPEC` inspector separate from chat filtering. */
+  readonly onInspectBotSpec?: (principalId: string) => void;
+  /** Currently inspected bot principal ID for `aria-pressed` state on split `SPEC` buttons. */
+  readonly inspectedBotPrincipalId?: string | null;
+  /** Optional controlled rail tab (`desk` or `rooms`). */
+  readonly activeRailTab?: "desk" | "rooms";
+  /** Optional callback when the rail tab switches between `desk` and `rooms`. */
+  readonly onSelectRailTab?: (tab: "desk" | "rooms") => void;
 }
 
 // Local UTC formatter matching Masthead.tsx semantics. Masthead.tsx is outside T608 scope,
@@ -174,7 +203,16 @@ function resolveActivityText(
   return statusWording(status);
 }
 
-export function DeskRail({
+interface DeskRailViewProps extends DeskRailProps {
+  readonly railBaseId: string;
+  readonly uncontrolledRailTab: "desk" | "rooms";
+  readonly onUncontrolledRailTabChange: (tab: "desk" | "rooms") => void;
+}
+
+function DeskRailView({
+  railBaseId,
+  uncontrolledRailTab,
+  onUncontrolledRailTabChange,
   participants,
   filedCount,
   agentCount,
@@ -184,7 +222,15 @@ export function DeskRail({
   openedAt,
   isConvening = false,
   loading = false,
-}: DeskRailProps) {
+  rooms,
+  activeRoomId = null,
+  onSelectRoom,
+  onOpenCreateRoom,
+  onInspectBotSpec,
+  inspectedBotPrincipalId = null,
+  activeRailTab,
+  onSelectRailTab,
+}: DeskRailViewProps) {
   const agents = participants.filter(
     (participant) => participant.kind === "bot" && participant.status !== "removed",
   );
@@ -206,13 +252,38 @@ export function DeskRail({
   const normalizedSessionId = sessionId.trim() || "—";
   const { label: openedLabel, dateTime: openedDateTime } = formatSessionOpenedUtc(openedAt);
 
-  return (
-    <aside
-      className="nightwire-desk"
-      aria-label="The desk"
-      aria-busy={loading || undefined}
-      data-filter-agent={activeAgentId ?? "ALL"}
-    >
+  const showDualModeTabs = rooms !== undefined || onOpenCreateRoom !== undefined;
+  const resolvedRailTab = showDualModeTabs ? (activeRailTab ?? uncontrolledRailTab) : "desk";
+  const roomList = rooms ?? [];
+
+  const handleChooseRailTab = (nextTab: "desk" | "rooms") => {
+    if (onSelectRailTab) {
+      onSelectRailTab(nextTab);
+    } else {
+      onUncontrolledRailTabChange(nextTab);
+    }
+  };
+
+  const handleRailTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (
+      event.key === "ArrowRight" ||
+      event.key === "ArrowLeft" ||
+      event.key === "ArrowDown" ||
+      event.key === "ArrowUp"
+    ) {
+      event.preventDefault();
+      handleChooseRailTab(resolvedRailTab === "desk" ? "rooms" : "desk");
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      handleChooseRailTab("desk");
+    } else if (event.key === "End") {
+      event.preventDefault();
+      handleChooseRailTab("rooms");
+    }
+  };
+
+  const deskPanelContent = (
+    <>
       <div className="nightwire-rail-head">
         <h2 className="nightwire-micro nightwire-rail-heading">THE DESK</h2>
         <span className="nightwire-micro" data-server-count="agents">
@@ -269,10 +340,11 @@ export function DeskRail({
             const statusText = statusWording(activityStatus);
             const activityText = resolveActivityText(agent, activityStatus, isConvening);
             const isSelected = activeAgentId === agent.principal_id;
+            const isSpecSelected = inspectedBotPrincipalId === agent.principal_id;
 
-            return (
+            const filterButton = (
               <button
-                key={agent.principal_id}
+                key={onInspectBotSpec ? undefined : agent.principal_id}
                 type="button"
                 className={`nightwire-agent${isSelected ? " is-selected" : ""}`}
                 data-agent={callsign}
@@ -295,8 +367,166 @@ export function DeskRail({
                 </span>
               </button>
             );
+
+            if (!onInspectBotSpec) {
+              return filterButton;
+            }
+
+            return (
+              <div
+                key={agent.principal_id}
+                className={`nightwire-roster-row${isSelected ? " is-selected" : ""}`}
+              >
+                {filterButton}
+                <button
+                  type="button"
+                  className="nightwire-agent-spec-btn"
+                  data-spec-agent={callsign}
+                  data-spec-principal-id={agent.principal_id}
+                  aria-label={`Inspect ${callsign} bot spec`}
+                  aria-pressed={isSpecSelected}
+                  onClick={() => onInspectBotSpec(agent.principal_id)}
+                >
+                  SPEC
+                </button>
+              </div>
+            );
           })}
         </div>
+      )}
+    </>
+  );
+
+  const roomsPanelContent = (
+    <div className="nightwire-roster" role="group" aria-label="Workspace rooms">
+      {roomList.length === 0 ? (
+        <p className="nightwire-desk-empty">No rooms available.</p>
+      ) : (
+        roomList.map((room) => {
+          const isCurrentRoom = room.room_id === activeRoomId;
+          const kindBadge =
+            room.room_status === "expired"
+              ? "EXPIRED"
+              : room.room_status === "archived"
+                ? "ARCHIVED"
+                : room.room_kind === "temporary"
+                  ? "TEMP"
+                  : room.profile === "night_wire"
+                    ? "DESK"
+                    : "ROOM";
+          return (
+            <button
+              key={room.room_id}
+              type="button"
+              className={`nightwire-room-card${isCurrentRoom ? " is-selected" : ""}`}
+              data-room-id={room.room_id}
+              aria-current={isCurrentRoom ? "page" : undefined}
+              onClick={() => onSelectRoom?.(room.room_id)}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "baseline",
+                  justifyContent: "space-between",
+                  gap: "6px",
+                }}
+              >
+                <span className="nightwire-agent-name">{room.title}</span>
+                <span className="nightwire-micro">{kindBadge}</span>
+              </div>
+              {room.has_draft || (room.unread_count !== undefined && room.unread_count > 0) ? (
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: "6px",
+                    marginTop: "4px",
+                  }}
+                >
+                  {room.has_draft ? <span className="nightwire-micro">DRAFT</span> : null}
+                  {room.unread_count !== undefined && room.unread_count > 0 ? (
+                    <span className="nightwire-micro">{room.unread_count} UNREAD</span>
+                  ) : null}
+                </div>
+              ) : null}
+            </button>
+          );
+        })
+      )}
+    </div>
+  );
+
+  return (
+    <aside
+      className="nightwire-desk"
+      aria-label="The desk"
+      aria-busy={loading || undefined}
+      data-filter-agent={activeAgentId ?? "ALL"}
+    >
+      {showDualModeTabs ? (
+        <>
+          <div className="nightwire-rail-tabs">
+            <div className="nightwire-rail-tablist" role="tablist" aria-label="Left rail mode">
+              <button
+                id={`${railBaseId}-tab-desk`}
+                type="button"
+                role="tab"
+                className="nightwire-rail-tab"
+                aria-selected={resolvedRailTab === "desk"}
+                aria-controls={`${railBaseId}-panel-desk`}
+                tabIndex={resolvedRailTab === "desk" ? 0 : -1}
+                onClick={() => handleChooseRailTab("desk")}
+                onKeyDown={handleRailTabKeyDown}
+              >
+                DESK · {displayedAgentCount}
+              </button>
+              <button
+                id={`${railBaseId}-tab-rooms`}
+                type="button"
+                role="tab"
+                className="nightwire-rail-tab"
+                aria-selected={resolvedRailTab === "rooms"}
+                aria-controls={`${railBaseId}-panel-rooms`}
+                tabIndex={resolvedRailTab === "rooms" ? 0 : -1}
+                onClick={() => handleChooseRailTab("rooms")}
+                onKeyDown={handleRailTabKeyDown}
+              >
+                ROOMS · {roomList.length}
+              </button>
+            </div>
+            {onOpenCreateRoom ? (
+              <button
+                type="button"
+                className="nightwire-rail-new-btn"
+                data-testid="rail-new-room-button"
+                aria-label="Create new room"
+                onClick={onOpenCreateRoom}
+              >
+                + NEW
+              </button>
+            ) : null}
+          </div>
+
+          <div
+            id={`${railBaseId}-panel-desk`}
+            role="tabpanel"
+            aria-labelledby={`${railBaseId}-tab-desk`}
+            hidden={resolvedRailTab !== "desk"}
+          >
+            {resolvedRailTab === "desk" ? deskPanelContent : null}
+          </div>
+
+          <div
+            id={`${railBaseId}-panel-rooms`}
+            role="tabpanel"
+            aria-labelledby={`${railBaseId}-tab-rooms`}
+            hidden={resolvedRailTab !== "rooms"}
+          >
+            {resolvedRailTab === "rooms" ? roomsPanelContent : null}
+          </div>
+        </>
+      ) : (
+        deskPanelContent
       )}
 
       <div className="nightwire-desk-footer">
@@ -322,5 +552,19 @@ export function DeskRail({
         </span>
       </div>
     </aside>
+  );
+}
+
+export function DeskRail(props: DeskRailProps) {
+  const railBaseId = useId();
+  const [uncontrolledRailTab, setUncontrolledRailTab] = useState<"desk" | "rooms">("desk");
+
+  return (
+    <DeskRailView
+      {...props}
+      railBaseId={railBaseId}
+      uncontrolledRailTab={uncontrolledRailTab}
+      onUncontrolledRailTabChange={setUncontrolledRailTab}
+    />
   );
 }

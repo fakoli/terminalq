@@ -2,6 +2,12 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, KeyboardEventHandler } from "react";
 
 import {
+  BotCapabilityBadge,
+  type BadgeBotSummary,
+  type BadgeCancelConflictNotice,
+  type BadgeRuntimeBotRun,
+} from "./BotCapabilityBadge";
+import {
   RebriefComparison,
   type RebriefComparisonProps,
 } from "./RebriefComparison";
@@ -191,7 +197,7 @@ export interface InspectorSelectedMessage {
   readonly dissent?: boolean;
 }
 
-export type InspectorTab = "overview" | "evidence" | "receipts" | "rebrief" | "search";
+export type InspectorTab = "overview" | "bot_spec" | "evidence" | "receipts" | "rebrief" | "search";
 
 export interface InspectorAlertsBannerProps {
   readonly ledger?: InspectorLedgerData | null;
@@ -213,6 +219,13 @@ export interface RoomInspectorProps {
   readonly missingVoices?: readonly InspectorMissingVoice[];
   readonly book?: InspectorBookData | null;
   readonly toolReceipts?: readonly InspectorToolReceipt[];
+  readonly bots?: readonly BadgeBotSummary[];
+  readonly selectedBotPrincipalId?: string | null;
+  readonly activeRuns?: readonly BadgeRuntimeBotRun[];
+  readonly busyRunIds?: ReadonlySet<string>;
+  readonly cancelConflictByRunId?: Readonly<Record<string, BadgeCancelConflictNotice>>;
+  readonly onCancelRun?: (runId: string, expectedRevision?: number) => Promise<unknown> | void;
+  readonly onRefreshRuntimeState?: () => Promise<unknown> | void;
   readonly highlightedEvidenceId?: string | null;
   readonly activeTab?: InspectorTab;
   readonly onSelectTab?: (tab: InspectorTab) => void;
@@ -416,6 +429,13 @@ export function RoomInspectorView({
   missingVoices = [],
   book = null,
   toolReceipts = [],
+  bots,
+  selectedBotPrincipalId = null,
+  activeRuns = [],
+  busyRunIds,
+  cancelConflictByRunId,
+  onCancelRun,
+  onRefreshRuntimeState,
   highlightedEvidenceId,
   activeTab,
   uncontrolledTab,
@@ -436,8 +456,10 @@ export function RoomInspectorView({
   onJumpToQuestion,
   onClose,
 }: RoomInspectorViewProps) {
+  const hasBotSpecTab = bots !== undefined || selectedBotPrincipalId !== null;
   const tabs: InspectorTabOption[] = [
     { id: "overview", label: "Overview" },
+    ...(hasBotSpecTab ? [{ id: "bot_spec" as const, label: "BOT SPEC" }] : []),
     { id: "evidence", label: `Evidence (${evidence.length})` },
     { id: "receipts", label: `Receipts (${toolReceipts.length})` },
   ];
@@ -912,6 +934,69 @@ export function RoomInspectorView({
           </>
         ) : null}
       </div>
+
+      {hasBotSpecTab ? (
+        <div
+          id={`${baseId}-panel-bot_spec`}
+          role="tabpanel"
+          aria-labelledby={`${baseId}-tab-bot_spec`}
+          className="tq-rebrief"
+          hidden={resolvedTab !== "bot_spec"}
+        >
+          {resolvedTab === "bot_spec" ? (
+            <section
+              className="tq-inspector-section"
+              aria-label="Bot capability specification"
+              data-testid="inspector-bot-spec-panel"
+            >
+              <div className="tq-inspector-section-head">
+                <h3 className="tq-inspector-section-title">BOT SPEC</h3>
+                <span className="tq-meta-line">
+                  {(bots ?? []).length} {(bots ?? []).length === 1 ? "bot" : "bots"}
+                </span>
+              </div>
+              {(() => {
+                const availableBots = bots ?? [];
+                const focusedBots = selectedBotPrincipalId
+                  ? availableBots.filter(
+                      (bot) =>
+                        bot.principal_id === selectedBotPrincipalId ||
+                        bot.bot_id === selectedBotPrincipalId,
+                    )
+                  : availableBots;
+                const displayBots = focusedBots.length > 0 ? focusedBots : availableBots;
+
+                if (displayBots.length === 0) {
+                  return (
+                    <p className="tq-status-note">
+                      {selectedBotPrincipalId
+                        ? `No runtime capability spec loaded for ${selectedBotPrincipalId}.`
+                        : "No bot capability specifications loaded for this room."}
+                    </p>
+                  );
+                }
+
+                return (
+                  <div style={{ display: "flex", flexDirection: "column", gap: "var(--nw-space-sm)", minWidth: 0 }}>
+                    {displayBots.map((bot) => (
+                      <BotCapabilityBadge
+                        key={bot.bot_id}
+                        bot={bot}
+                        activeRuns={activeRuns}
+                        busyRunIds={busyRunIds}
+                        cancelConflictByRunId={cancelConflictByRunId}
+                        defaultExpanded={true}
+                        onCancelRun={onCancelRun}
+                        onRefreshState={onRefreshRuntimeState}
+                      />
+                    ))}
+                  </div>
+                );
+              })()}
+            </section>
+          ) : null}
+        </div>
+      ) : null}
 
       <div
         id={`${baseId}-panel-evidence`}

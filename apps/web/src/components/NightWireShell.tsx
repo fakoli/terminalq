@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FocusEvent, FocusEventHandler, KeyboardEvent, KeyboardEventHandler } from "react";
 
+import type { MastheadPrivacyTriggerProps } from "../AppPrivacyController";
 import type { LastRoomState } from "../hooks/useLastRoom";
 import type { ShellAssetState } from "../hooks/useShellAssets";
 import { Composer } from "./Composer";
@@ -454,6 +455,7 @@ export interface NightWireShellViewProps {
   readonly productName: string;
   readonly state: NightWireShellState;
   readonly assetState?: ShellAssetState;
+  readonly privacyTrigger?: MastheadPrivacyTriggerProps;
   readonly panelErrors?: OptionalPanelErrors;
   readonly retryingPanels?: OptionalRetryingPanels;
   readonly selectedPrincipalId: string | null;
@@ -481,6 +483,7 @@ export function NightWireShellView({
   productName,
   state,
   assetState,
+  privacyTrigger,
   panelErrors,
   retryingPanels,
   selectedPrincipalId,
@@ -609,6 +612,31 @@ export function NightWireShellView({
 
         <div className="nw-masthead-meta">
           <span className="nw-mode-badge">{modeBadgeLabel}</span>
+          {privacyTrigger ? (
+            <button
+              ref={privacyTrigger.buttonRef}
+              type="button"
+              className="nw-masthead-privacy"
+              data-testid="masthead-privacy-button"
+              aria-haspopup="dialog"
+              aria-expanded={privacyTrigger.open}
+              aria-controls={privacyTrigger.open ? privacyTrigger.controlsId : undefined}
+              onClick={privacyTrigger.onToggle}
+            >
+              <span>PRIVACY</span>{" "}
+              <span
+                className={`nw-masthead-privacy-count${privacyTrigger.pendingCount === 0 ? " is-zero" : ""}`}
+                data-testid="masthead-privacy-count"
+                aria-label={
+                  privacyTrigger.pendingCount === 1
+                    ? "1 pending item"
+                    : `${privacyTrigger.pendingCount} pending items`
+                }
+              >
+                {privacyTrigger.pendingCount}
+              </span>
+            </button>
+          ) : null}
           {snapshot ? (
             <span className="nw-mast-session">ROOM {snapshot.room.room_id}</span>
           ) : (
@@ -900,6 +928,7 @@ export interface NightWireShellProps {
   readonly productName: string;
   readonly state: NightWireShellState;
   readonly assetState?: ShellAssetState;
+  readonly privacyTrigger?: MastheadPrivacyTriggerProps;
   readonly panelErrors?: OptionalPanelErrors;
   readonly retryingPanels?: OptionalRetryingPanels;
   readonly onSubmitDraft?: (draft: string) => void;
@@ -911,6 +940,7 @@ export function NightWireShell({
   productName,
   state,
   assetState,
+  privacyTrigger,
   panelErrors,
   retryingPanels,
   onSubmitDraft,
@@ -1110,6 +1140,7 @@ export function NightWireShell({
       productName={productName}
       state={state}
       assetState={assetState}
+      privacyTrigger={privacyTrigger}
       panelErrors={panelErrors}
       retryingPanels={retryingPanels}
       selectedPrincipalId={selectedPrincipalId}

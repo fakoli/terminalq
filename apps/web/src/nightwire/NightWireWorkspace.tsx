@@ -5,13 +5,21 @@ import "./wire.css";
 import "./side-rail.css";
 import "./layout.css";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import type { KeyboardEvent } from "react";
 
+import type { MastheadPrivacyTriggerProps } from "../AppPrivacyController";
+import {
+  BotCapabilityBadge,
+  type BadgeBotSummary,
+  type BadgeCancelConflictNotice,
+  type BadgeRuntimeBotRun,
+} from "../components/BotCapabilityBadge";
 import type { ShellAssetState } from "../hooks/useShellAssets";
 import { AskZone } from "./AskZone";
 import { BookPanel, type BookArtifactView } from "./BookPanel";
 import { BriefingHistoryBar } from "./BriefingHistoryBar";
-import { DeskRail } from "./DeskRail";
+import { DeskRail, type DeskRailRoomSummary } from "./DeskRail";
 import { DispatchStack } from "./DispatchStack";
 import { LedeCard, QuestionBlock, WireTopBar } from "./LedeCard";
 import { LedgerPanel, type LedgerArtifactView } from "./LedgerPanel";
@@ -57,9 +65,18 @@ import {
 } from "./states";
 import {
   useNightWireDesk,
+  type NightWireAuthorizationLossReason,
   type NightWireDeskState,
   type NightWireDeskStatus,
 } from "./useNightWireDesk";
+
+export interface NightWireActiveRoomContext {
+  readonly roomId: string | null;
+  readonly roomTitle: string | null;
+  readonly roomRevision: number;
+  readonly roomExpiresAt: string | null;
+  readonly principalId: string | null;
+}
 
 export type NightWireIsolatedPanelKey = "mandate" | "book" | "ledger";
 export type NightWirePanelErrors = Partial<Record<NightWireIsolatedPanelKey, WireProblem>>;
@@ -251,6 +268,25 @@ export interface NightWireWorkspaceProps {
   readonly reconnectDelaysMs?: readonly number[];
   /** Optional shell font/CSS asset status for degraded-asset notice display. */
   readonly assetState?: ShellAssetState;
+  /** Optional visible masthead `PRIVACY [N]` trigger wired to the room-scoped privacy drawer. */
+  readonly privacyTrigger?: MastheadPrivacyTriggerProps;
+  /** Optional multi-room list enabling dual-mode `DESK` / `ROOMS` rail switching. */
+  readonly rooms?: readonly DeskRailRoomSummary[];
+  /** Callback to switch active room from the `ROOMS` tab. */
+  readonly onSelectRoom?: (roomId: string) => void;
+  /** Callback to open the `+ NEW` room creation dialog. */
+  readonly onOpenCreateRoom?: () => void;
+  /** Optional runtime bot summaries for right-rail `BOT SPEC` capability inspection. */
+  readonly bots?: readonly BadgeBotSummary[];
+  readonly activeRuns?: readonly BadgeRuntimeBotRun[];
+  readonly busyRunIds?: ReadonlySet<string>;
+  readonly cancelConflictByRunId?: Readonly<Record<string, BadgeCancelConflictNotice>>;
+  readonly onCancelRun?: (runId: string, expectedRevision?: number) => Promise<unknown> | void;
+  readonly onRefreshRuntimeState?: () => Promise<unknown> | void;
+  /** Optional callback reporting live active room ID, title, revision, and principal ID. */
+  readonly onActiveRoomChange?: (context: NightWireActiveRoomContext) => void;
+  /** Optional auth-loss handler forwarded to `useNightWireDesk`. */
+  readonly onAuthorizationLost?: (reason: NightWireAuthorizationLossReason) => void;
   /** Optional external panel-isolated error descriptors for right-rail panels. */
   readonly panelErrors?: NightWirePanelErrors;
   /** Optional external panel-retrying flags. */
@@ -265,6 +301,17 @@ export interface NightWireWorkspaceViewProps {
   readonly productName: string;
   readonly desk: NightWireDeskViewState;
   readonly assetState?: ShellAssetState;
+  readonly privacyTrigger?: MastheadPrivacyTriggerProps;
+  readonly rooms?: readonly DeskRailRoomSummary[];
+  readonly onSelectRoom?: (roomId: string) => void;
+  readonly onOpenCreateRoom?: () => void;
+  readonly bots?: readonly BadgeBotSummary[];
+  readonly activeRuns?: readonly BadgeRuntimeBotRun[];
+  readonly busyRunIds?: ReadonlySet<string>;
+  readonly cancelConflictByRunId?: Readonly<Record<string, BadgeCancelConflictNotice>>;
+  readonly onCancelRun?: (runId: string, expectedRevision?: number) => Promise<unknown> | void;
+  readonly onRefreshRuntimeState?: () => Promise<unknown> | void;
+  readonly onActiveRoomChange?: (context: NightWireActiveRoomContext) => void;
   readonly panelErrors?: NightWirePanelErrors;
   readonly retryingPanels?: NightWireRetryingPanels;
   readonly threadError?: WireProblem | null;
@@ -275,6 +322,21 @@ export interface NightWireWorkspacePresentationProps {
   readonly productName: string;
   readonly desk: NightWireDeskViewState;
   readonly assetState?: ShellAssetState;
+  readonly privacyTrigger?: MastheadPrivacyTriggerProps;
+  readonly rooms?: readonly DeskRailRoomSummary[];
+  readonly onSelectRoom?: (roomId: string) => void;
+  readonly onOpenCreateRoom?: () => void;
+  readonly bots?: readonly BadgeBotSummary[];
+  readonly activeRuns?: readonly BadgeRuntimeBotRun[];
+  readonly busyRunIds?: ReadonlySet<string>;
+  readonly cancelConflictByRunId?: Readonly<Record<string, BadgeCancelConflictNotice>>;
+  readonly onCancelRun?: (runId: string, expectedRevision?: number) => Promise<unknown> | void;
+  readonly onRefreshRuntimeState?: () => Promise<unknown> | void;
+  readonly sideTabsId: string;
+  readonly sideTab: "brief" | "bot_spec";
+  readonly inspectedBotPrincipalId: string | null;
+  readonly onSelectSideTab: (tab: "brief" | "bot_spec") => void;
+  readonly onInspectBotSpec: (principalId: string) => void;
   readonly externalPanelErrors?: NightWirePanelErrors;
   readonly externalRetryingPanels?: NightWireRetryingPanels;
   readonly externalThreadError: WireProblem | null;
@@ -578,6 +640,21 @@ export function NightWireWorkspacePresentation({
   productName,
   desk,
   assetState,
+  privacyTrigger,
+  rooms,
+  onSelectRoom,
+  onOpenCreateRoom,
+  bots,
+  activeRuns = [],
+  busyRunIds,
+  cancelConflictByRunId,
+  onCancelRun,
+  onRefreshRuntimeState,
+  sideTabsId,
+  sideTab,
+  inspectedBotPrincipalId,
+  onSelectSideTab,
+  onInspectBotSpec,
   externalPanelErrors,
   externalRetryingPanels,
   externalThreadError,
@@ -805,6 +882,26 @@ export function NightWireWorkspacePresentation({
   const assetSignature = assetFailures.map((failure) => `${failure.kind}:${failure.name}`).join("|");
   const showAssetNotice = assetFailures.length > 0 && dismissedAssetKey !== assetSignature;
 
+  const hasSideInspectorTabs = bots !== undefined || rooms !== undefined;
+  const effectiveSideTab: "brief" | "bot_spec" = hasSideInspectorTabs ? sideTab : "brief";
+  const handleSideTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (
+      event.key === "ArrowRight" ||
+      event.key === "ArrowLeft" ||
+      event.key === "ArrowDown" ||
+      event.key === "ArrowUp"
+    ) {
+      event.preventDefault();
+      onSelectSideTab(effectiveSideTab === "brief" ? "bot_spec" : "brief");
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      onSelectSideTab("brief");
+    } else if (event.key === "End") {
+      event.preventDefault();
+      onSelectSideTab("bot_spec");
+    }
+  };
+
   return (
     <div className="nightwire-app" data-theme="night-wire">
       <a className="nightwire-skip-link" href="#night-wire-main" onClick={onSkipToWire}>
@@ -816,6 +913,7 @@ export function NightWireWorkspacePresentation({
         sessionId={sessionHandle}
         openedAt={openedAt}
         mode={mode}
+        privacyTrigger={privacyTrigger}
       />
 
       {showAssetNotice ? (
@@ -852,6 +950,12 @@ export function NightWireWorkspacePresentation({
           openedAt={openedAt}
           isConvening={isConvening || isRebriefing}
           loading={isFirstPaintLoading}
+          rooms={rooms}
+          activeRoomId={roomId}
+          onSelectRoom={onSelectRoom}
+          onOpenCreateRoom={onOpenCreateRoom}
+          onInspectBotSpec={hasSideInspectorTabs ? onInspectBotSpec : undefined}
+          inspectedBotPrincipalId={inspectedBotPrincipalId}
         />
 
         <main
@@ -1007,61 +1111,187 @@ export function NightWireWorkspacePresentation({
           aria-label="Mandate, book and ledger"
           aria-busy={isFirstPaintLoading || undefined}
         >
-          {effectivePanelErrors.mandate ? (
-            <PanelErrorCard
-              panelKey="mandate"
-              panelName="Mandate"
-              problem={effectivePanelErrors.mandate}
-              onRetry={() => onRetryPanel("mandate")}
-              retrying={Boolean(effectiveRetryingPanels.mandate)}
-            />
-          ) : (
-            <MandatePanel
-              mandate={desk.currentMandate}
-              onUpdateMandate={snapshot ? onUpdateMandate : undefined}
-              isUpdating={desk.isUpdatingMandate}
-              disabled={isFirstPaintLoading || isRoomUnavailable || snapshot === null}
-              error={mandateWireProblem}
-              isLoading={isFirstPaintLoading}
-              onRetry={
-                !desk.currentMandate && !isFirstPaintLoading
-                  ? () => onRetryPanel("mandate")
-                  : undefined
-              }
-            />
-          )}
+          {hasSideInspectorTabs ? (
+            <div className="nightwire-side-tabs" role="tablist" aria-label="Right inspector mode">
+              <button
+                id={`${sideTabsId}-tab-brief`}
+                type="button"
+                role="tab"
+                className="nightwire-side-tab"
+                aria-selected={effectiveSideTab === "brief"}
+                aria-controls={`${sideTabsId}-panel-brief`}
+                tabIndex={effectiveSideTab === "brief" ? 0 : -1}
+                onClick={() => onSelectSideTab("brief")}
+                onKeyDown={handleSideTabKeyDown}
+              >
+                BRIEF
+              </button>
+              <button
+                id={`${sideTabsId}-tab-bot_spec`}
+                type="button"
+                role="tab"
+                className="nightwire-side-tab"
+                aria-selected={effectiveSideTab === "bot_spec"}
+                aria-controls={`${sideTabsId}-panel-bot_spec`}
+                tabIndex={effectiveSideTab === "bot_spec" ? 0 : -1}
+                onClick={() => onSelectSideTab("bot_spec")}
+                onKeyDown={handleSideTabKeyDown}
+              >
+                BOT SPEC
+              </button>
+            </div>
+          ) : null}
 
-          {effectivePanelErrors.book ? (
-            <PanelErrorCard
-              panelKey="book"
-              panelName="The book"
-              problem={effectivePanelErrors.book}
-              onRetry={() => onRetryPanel("book")}
-              retrying={Boolean(effectiveRetryingPanels.book)}
-            />
-          ) : (
-            <BookPanel
-              book={desk.currentBook}
-              onSelectSymbol={onBookSelectSymbol}
-              isLoading={isFirstPaintLoading}
-            />
-          )}
+          <div
+            id={hasSideInspectorTabs ? `${sideTabsId}-panel-brief` : undefined}
+            role={hasSideInspectorTabs ? "tabpanel" : undefined}
+            aria-labelledby={hasSideInspectorTabs ? `${sideTabsId}-tab-brief` : undefined}
+            hidden={hasSideInspectorTabs && effectiveSideTab !== "brief"}
+          >
+            {(!hasSideInspectorTabs || effectiveSideTab === "brief") ? (
+              <>
+                {effectivePanelErrors.mandate ? (
+                  <PanelErrorCard
+                    panelKey="mandate"
+                    panelName="Mandate"
+                    problem={effectivePanelErrors.mandate}
+                    onRetry={() => onRetryPanel("mandate")}
+                    retrying={Boolean(effectiveRetryingPanels.mandate)}
+                  />
+                ) : (
+                  <MandatePanel
+                    mandate={desk.currentMandate}
+                    onUpdateMandate={snapshot ? onUpdateMandate : undefined}
+                    isUpdating={desk.isUpdatingMandate}
+                    disabled={isFirstPaintLoading || isRoomUnavailable || snapshot === null}
+                    error={mandateWireProblem}
+                    isLoading={isFirstPaintLoading}
+                    onRetry={
+                      !desk.currentMandate && !isFirstPaintLoading
+                        ? () => onRetryPanel("mandate")
+                        : undefined
+                    }
+                  />
+                )}
 
-          {effectivePanelErrors.ledger ? (
-            <PanelErrorCard
-              panelKey="ledger"
-              panelName="Ledger"
-              problem={effectivePanelErrors.ledger}
-              onRetry={() => onRetryPanel("ledger")}
-              retrying={Boolean(effectiveRetryingPanels.ledger)}
-            />
-          ) : (
-            <LedgerPanel
-              ledger={desk.currentLedger}
-              isPending={Boolean(isConvening && !desk.currentLedger)}
-              isLoading={isFirstPaintLoading}
-            />
-          )}
+                {effectivePanelErrors.book ? (
+                  <PanelErrorCard
+                    panelKey="book"
+                    panelName="The book"
+                    problem={effectivePanelErrors.book}
+                    onRetry={() => onRetryPanel("book")}
+                    retrying={Boolean(effectiveRetryingPanels.book)}
+                  />
+                ) : (
+                  <BookPanel
+                    book={desk.currentBook}
+                    onSelectSymbol={onBookSelectSymbol}
+                    isLoading={isFirstPaintLoading}
+                  />
+                )}
+
+                {effectivePanelErrors.ledger ? (
+                  <PanelErrorCard
+                    panelKey="ledger"
+                    panelName="Ledger"
+                    problem={effectivePanelErrors.ledger}
+                    onRetry={() => onRetryPanel("ledger")}
+                    retrying={Boolean(effectiveRetryingPanels.ledger)}
+                  />
+                ) : (
+                  <LedgerPanel
+                    ledger={desk.currentLedger}
+                    isPending={Boolean(isConvening && !desk.currentLedger)}
+                    isLoading={isFirstPaintLoading}
+                  />
+                )}
+              </>
+            ) : null}
+          </div>
+
+          {hasSideInspectorTabs ? (
+            <div
+              id={`${sideTabsId}-panel-bot_spec`}
+              role="tabpanel"
+              aria-labelledby={`${sideTabsId}-tab-bot_spec`}
+              hidden={effectiveSideTab !== "bot_spec"}
+            >
+              {effectiveSideTab === "bot_spec" ? (
+                <section
+                  className="nightwire-panel"
+                  aria-label="Bot capability specification"
+                  data-testid="nightwire-bot-spec-panel"
+                >
+                  <div className="nightwire-panel-head">
+                    <h2 className="nightwire-micro nightwire-panel-title">BOT SPEC</h2>
+                    <span className="nightwire-micro">
+                      {(bots ?? []).length} {(bots ?? []).length === 1 ? "BOT" : "BOTS"}
+                    </span>
+                  </div>
+                  {(() => {
+                    const availableBots = bots ?? [];
+                    const focusedBots = inspectedBotPrincipalId
+                      ? availableBots.filter(
+                          (bot) =>
+                            bot.principal_id === inspectedBotPrincipalId ||
+                            bot.bot_id === inspectedBotPrincipalId,
+                        )
+                      : availableBots;
+                    const displayBots = focusedBots.length > 0 ? focusedBots : availableBots;
+
+                    if (displayBots.length === 0) {
+                      const matchedParticipant = inspectedBotPrincipalId
+                        ? participants.find(
+                            (participant) => participant.principal_id === inspectedBotPrincipalId,
+                          ) ?? null
+                        : null;
+                      return (
+                        <div className="nightwire-spec-card">
+                          <dl className="nightwire-spec-dl">
+                            <dt>BOT</dt>
+                            <dd>
+                              {matchedParticipant
+                                ? (matchedParticipant.callsign?.trim() ||
+                                    matchedParticipant.display_name)
+                                : "All desk bots"}
+                            </dd>
+                            {matchedParticipant?.specialty ? (
+                              <>
+                                <dt>ROLE</dt>
+                                <dd>{matchedParticipant.specialty}</dd>
+                              </>
+                            ) : null}
+                            <dt>STATUS</dt>
+                            <dd>
+                              Runtime capability specifications will appear once loaded from the
+                              authorized runtime registry.
+                            </dd>
+                          </dl>
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "8px", minWidth: 0 }}>
+                        {displayBots.map((bot) => (
+                          <BotCapabilityBadge
+                            key={bot.bot_id}
+                            bot={bot}
+                            activeRuns={activeRuns}
+                            busyRunIds={busyRunIds}
+                            cancelConflictByRunId={cancelConflictByRunId}
+                            defaultExpanded={true}
+                            onCancelRun={onCancelRun}
+                            onRefreshState={onRefreshRuntimeState}
+                          />
+                        ))}
+                      </div>
+                    );
+                  })()}
+                </section>
+              ) : null}
+            </div>
+          ) : null}
         </aside>
       </div>
     </div>
@@ -1072,6 +1302,17 @@ export function NightWireWorkspaceView({
   productName,
   desk,
   assetState,
+  privacyTrigger,
+  rooms,
+  onSelectRoom,
+  onOpenCreateRoom,
+  bots,
+  activeRuns,
+  busyRunIds,
+  cancelConflictByRunId,
+  onCancelRun,
+  onRefreshRuntimeState,
+  onActiveRoomChange,
   panelErrors,
   retryingPanels,
   threadError = null,
@@ -1123,8 +1364,11 @@ export function NightWireWorkspaceView({
   const activeAgentFilterRef = useRef<string | null>(null);
   const dismissedUnsupportedIdRef = useRef<string | null>(null);
 
+  const sideTabsId = useId();
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [selectedBriefingId, setSelectedBriefingId] = useState<string | null>(null);
+  const [sideTab, setSideTab] = useState<"brief" | "bot_spec">("brief");
+  const [inspectedBotPrincipalId, setInspectedBotPrincipalId] = useState<string | null>(null);
   const [askDraft, setAskDraft] = useState("");
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
   const [pendingMandateLabel, setPendingMandateLabel] = useState<string | null>(null);
@@ -1215,6 +1459,8 @@ export function NightWireWorkspaceView({
     pendingQuestionTargetRevisionRef.current = null;
     setSelectedAgentId(null);
     setSelectedBriefingId(null);
+    setSideTab("brief");
+    setInspectedBotPrincipalId(null);
     setAskDraft("");
     setPendingQuestion(null);
     setPendingMandateLabel(null);
@@ -1743,11 +1989,56 @@ export function NightWireWorkspaceView({
       });
   };
 
+  // Report live room metadata (roomId, title, revision, principalId) to the root shell.
+  const activeSnapshotRoomTitle = desk.snapshot?.room.title ?? null;
+  const activeSnapshotRoomRevision = desk.snapshot?.room.revision ?? desk.revision ?? 1;
+  const activeSessionPrincipalId =
+    desk.session?.principal.principal_id ?? desk.snapshot?.room.owner_principal_id ?? null;
+
+  useEffect(() => {
+    if (!onActiveRoomChange || !roomId) {
+      return;
+    }
+    onActiveRoomChange({
+      roomId,
+      roomTitle: activeSnapshotRoomTitle,
+      roomRevision: activeSnapshotRoomRevision,
+      roomExpiresAt: null,
+      principalId: activeSessionPrincipalId,
+    });
+  }, [
+    activeSessionPrincipalId,
+    activeSnapshotRoomRevision,
+    activeSnapshotRoomTitle,
+    onActiveRoomChange,
+    roomId,
+  ]);
+
+  const handleInspectBotSpec = (principalId: string) => {
+    setInspectedBotPrincipalId(principalId);
+    setSideTab("bot_spec");
+  };
+
   return (
     <NightWireWorkspacePresentation
       productName={productName}
       desk={desk}
       assetState={assetState}
+      privacyTrigger={privacyTrigger}
+      rooms={rooms}
+      onSelectRoom={onSelectRoom}
+      onOpenCreateRoom={onOpenCreateRoom}
+      bots={bots}
+      activeRuns={activeRuns}
+      busyRunIds={busyRunIds}
+      cancelConflictByRunId={cancelConflictByRunId}
+      onCancelRun={onCancelRun}
+      onRefreshRuntimeState={onRefreshRuntimeState}
+      sideTabsId={sideTabsId}
+      sideTab={sideTab}
+      inspectedBotPrincipalId={inspectedBotPrincipalId}
+      onSelectSideTab={setSideTab}
+      onInspectBotSpec={handleInspectBotSpec}
       externalPanelErrors={panelErrors}
       externalRetryingPanels={retryingPanels}
       externalThreadError={threadError}
@@ -1799,6 +2090,18 @@ export function NightWireWorkspace({
   pollingIntervalMs,
   reconnectDelaysMs,
   assetState,
+  privacyTrigger,
+  rooms,
+  onSelectRoom,
+  onOpenCreateRoom,
+  bots,
+  activeRuns,
+  busyRunIds,
+  cancelConflictByRunId,
+  onCancelRun,
+  onRefreshRuntimeState,
+  onActiveRoomChange,
+  onAuthorizationLost,
   panelErrors,
   retryingPanels,
   threadError = null,
@@ -1813,6 +2116,7 @@ export function NightWireWorkspace({
     loadSession,
     pollingIntervalMs,
     reconnectDelaysMs,
+    onAuthorizationLost,
   });
 
   return (
@@ -1820,6 +2124,17 @@ export function NightWireWorkspace({
       productName={productName}
       desk={desk}
       assetState={assetState}
+      privacyTrigger={privacyTrigger}
+      rooms={rooms}
+      onSelectRoom={onSelectRoom}
+      onOpenCreateRoom={onOpenCreateRoom}
+      bots={bots}
+      activeRuns={activeRuns}
+      busyRunIds={busyRunIds}
+      cancelConflictByRunId={cancelConflictByRunId}
+      onCancelRun={onCancelRun}
+      onRefreshRuntimeState={onRefreshRuntimeState}
+      onActiveRoomChange={onActiveRoomChange}
       panelErrors={panelErrors}
       retryingPanels={retryingPanels}
       threadError={threadError}
