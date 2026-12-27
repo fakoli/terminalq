@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adapters;
+pub mod approval_resume;
 pub mod auth_cache;
 pub mod clock;
 pub mod context;

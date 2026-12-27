@@ -69,9 +69,14 @@ use terminalq_domain::policy::{
     PrincipalRole, ProtectedSurface, ResolvedCaller,
 };
 use terminalq_domain::room::RoomId;
+use terminalq_runtime::approval_resume::{
+    ApprovalAutoResumer, ApprovalResumeError, DisclosureContinuationHook, DisclosureEventSink,
+    DisclosureResumeDispatch,
+};
 use terminalq_runtime::revocation_bus::{
     AccountRef, RevocationBus, RevocationError, ServiceBindingRegistration,
 };
+use terminalq_store::approvals::ApprovalStore;
 use terminalq_store::disclosures::{
     AtomicPromotionRequest, DecideDisclosureRequest, DisclosureAudienceScope,
     DisclosureDecisionKind, DisclosureList, DisclosureStatus, DisclosureStore,
@@ -1227,6 +1232,16 @@ async fn acquire_service_idempotency_lock(
 
 type ServiceIdempotencyCache = Arc<Mutex<BoundedIdempotencyMap>>;
 
+struct AuthorizedSseDisclosureEventSink {
+    sse: AuthorizedPrivacySseService,
+}
+
+impl DisclosureEventSink for AuthorizedSseDisclosureEventSink {
+    fn publish_privacy_event(&self, event: &PrivacyDurableEvent) {
+        self.sse.publish_authorized(event);
+    }
+}
+
 /// Shared state for `/api/v1/me/services*`, `/api/v1/me/disclosures*`,
 /// `/api/v1/rooms/{room_id}/privacy-policy` and authorized privacy SSE routes.
 #[derive(Clone)]
@@ -1238,6 +1253,7 @@ pub struct ServicesDisclosureState {
     sse: AuthorizedPrivacySseService,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     service_idempotency: ServiceIdempotencyCache,
+    auto_resumer: ApprovalAutoResumer,
 }
 
 impl ServicesDisclosureState {
@@ -1247,16 +1263,25 @@ impl ServicesDisclosureState {
         disclosure_store: DisclosureStore,
         revocation_bus: Arc<RevocationBus>,
     ) -> Self {
-        let event_store = EventStore::new(disclosure_store.pool().clone());
-        let sse = AuthorizedPrivacySseService::new(event_store, disclosure_store.clone());
+        let pool = disclosure_store.pool().clone();
+        let event_store = EventStore::new(pool.clone());
+        let sse = AuthorizedPrivacySseService::new(event_store.clone(), disclosure_store.clone());
+        let clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> =
+            Arc::new(|| DateTime::<Utc>::from(std::time::SystemTime::now()));
+        let auto_resumer = ApprovalAutoResumer::new(ApprovalStore::new(pool), event_store)
+            .with_clock(Arc::clone(&clock))
+            .with_disclosure_event_sink(Arc::new(AuthorizedSseDisclosureEventSink {
+                sse: sse.clone(),
+            }));
         Self {
             auth,
             service_store,
             disclosure_store,
             revocation_bus,
             sse,
-            clock: Arc::new(|| DateTime::<Utc>::from(std::time::SystemTime::now())),
+            clock,
             service_idempotency: Arc::new(Mutex::new(BoundedIdempotencyMap::default())),
+            auto_resumer,
         }
     }
 
@@ -1266,7 +1291,29 @@ impl ServicesDisclosureState {
         let clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> = Arc::new(clock);
         let interval = self.sse.heartbeat_interval();
         self.sse = self.sse.with_heartbeat_timing(interval, Arc::clone(&clock));
+        self.auto_resumer = self
+            .auto_resumer
+            .with_clock(Arc::clone(&clock))
+            .with_disclosure_event_sink(Arc::new(AuthorizedSseDisclosureEventSink {
+                sse: self.sse.clone(),
+            }));
         self.clock = clock;
+        self
+    }
+
+    /// Overrides the bounded inline wait duration for disclosure auto-resume
+    /// (defaults to `1500ms` per `D001`).
+    pub fn with_inline_resume_wait(mut self, wait: Duration) -> Self {
+        self.auto_resumer = self.auto_resumer.with_inline_wait(wait);
+        self
+    }
+
+    /// Installs an optional disclosure continuation hook invoked on `approve_once`.
+    pub fn with_disclosure_continuation_hook(
+        mut self,
+        hook: Arc<dyn DisclosureContinuationHook>,
+    ) -> Self {
+        self.auto_resumer = self.auto_resumer.with_disclosure_hook(hook);
         self
     }
 
@@ -1275,11 +1322,19 @@ impl ServicesDisclosureState {
         self.sse = self
             .sse
             .with_heartbeat_timing(interval, Arc::clone(&self.clock));
+        self.auto_resumer = self.auto_resumer.with_disclosure_event_sink(Arc::new(
+            AuthorizedSseDisclosureEventSink {
+                sse: self.sse.clone(),
+            },
+        ));
         self
     }
 
     /// Reuses an existing [`AuthorizedPrivacySseService`] hub across multiple routers.
     pub fn with_sse(mut self, sse: AuthorizedPrivacySseService) -> Self {
+        self.auto_resumer = self.auto_resumer.with_disclosure_event_sink(Arc::new(
+            AuthorizedSseDisclosureEventSink { sse: sse.clone() },
+        ));
         self.sse = sse;
         self
     }
@@ -1289,6 +1344,11 @@ impl ServicesDisclosureState {
     /// reach live room SSE subscribers.
     pub fn with_sse_sink(mut self, sse_sink: crate::sse::SseService) -> Self {
         self.sse = self.sse.with_sse_sink(sse_sink);
+        self.auto_resumer = self.auto_resumer.with_disclosure_event_sink(Arc::new(
+            AuthorizedSseDisclosureEventSink {
+                sse: self.sse.clone(),
+            },
+        ));
         self
     }
 
@@ -2645,11 +2705,58 @@ async fn decide_disclosure(
     };
 
     // Publish approved room contribution (if any) followed by owner-private
-    // metadata-only `disclosure.resolved` in committed room_seq order.
-    if let Some(msg_event) = outcome.published_message_event.as_ref() {
-        state.sse.publish_authorized(msg_event);
+    // metadata-only `disclosure.resolved` in committed room_seq order, and
+    // auto-resume any blocked disclosure `BotRun` within the bounded 1500ms wait.
+    // On idempotent replay after an inline error, recover cleanly if the run is
+    // still awaiting approval (`F-010`).
+    let should_trigger_resume = if !outcome.replayed {
+        if let Some(msg_event) = outcome.published_message_event.as_ref() {
+            state.sse.publish_authorized(msg_event);
+        }
+        state.sse.publish_authorized(&outcome.event);
+        decision == DisclosureDecisionKind::ApproveOnce
+            && (outcome.blocked_run_present || state.auto_resumer.has_disclosure_hook())
+    } else if decision == DisclosureDecisionKind::ApproveOnce {
+        let Ok(dest_room_id) = RoomId::parse(&outcome.result.disclosure.destination_room_id) else {
+            return routes::internal_problem(&instance);
+        };
+        match state
+            .disclosure_store
+            .is_run_awaiting_approval(&dest_room_id, &outcome.result.disclosure.source_run_id)
+            .await
+        {
+            Ok(awaiting) => awaiting,
+            Err(err) => return disclosure_error_response(&instance, err, true),
+        }
+    } else {
+        false
+    };
+
+    if should_trigger_resume {
+        let Ok(dest_room_id) = RoomId::parse(&outcome.result.disclosure.destination_room_id) else {
+            return routes::internal_problem(&instance);
+        };
+        match state
+            .auto_resumer
+            .trigger_disclosure_resume(
+                &state.disclosure_store,
+                &disclosure_id,
+                &dest_room_id,
+                &outcome.result.disclosure.source_run_id,
+                outcome.result.published_contribution_id.as_deref(),
+            )
+            .await
+        {
+            Ok(DisclosureResumeDispatch::CompletedInline { .. })
+            | Ok(DisclosureResumeDispatch::InProgress { .. }) => {}
+            Err(ApprovalResumeError::DisclosureStore(err)) => {
+                return disclosure_error_response(&instance, err, true);
+            }
+            Err(_) => {
+                return routes::internal_problem(&instance);
+            }
+        }
     }
-    state.sse.publish_authorized(&outcome.event);
 
     routes::json_response(StatusCode::OK, outcome.result)
 }

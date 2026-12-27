@@ -641,6 +641,8 @@ pub struct DecideDisclosureOutcome {
     pub result: DisclosureDecisionResult,
     pub published_message_event: Option<PrivacyDurableEvent>,
     pub event: PrivacyDurableEvent,
+    pub replayed: bool,
+    pub blocked_run_present: bool,
 }
 
 /// Owner-only optimistic-concurrency update to a room's privacy policy.
@@ -1327,6 +1329,7 @@ impl DisclosureStore {
             DisclosureStatus::Invalidated,
             None,
             None,
+            None,
             Some("content_or_audience_changed"),
             existing.policy_version,
             invalidated_rev,
@@ -1563,6 +1566,8 @@ impl DisclosureStore {
                     },
                     published_message_event: None,
                     event,
+                    replayed: true,
+                    blocked_run_present: false,
                 });
             }
         }
@@ -1596,6 +1601,7 @@ impl DisclosureStore {
                 &proposal.owner_principal_id,
                 &proposal.destination_room_id,
                 DisclosureStatus::Expired,
+                None,
                 None,
                 None,
                 Some("proposal_expired"),
@@ -1698,6 +1704,7 @@ impl DisclosureStore {
                     DisclosureStatus::Invalidated,
                     None,
                     None,
+                    None,
                     Some("source_binding_unavailable"),
                     proposal.policy_version,
                     next_rev,
@@ -1764,6 +1771,7 @@ impl DisclosureStore {
                 &proposal.owner_principal_id,
                 &proposal.destination_room_id,
                 DisclosureStatus::Invalidated,
+                None,
                 None,
                 None,
                 Some("policy_version_changed"),
@@ -1869,6 +1877,38 @@ impl DisclosureStore {
         .execute(&mut *tx)
         .await?;
 
+        // Only report `resumed_run_id` when an actual blocked `awaiting_approval`
+        // run exists for `proposal.source_run_id` in `dest_room_id` (`F-004`).
+        let blocked_run_present = if req.decision == DisclosureDecisionKind::ApproveOnce {
+            let runtime_awaiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                     SELECT 1 FROM bot_runs
+                     WHERE run_id = ? AND room_id = ? AND status = 'awaiting_approval'
+                 )",
+            )
+            .bind(&proposal.source_run_id)
+            .bind(dest_room_id.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+            let room_awaiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                     SELECT 1 FROM room_bot_runs
+                     WHERE run_id = ? AND room_id = ? AND status = 'awaiting_approval'
+                 )",
+            )
+            .bind(&proposal.source_run_id)
+            .bind(dest_room_id.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+            runtime_awaiting || room_awaiting
+        } else {
+            false
+        };
+        let resumed_run_id = if blocked_run_present {
+            Some(proposal.source_run_id.as_str())
+        } else {
+            None
+        };
         let event_payload = build_disclosure_resolved_payload(
             disclosure_id,
             &proposal.owner_principal_id,
@@ -1876,6 +1916,7 @@ impl DisclosureStore {
             next_status,
             Some(req.decision),
             published_ctb_id.as_deref(),
+            resumed_run_id,
             None,
             active_policy_version,
             next_rev,
@@ -1932,7 +1973,410 @@ impl DisclosureStore {
             },
             published_message_event,
             event,
+            replayed: false,
+            blocked_run_present,
         })
+    }
+
+    /// Atomically resumes and completes any `awaiting_approval` runtime or room
+    /// `BotRun` matching `source_run_id` after an owner `approve_once` disclosure
+    /// decision (`T907`, `D-C3`, `F-007`), verifying `rows_affected() == 1` and
+    /// emitting a contract-validated `botrun.status` durable event.
+    pub async fn complete_blocked_run_after_disclosure(
+        &self,
+        room_id: &RoomId,
+        source_run_id: &str,
+        published_contribution_id: Option<&str>,
+        occurred_at: &str,
+    ) -> Result<(bool, Option<PrivacyDurableEvent>), DisclosureStoreError> {
+        let _ = validate_utc_timestamp(occurred_at, "occurred_at")?;
+        let mut connection = self.pool.acquire().await?;
+        let mut tx = sqlx::Transaction::<sqlx::Sqlite>::begin(
+            &mut *connection,
+            Some(std::borrow::Cow::Borrowed("BEGIN IMMEDIATE")),
+        )
+        .await?;
+
+        let mut resumed = false;
+        let mut botrun_event_seq: Option<i64> = None;
+
+        type DisclosureBotRunRow = (
+            String,
+            i64,
+            String,
+            String,
+            i64,
+            i64,
+            String,
+            String,
+            i64,
+            Option<String>,
+        );
+        let runtime_run: Option<DisclosureBotRunRow> = sqlx::query_as(
+            "SELECT status, revision, turn_id, bot_id, bot_version, execution_generation,
+                    bot_principal_id, execution_mode, has_uncertain_external_effect, started_at
+             FROM bot_runs
+             WHERE run_id = ? AND room_id = ?",
+        )
+        .bind(source_run_id)
+        .bind(room_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((
+            status,
+            rev,
+            turn_id,
+            bot_id,
+            bot_version,
+            execution_generation,
+            bot_principal_id,
+            execution_mode,
+            has_uncertain,
+            started_at,
+        )) = runtime_run
+        {
+            if matches!(status.as_str(), "queued" | "running" | "awaiting_approval") {
+                let mut current_rev = rev;
+                if status != "running" {
+                    let running_rev = current_rev
+                        .checked_add(1)
+                        .ok_or(DisclosureStoreError::CorruptData("run revision overflow"))?;
+                    let started_val = started_at.as_deref().unwrap_or(occurred_at);
+                    let step = sqlx::query(
+                        "UPDATE bot_runs
+                         SET status = 'running',
+                             revision = ?,
+                             started_at = ?,
+                             updated_at = ?
+                         WHERE run_id = ? AND revision = ?",
+                    )
+                    .bind(running_rev)
+                    .bind(started_val)
+                    .bind(occurred_at)
+                    .bind(source_run_id)
+                    .bind(current_rev)
+                    .execute(&mut *tx)
+                    .await?;
+                    if step.rows_affected() != 1 {
+                        let _ = tx.rollback().await;
+                        return Err(DisclosureStoreError::conflict(
+                            PrivacyConflictCode::StaleRevision,
+                            "bot run changed concurrently while resuming after disclosure",
+                        ));
+                    }
+                    current_rev = running_rev;
+                }
+                let completed_rev = current_rev
+                    .checked_add(1)
+                    .ok_or(DisclosureStoreError::CorruptData("run revision overflow"))?;
+                let completed_step = sqlx::query(
+                    "UPDATE bot_runs
+                     SET status = 'completed',
+                         revision = ?,
+                         contribution_id = COALESCE(?, contribution_id),
+                         completed_at = ?,
+                         updated_at = ?
+                     WHERE run_id = ? AND revision = ?",
+                )
+                .bind(completed_rev)
+                .bind(published_contribution_id)
+                .bind(occurred_at)
+                .bind(occurred_at)
+                .bind(source_run_id)
+                .bind(current_rev)
+                .execute(&mut *tx)
+                .await?;
+                if completed_step.rows_affected() != 1 {
+                    let _ = tx.rollback().await;
+                    return Err(DisclosureStoreError::conflict(
+                        PrivacyConflictCode::StaleRevision,
+                        "bot run changed concurrently while completing after disclosure",
+                    ));
+                }
+
+                let completed_rev_u64 = u64::try_from(completed_rev)
+                    .map_err(|_| DisclosureStoreError::CorruptData("invalid bot run revision"))?;
+                let bot_version_u64 = u64::try_from(bot_version)
+                    .map_err(|_| DisclosureStoreError::CorruptData("invalid bot_version"))?;
+                let exec_gen_u64 = u64::try_from(execution_generation).map_err(|_| {
+                    DisclosureStoreError::CorruptData("invalid execution_generation")
+                })?;
+                let bot_pid = PrincipalId::parse(&bot_principal_id)
+                    .map_err(|_| DisclosureStoreError::CorruptData("invalid bot_principal_id"))?;
+                let botrun_payload = serde_json::json!({
+                    "run_id": source_run_id,
+                    "turn_id": turn_id,
+                    "bot_id": bot_id,
+                    "bot_version": bot_version_u64,
+                    "status": "completed",
+                    "revision": completed_rev_u64,
+                    "execution_generation": exec_gen_u64,
+                    "execution_mode": execution_mode,
+                    "has_uncertain_external_effect": has_uncertain != 0,
+                    "contribution_id": published_contribution_id,
+                    "failure_code": serde_json::Value::Null,
+                });
+                let seq = append_privacy_durable_event(
+                    &mut tx,
+                    room_id,
+                    source_run_id,
+                    completed_rev_u64,
+                    "botrun.status",
+                    "system",
+                    Some(&bot_pid),
+                    occurred_at,
+                    &botrun_payload,
+                )
+                .await?;
+                botrun_event_seq = Some(seq);
+                resumed = true;
+            }
+        }
+
+        let room_run_affected = sqlx::query(
+            "UPDATE room_bot_runs
+             SET status = 'completed',
+                 revision = revision + 1,
+                 queue_position = NULL,
+                 contribution_id = COALESCE(?, contribution_id),
+                 started_at = COALESCE(started_at, ?),
+                 completed_at = ?
+             WHERE run_id = ? AND room_id = ?
+               AND status IN ('queued', 'running', 'awaiting_approval')",
+        )
+        .bind(published_contribution_id)
+        .bind(occurred_at)
+        .bind(occurred_at)
+        .bind(source_run_id)
+        .bind(room_id.as_str())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if room_run_affected > 0 {
+            resumed = true;
+        }
+
+        tx.commit().await?;
+        let botrun_event = match botrun_event_seq {
+            Some(seq) => Some(load_committed_event(&self.pool, room_id, seq).await?),
+            None => None,
+        };
+        Ok((resumed, botrun_event))
+    }
+
+    /// Returns `true` when `source_run_id` in `room_id` is currently blocked in
+    /// `awaiting_approval` (either in `bot_runs` or `room_bot_runs`, `F-010`).
+    pub async fn is_run_awaiting_approval(
+        &self,
+        room_id: &RoomId,
+        source_run_id: &str,
+    ) -> Result<bool, DisclosureStoreError> {
+        let runtime_awaiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM bot_runs
+                 WHERE run_id = ? AND room_id = ? AND status = 'awaiting_approval'
+             )",
+        )
+        .bind(source_run_id)
+        .bind(room_id.as_str())
+        .fetch_one(&self.pool)
+        .await?;
+        if runtime_awaiting {
+            return Ok(true);
+        }
+        let room_awaiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM room_bot_runs
+                 WHERE run_id = ? AND room_id = ? AND status = 'awaiting_approval'
+             )",
+        )
+        .bind(source_run_id)
+        .bind(room_id.as_str())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(room_awaiting)
+    }
+
+    /// Atomically transitions a blocked `BotRun` (`bot_runs` and optional
+    /// `room_bot_runs`) to `failed` and emits a contract-validated
+    /// `botrun.status(failed)` durable event when a background disclosure
+    /// continuation fails after the HTTP inline wait elapsed (`F-010`).
+    pub async fn fail_blocked_run_after_disclosure(
+        &self,
+        room_id: &RoomId,
+        source_run_id: &str,
+        failure_code: &str,
+        failure_detail: &str,
+        occurred_at: &str,
+    ) -> Result<Option<PrivacyDurableEvent>, DisclosureStoreError> {
+        let _ = validate_utc_timestamp(occurred_at, "occurred_at")?;
+        let mut connection = self.pool.acquire().await?;
+        let mut tx = sqlx::Transaction::<sqlx::Sqlite>::begin(
+            &mut *connection,
+            Some(std::borrow::Cow::Borrowed("BEGIN IMMEDIATE")),
+        )
+        .await?;
+
+        let mut botrun_event_seq: Option<i64> = None;
+        let bounded_detail: String = failure_detail.chars().take(240).collect();
+
+        type DisclosureFailRunRow = (
+            String,
+            i64,
+            String,
+            String,
+            i64,
+            i64,
+            String,
+            String,
+            i64,
+            Option<String>,
+        );
+        let runtime_run: Option<DisclosureFailRunRow> = sqlx::query_as(
+            "SELECT status, revision, turn_id, bot_id, bot_version, execution_generation,
+                    bot_principal_id, execution_mode, has_uncertain_external_effect, started_at
+             FROM bot_runs
+             WHERE run_id = ? AND room_id = ?",
+        )
+        .bind(source_run_id)
+        .bind(room_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((
+            status,
+            rev,
+            turn_id,
+            bot_id,
+            bot_version,
+            execution_generation,
+            bot_principal_id,
+            execution_mode,
+            has_uncertain,
+            started_at,
+        )) = runtime_run
+        {
+            if matches!(status.as_str(), "queued" | "running" | "awaiting_approval") {
+                let mut current_rev = rev;
+                if status != "running" {
+                    let running_rev = current_rev
+                        .checked_add(1)
+                        .ok_or(DisclosureStoreError::CorruptData("run revision overflow"))?;
+                    let started_val = started_at.as_deref().unwrap_or(occurred_at);
+                    let step = sqlx::query(
+                        "UPDATE bot_runs
+                         SET status = 'running',
+                             revision = ?,
+                             started_at = ?,
+                             updated_at = ?
+                         WHERE run_id = ? AND revision = ?",
+                    )
+                    .bind(running_rev)
+                    .bind(started_val)
+                    .bind(occurred_at)
+                    .bind(source_run_id)
+                    .bind(current_rev)
+                    .execute(&mut *tx)
+                    .await?;
+                    if step.rows_affected() != 1 {
+                        let _ = tx.rollback().await;
+                        return Err(DisclosureStoreError::conflict(
+                            PrivacyConflictCode::StaleRevision,
+                            "bot run changed concurrently during disclosure failure transition",
+                        ));
+                    }
+                    current_rev = running_rev;
+                }
+                let failed_rev = current_rev
+                    .checked_add(1)
+                    .ok_or(DisclosureStoreError::CorruptData("run revision overflow"))?;
+                let fail_step = sqlx::query(
+                    "UPDATE bot_runs
+                     SET status = 'failed',
+                         revision = ?,
+                         failure_code = ?,
+                         failure_detail = ?,
+                         completed_at = ?,
+                         updated_at = ?
+                     WHERE run_id = ? AND revision = ?",
+                )
+                .bind(failed_rev)
+                .bind(failure_code)
+                .bind(&bounded_detail)
+                .bind(occurred_at)
+                .bind(occurred_at)
+                .bind(source_run_id)
+                .bind(current_rev)
+                .execute(&mut *tx)
+                .await?;
+                if fail_step.rows_affected() != 1 {
+                    let _ = tx.rollback().await;
+                    return Err(DisclosureStoreError::conflict(
+                        PrivacyConflictCode::StaleRevision,
+                        "bot run changed concurrently while failing after disclosure",
+                    ));
+                }
+
+                let failed_rev_u64 = u64::try_from(failed_rev)
+                    .map_err(|_| DisclosureStoreError::CorruptData("invalid bot run revision"))?;
+                let bot_version_u64 = u64::try_from(bot_version)
+                    .map_err(|_| DisclosureStoreError::CorruptData("invalid bot_version"))?;
+                let exec_gen_u64 = u64::try_from(execution_generation).map_err(|_| {
+                    DisclosureStoreError::CorruptData("invalid execution_generation")
+                })?;
+                let bot_pid = PrincipalId::parse(&bot_principal_id)
+                    .map_err(|_| DisclosureStoreError::CorruptData("invalid bot_principal_id"))?;
+                let botrun_payload = serde_json::json!({
+                    "run_id": source_run_id,
+                    "turn_id": turn_id,
+                    "bot_id": bot_id,
+                    "bot_version": bot_version_u64,
+                    "status": "failed",
+                    "revision": failed_rev_u64,
+                    "execution_generation": exec_gen_u64,
+                    "execution_mode": execution_mode,
+                    "has_uncertain_external_effect": has_uncertain != 0,
+                    "contribution_id": serde_json::Value::Null,
+                    "failure_code": failure_code,
+                });
+                let seq = append_privacy_durable_event(
+                    &mut tx,
+                    room_id,
+                    source_run_id,
+                    failed_rev_u64,
+                    "botrun.status",
+                    "system",
+                    Some(&bot_pid),
+                    occurred_at,
+                    &botrun_payload,
+                )
+                .await?;
+                botrun_event_seq = Some(seq);
+            }
+        }
+
+        sqlx::query(
+            "UPDATE room_bot_runs
+             SET status = 'failed',
+                 revision = revision + 1,
+                 queue_position = NULL,
+                 failure_reason = ?,
+                 completed_at = ?
+             WHERE run_id = ? AND room_id = ?
+               AND status IN ('queued', 'running', 'awaiting_approval')",
+        )
+        .bind(&bounded_detail)
+        .bind(occurred_at)
+        .bind(source_run_id)
+        .bind(room_id.as_str())
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        let botrun_event = match botrun_event_seq {
+            Some(seq) => Some(load_committed_event(&self.pool, room_id, seq).await?),
+            None => None,
+        };
+        Ok(botrun_event)
     }
 
     /// Reads the active [`RoomPrivacyPolicy`] for an authorized human room member.
@@ -3749,12 +4193,41 @@ async fn publish_approved_disclosure_message(
         }
     };
 
+    let (linked_turn_id, stored_root_id, stored_parent_id) =
+        resolve_disclosure_reply_target_tx(tx, room_id, &proposal.source_run_id).await?;
+    let valid_turn_id = match linked_turn_id.as_deref() {
+        Some(tid) => {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM room_turns WHERE turn_id = ? AND room_id = ?)",
+            )
+            .bind(tid)
+            .bind(room_id.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+            if exists { Some(tid) } else { None }
+        }
+        None => None,
+    };
+    let has_room_bot_run: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM room_bot_runs WHERE run_id = ? AND room_id = ?)",
+    )
+    .bind(&proposal.source_run_id)
+    .bind(room_id.as_str())
+    .fetch_one(&mut *tx)
+    .await?;
+    let valid_bot_run_id = if has_room_bot_run {
+        Some(proposal.source_run_id.as_str())
+    } else {
+        None
+    };
+
     sqlx::query(
         "INSERT INTO room_messages (
              contribution_id, room_id, room_seq, message_order, revision,
              author_principal_id, contribution_kind, title, body, summary,
-             status, audience_json, created_at
-         ) VALUES (?, ?, ?, ?, 1, ?, 'synthesis', ?, ?, ?, 'filed', ?, ?)",
+             status, root_contribution_id, parent_contribution_id,
+             audience_json, turn_id, bot_run_id, created_at
+         ) VALUES (?, ?, ?, ?, 1, ?, 'synthesis', ?, ?, ?, 'filed', ?, ?, ?, ?, ?, ?)",
     )
     .bind(&contribution_id)
     .bind(room_id.as_str())
@@ -3764,12 +4237,115 @@ async fn publish_approved_disclosure_message(
     .bind(&title)
     .bind(&proposal.proposed_summary)
     .bind(&proposal.proposed_summary)
+    .bind(stored_root_id.as_deref())
+    .bind(stored_parent_id.as_deref())
     .bind(&audience_json)
+    .bind(valid_turn_id)
+    .bind(valid_bot_run_id)
     .bind(now)
     .execute(&mut *tx)
     .await?;
 
     Ok((contribution_id, published_event_seq))
+}
+
+async fn resolve_disclosure_reply_target_tx(
+    tx: &mut SqliteConnection,
+    room_id: &RoomId,
+    source_run_id: &str,
+) -> Result<(Option<String>, Option<String>, Option<String>), DisclosureStoreError> {
+    // 1. Resolve `turn_id` from `room_bot_runs` or `bot_runs` if present.
+    let room_run_turn: Option<String> =
+        sqlx::query_scalar("SELECT turn_id FROM room_bot_runs WHERE room_id = ? AND run_id = ?")
+            .bind(room_id.as_str())
+            .bind(source_run_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let turn_id = match room_run_turn {
+        Some(tid) => Some(tid),
+        None => {
+            sqlx::query_scalar("SELECT turn_id FROM bot_runs WHERE room_id = ? AND run_id = ?")
+                .bind(room_id.as_str())
+                .bind(source_run_id)
+                .fetch_optional(&mut *tx)
+                .await?
+        }
+    };
+
+    // 2. Prefer an existing contribution associated with `source_run_id` in this room.
+    let run_msg: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT contribution_id, root_contribution_id, turn_id
+         FROM room_messages
+         WHERE room_id = ? AND bot_run_id = ?
+         ORDER BY message_order DESC
+         LIMIT 1",
+    )
+    .bind(room_id.as_str())
+    .bind(source_run_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((parent_id, parent_root, msg_turn_id)) = run_msg {
+        let root_id = parent_root.unwrap_or_else(|| parent_id.clone());
+        return Ok((turn_id.or(msg_turn_id), Some(root_id), Some(parent_id)));
+    }
+
+    // 3. Otherwise link to the turn's trigger message if `room_turns` has one.
+    if let Some(ref tid) = turn_id {
+        let turn_trigger: Option<(String, String)> = sqlx::query_as(
+            "SELECT trigger_contribution_id, root_contribution_id
+             FROM room_turns
+             WHERE room_id = ? AND turn_id = ?",
+        )
+        .bind(room_id.as_str())
+        .bind(tid)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((trigger_id, turn_root_id)) = turn_trigger {
+            let trigger_exists: Option<(String, Option<String>)> = sqlx::query_as(
+                "SELECT contribution_id, root_contribution_id
+                 FROM room_messages
+                 WHERE room_id = ? AND contribution_id = ?",
+            )
+            .bind(room_id.as_str())
+            .bind(&trigger_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((parent_id, parent_root)) = trigger_exists {
+                let root_id = parent_root.unwrap_or(turn_root_id);
+                let root_exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM room_messages WHERE room_id = ? AND contribution_id = ?)",
+                )
+                .bind(room_id.as_str())
+                .bind(&root_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                let effective_root = if root_exists {
+                    root_id
+                } else {
+                    parent_id.clone()
+                };
+                return Ok((Some(tid.clone()), Some(effective_root), Some(parent_id)));
+            }
+        }
+
+        let turn_msg: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT contribution_id, root_contribution_id
+             FROM room_messages
+             WHERE room_id = ? AND turn_id = ?
+             ORDER BY message_order DESC
+             LIMIT 1",
+        )
+        .bind(room_id.as_str())
+        .bind(tid)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((parent_id, parent_root)) = turn_msg {
+            let root_id = parent_root.unwrap_or_else(|| parent_id.clone());
+            return Ok((Some(tid.clone()), Some(root_id), Some(parent_id)));
+        }
+    }
+
+    Ok((turn_id, None, None))
 }
 
 async fn invalidate_pending_room_disclosures(
@@ -3815,6 +4391,7 @@ async fn invalidate_pending_room_disclosures(
             &owner_principal_id,
             room_id.as_str(),
             DisclosureStatus::Invalidated,
+            None,
             None,
             None,
             Some(reason),
@@ -4006,6 +4583,7 @@ fn build_disclosure_resolved_payload(
     status: DisclosureStatus,
     decision: Option<DisclosureDecisionKind>,
     published_contribution_id: Option<&str>,
+    resumed_run_id: Option<&str>,
     invalidation_reason: Option<&str>,
     policy_version: u64,
     revision: u64,
@@ -4018,6 +4596,7 @@ fn build_disclosure_resolved_payload(
         "status": status.as_str(),
         "decision": decision.map(DisclosureDecisionKind::as_str),
         "published_contribution_id": published_contribution_id,
+        "resumed_run_id": resumed_run_id,
         "invalidation_reason": invalidation_reason,
         "policy_version": policy_version.max(1),
         "revision": revision.max(1),

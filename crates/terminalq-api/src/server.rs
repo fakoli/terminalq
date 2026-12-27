@@ -1169,8 +1169,18 @@ fn router_with_components(
         runtime_cancellation,
     );
     let runtime_cancel_hook = runtime_state.cancellation_hook();
-    let runtime_approval_state =
+    let mut runtime_approval_state =
         RuntimeApprovalRoutesState::new(auth.clone(), runtime_pool.clone());
+    if let Some(mounted_sse) = sse.as_ref() {
+        runtime_approval_state = runtime_approval_state.with_sse_sink(mounted_sse.clone());
+    }
+    let mut runtime_approval_router =
+        crate::runtime_approval_routes::router(runtime_approval_state);
+    if let Some(dispatcher) = event_dispatcher.as_ref() {
+        runtime_approval_router = runtime_approval_router
+            .layer(middleware::from_fn(wake_event_dispatcher_on_mutation))
+            .layer(Extension(dispatcher.clone()));
+    }
 
     let mut app = Router::new()
         .route("/", get(index))
@@ -1182,9 +1192,7 @@ fn router_with_components(
         .merge(protected_routes)
         .merge(crate::live_portfolio::router(auth.clone(), live_portfolio))
         .merge(crate::runtime_routes::router(runtime_state))
-        .merge(crate::runtime_approval_routes::router(
-            runtime_approval_state,
-        ));
+        .merge(runtime_approval_router);
 
     let mut run_cancel_fallback: Option<Router> = None;
     if let Some(pool) = runtime_pool {

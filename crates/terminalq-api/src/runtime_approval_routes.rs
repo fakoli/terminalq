@@ -39,18 +39,26 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use chrono::{DateTime, SecondsFormat, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::sync::Arc;
+use std::time::Duration;
 use terminalq_domain::approval::{
     ApprovalDecisionKind, ApprovalId, ApprovalStatus, CanonicalArgsDigest,
 };
 use terminalq_domain::bot::ToolId;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::Revision;
-use terminalq_store::approvals::{
-    ApprovalStore, ApprovalStoreError, DecideApprovalCommand, ListPersonalApprovalsQuery,
+use terminalq_domain::room::RoomId;
+use terminalq_runtime::approval_resume::{
+    ApprovalAutoResumer, ApprovalContinuationExecutor, ApprovalEventSink, ApprovalResumeDispatch,
+    ApprovalResumeError,
 };
+use terminalq_store::approvals::{
+    ApprovalDecisionWire, ApprovalRecord, ApprovalStore, ApprovalStoreError, DecideApprovalCommand,
+    ListPersonalApprovalsQuery,
+};
+use terminalq_store::events::{DurableEvent, EventStore};
 use terminalq_store::runtime_audit::{
     AuditViewerScope, RuntimeAuditActionKind, RuntimeAuditListRecord, RuntimeAuditQuery,
     RuntimeAuditStore, RuntimeAuditStoreError, WITHHELD_AFTER_REVOCATION_SUMMARY,
@@ -62,25 +70,108 @@ const ME_APPROVAL_DECISION_PATH: &str = "/api/v1/me/approvals/{approval_id}/deci
 const AUDIT_EVENTS_PATH: &str = "/api/v1/audit/events";
 const FALLBACK_APPROVAL_DECISION_INSTANCE: &str = "/api/v1/me/approvals/_/decision";
 
+struct SseApprovalEventSink {
+    sse: crate::sse::SseService,
+}
+
+impl ApprovalEventSink for SseApprovalEventSink {
+    fn publish_committed(&self, events: Vec<DurableEvent>) {
+        for event in events {
+            let _ = self.sse.publish_committed(event);
+        }
+    }
+
+    fn on_publish_error(&self, room_id: &RoomId) {
+        let _ = self.sse.authorization_changed_room(room_id);
+    }
+}
+
+/// Wire response matching `components.schemas.ApprovalDecisionResult`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApprovalDecisionResponse {
+    pub approval: ApprovalRecord,
+    pub idempotent_replay: bool,
+    pub resumed_turn_id: Option<String>,
+    pub resumed_run_id: Option<String>,
+    pub published_contribution_id: Option<String>,
+}
+
 /// Shared state for `/api/v1/me/approvals*` and `/api/v1/audit/events`.
 #[derive(Clone)]
 pub struct RuntimeApprovalRoutesState {
     auth: AuthState,
     pool: Option<SqlitePool>,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    auto_resumer: Option<ApprovalAutoResumer>,
+    sse_sink: Option<crate::sse::SseService>,
 }
 
 impl RuntimeApprovalRoutesState {
     pub fn new(auth: AuthState, pool: Option<SqlitePool>) -> Self {
+        let clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> =
+            Arc::new(|| DateTime::<Utc>::from(std::time::SystemTime::now()));
+        let auto_resumer = pool.as_ref().map(|p| {
+            ApprovalAutoResumer::new(ApprovalStore::new(p.clone()), EventStore::new(p.clone()))
+                .with_clock(Arc::clone(&clock))
+        });
         Self {
             auth,
             pool,
-            clock: Arc::new(|| DateTime::<Utc>::from(std::time::SystemTime::now())),
+            clock,
+            auto_resumer,
+            sse_sink: None,
         }
     }
 
     pub fn with_clock(mut self, clock: impl Fn() -> DateTime<Utc> + Send + Sync + 'static) -> Self {
-        self.clock = Arc::new(clock);
+        let clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> = Arc::new(clock);
+        self.clock = Arc::clone(&clock);
+        if let Some(resumer) = self.auto_resumer.take() {
+            self.auto_resumer = Some(resumer.with_clock(clock));
+        }
+        self
+    }
+
+    /// Replaces the [`ApprovalAutoResumer`] used for `APPROVE ONCE` auto-resume,
+    /// forwarding the route state's configured clock (`F-009`) and SSE sink.
+    pub fn with_auto_resumer(mut self, mut resumer: ApprovalAutoResumer) -> Self {
+        resumer = resumer.with_clock(Arc::clone(&self.clock));
+        if let Some(ref sse) = self.sse_sink {
+            resumer = resumer.with_event_sink(Arc::new(SseApprovalEventSink { sse: sse.clone() }));
+        }
+        self.auto_resumer = Some(resumer);
+        self
+    }
+
+    /// Overrides the bounded inline wait duration for `APPROVE ONCE` auto-resume
+    /// (defaults to `1500ms` per `D001`).
+    pub fn with_inline_resume_wait(mut self, wait: Duration) -> Self {
+        if let Some(resumer) = self.auto_resumer.take() {
+            self.auto_resumer = Some(resumer.with_inline_wait(wait));
+        }
+        self
+    }
+
+    /// Installs a custom continuation executor for `APPROVE ONCE` auto-resume.
+    pub fn with_continuation_executor(
+        mut self,
+        executor: Arc<dyn ApprovalContinuationExecutor>,
+    ) -> Self {
+        if let Some(resumer) = self.auto_resumer.take() {
+            self.auto_resumer = Some(resumer.with_executor(executor));
+        }
+        self
+    }
+
+    /// Bridges committed `approval.resolved`, `toolcall.status`, and
+    /// `contribution.created` events into a live [`crate::sse::SseService`].
+    pub fn with_sse_sink(mut self, sse_sink: crate::sse::SseService) -> Self {
+        if let Some(resumer) = self.auto_resumer.take() {
+            self.auto_resumer = Some(resumer.with_event_sink(Arc::new(SseApprovalEventSink {
+                sse: sse_sink.clone(),
+            })));
+        }
+        self.sse_sink = Some(sse_sink);
         self
     }
 
@@ -357,11 +448,12 @@ async fn decide_me_approval(
     };
 
     let store = ApprovalStore::new(pool.clone());
-    match store
+    let validated_decision = decision.expect("validated");
+    let outcome = match store
         .decide_approval(DecideApprovalCommand {
             approval_id,
-            authorizer_principal_id: caller.principal_id,
-            decision: decision.expect("validated"),
+            authorizer_principal_id: caller.principal_id.clone(),
+            decision: validated_decision,
             expected_policy_revision: expected_policy_revision.expect("validated"),
             expected_canonical_args_digest: expected_digest.expect("validated"),
             note: req.note,
@@ -370,9 +462,183 @@ async fn decide_me_approval(
         })
         .await
     {
-        Ok(outcome) => json_no_store(StatusCode::OK, outcome),
-        Err(err) => approval_store_error_response(&instance, err),
+        Ok(outcome) => outcome,
+        Err(err) => return approval_store_error_response(&instance, err),
+    };
+
+    if outcome.idempotent_replay {
+        let was_approved = outcome
+            .approval
+            .decision
+            .as_ref()
+            .map(|d| d.decision == ApprovalDecisionWire::Approve)
+            .unwrap_or(false);
+        let published_contribution_id = if was_approved {
+            match RoomId::parse(&outcome.approval.room_id) {
+                Ok(rid) => store
+                    .find_published_followup_contribution(&rid, &outcome.approval.approval_id)
+                    .await
+                    .ok()
+                    .flatten(),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        // If a prior inline continuation failed and left the approval unconsumed
+        // (`status == "approved"`, `uses_consumed == 0`) with no published
+        // contribution, allow an idempotent retry to recover cleanly (`F-002`).
+        if was_approved
+            && published_contribution_id.is_none()
+            && outcome.approval.status == "approved"
+            && outcome.approval.uses_consumed == 0
+        {
+            if let Some(ref resumer) = state.auto_resumer {
+                match resumer
+                    .trigger_approval_resume(&outcome.approval, &caller.principal_id)
+                    .await
+                {
+                    Ok(ApprovalResumeDispatch::CompletedInline(done)) => {
+                        return json_no_store(
+                            StatusCode::OK,
+                            ApprovalDecisionResponse {
+                                approval: done.approval,
+                                idempotent_replay: true,
+                                resumed_turn_id: Some(done.resumed_turn_id),
+                                resumed_run_id: Some(done.resumed_run_id),
+                                published_contribution_id: Some(done.published_contribution_id),
+                            },
+                        );
+                    }
+                    Ok(ApprovalResumeDispatch::InProgress {
+                        resumed_turn_id,
+                        resumed_run_id,
+                    }) => {
+                        return json_no_store(
+                            StatusCode::OK,
+                            ApprovalDecisionResponse {
+                                approval: outcome.approval,
+                                idempotent_replay: true,
+                                resumed_turn_id: Some(resumed_turn_id),
+                                resumed_run_id: Some(resumed_run_id),
+                                published_contribution_id: None,
+                            },
+                        );
+                    }
+                    Ok(ApprovalResumeDispatch::NotApplicable) => {}
+                    Err(ApprovalResumeError::ApprovalStore(err)) => {
+                        return approval_store_error_response(&instance, err);
+                    }
+                    Err(_) => {
+                        return internal_with_headers(&instance);
+                    }
+                }
+            }
+        }
+
+        let (resumed_turn_id, resumed_run_id) =
+            if published_contribution_id.is_some() || outcome.approval.status == "consumed" {
+                (
+                    Some(outcome.approval.turn_id.clone()),
+                    Some(outcome.approval.run_id.clone()),
+                )
+            } else {
+                (None, None)
+            };
+        return json_no_store(
+            StatusCode::OK,
+            ApprovalDecisionResponse {
+                approval: outcome.approval,
+                idempotent_replay: true,
+                resumed_turn_id,
+                resumed_run_id,
+                published_contribution_id,
+            },
+        );
     }
+
+    // Deliver the initial committed `approval.resolved` (and any `toolcall.status`)
+    // durable events strictly AFTER `decide_approval` committed; if reading the
+    // committed range fails, force room SSE resync rather than silently creating
+    // a sequence gap (`F-008`).
+    if let Some(ref sse) = state.sse_sink {
+        if let (Some(first_seq), Some(last_seq), Ok(room_id)) = (
+            outcome.first_event_sequence,
+            outcome.last_event_sequence,
+            RoomId::parse(&outcome.approval.room_id),
+        ) {
+            let event_store = EventStore::new(pool.clone());
+            match event_store
+                .committed_range(&room_id, first_seq, last_seq)
+                .await
+            {
+                Ok(events) => {
+                    for event in events {
+                        let _ = sse.publish_committed(event);
+                    }
+                }
+                Err(_) => {
+                    let _ = sse.authorization_changed_room(&room_id);
+                }
+            }
+        }
+    }
+
+    if validated_decision == ApprovalDecisionKind::Approve {
+        if let Some(ref resumer) = state.auto_resumer {
+            match resumer
+                .trigger_approval_resume(&outcome.approval, &caller.principal_id)
+                .await
+            {
+                Ok(ApprovalResumeDispatch::CompletedInline(done)) => {
+                    return json_no_store(
+                        StatusCode::OK,
+                        ApprovalDecisionResponse {
+                            approval: done.approval,
+                            idempotent_replay: false,
+                            resumed_turn_id: Some(done.resumed_turn_id),
+                            resumed_run_id: Some(done.resumed_run_id),
+                            published_contribution_id: Some(done.published_contribution_id),
+                        },
+                    );
+                }
+                Ok(ApprovalResumeDispatch::InProgress {
+                    resumed_turn_id,
+                    resumed_run_id,
+                }) => {
+                    return json_no_store(
+                        StatusCode::OK,
+                        ApprovalDecisionResponse {
+                            approval: outcome.approval,
+                            idempotent_replay: false,
+                            resumed_turn_id: Some(resumed_turn_id),
+                            resumed_run_id: Some(resumed_run_id),
+                            published_contribution_id: None,
+                        },
+                    );
+                }
+                Ok(ApprovalResumeDispatch::NotApplicable) => {}
+                Err(ApprovalResumeError::ApprovalStore(err)) => {
+                    return approval_store_error_response(&instance, err);
+                }
+                Err(_) => {
+                    return internal_with_headers(&instance);
+                }
+            }
+        }
+    }
+
+    json_no_store(
+        StatusCode::OK,
+        ApprovalDecisionResponse {
+            approval: outcome.approval,
+            idempotent_replay: false,
+            resumed_turn_id: None,
+            resumed_run_id: None,
+            published_contribution_id: None,
+        },
+    )
 }
 
 // ============================================================================
