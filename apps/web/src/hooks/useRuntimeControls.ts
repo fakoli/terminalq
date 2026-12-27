@@ -40,6 +40,8 @@ export type BotOutputType = ContractSchemas["BotOutputType"];
 export type BotVersionRecord = ContractSchemas["BotVersionRecord"];
 export type EffectiveBotPermissions = ContractSchemas["EffectiveBotPermissions"];
 export type BotSummary = ContractSchemas["BotSummary"];
+export type BotDetail = ContractSchemas["BotDetail"];
+export type BotCreateRequest = ContractSchemas["BotCreateRequest"];
 export type BotList = ContractSchemas["BotList"];
 export type ProcessingDestinationKind = ContractSchemas["ProcessingDestinationKind"];
 export type ProcessingDestination = ContractSchemas["ProcessingDestination"];
@@ -232,6 +234,13 @@ export interface UseRuntimeControlsOptions {
   readonly initialApprovals?: readonly ApprovalRequestSummary[];
 }
 
+export interface CreateLocalBotInput {
+  readonly display_name: string;
+  readonly role: string;
+  readonly instructions: string;
+  readonly model_id: string;
+}
+
 export interface UseRuntimeControlsResult {
   readonly bots: readonly BotSummary[];
   readonly runs: readonly RuntimeBotRun[];
@@ -260,6 +269,8 @@ export interface UseRuntimeControlsResult {
     runId: Identifier,
     request?: CancelRunInput,
   ) => Promise<BotRunCancelResult | null>;
+  readonly createBot: (request: BotCreateRequest) => Promise<BotSummary>;
+  readonly createLocalBot: (input: CreateLocalBotInput) => Promise<BotSummary>;
   readonly applyRuntimeEvent: (event: RuntimeSseEvent) => void;
   readonly clearError: () => void;
 }
@@ -2181,6 +2192,75 @@ export function useRuntimeControls(
     [approvals],
   );
 
+  const createBot = useCallback(
+    async (request: BotCreateRequest): Promise<BotSummary> => {
+      const detail = await requestJson<BotDetail>(
+        "/bots",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(request),
+        },
+        (value): value is BotDetail => isRecord(value) && isSafeBotSummary(value.bot),
+      );
+      if (mountedRef.current) {
+        setBots((current) => {
+          const existing = current.some((item) => item.bot_id === detail.bot.bot_id);
+          return existing
+            ? current.map((item) => (item.bot_id === detail.bot.bot_id ? detail.bot : item))
+            : [...current, detail.bot];
+        });
+        setError(null);
+      }
+      return detail.bot;
+    },
+    [requestJson],
+  );
+
+  const createLocalBot = useCallback(
+    async (input: CreateLocalBotInput): Promise<BotSummary> => {
+      const nonce = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const templateBot = bots[0];
+      const harnessId = templateBot?.definition.harness_id ?? "local_anvil";
+      const providerAlias = templateBot?.definition.model_selection.provider_alias ?? "local_anvil";
+      const localEndpointId =
+        templateBot?.definition.processing_policy.default_destination.endpoint_id ?? "local_anvil";
+      const summaryText =
+        input.instructions.length > 160
+          ? `${input.instructions.slice(0, 157)}…`
+          : input.instructions;
+      return createBot({
+        display_name: input.display_name,
+        role: input.role,
+        instructions: input.instructions,
+        instructions_summary: summaryText,
+        harness_id: harnessId,
+        model_selection: {
+          provider_alias: providerAlias,
+          model_id: input.model_id,
+        },
+        declared_capabilities: [
+          "read_room_context",
+          "read_documents",
+          "inspect_portfolio",
+          "deterministic_calculation",
+          "publish_contribution",
+        ],
+        required_tools: ["document_retrieve", "portfolio_inspect", "deterministic_calculate"],
+        supported_output_types: ["contribution", "evidence_summary", "calculation_report"],
+        processing_policy: {
+          default_destination: { kind: "local", endpoint_id: localEndpointId },
+          allowed_local_endpoints: [localEndpointId],
+          selected_external_destinations: [],
+          paid_api_opt_in: false,
+          paid_api_disabled_in_v1: true,
+        },
+        idempotency_key: `create_bot_${nonce}`,
+      });
+    },
+    [bots, createBot],
+  );
+
   const clearError = useCallback(() => {
     setError(null);
   }, []);
@@ -2207,6 +2287,8 @@ export function useRuntimeControls(
     refreshApprovals,
     decideApproval,
     cancelRun,
+    createBot,
+    createLocalBot,
     applyRuntimeEvent,
     clearError,
   };

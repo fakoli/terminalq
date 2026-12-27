@@ -134,6 +134,11 @@ export interface RoomsWorkspaceState {
     invitationId: Identifier,
     request: RoomInvitationAcceptRequest,
   ) => Promise<RoomInvitationAcceptResult>;
+  readonly attachBotToRoom: (
+    roomId: Identifier,
+    botPrincipalId: Identifier,
+    expectedRosterRevision?: number,
+  ) => Promise<void>;
 }
 
 const DEFAULT_ADDRESSING: AddressingSelection = {
@@ -1162,6 +1167,32 @@ export function useRoomsWorkspace({
     return map;
   }, [isCurrentPrincipal, scopedRooms, unreadByRoomId]);
 
+  const attachBotToRoom = useCallback(
+    async (
+      roomId: Identifier,
+      botPrincipalId: Identifier,
+      expectedRosterRevision?: number,
+    ): Promise<void> => {
+      const nonce = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const invitation = await createInvitation(roomId, {
+        invitee_principal_id: botPrincipalId,
+        invitee_kind: "bot",
+        room_role: "member",
+        history_mode: "future_only",
+        confirm_bot_disclosure: true,
+        expected_roster_revision: expectedRosterRevision,
+        idempotency_key: `add_bot_inv_${nonce}`,
+      });
+      await acceptInvitation(invitation.invitation_id, {
+        confirm_role_and_boundary: true,
+        invitation_code: invitation.invitation_code,
+        idempotency_key: `add_bot_acc_${nonce}`,
+      });
+      await refreshActiveRoom();
+    },
+    [createInvitation, acceptInvitation, refreshActiveRoom],
+  );
+
   return {
     rooms: scopedRooms,
     activeRoomId: scopedActiveRoomId,
@@ -1199,5 +1230,6 @@ export function useRoomsWorkspace({
     revokeInvitation,
     loadInvitationPreview,
     acceptInvitation,
+    attachBotToRoom,
   };
 }

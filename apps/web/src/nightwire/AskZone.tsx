@@ -1,5 +1,7 @@
 import type { FormEventHandler, KeyboardEventHandler, MouseEvent } from "react";
 
+import { SendIcon } from "../components/Icons";
+
 import {
   useAskZoneController,
   type AskZoneControllerReplyTarget as AskReplyTarget,
@@ -398,17 +400,17 @@ export function AskZoneView({
           type="submit"
           className="nightwire-ask-send"
           disabled={disabled || isSubmitting}
+          aria-label={submitLabel}
+          title="Send (Enter)"
+          data-tooltip="Send"
           aria-busy={isSubmitting || undefined}
         >
-          {submitLabel}{" "}
-          <span className="nightwire-ask-kbd" aria-hidden="true">
-            ↵
-          </span>
+          <SendIcon size={15} />
         </button>
       </form>
 
       <div className="nightwire-ask-hint">
-        <span>↵ files · @agent addresses a specialist · / focuses this line</span>
+        <span>↵ sends · @agent addresses a specialist · / focuses this line</span>
         <span>{modeHint}</span>
       </div>
 

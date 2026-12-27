@@ -1396,21 +1396,12 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
     expect(screen.queryByTestId("privacy-drawer")).toBeNull();
     expect(document.activeElement).toBe(mastheadPrivacyBtn);
 
-    // F5 (RoomsRail inside RoomsWorkspaceLayout): ArrowRight/Home/End move selection + DOM focus
+    // Unified Rooms tree inside RoomsWorkspaceLayout: active room expands its Desk & Roster + Add Bot control
     fireEvent.click(roomsTab);
     fireEvent.click(await screen.findByRole("button", { name: /NVDA Print War-Room/i }));
     await screen.findByTestId("rooms-workspace-layout");
-
-    const roomsRailDeskTab = screen.getByRole("tab", { name: /DESK · 2/i });
-    const roomsRailRoomsTab = screen.getByRole("tab", { name: /ROOMS · 2/i });
-    roomsRailDeskTab.focus();
-    fireEvent.keyDown(roomsRailDeskTab, { key: "ArrowRight" });
-    expect(roomsRailRoomsTab.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(roomsRailRoomsTab);
-
-    fireEvent.keyDown(roomsRailRoomsTab, { key: "Home" });
-    expect(roomsRailDeskTab.getAttribute("aria-selected")).toBe("true");
-    expect(document.activeElement).toBe(roomsRailDeskTab);
+    expect(screen.getByTestId("active-room-desk-tree")).toBeTruthy();
+    expect(screen.getByTestId("open-add-bot-button")).toBeTruthy();
 
     // F7 (RoomInspector): clicking SPEC for Atlas (missing runtime spec) shows targeted empty notice without falling back to Vigil
     fireEvent.click(screen.getByRole("button", { name: "Inspect Atlas bot spec" }));

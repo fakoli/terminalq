@@ -13,6 +13,12 @@ import type {
   CardDisclosureProposal,
 } from "./DisclosureApprovalCard";
 import {
+  BotPlusIcon,
+  PanelRightIcon,
+  RebriefIcon,
+  SearchPinIcon,
+} from "./Icons";
+import {
   MessageThreadList,
   type ThreadContribution,
   type ThreadParentSummary,
@@ -176,6 +182,7 @@ export interface RoomsWorkspaceLayoutProps {
   readonly onRefreshRuntimeState?: () => Promise<unknown> | void;
   readonly onSelectRoom: (roomId: string) => void;
   readonly onOpenCreateRoom?: () => void;
+  readonly onOpenAddBot?: () => void;
   readonly onOpenPromoteRoom?: (roomId: string) => void;
   readonly onOpenInvite?: () => void;
   readonly onStopBranch?: (runId: string, turnId: string) => void;
@@ -751,6 +758,7 @@ export function RoomsWorkspaceLayoutView({
   onMessageSent,
   onAdvanceReadState,
   onOpenCreateRoom,
+  onOpenAddBot,
   onOpenPromoteRoom,
   onOpenInvite,
   onStopBranch,
@@ -936,6 +944,7 @@ export function RoomsWorkspaceLayoutView({
       dualModeTabs={dualModeRail}
       botDissentNotes={botDissentNotes}
       onOpenCreateRoom={onOpenCreateRoom}
+      onOpenAddBot={onOpenAddBot}
       onOpenPromoteRoom={onOpenPromoteRoom}
       onOpenInvite={onOpenInvite}
     />
@@ -1047,12 +1056,15 @@ export function RoomsWorkspaceLayoutView({
           ) : (
             <button
               type="button"
-              className="tq-rooms-mast-button"
+              className={`tq-icon-btn${!inspectorCollapsed ? " is-active" : ""}`}
+              aria-label={inspectorCollapsed ? "Show inspector" : "Hide inspector"}
+              title={inspectorCollapsed ? "Show inspector" : "Hide inspector"}
+              data-tooltip={inspectorCollapsed ? "Show inspector" : "Hide inspector"}
               aria-expanded={!inspectorCollapsed}
               aria-controls={inspectorLandmarkId}
               onClick={onToggleInspector}
             >
-              {inspectorCollapsed ? "Show inspector" : "Hide inspector"}
+              <PanelRightIcon size={15} />
             </button>
           )}
         </div>
@@ -1123,22 +1135,41 @@ export function RoomsWorkspaceLayoutView({
                   {markingRead ? "Marking read…" : "Mark all read"}
                 </button>
               ) : null}
+              {onOpenAddBot ? (
+                <button
+                  type="button"
+                  className="tq-icon-btn"
+                  data-testid="header-add-bot-button"
+                  aria-label="Add bot"
+                  title="Add or create a bot"
+                  data-tooltip="Add bot"
+                  onClick={onOpenAddBot}
+                >
+                  <BotPlusIcon size={14} />
+                </button>
+              ) : null}
               {rebriefProps ? (
                 <button
                   type="button"
-                  className="tq-button"
+                  className="tq-icon-btn"
+                  aria-label="Re-briefs"
+                  title="Re-briefs"
+                  data-tooltip="Re-briefs"
                   onClick={() => onOpenInspectorToTab("rebrief")}
                 >
-                  Re-briefs
+                  <RebriefIcon size={14} />
                 </button>
               ) : null}
               {enhancedSearchPinsProps ? (
                 <button
                   type="button"
-                  className="tq-button"
+                  className="tq-icon-btn"
+                  aria-label="Search & Pins"
+                  title="Search & Pins"
+                  data-tooltip="Search & Pins"
                   onClick={() => onOpenInspectorToTab("search")}
                 >
-                  Search &amp; Pins
+                  <SearchPinIcon size={14} />
                 </button>
               ) : null}
             </div>

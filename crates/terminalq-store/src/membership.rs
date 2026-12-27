@@ -1739,22 +1739,40 @@ impl MembershipStore {
             .ok_or(MembershipStoreError::NotFound)?;
 
         // Enforce identity binding before revealing invitation availability or room details.
-        if command.actor_principal_id.as_str() != row.invitee_principal_id {
-            return Err(MembershipStoreError::Forbidden);
-        }
-        let actor_row: Option<(String, String)> =
+        // A human operator may also accept an invitation on behalf of an active bot they operate.
+        let expected_kind = parse_principal_kind(&row.invitee_kind)?;
+        let invitee_principal_id = PrincipalId::parse(row.invitee_principal_id.clone())
+            .map_err(|_| MembershipStoreError::CorruptData("corrupt invitee_principal_id"))?;
+        let is_bot_operator_acceptance = if command.actor_principal_id != invitee_principal_id {
+            if expected_kind != PrincipalKind::Bot {
+                return Err(MembershipStoreError::Forbidden);
+            }
+            let operator_id: Option<String> = sqlx::query_scalar(
+                "SELECT operator_principal_id FROM bots WHERE principal_id = ? AND status = 'active'",
+            )
+            .bind(invitee_principal_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if operator_id.as_deref() != Some(command.actor_principal_id.as_str()) {
+                return Err(MembershipStoreError::Forbidden);
+            }
+            true
+        } else {
+            false
+        };
+        let invitee_row: Option<(String, String)> =
             sqlx::query_as("SELECT kind, display_name FROM principals WHERE id = ?")
-                .bind(command.actor_principal_id.as_str())
+                .bind(invitee_principal_id.as_str())
                 .fetch_optional(&mut *tx)
                 .await?;
-        let Some((actor_kind_str, actor_display_name)) = actor_row else {
+        let Some((invitee_kind_str, invitee_display_name)) = invitee_row else {
             return Err(MembershipStoreError::Forbidden);
         };
-        let actor_kind = parse_principal_kind(&actor_kind_str)?;
-        let expected_kind = parse_principal_kind(&row.invitee_kind)?;
-        if actor_kind != expected_kind {
+        let invitee_kind = parse_principal_kind(&invitee_kind_str)?;
+        if invitee_kind != expected_kind {
             return Err(MembershipStoreError::Forbidden);
         }
+        let _ = is_bot_operator_acceptance;
 
         let room_id = RoomId::parse(row.room_id.clone())
             .map_err(|_| MembershipStoreError::CorruptData("corrupt invitation room_id"))?;
@@ -1835,7 +1853,7 @@ impl MembershipStore {
              )",
         )
         .bind(room_id.as_str())
-        .bind(command.actor_principal_id.as_str())
+        .bind(invitee_principal_id.as_str())
         .fetch_one(&mut *tx)
         .await?;
         if already_active {
@@ -1905,15 +1923,15 @@ impl MembershipStore {
             .map_err(|_| MembershipStoreError::CorruptData("invalid stored bot disclosure"))?;
 
         // Validate admitted member role/disclosure/boundary invariants via domain model.
-        let acceptor_principal = Principal::new(
-            command.actor_principal_id.clone(),
-            actor_kind,
-            actor_display_name.clone(),
+        let admitted_principal = Principal::new(
+            invitee_principal_id.clone(),
+            invitee_kind,
+            invitee_display_name.clone(),
         )
-        .map_err(|_| MembershipStoreError::CorruptData("invalid acceptor principal"))?;
+        .map_err(|_| MembershipStoreError::CorruptData("invalid admitted principal"))?;
         let _validated_member = RoomMember::new(
-            &acceptor_principal,
-            derive_member_handle(command.actor_principal_id.as_str()),
+            &admitted_principal,
+            derive_member_handle(invitee_principal_id.as_str()),
             role,
             RoomMemberStatus::Active,
             effective_boundary,
@@ -1953,15 +1971,15 @@ impl MembershipStore {
              VALUES (?, ?, 'member')",
         )
         .bind(room_id.as_str())
-        .bind(command.actor_principal_id.as_str())
+        .bind(invitee_principal_id.as_str())
         .execute(&mut *tx)
         .await?;
 
         let handle = format!(
             "@{}",
-            derive_member_handle(command.actor_principal_id.as_str())
+            derive_member_handle(invitee_principal_id.as_str())
         );
-        if actor_kind == PrincipalKind::Bot {
+        if invitee_kind == PrincipalKind::Bot {
             let disc = bot_disclosure_record
                 .as_ref()
                 .ok_or(MembershipStoreError::CorruptData("missing bot disclosure"))?;
@@ -1993,7 +2011,7 @@ impl MembershipStore {
                      removed_at = NULL",
             )
             .bind(room_id.as_str())
-            .bind(command.actor_principal_id.as_str())
+            .bind(invitee_principal_id.as_str())
             .bind(role.as_str())
             .bind(effective_from_seq as i64)
             .bind(&handle)
@@ -2030,7 +2048,7 @@ impl MembershipStore {
                      removed_at = NULL",
             )
             .bind(room_id.as_str())
-            .bind(command.actor_principal_id.as_str())
+            .bind(invitee_principal_id.as_str())
             .bind(role.as_str())
             .bind(effective_from_seq as i64)
             .bind(&handle)
@@ -2066,8 +2084,8 @@ impl MembershipStore {
         let (room_revision, first_seq) = advance_room_head(&mut tx, &room_id, true).await?;
         let inv_payload = serde_json::json!({
             "invitation_id": command.invitation_id.as_str(),
-            "invitee_principal_id": command.actor_principal_id.as_str(),
-            "invitee_kind": principal_kind_str(actor_kind),
+            "invitee_principal_id": invitee_principal_id.as_str(),
+            "invitee_kind": principal_kind_str(invitee_kind),
             "room_role": role.as_str(),
             "status": "accepted",
             "revision": next_inv_revision,
@@ -2091,14 +2109,14 @@ impl MembershipStore {
         let member_entity_id = ensure_event_entity_resource(
             &mut tx,
             &room_id,
-            command.actor_principal_id.as_str(),
+            invitee_principal_id.as_str(),
             &command.now,
         )
         .await?;
         let joined_payload = serde_json::json!({
-            "principal_id": command.actor_principal_id.as_str(),
-            "kind": principal_kind_str(actor_kind),
-            "display_name": actor_display_name,
+            "principal_id": invitee_principal_id.as_str(),
+            "kind": principal_kind_str(invitee_kind),
+            "display_name": invitee_display_name,
             "room_role": role.as_str(),
             "history_visible_from_seq": effective_from_seq,
             "roster_revision": next_roster_revision,
@@ -2124,7 +2142,7 @@ impl MembershipStore {
                 "accepted invitation missing",
             ))?;
         let updated_inv = invitation_row_to_record(updated_inv_row, now_epoch)?;
-        let member_row = load_single_member_row(&mut tx, &room_id, &command.actor_principal_id)
+        let member_row = load_single_member_row(&mut tx, &room_id, &invitee_principal_id)
             .await?
             .ok_or(MembershipStoreError::CorruptData("accepted member missing"))?;
         let member = member_row_to_record(member_row)?;

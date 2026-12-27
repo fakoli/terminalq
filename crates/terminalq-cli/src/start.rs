@@ -12,8 +12,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use terminalq_api::auth::{
     AuthState, BOOTSTRAP_LIFETIME, BootstrapSecret, REMOTE_BOOTSTRAP_LIFETIME,
 };
-use terminalq_api::config::AppConfig;
-use terminalq_api::health::{HealthReport, HealthStatus, LiveDependencies};
+use terminalq_api::config::{AppConfig, Mode};
+use terminalq_api::health::{HealthReport, HealthStatus, LiveDependencies, current_utc_timestamp};
+use terminalq_api::live_portfolio::load_live_adapters_config;
+use terminalq_api::live_starter_seed::ensure_live_starter_workspace;
 use terminalq_api::policy_guard::AllowedOrigin;
 use terminalq_api::server::{
     ServerError, bind, initialize_services_with_ownership_and_preferences,
@@ -279,6 +281,20 @@ pub fn run_blocking_with_allowed_origin(
                     .to_string()
                 })?;
         let preferences = coordinated_pool.preference_store();
+        let live_model_id = if matches!(config.mode, Mode::Live) {
+            load_live_adapters_config(config, live.opt_in).model_id
+        } else {
+            None
+        };
+        if matches!(config.mode, Mode::Live) {
+            ensure_live_starter_workspace(
+                preferences.pool(),
+                live_model_id.as_deref(),
+                &current_utc_timestamp(),
+            )
+            .await
+            .map_err(|error| format!("cannot seed live starter workspace: {error}"))?;
+        }
         let service_ownership = Arc::clone(&ownership);
         let run_result = async move {
             let prepared = initialize_services_with_ownership_and_preferences(
@@ -296,7 +312,11 @@ pub fn run_blocking_with_allowed_origin(
             let (listener, local) = bind(port)
                 .await
                 .map_err(|error: ServerError| error.to_string())?;
-            let services = prepared.with_live_dependencies(live).start_dispatcher();
+            let mut prepared = prepared.with_live_dependencies(live);
+            if let Some(model_id) = live_model_id {
+                prepared = prepared.with_local_anvil_model_id(model_id);
+            }
+            let services = prepared.start_dispatcher();
             let (handoff, handoff_lifetime) = match allowed_origin.as_ref() {
                 Some(origin) => (
                     ActiveHandoff::RemoteOrigin(RemoteBootstrapHandoff::create(

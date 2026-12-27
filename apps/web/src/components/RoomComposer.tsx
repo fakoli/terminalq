@@ -1,4 +1,7 @@
+import { useId, useState } from "react";
 import type { CSSProperties, FormEventHandler, KeyboardEventHandler } from "react";
+
+import { SendIcon, SlidersIcon } from "./Icons";
 
 import { useRoomComposerController } from "../hooks/useAddressingPreview";
 
@@ -120,6 +123,9 @@ export interface RoomComposerViewProps {
   readonly roomKind: "persistent" | "temporary";
   readonly textareaId: string;
   readonly previewRegionId: string;
+  readonly controlsPanelId: string;
+  readonly controlsOpen: boolean;
+  readonly onToggleControls: () => void;
   readonly draft: string;
   readonly starters: readonly ComposerScenarioStarter[];
   readonly activeStarterId: string | null;
@@ -332,6 +338,9 @@ export function RoomComposerView({
   roomKind,
   textareaId,
   previewRegionId,
+  controlsPanelId,
+  controlsOpen,
+  onToggleControls,
   draft,
   starters,
   activeStarterId,
@@ -365,6 +374,9 @@ export function RoomComposerView({
   onTextareaKeyDown,
   onSubmit,
 }: RoomComposerViewProps) {
+  const effectiveControlsOpen =
+    controlsOpen || mode === "broadcast" || (confirmationRequired && Boolean(invalidationReason));
+
   const effectiveParentSummary = preview?.parent_summary ?? parentSummary;
   const roomKindLabel = roomKind === "temporary" ? "temporary room" : "persistent room";
   const visibilityLabel = preview
@@ -373,6 +385,15 @@ export function RoomComposerView({
       } in ${roomTitle} (${roomKindLabel})`
     : `Visible to room members in ${roomTitle} (${roomKindLabel})`;
   const broadcastResponders = preview?.responders ?? [];
+  const responderCount = preview?.responders.length ?? 0;
+  const compactModePill =
+    mode === "broadcast"
+      ? `Broadcast (${broadcastResponders.length})`
+      : mode === "explicit_selection"
+        ? `Selected (${selectedBotIds.length})`
+        : responderCount > 0
+          ? `Auto · ${responderCount} ${responderCount === 1 ? "bot" : "bots"}`
+          : "Room policy";
 
   return (
     <section aria-label="Room addressing composer" style={CONTAINER_STYLE}>
@@ -438,145 +459,174 @@ export function RoomComposerView({
         </div>
       ) : null}
 
-      <div style={ROW_STYLE} role="group" aria-label="Addressing mode">
-        <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-          <button
-            type="button"
-            style={mode === "default_policy" ? ACTIVE_CHIP_STYLE : CHIP_STYLE}
-            aria-pressed={mode === "default_policy"}
-            disabled={disabled || isReadOnlyRoom}
-            onClick={() => onModeChange("default_policy")}
-          >
-            Room policy
-          </button>
-          <button
-            type="button"
-            style={mode === "explicit_selection" ? ACTIVE_CHIP_STYLE : CHIP_STYLE}
-            aria-pressed={mode === "explicit_selection"}
-            disabled={disabled || isReadOnlyRoom}
-            onClick={() => onModeChange("explicit_selection")}
-          >
-            Select responders
-          </button>
-          <button
-            type="button"
-            style={mode === "broadcast" ? ACTIVE_CHIP_STYLE : CHIP_STYLE}
-            aria-pressed={mode === "broadcast"}
-            disabled={disabled || isReadOnlyRoom || !allowBroadcast}
-            onClick={() => onModeChange("broadcast")}
-          >
-            Broadcast
-          </button>
-        </div>
-
-        {hasWireFilter ? (
-          <span
-            data-wire-filter-notice="true"
-            style={{
-              fontFamily: "var(--nw-font-mono)",
-              fontSize: "var(--nw-size-label)",
-              color: "var(--nw-micro)",
-            }}
-          >
-            Wire filter active (display only — does not change audience or responders)
-          </span>
-        ) : null}
-      </div>
-
-      {mode === "explicit_selection" ? (
+      {effectiveControlsOpen ? (
         <div
-          role="group"
-          aria-label="Choose bot responders"
-          style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}
+          id={controlsPanelId}
+          className="tq-room-controls-popover"
+          data-testid="room-controls-panel"
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: "8px",
+            padding: "10px 12px",
+            border: "1px solid var(--nw-hairline)",
+            backgroundColor: "var(--nw-surface-raised)",
+          }}
         >
-          {activeBots.map((bot) => {
-            const checked = selectedBotIds.includes(bot.principal_id);
-            return (
-              <label
-                key={bot.principal_id}
+          <div style={ROW_STYLE} role="group" aria-label="Addressing mode">
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+              <button
+                type="button"
+                style={mode === "default_policy" ? ACTIVE_CHIP_STYLE : CHIP_STYLE}
+                aria-pressed={mode === "default_policy"}
+                disabled={disabled || isReadOnlyRoom}
+                onClick={() => onModeChange("default_policy")}
+              >
+                Room policy
+              </button>
+              <button
+                type="button"
+                style={mode === "explicit_selection" ? ACTIVE_CHIP_STYLE : CHIP_STYLE}
+                aria-pressed={mode === "explicit_selection"}
+                disabled={disabled || isReadOnlyRoom}
+                onClick={() => onModeChange("explicit_selection")}
+              >
+                Select responders
+              </button>
+              <button
+                type="button"
+                style={mode === "broadcast" ? ACTIVE_CHIP_STYLE : CHIP_STYLE}
+                aria-pressed={mode === "broadcast"}
+                disabled={disabled || isReadOnlyRoom || !allowBroadcast}
+                onClick={() => onModeChange("broadcast")}
+              >
+                Broadcast
+              </button>
+            </div>
+
+            {hasWireFilter ? (
+              <span
+                data-wire-filter-notice="true"
                 style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "6px",
-                  fontSize: "var(--nw-size-note)",
-                  color: "var(--nw-bone-2)",
-                  cursor: "pointer",
+                  fontFamily: "var(--nw-font-mono)",
+                  fontSize: "var(--nw-size-label)",
+                  color: "var(--nw-micro)",
                 }}
               >
-                <input
-                  type="checkbox"
-                  checked={checked}
-                  disabled={disabled || isReadOnlyRoom}
-                  onChange={() => onToggleBot(bot.principal_id)}
-                />
-                <span>
-                  {bot.display_name}
-                  {bot.handle ? ` (${bot.handle})` : ""}
-                </span>
-              </label>
-            );
-          })}
-        </div>
-      ) : null}
-
-      <div
-        id={previewRegionId}
-        style={PREVIEW_GRID_STYLE}
-        aria-live="polite"
-        data-preview-stale={isStale ? "true" : "false"}
-      >
-        <div aria-label="Audience preview" data-preview-section="audience">
-          <div
-            style={{
-              fontFamily: "var(--nw-font-mono)",
-              fontSize: "var(--nw-size-label)",
-              textTransform: "uppercase",
-              letterSpacing: "0.08em",
-              color: "var(--nw-amber)",
-              marginBottom: "4px",
-            }}
-          >
-            Audience ({preview?.audience.length ?? 0})
+                Wire filter active (display only — does not change audience or responders)
+              </span>
+            ) : null}
           </div>
-          {preview && preview.audience.length > 0 ? (
-            <ul style={{ margin: 0, paddingLeft: "16px", fontSize: "var(--nw-size-note)" }}>
-              {preview.audience.map((recipient) => (
-                <li key={recipient.principal_id}>{formatRecipientSummary(recipient)}</li>
-              ))}
-            </ul>
-          ) : (
-            <p style={{ margin: 0, fontSize: "var(--nw-size-note)", color: "var(--nw-dim)" }}>
-              {loading ? "Resolving room audience…" : "No audience resolved yet."}
-            </p>
-          )}
-        </div>
 
-        <div aria-label="Expected responders preview" data-preview-section="responders">
+          {mode === "explicit_selection" ? (
+            <div
+              role="group"
+              aria-label="Choose bot responders"
+              style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}
+            >
+              {activeBots.map((bot) => {
+                const checked = selectedBotIds.includes(bot.principal_id);
+                return (
+                  <label
+                    key={bot.principal_id}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "6px",
+                      fontSize: "var(--nw-size-note)",
+                      color: "var(--nw-bone-2)",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={disabled || isReadOnlyRoom}
+                      onChange={() => onToggleBot(bot.principal_id)}
+                    />
+                    <span>
+                      {bot.display_name}
+                      {bot.handle ? ` (${bot.handle})` : ""}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          ) : null}
+
           <div
-            style={{
-              fontFamily: "var(--nw-font-mono)",
-              fontSize: "var(--nw-size-label)",
-              textTransform: "uppercase",
-              letterSpacing: "0.08em",
-              color: "var(--nw-amber)",
-              marginBottom: "4px",
-            }}
+            id={previewRegionId}
+            style={PREVIEW_GRID_STYLE}
+            aria-live="polite"
+            data-preview-stale={isStale ? "true" : "false"}
           >
-            Expected responders ({preview?.responders.length ?? 0})
+            <div aria-label="Audience preview" data-preview-section="audience">
+              <div
+                style={{
+                  fontFamily: "var(--nw-font-mono)",
+                  fontSize: "var(--nw-size-label)",
+                  textTransform: "uppercase",
+                  letterSpacing: "0.08em",
+                  color: "var(--nw-amber)",
+                  marginBottom: "4px",
+                }}
+              >
+                Audience ({preview?.audience.length ?? 0})
+              </div>
+              {preview && preview.audience.length > 0 ? (
+                <ul style={{ margin: 0, paddingLeft: "16px", fontSize: "var(--nw-size-note)" }}>
+                  {preview.audience.map((recipient) => (
+                    <li key={recipient.principal_id}>{formatRecipientSummary(recipient)}</li>
+                  ))}
+                </ul>
+              ) : (
+                <p style={{ margin: 0, fontSize: "var(--nw-size-note)", color: "var(--nw-dim)" }}>
+                  {loading ? "Resolving room audience…" : "No audience resolved yet."}
+                </p>
+              )}
+            </div>
+
+            <div aria-label="Expected responders preview" data-preview-section="responders">
+              <div
+                style={{
+                  fontFamily: "var(--nw-font-mono)",
+                  fontSize: "var(--nw-size-label)",
+                  textTransform: "uppercase",
+                  letterSpacing: "0.08em",
+                  color: "var(--nw-amber)",
+                  marginBottom: "4px",
+                }}
+              >
+                Expected responders ({preview?.responders.length ?? 0})
+              </div>
+              {preview && preview.responders.length > 0 ? (
+                <ul style={{ margin: 0, paddingLeft: "16px", fontSize: "var(--nw-size-note)" }}>
+                  {preview.responders.map((responder) => (
+                    <li key={responder.principal_id}>{formatRecipientSummary(responder)}</li>
+                  ))}
+                </ul>
+              ) : (
+                <p style={{ margin: 0, fontSize: "var(--nw-size-note)", color: "var(--nw-dim)" }}>
+                  {loading ? "Resolving expected responders…" : "No bot replies expected."}
+                </p>
+              )}
+            </div>
           </div>
-          {preview && preview.responders.length > 0 ? (
-            <ul style={{ margin: 0, paddingLeft: "16px", fontSize: "var(--nw-size-note)" }}>
-              {preview.responders.map((responder) => (
-                <li key={responder.principal_id}>{formatRecipientSummary(responder)}</li>
-              ))}
-            </ul>
-          ) : (
-            <p style={{ margin: 0, fontSize: "var(--nw-size-note)", color: "var(--nw-dim)" }}>
-              {loading ? "Resolving expected responders…" : "No bot replies expected."}
-            </p>
-          )}
         </div>
-      </div>
+      ) : (
+        <div
+          id={previewRegionId}
+          className="nw-sr-only"
+          aria-live="polite"
+          data-preview-stale={isStale ? "true" : "false"}
+        >
+          {preview
+            ? `Audience ${preview.audience.length}, expected responders ${preview.responders.length}.`
+            : loading
+              ? "Resolving room audience…"
+              : "No audience resolved yet."}
+        </div>
+      )}
 
       {mode === "broadcast" ? (
         <div
@@ -684,28 +734,72 @@ export function RoomComposerView({
         />
 
         <div style={ROW_STYLE}>
-          <span
-            data-room-visibility="true"
-            style={{
-              fontFamily: "var(--nw-font-mono)",
-              fontSize: "var(--nw-size-label)",
-              color: "var(--nw-bone-2)",
-            }}
-          >
-            {visibilityLabel}
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className={`tq-icon-btn${effectiveControlsOpen ? " is-active" : ""}`}
+              data-testid="room-controls-button"
+              aria-label="Room controls"
+              aria-expanded={effectiveControlsOpen}
+              aria-controls={controlsPanelId}
+              title="Room controls & responder mode"
+              data-tooltip="Room controls"
+              disabled={disabled || isReadOnlyRoom}
+              onClick={onToggleControls}
+            >
+              <SlidersIcon size={14} />
+            </button>
+            <span
+              data-room-visibility="true"
+              style={{
+                fontFamily: "var(--nw-font-mono)",
+                fontSize: "var(--nw-size-label)",
+                color: "var(--nw-dim)",
+              }}
+            >
+              {visibilityLabel} · {compactModePill}
+            </span>
+            {hasWireFilter && !effectiveControlsOpen ? (
+              <span
+                data-wire-filter-notice="true"
+                style={{
+                  fontFamily: "var(--nw-font-mono)",
+                  fontSize: "var(--nw-size-label)",
+                  color: "var(--nw-micro)",
+                }}
+              >
+                Wire filter active (display only — does not change audience or responders)
+              </span>
+            ) : null}
+          </div>
 
           <button
             type="submit"
+            className="tq-send-icon-btn"
             style={
               canSend && !disabled && !isReadOnlyRoom
-                ? SEND_BUTTON_STYLE
-                : DISABLED_SEND_BUTTON_STYLE
+                ? {
+                    ...SEND_BUTTON_STYLE,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    padding: "7px 11px",
+                  }
+                : {
+                    ...DISABLED_SEND_BUTTON_STYLE,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    padding: "7px 11px",
+                  }
             }
             disabled={disabled || isReadOnlyRoom || !canSend}
+            aria-label={sending ? "Sending…" : "Send"}
+            title={sending ? "Sending…" : "Send message (Ctrl+Enter)"}
+            data-tooltip={sending ? "Sending…" : "Send"}
             aria-busy={sending || undefined}
           >
-            {sending ? "Sending…" : "Send"}
+            <SendIcon size={15} />
           </button>
         </div>
       </form>
@@ -731,6 +825,8 @@ export function RoomComposer({
   transport,
   onMessageSent,
 }: RoomComposerProps) {
+  const controlsPanelId = useId();
+  const [controlsOpen, setControlsOpen] = useState(false);
   const controller = useRoomComposerController({
     roomId,
     policy,
@@ -754,6 +850,9 @@ export function RoomComposer({
       roomKind={roomKind}
       textareaId={controller.textareaId}
       previewRegionId={controller.previewRegionId}
+      controlsPanelId={controlsPanelId}
+      controlsOpen={controlsOpen}
+      onToggleControls={() => setControlsOpen((open) => !open)}
       draft={controller.draft}
       starters={starters}
       activeStarterId={controller.activeStarterId}

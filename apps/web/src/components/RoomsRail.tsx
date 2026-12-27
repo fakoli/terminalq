@@ -1,6 +1,8 @@
 import { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, FocusEvent, FocusEventHandler, KeyboardEvent, KeyboardEventHandler } from "react";
 
+import { BotPlusIcon, ChevronIcon, CpuSpecIcon, PlusIcon, UserPlusIcon } from "./Icons";
+
 export type RailUnreadCounts = {
   readonly unread_replies: number;
   readonly unread_mentions: number;
@@ -86,6 +88,7 @@ export interface RoomsRailProps {
   readonly onSelectRailTab?: (tab: "desk" | "rooms") => void;
   readonly botDissentNotes?: readonly BotDissentNote[];
   readonly onOpenCreateRoom?: () => void;
+  readonly onOpenAddBot?: () => void;
   readonly onOpenPromoteRoom?: (roomId: string) => void;
   readonly onOpenInvite?: () => void;
   readonly announcement?: string | null;
@@ -289,6 +292,7 @@ export function RoomsRailView({
   onUncontrolledRailTabChange,
   botDissentNotes = [],
   onOpenCreateRoom,
+  onOpenAddBot,
   onOpenPromoteRoom,
   onOpenInvite,
   announcement = null,
@@ -370,198 +374,45 @@ export function RoomsRailView({
     }
   };
 
-  const roomsSection = (
-      <section aria-labelledby="nw-rooms-rail-heading">
-        <div style={SECTION_HEADER_STYLE}>
-          <div>
-            <h2 id="nw-rooms-rail-heading" className="nw-micro nw-rail-heading">
-              ROOMS
-            </h2>
-            <span className="nw-micro" data-testid="rooms-count">
-              {pluralWord(rooms.length, "room", "rooms")}
-            </span>
-          </div>
-          {!dualModeTabs && onOpenCreateRoom ? (
-            <button
-              type="button"
-              className="tq-rooms-rail-action"
-              style={ACTION_BUTTON_STYLE}
-              onClick={onOpenCreateRoom}
-              data-testid="open-create-room-button"
-            >
-              New room
-            </button>
-          ) : null}
-        </div>
-
-        {rooms.length === 0 ? (
-          <p className="nw-desk-empty">No rooms available.</p>
-        ) : (
-          <ul
-            ref={onRoomsListElement}
-            style={LIST_STYLE}
-            onKeyDown={onRoomsKeyDown}
-            onFocus={onRoomsFocus}
-            onBlur={onRoomsBlur}
-          >
-            {rooms.map((room) => {
-              const isActive = room.room_id === activeRoomId;
-              const unread = unreadByRoomId[room.room_id] ?? room.unread_counts ?? ZERO_UNREAD;
-              const hasDraft = Boolean(hasUnsentDraftByRoomId[room.room_id]);
-              const isTemporary = room.room_kind === "temporary";
-              const isArchived = room.room_status === "archived";
-              const isExpired = room.room_status === "expired";
-
-              return (
-                <li key={room.room_id}>
-                  <button
-                    type="button"
-                    className="nw-agent-row"
-                    data-room-id={room.room_id}
-                    aria-current={isActive ? "page" : undefined}
-                    aria-pressed={isActive}
-                    onClick={() => onSelectRoom(room.room_id)}
-                    style={{
-                      width: "100%",
-                      textAlign: "left",
-                      padding: "8px 10px",
-                      backgroundColor: isActive ? "var(--nw-agent-selected-bg)" : "transparent",
-                      border: isActive
-                        ? "1px solid var(--nw-hairline-amber)"
-                        : "1px solid transparent",
-                      color: "var(--nw-bone)",
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "baseline",
-                        justifyContent: "space-between",
-                        gap: "6px",
-                      }}
-                    >
-                      <span
-                        className="nw-agent-callsign"
-                        style={{ color: isActive ? "var(--nw-amber)" : "var(--nw-bone)" }}
-                      >
-                        {room.title}
-                      </span>
-                      <span
-                        className="nw-micro"
-                        style={{ color: "var(--nw-dim)", textTransform: "uppercase" }}
-                      >
-                        {isExpired
-                          ? "Expired"
-                          : isArchived
-                            ? "Archived"
-                            : isTemporary
-                              ? "Temporary"
-                              : "Persistent"}
-                      </span>
-                    </div>
-
-                    <div style={BADGE_ROW_STYLE}>
-                      {hasDraft ? (
-                        <span
-                          data-testid={`room-draft-badge-${room.room_id}`}
-                          style={{
-                            color: "var(--nw-amber)",
-                            border: "1px solid var(--nw-hairline-amber)",
-                            padding: "0 4px",
-                          }}
-                        >
-                          Draft saved
-                        </span>
-                      ) : null}
-
-                      {unread.unread_replies > 0 ? (
-                        <span
-                          data-unread-kind="replies"
-                          data-testid={`unread-replies-${room.room_id}`}
-                          style={{
-                            color: "var(--nw-bone)",
-                            border: "1px solid var(--nw-hairline)",
-                            padding: "0 4px",
-                          }}
-                        >
-                          {pluralWord(unread.unread_replies, "unread reply", "unread replies")}
-                        </span>
-                      ) : null}
-
-                      {unread.unread_mentions > 0 ? (
-                        <span
-                          data-unread-kind="mentions"
-                          data-testid={`unread-mentions-${room.room_id}`}
-                          style={{
-                            color: "var(--nw-amber)",
-                            border: "1px solid var(--nw-hairline-amber)",
-                            padding: "0 4px",
-                          }}
-                        >
-                          {pluralWord(unread.unread_mentions, "mention", "mentions")}
-                        </span>
-                      ) : null}
-
-                      {unread.unread_approvals > 0 ? (
-                        <span
-                          data-unread-kind="approvals"
-                          data-testid={`unread-approvals-${room.room_id}`}
-                          style={{
-                            color: "var(--nw-dissent-red)",
-                            border: "1px solid var(--nw-dissent-red)",
-                            padding: "0 4px",
-                          }}
-                        >
-                          {pluralWord(unread.unread_approvals, "approval", "approvals")}
-                        </span>
-                      ) : null}
-                    </div>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-
-        {canPromoteActiveTemporary && activeRoom && onOpenPromoteRoom ? (
-          <div style={{ marginTop: "var(--nw-space-sm)" }}>
-            <button
-              type="button"
-              className="tq-rooms-rail-action"
-              style={ACTION_BUTTON_STYLE}
-              onClick={() => onOpenPromoteRoom(activeRoom.room_id)}
-              data-testid="open-promote-room-button"
-            >
-              Promote temporary room
-            </button>
-          </div>
-        ) : null}
-      </section>
-  );
-
   const rosterSection = (
       <section aria-labelledby="nw-roster-rail-heading">
         <div style={SECTION_HEADER_STYLE}>
           <div>
             <h2 id="nw-roster-rail-heading" className="nw-micro nw-rail-heading">
-              ROSTER
+              DESK &amp; ROSTER
             </h2>
             <span className="nw-micro" data-testid="roster-count">
               {pluralWord(activeMembers.length, "participant", "participants")}
             </span>
           </div>
-          {onOpenInvite ? (
-            <button
-              type="button"
-              className="tq-rooms-rail-action"
-              style={ACTION_BUTTON_STYLE}
-              onClick={onOpenInvite}
-              data-testid="open-invite-dialog-button"
-            >
-              Invite
-            </button>
-          ) : null}
+          <div style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
+            {onOpenAddBot ? (
+              <button
+                type="button"
+                className="tq-icon-btn"
+                onClick={onOpenAddBot}
+                data-testid="open-add-bot-button"
+                aria-label="Add bot"
+                title="Add or create a bot"
+                data-tooltip="Add bot"
+              >
+                <BotPlusIcon size={14} />
+              </button>
+            ) : null}
+            {onOpenInvite ? (
+              <button
+                type="button"
+                className="tq-icon-btn"
+                onClick={onOpenInvite}
+                data-testid="open-invite-dialog-button"
+                aria-label="Invite participant"
+                title="Invite participant"
+                data-tooltip="Invite"
+              >
+                <UserPlusIcon size={14} />
+              </button>
+            ) : null}
+          </div>
         </div>
 
         {activeMembers.length === 0 ? (
@@ -727,13 +578,15 @@ export function RoomsRailView({
                   {onInspectBotSpec ? (
                     <button
                       type="button"
-                      className="nightwire-agent-spec-btn"
+                      className="nightwire-agent-spec-btn tq-icon-btn"
                       data-spec-principal-id={member.principal_id}
                       aria-label={`Inspect ${member.display_name} bot spec`}
+                      title={`Inspect ${member.display_name} bot spec`}
+                      data-tooltip="Bot spec"
                       aria-pressed={isSpecSelected}
                       onClick={() => onInspectBotSpec(member.principal_id)}
                     >
-                      SPEC
+                      <CpuSpecIcon size={13} />
                     </button>
                   ) : null}
                 </li>
@@ -741,6 +594,194 @@ export function RoomsRailView({
             })}
           </ul>
         )}
+      </section>
+  );
+
+  const roomsSection = (
+      <section aria-labelledby="nw-rooms-rail-heading">
+        <div style={SECTION_HEADER_STYLE}>
+          <div>
+            <h2 id="nw-rooms-rail-heading" className="nw-micro nw-rail-heading">
+              ROOMS
+            </h2>
+            <span className="nw-micro" data-testid="rooms-count">
+              {pluralWord(rooms.length, "room", "rooms")}
+            </span>
+          </div>
+          {!dualModeTabs && onOpenCreateRoom ? (
+            <button
+              type="button"
+              className="tq-icon-btn"
+              onClick={onOpenCreateRoom}
+              data-testid="open-create-room-button"
+              aria-label="New room"
+              title="New room"
+              data-tooltip="New room"
+            >
+              <PlusIcon size={14} />
+            </button>
+          ) : null}
+        </div>
+
+        {rooms.length === 0 ? (
+          <p className="nw-desk-empty">No rooms available.</p>
+        ) : (
+          <ul
+            ref={onRoomsListElement}
+            style={LIST_STYLE}
+            onKeyDown={onRoomsKeyDown}
+            onFocus={onRoomsFocus}
+            onBlur={onRoomsBlur}
+          >
+            {rooms.map((room) => {
+              const isActive = room.room_id === activeRoomId;
+              const unread = unreadByRoomId[room.room_id] ?? room.unread_counts ?? ZERO_UNREAD;
+              const hasDraft = Boolean(hasUnsentDraftByRoomId[room.room_id]);
+              const isTemporary = room.room_kind === "temporary";
+              const isArchived = room.room_status === "archived";
+              const isExpired = room.room_status === "expired";
+
+              return (
+                <li key={room.room_id}>
+                  <button
+                    type="button"
+                    className="nw-agent-row"
+                    data-room-id={room.room_id}
+                    aria-current={isActive ? "page" : undefined}
+                    aria-pressed={isActive}
+                    aria-expanded={!dualModeTabs ? isActive : undefined}
+                    onClick={() => onSelectRoom(room.room_id)}
+                    style={{
+                      width: "100%",
+                      textAlign: "left",
+                      padding: "8px 10px",
+                      backgroundColor: isActive ? "var(--nw-agent-selected-bg)" : "transparent",
+                      border: isActive
+                        ? "1px solid var(--nw-hairline-amber)"
+                        : "1px solid transparent",
+                      color: "var(--nw-bone)",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: "6px",
+                      }}
+                    >
+                      <span
+                        className="nw-agent-callsign"
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: "6px",
+                          color: isActive ? "var(--nw-amber)" : "var(--nw-bone)",
+                        }}
+                      >
+                        {!dualModeTabs ? <ChevronIcon size={11} expanded={isActive} /> : null}
+                        <span>{room.title}</span>
+                      </span>
+                      <span
+                        className="nw-micro"
+                        style={{ color: "var(--nw-dim)", textTransform: "uppercase" }}
+                      >
+                        {isExpired
+                          ? "Expired"
+                          : isArchived
+                            ? "Archived"
+                            : isTemporary
+                              ? "Temp"
+                              : "Private"}
+                      </span>
+                    </div>
+
+                    <div style={BADGE_ROW_STYLE}>
+                      {hasDraft ? (
+                        <span
+                          data-testid={`room-draft-badge-${room.room_id}`}
+                          style={{
+                            color: "var(--nw-amber)",
+                            border: "1px solid var(--nw-hairline-amber)",
+                            padding: "0 4px",
+                          }}
+                        >
+                          Draft saved
+                        </span>
+                      ) : null}
+
+                      {unread.unread_replies > 0 ? (
+                        <span
+                          data-unread-kind="replies"
+                          data-testid={`unread-replies-${room.room_id}`}
+                          style={{
+                            color: "var(--nw-bone)",
+                            border: "1px solid var(--nw-hairline)",
+                            padding: "0 4px",
+                          }}
+                        >
+                          {pluralWord(unread.unread_replies, "unread reply", "unread replies")}
+                        </span>
+                      ) : null}
+
+                      {unread.unread_mentions > 0 ? (
+                        <span
+                          data-unread-kind="mentions"
+                          data-testid={`unread-mentions-${room.room_id}`}
+                          style={{
+                            color: "var(--nw-amber)",
+                            border: "1px solid var(--nw-hairline-amber)",
+                            padding: "0 4px",
+                          }}
+                        >
+                          {pluralWord(unread.unread_mentions, "mention", "mentions")}
+                        </span>
+                      ) : null}
+
+                      {unread.unread_approvals > 0 ? (
+                        <span
+                          data-unread-kind="approvals"
+                          data-testid={`unread-approvals-${room.room_id}`}
+                          style={{
+                            color: "var(--nw-dissent-red)",
+                            border: "1px solid var(--nw-dissent-red)",
+                            padding: "0 4px",
+                          }}
+                        >
+                          {pluralWord(unread.unread_approvals, "approval", "approvals")}
+                        </span>
+                      ) : null}
+                    </div>
+                  </button>
+
+                  {!dualModeTabs && isActive ? (
+                    <div
+                      className="tq-room-tree-children"
+                      data-testid="active-room-desk-tree"
+                    >
+                      {rosterSection}
+                    </div>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+
+        {canPromoteActiveTemporary && activeRoom && onOpenPromoteRoom ? (
+          <div style={{ marginTop: "var(--nw-space-sm)" }}>
+            <button
+              type="button"
+              className="tq-rooms-rail-action"
+              style={ACTION_BUTTON_STYLE}
+              onClick={() => onOpenPromoteRoom(activeRoom.room_id)}
+              data-testid="open-promote-room-button"
+            >
+              Promote temporary room
+            </button>
+          </div>
+        ) : null}
       </section>
   );
 
@@ -818,7 +859,7 @@ export function RoomsRailView({
       ) : (
         <>
           {roomsSection}
-          {rosterSection}
+          {activeRoom === null ? rosterSection : null}
         </>
       )}
 

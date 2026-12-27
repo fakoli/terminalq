@@ -746,6 +746,26 @@ impl ServerRuntimeExecutor {
         cancellation_registry: RuntimeCancellationRegistry,
         local_anvil_endpoint_url: Option<String>,
     ) -> Self {
+        Self::build_with_model(
+            pool,
+            mode,
+            revocation_bus,
+            cancellation_registry,
+            local_anvil_endpoint_url,
+            None,
+        )
+    }
+
+    /// Builds the mode-appropriate runtime executor with an optional explicit
+    /// live model identifier from `home/live/config.toml`.
+    pub fn build_with_model(
+        pool: SqlitePool,
+        mode: Mode,
+        revocation_bus: Arc<RevocationBus>,
+        cancellation_registry: RuntimeCancellationRegistry,
+        local_anvil_endpoint_url: Option<String>,
+        local_anvil_model_id: Option<String>,
+    ) -> Self {
         let operator = Principal::new(
             PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).expect("valid local owner principal"),
             PrincipalKind::Human,
@@ -865,9 +885,17 @@ impl ServerRuntimeExecutor {
             Mode::Live => {
                 let harness_id = HarnessId::parse(DEFAULT_LOCAL_ANVIL_HARNESS_ID)
                     .expect("valid local anvil harness id");
+                let configured_model_id = local_anvil_model_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("local-configured");
                 let default_model =
-                    ModelSelection::new(DEFAULT_LOCAL_ENDPOINT_ID, "local-configured")
-                        .expect("valid default live model selection");
+                    ModelSelection::new(DEFAULT_LOCAL_ENDPOINT_ID, configured_model_id)
+                        .unwrap_or_else(|_| {
+                            ModelSelection::new(DEFAULT_LOCAL_ENDPOINT_ID, "local-configured")
+                                .expect("valid default live model selection")
+                        });
                 if let Some(endpoint_url) = local_anvil_endpoint_url {
                     let config = LocalAnvilConfig::loopback(endpoint_url);
                     match LocalAnvilAdapter::new(config) {
@@ -1812,13 +1840,47 @@ impl BackgroundRuntimeSupervisor {
         auto_scheduler_enabled: bool,
         local_anvil_endpoint_url: Option<String>,
     ) -> Self {
+        Self::start_with_model(
+            pool,
+            mode,
+            policy_mode,
+            revocation_bus,
+            cancellation_registry,
+            dispatcher,
+            privacy_journal,
+            custom_executor,
+            scheduler_config,
+            maintenance_config,
+            auto_scheduler_enabled,
+            local_anvil_endpoint_url,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_model(
+        pool: SqlitePool,
+        mode: Mode,
+        policy_mode: PolicyMode,
+        revocation_bus: Arc<RevocationBus>,
+        cancellation_registry: RuntimeCancellationRegistry,
+        dispatcher: EventDispatchHandle,
+        privacy_journal: Option<PrivacyJournal>,
+        custom_executor: Option<Arc<dyn ScheduledBotExecutor>>,
+        scheduler_config: SchedulerConfig,
+        maintenance_config: LifecycleMaintenanceConfig,
+        auto_scheduler_enabled: bool,
+        local_anvil_endpoint_url: Option<String>,
+        local_anvil_model_id: Option<String>,
+    ) -> Self {
         let executor: Arc<dyn ScheduledBotExecutor> = custom_executor.unwrap_or_else(|| {
-            Arc::new(ServerRuntimeExecutor::build(
+            Arc::new(ServerRuntimeExecutor::build_with_model(
                 pool.clone(),
                 mode,
                 Arc::clone(&revocation_bus),
                 cancellation_registry.clone(),
                 local_anvil_endpoint_url,
+                local_anvil_model_id,
             ))
         });
 

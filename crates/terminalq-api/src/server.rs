@@ -240,6 +240,7 @@ pub struct PreparedServerServices {
     maintenance_config: LifecycleMaintenanceConfig,
     auto_scheduler_enabled: bool,
     local_anvil_endpoint_url: Option<String>,
+    local_anvil_model_id: Option<String>,
 }
 
 impl std::fmt::Debug for PreparedServerServices {
@@ -326,6 +327,16 @@ impl PreparedServerServices {
         self
     }
 
+    /// Configures an explicit live local model identifier from `home/live/config.toml`.
+    pub fn with_local_anvil_model_id(mut self, model_id: impl Into<String>) -> Self {
+        let trimmed = model_id.into();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            self.local_anvil_model_id = Some(trimmed.to_owned());
+        }
+        self
+    }
+
     /// Propagates explicitly opted-in live endpoint configuration from
     /// [`LiveDependencies`] into the live runtime adapter before starting
     /// background dispatch (`F1`).
@@ -359,7 +370,7 @@ impl PreparedServerServices {
             Mode::Synthetic => PolicyMode::Synthetic,
             Mode::Live => PolicyMode::Live,
         };
-        let runtime_supervisor = Arc::new(BackgroundRuntimeSupervisor::start(
+        let runtime_supervisor = Arc::new(BackgroundRuntimeSupervisor::start_with_model(
             self.pool.clone(),
             self.mode,
             policy_mode,
@@ -372,6 +383,7 @@ impl PreparedServerServices {
             self.maintenance_config,
             self.auto_scheduler_enabled,
             self.local_anvil_endpoint_url,
+            self.local_anvil_model_id,
         ));
         let mutations = AtomicMutationStore::with_dispatcher(self.pool, dispatcher.handle());
         ServerServices {
@@ -662,6 +674,7 @@ pub async fn initialize_services_with_ownership_and_preferences(
         maintenance_config: LifecycleMaintenanceConfig::default(),
         auto_scheduler_enabled: true,
         local_anvil_endpoint_url: None,
+        local_anvil_model_id: None,
     })
 }
 

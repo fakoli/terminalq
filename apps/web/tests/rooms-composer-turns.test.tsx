@@ -559,6 +559,9 @@ describe("RoomComposer", () => {
     expect(textarea.value).toBe("@quill summarize Q4 margin trajectory and key filing risks");
     expect(transport.createMessage).not.toHaveBeenCalled();
 
+    // Open Room controls popover to inspect audience and expected responders previews
+    fireEvent.click(screen.getByTestId("room-controls-button"));
+
     await waitFor(() => {
       expect(screen.getByLabelText("Audience preview").textContent).toContain("Desk Owner");
     });
@@ -611,6 +614,7 @@ describe("RoomComposer", () => {
     const textarea = screen.getByLabelText("Draft message");
     fireEvent.change(textarea, { target: { value: "Review Q4 guidance across the desk" } });
 
+    fireEvent.click(screen.getByTestId("room-controls-button"));
     fireEvent.click(screen.getByRole("button", { name: "Broadcast" }));
 
     await waitFor(() => {

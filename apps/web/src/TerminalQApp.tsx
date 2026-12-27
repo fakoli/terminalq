@@ -4,6 +4,11 @@ import "./styles/global.css";
 import { useCallback, useEffect, useState } from "react";
 
 import type { MastheadPrivacyTriggerProps } from "./AppPrivacyController";
+import {
+  AddBotDialog,
+  type AddBotLibraryEntry,
+  type CreateCustomBotPayload,
+} from "./components/AddBotDialog";
 import type {
   BadgeBotSummary,
   BadgeCancelConflictNotice,
@@ -170,6 +175,11 @@ interface SharedRoomsBridgeProps {
   readonly onCreateRoom: (request: RoomCreatePayload) => Promise<{ readonly room: { readonly room_id: string } }>;
   readonly onPromoteRoom: (roomId: string, request: RoomPromotePayload) => Promise<unknown>;
   readonly onCreateInvitation: (roomId: string, request: InviteCreatePayload) => Promise<unknown>;
+  readonly onAttachBotToRoom: (
+    roomId: string,
+    botPrincipalId: string,
+    expectedRosterRevision?: number,
+  ) => Promise<void>;
 }
 
 interface SharedRuntimeBridgeProps {
@@ -189,6 +199,12 @@ interface SharedRuntimeBridgeProps {
     runId: string,
     request?: { readonly expected_revision?: number },
   ) => Promise<unknown>;
+  readonly onCreateBot: (input: {
+    readonly display_name: string;
+    readonly role: string;
+    readonly instructions: string;
+    readonly model_id: string;
+  }) => Promise<BadgeBotSummary>;
   readonly onRefreshRuntimeState: () => Promise<void>;
 }
 
@@ -656,6 +672,29 @@ function createFallbackRoomDescriptor(
   };
 }
 
+function mapBotSummaryToLibraryEntry(bot: BadgeBotSummary): AddBotLibraryEntry {
+  return {
+    bot_id: bot.bot_id,
+    principal_id: bot.principal_id,
+    status: bot.status,
+    display_name: bot.definition.display_name,
+    role: bot.definition.role,
+    instructions_summary: bot.definition.instructions_summary,
+    model_id: bot.definition.model_selection.model_id,
+    provider_alias: bot.definition.model_selection.provider_alias,
+    declared_capabilities: bot.definition.declared_capabilities,
+  };
+}
+
+function toCreateLocalBotInput(payload: CreateCustomBotPayload) {
+  return {
+    display_name: payload.display_name,
+    role: payload.role,
+    instructions: payload.instructions,
+    model_id: payload.model_id,
+  };
+}
+
 function createSummaryFallbackRoomDescriptor(
   roomId: string,
   title: string,
@@ -764,6 +803,7 @@ interface RoomsWorkspaceRoomViewProps extends SharedRoomsBridgeProps, SharedRunt
   readonly baseUrl?: string;
   readonly privacyTrigger?: MastheadPrivacyTriggerProps;
   readonly onOpenCreateRoom: () => void;
+  readonly onOpenAddBot: () => void;
   readonly onOpenPromoteRoom: (roomId: string) => void;
   readonly onOpenInvite: () => void;
   readonly onActiveRoomChange?: (context: ActiveRoomContext) => void;
@@ -809,6 +849,7 @@ function RoomsWorkspaceRoomView({
   baseUrl,
   privacyTrigger,
   onOpenCreateRoom,
+  onOpenAddBot,
   onOpenPromoteRoom,
   onOpenInvite,
   onActiveRoomChange,
@@ -940,9 +981,10 @@ function RoomsWorkspaceRoomView({
       }
       streamStatus={streamStatus}
       privacyTrigger={privacyTrigger}
-      dualModeRail={true}
+      dualModeRail={false}
       onSelectRoom={onSelectRoom}
       onOpenCreateRoom={onOpenCreateRoom}
+      onOpenAddBot={onOpenAddBot}
       onOpenPromoteRoom={onOpenPromoteRoom}
       onOpenInvite={onOpenInvite}
     />
@@ -958,6 +1000,7 @@ interface RoomsWorkspaceRoomHostProps extends SharedRoomsBridgeProps, SharedRunt
   readonly nightWireOptions?: NightWireAppOptions;
   readonly privacyTrigger?: MastheadPrivacyTriggerProps;
   readonly onOpenCreateRoom: () => void;
+  readonly onOpenAddBot: () => void;
   readonly onOpenPromoteRoom: (roomId: string) => void;
   readonly onOpenInvite: () => void;
   readonly onActiveRoomChange?: (context: ActiveRoomContext) => void;
@@ -1033,6 +1076,7 @@ function MultiRoomWorkspaceView({
   onCreateRoom,
   onPromoteRoom,
   onCreateInvitation,
+  onAttachBotToRoom,
   bots,
   activeRuns,
   receipts,
@@ -1043,6 +1087,7 @@ function MultiRoomWorkspaceView({
   onDecideApproval,
   onRefreshApprovals,
   onCancelRun,
+  onCreateBot,
   onRefreshRuntimeState,
   assetState,
   nightWireOptions,
@@ -1055,6 +1100,7 @@ function MultiRoomWorkspaceView({
   const [createDialogMode, setCreateDialogMode] = useState<"create" | "promote">("create");
   const [promotionTarget, setPromotionTarget] = useState<RoomPromotionTarget | null>(null);
   const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
+  const [addBotDialogOpen, setAddBotDialogOpen] = useState(false);
   const [dialogSubmitting, setDialogSubmitting] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
 
@@ -1172,6 +1218,54 @@ function MultiRoomWorkspaceView({
       setDialogSubmitting(false);
     }
   };
+
+  const handleAddBotToRoom = async (bot: AddBotLibraryEntry) => {
+    if (!effectiveActiveRoomId) {
+      return;
+    }
+    setDialogSubmitting(true);
+    setDialogError(null);
+    try {
+      await onAttachBotToRoom(
+        effectiveActiveRoomId,
+        bot.principal_id,
+        activeDetail?.policy.roster_revision,
+      );
+      await onRefreshRuntimeState();
+    } catch (error) {
+      setDialogError(error instanceof Error ? error.message : "Could not add bot to room.");
+    } finally {
+      setDialogSubmitting(false);
+    }
+  };
+
+  const handleCreateCustomBot = async (payload: CreateCustomBotPayload) => {
+    setDialogSubmitting(true);
+    setDialogError(null);
+    try {
+      const created = await onCreateBot(toCreateLocalBotInput(payload));
+      if (payload.add_to_room && effectiveActiveRoomId) {
+        await onAttachBotToRoom(
+          effectiveActiveRoomId,
+          created.principal_id,
+          activeDetail?.policy.roster_revision,
+        );
+      }
+      await onRefreshRuntimeState();
+    } catch (error) {
+      setDialogError(error instanceof Error ? error.message : "Could not create bot.");
+      throw error;
+    } finally {
+      setDialogSubmitting(false);
+    }
+  };
+
+  const addBotLibraryEntries: AddBotLibraryEntry[] = bots.map(mapBotSummaryToLibraryEntry);
+  const activeMemberPrincipalIds = activeMembers
+    .filter((m) => m.status === "active")
+    .map((m) => m.principal_id);
+  const defaultBotModelId =
+    bots[0]?.definition.model_selection.model_id ?? "local-configured";
 
   const deskRailRooms = buildDeskRailRooms(
     rooms,
@@ -1300,6 +1394,7 @@ function MultiRoomWorkspaceView({
           onCreateRoom={onCreateRoom}
           onPromoteRoom={onPromoteRoom}
           onCreateInvitation={onCreateInvitation}
+          onAttachBotToRoom={onAttachBotToRoom}
           bots={bots}
           activeRuns={activeRuns}
           receipts={receipts}
@@ -1310,6 +1405,7 @@ function MultiRoomWorkspaceView({
           onDecideApproval={onDecideApproval}
           onRefreshApprovals={onRefreshApprovals}
           onCancelRun={onCancelRun}
+          onCreateBot={onCreateBot}
           onRefreshRuntimeState={onRefreshRuntimeState}
           fallbackRoom={
             resolvedFallbackRoom ??
@@ -1323,6 +1419,10 @@ function MultiRoomWorkspaceView({
           nightWireOptions={nightWireOptions}
           privacyTrigger={privacyTrigger}
           onOpenCreateRoom={handleOpenCreateRoom}
+          onOpenAddBot={() => {
+            setDialogError(null);
+            setAddBotDialogOpen(true);
+          }}
           onOpenPromoteRoom={handleOpenPromoteRoom}
           onOpenInvite={() => {
             setDialogError(null);
@@ -1332,6 +1432,24 @@ function MultiRoomWorkspaceView({
           onAuthorizationLost={onAuthorizationLost}
         />
       )}
+
+      <AddBotDialog
+        open={addBotDialogOpen}
+        roomTitle={
+          activeDetail?.room.title ??
+          activeSummary?.title ??
+          resolvedFallbackRoom?.title ??
+          "Room"
+        }
+        bots={addBotLibraryEntries}
+        activeMemberPrincipalIds={activeMemberPrincipalIds}
+        defaultModelId={defaultBotModelId}
+        submitting={dialogSubmitting}
+        error={dialogError}
+        onClose={() => setAddBotDialogOpen(false)}
+        onAddBotToRoom={handleAddBotToRoom}
+        onCreateBot={handleCreateCustomBot}
+      />
 
       <RoomCreateDialog
         open={createDialogOpen}
@@ -1410,6 +1528,7 @@ function MultiRoomRuntimeHost(props: MultiRoomRuntimeHostProps) {
       onDecideApproval={runtimeState.decideApproval}
       onRefreshApprovals={runtimeState.refreshApprovals}
       onCancelRun={runtimeState.cancelRun}
+      onCreateBot={runtimeState.createLocalBot}
       onRefreshRuntimeState={runtimeState.refresh}
     />
   );
@@ -1490,6 +1609,7 @@ function MultiRoomWorkspaceHost({
       onCreateRoom={roomsState.createRoom}
       onPromoteRoom={roomsState.promoteRoom}
       onCreateInvitation={roomsState.createInvitation}
+      onAttachBotToRoom={roomsState.attachBotToRoom}
       assetState={assetState}
       nightWireOptions={nightWireOptions}
       privacyTrigger={privacyTrigger}

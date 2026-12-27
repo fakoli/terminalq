@@ -8,6 +8,15 @@ import {
   type BadgeRuntimeBotRun,
 } from "./BotCapabilityBadge";
 import {
+  CloseIcon,
+  CpuSpecIcon,
+  EvidenceIcon,
+  OverviewIcon,
+  RebriefIcon,
+  ReceiptsIcon,
+  SearchPinIcon,
+} from "./Icons";
+import {
   RebriefComparison,
   type RebriefComparisonProps,
 } from "./RebriefComparison";
@@ -497,42 +506,72 @@ export function RoomInspectorView({
       data-room-profile={roomProfile}
     >
       <div className="tq-inspector-header">
-        <h2 className="tq-inspector-title">Contextual inspector</h2>
+        <h2 className="tq-inspector-title">Inspector</h2>
         {onClose ? (
           <button
             type="button"
-            className="tq-button"
+            className="tq-icon-btn"
             aria-label={closeLabel}
+            title={closeLabel}
+            data-tooltip={closeLabel}
             onClick={onClose}
           >
-            Close
+            <CloseIcon size={14} />
           </button>
         ) : null}
       </div>
 
       <div
         ref={onTabListElement}
-        className="tq-inspector-tabs"
+        className="tq-inspector-tabs tq-inspector-tabs--icons"
         role="tablist"
         aria-label="Inspector sections"
       >
         {tabs.map((tab) => {
           const isSelected = resolvedTab === tab.id;
+          const badgeCount =
+            tab.id === "evidence"
+              ? evidence.length
+              : tab.id === "receipts"
+                ? toolReceipts.length
+                : null;
+          const tabIcon =
+            tab.id === "overview" ? (
+              <OverviewIcon size={15} />
+            ) : tab.id === "bot_spec" ? (
+              <CpuSpecIcon size={15} />
+            ) : tab.id === "evidence" ? (
+              <EvidenceIcon size={15} />
+            ) : tab.id === "receipts" ? (
+              <ReceiptsIcon size={15} />
+            ) : tab.id === "rebrief" ? (
+              <RebriefIcon size={15} />
+            ) : (
+              <SearchPinIcon size={15} />
+            );
           return (
             <button
               key={tab.id}
               id={`${baseId}-tab-${tab.id}`}
               type="button"
               role="tab"
-              className="tq-inspector-tab"
+              className="tq-inspector-tab tq-inspector-tab--icon"
               data-inspector-tab={tab.id}
+              aria-label={tab.label}
+              title={tab.label}
+              data-tooltip={tab.label}
               aria-selected={isSelected}
               aria-controls={`${baseId}-panel-${tab.id}`}
               tabIndex={isSelected ? 0 : -1}
               onClick={() => onChooseTab(tab.id)}
               onKeyDown={onTabKeyDown(tabs, resolvedTab)}
             >
-              {tab.label}
+              {tabIcon}
+              {badgeCount !== null && badgeCount > 0 ? (
+                <span className="tq-inspector-tab-count" aria-hidden="true">
+                  {badgeCount}
+                </span>
+              ) : null}
             </button>
           );
         })}

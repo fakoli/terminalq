@@ -557,19 +557,120 @@ async fn accept_invitation(
         Ok(request) => request,
         Err(response) => return response,
     };
+    let actor_for_grant = actor.clone();
+    let now_for_grant = state.now_utc_string();
     let command = match build_accept_invitation_command(
         invitation_id,
         actor,
         request,
-        state.now_utc_string(),
+        now_for_grant.clone(),
     ) {
         Ok(command) => command,
         Err(errors) => return ProblemDetails::validation(&instance, errors).into_response(),
     };
     match state.store.accept_invitation(command).await {
-        Ok(result) => routes::json_response(StatusCode::OK, result),
+        Ok(result) => {
+            if result.member.kind == "bot"
+                && actor_for_grant.as_str() != result.member.principal_id
+            {
+                ensure_operator_accepted_bot_room_grant(
+                    state.store.pool(),
+                    &result.room_id,
+                    &result.member.principal_id,
+                    &actor_for_grant,
+                    result.roster_revision,
+                    &now_for_grant,
+                )
+                .await;
+            }
+            routes::json_response(StatusCode::OK, result)
+        }
         Err(error) => membership_error_response(&instance, error, true),
     }
+}
+
+async fn ensure_operator_accepted_bot_room_grant(
+    pool: &sqlx::SqlitePool,
+    room_id_raw: &str,
+    bot_principal_id_raw: &str,
+    operator_principal_id: &PrincipalId,
+    policy_revision: u64,
+    updated_at: &str,
+) {
+    let Ok(room_id) = RoomId::parse(room_id_raw) else {
+        return;
+    };
+    let bot_id_raw: Option<String> = sqlx::query_scalar(
+        "SELECT bot_id FROM bots WHERE principal_id = ? AND operator_principal_id = ? AND status = 'active'",
+    )
+    .bind(bot_principal_id_raw)
+    .bind(operator_principal_id.as_str())
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let Some(bot_id_raw) = bot_id_raw else {
+        return;
+    };
+    let Ok(bot_id) = terminalq_domain::bot::BotId::parse(bot_id_raw) else {
+        return;
+    };
+    let bot_store = terminalq_store::runtime_bots::RuntimeBotStore::new(pool.clone());
+    if matches!(bot_store.get_room_grant(&room_id, &bot_id).await, Ok(Some(_))) {
+        return;
+    }
+    let Ok(detail) = bot_store.get_bot_detail(&bot_id, None).await else {
+        return;
+    };
+    let Some(ver) = detail
+        .versions
+        .iter()
+        .find(|v| v.version == detail.bot.current_version)
+        .or_else(|| detail.versions.last())
+    else {
+        return;
+    };
+    let allowed_capabilities = ver
+        .declared_capabilities
+        .iter()
+        .filter_map(|raw| match raw.as_str() {
+            "read_room_context" => Some(terminalq_domain::bot::BotCapability::ReadRoomContext),
+            "read_memory" => Some(terminalq_domain::bot::BotCapability::ReadMemory),
+            "read_documents" => Some(terminalq_domain::bot::BotCapability::ReadDocuments),
+            "inspect_portfolio" => Some(terminalq_domain::bot::BotCapability::InspectPortfolio),
+            "deterministic_calculation" => {
+                Some(terminalq_domain::bot::BotCapability::DeterministicCalculation)
+            }
+            "delegate_handoff" => Some(terminalq_domain::bot::BotCapability::DelegateHandoff),
+            "publish_contribution" => {
+                Some(terminalq_domain::bot::BotCapability::PublishContribution)
+            }
+            _ => None,
+        })
+        .collect();
+    let allowed_tool_ids = ver
+        .required_tools
+        .iter()
+        .filter_map(|raw| terminalq_domain::bot::ToolId::parse(raw).ok())
+        .collect();
+    let Ok(rev) = terminalq_domain::ids::Revision::new(policy_revision.max(1)) else {
+        return;
+    };
+    let _ = bot_store
+        .upsert_room_grant(terminalq_store::runtime_bots::UpsertBotRoomGrantCommand {
+            room_id,
+            bot_id,
+            granted_by_principal_id: operator_principal_id.clone(),
+            policy_revision: rev,
+            expected_policy_revision: None,
+            allowed_capabilities,
+            allowed_tool_ids,
+            room_processing_policy: ver.processing_policy.clone(),
+            personal_resource_access_granted: false,
+            private_publish_permission_granted: false,
+            updated_at: updated_at.to_owned(),
+        })
+        .await;
 }
 
 // ============================================================================
