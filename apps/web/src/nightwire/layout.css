@@ -519,12 +519,11 @@
     padding: 8px 10px 116px;
   }
 
-  /* Compact sticky mobile composer: 96px target, <= 108px hard budget */
+  /* Compact sticky mobile composer: naturally ~96px idle (<= 108px budget) while allowing error/reply banners to expand upward */
   .nightwire-ask-zone {
     position: sticky;
     bottom: 0;
     z-index: 50;
-    max-height: var(--nw-mobile-composer-max);
     padding: 6px 10px 8px;
     border-top: 1px solid var(--nw-hairline-amber);
     background-color: var(--nw-rail-bg);

@@ -223,17 +223,39 @@ describe("T1002: Night Wire v2 fold budgets, mobile <= 108px composer, >= 36px t
     expect(layoutCss).toMatch(/\.nightwire-toast\s*\{[^}]*position:\s*fixed;[^}]*top:\s*var\(--nw-toast-top\);[^}]*right:\s*18px;/s);
     expect(roomsCss).toMatch(/\.tq-toast\s*\{[^}]*position:\s*fixed;[^}]*top:\s*var\(--nw-toast-top\);[^}]*right:\s*18px;/s);
 
-    // Mobile <= 880px composer budget & single-row chips + hidden hints
+    // Mobile <= 880px composer geometry: naturally ~96px idle (<= 108px budget)
+    // via 1px border + 6px/8px padding + 36px single-row chips + 5px gap + 40px input/send,
+    // without a clipping max-height that would push error alerts or reply/mention previews off-screen.
     const mobile880Start = layoutCss.indexOf("@media (max-width: 880px)");
     const mobile680Start = layoutCss.indexOf("@media (max-width: 680px)");
     const mobile880Block = layoutCss.slice(mobile880Start, mobile680Start);
-    expect(mobile880Block).toContain("max-height: var(--nw-mobile-composer-max);");
+    const mobileAskZoneRule = /\.nightwire-ask-zone\s*\{([^}]+)\}/.exec(mobile880Block)?.[1] ?? "";
+    expect(mobileAskZoneRule).toContain("padding: 6px 10px 8px;");
+    expect(mobileAskZoneRule).not.toMatch(/\bmax-height\s*:/);
     expect(mobile880Block).toContain("flex-wrap: nowrap;");
     expect(mobile880Block).toContain("overflow-x: auto;");
     expect(mobile880Block).toContain("min-height: var(--nw-touch-min);");
     expect(mobile880Block).toMatch(/\.nightwire-ask-hint\s*\{[^}]*display:\s*none;/s);
     expect(mobile880Block).toMatch(/\.nightwire-ask-input\s*\{[^}]*height:\s*40px;/s);
     expect(mobile880Block).toMatch(/\.nightwire-ask-send\s*\{[^}]*height:\s*40px;/s);
+
+    // Rooms mobile <= 880px masthead wraps cleanly so Rooms/Inspector drawer triggers never clip
+    // across 361px-880px (including 390x844), and sticky composer dock never clamps RoomComposer with max-height.
+    const roomsMobile880Start = roomsCss.indexOf("@media (max-width: 880px)");
+    const roomsMobile768Start = roomsCss.indexOf("@media (max-width: 768px)");
+    const roomsMobile880Block = roomsCss.slice(roomsMobile880Start, roomsMobile768Start);
+    const roomsMastheadMobileRule =
+      /\.tq-rooms-masthead\s*\{([^}]+)\}/.exec(roomsMobile880Block)?.[1] ?? "";
+    expect(roomsMastheadMobileRule).toContain("height: auto;");
+    expect(roomsMastheadMobileRule).toContain("min-height: var(--nw-masthead-height);");
+    expect(roomsMastheadMobileRule).toContain("flex-wrap: wrap;");
+    expect(roomsMobile880Block).toMatch(
+      /\.tq-rooms-masthead-left,\s*\.tq-rooms-masthead-right\s*\{[^}]*flex-wrap:\s*wrap;/s,
+    );
+    const roomsDockMobileRule =
+      /\.tq-rooms-composer-dock\s*\{([^}]+)\}/.exec(roomsMobile880Block)?.[1] ?? "";
+    expect(roomsDockMobileRule).toContain("padding: 6px 10px 8px;");
+    expect(roomsDockMobileRule).not.toMatch(/\bmax-height\s*:/);
 
     // 320px reflow guards: min-width: 0, overflow-x: clip, minmax(0, 1fr)
     const reflow350Block = layoutCss.slice(layoutCss.indexOf("@media (max-width: 350px)"));

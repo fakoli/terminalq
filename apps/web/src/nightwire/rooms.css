@@ -1371,7 +1371,7 @@
   }
 }
 
-/* Mobile & narrow widths: <= 880px — compact <= 108px (96px target) sticky composer & >= 36px touch targets */
+/* Mobile & narrow widths: <= 880px — unclipped wrapping masthead, compact sticky composer & >= 36px touch targets */
 @media (max-width: 880px) {
   .tq-rooms-shell {
     height: auto;
@@ -1379,8 +1379,17 @@
   }
 
   .tq-rooms-masthead {
-    padding: 0 10px;
-    gap: 8px;
+    height: auto;
+    min-height: var(--nw-masthead-height);
+    padding: 5px 10px;
+    gap: 6px 8px;
+    flex-wrap: wrap;
+  }
+
+  .tq-rooms-masthead-left,
+  .tq-rooms-masthead-right {
+    flex-wrap: wrap;
+    gap: 6px;
   }
 
   .tq-rooms-mast-privacy,
@@ -1420,7 +1429,6 @@
   }
 
   .tq-rooms-composer-dock {
-    max-height: var(--nw-mobile-composer-max);
     padding: 6px 10px 8px;
   }
 
