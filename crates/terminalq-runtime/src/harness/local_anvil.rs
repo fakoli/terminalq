@@ -655,6 +655,28 @@ impl HarnessAdapter for LocalAnvilAdapter {
             });
         }
 
+        let remaining_tokens = request.budget.remaining_tokens();
+        let schema = structured_output_schema(request.expected_output_type);
+        let request_json = match build_chat_completions_body(
+            selected_model.model_id(),
+            request.bot_definition.instructions(),
+            &request.prompt_payload,
+            request.expected_output_type,
+            &schema,
+            remaining_tokens,
+        ) {
+            Ok(body) => body,
+            Err(prompt_tokens) => {
+                return Box::pin(async move {
+                    Err(HarnessStartError::InvalidRequest {
+                        reason: format!(
+                            "estimated prompt tokens ({prompt_tokens}) consume remaining token budget ({remaining_tokens})"
+                        ),
+                    })
+                });
+            }
+        };
+
         let budget_ms = request
             .budget
             .remaining_time_ms()
@@ -688,10 +710,7 @@ impl HarnessAdapter for LocalAnvilAdapter {
         let run_id = request.run_id.clone();
         let execution_generation = request.execution_generation;
         let expected_output_type = request.expected_output_type;
-        let bot_instructions = request.bot_definition.instructions().to_owned();
         let handle_versions = initial_versions.clone();
-        let prompt_payload = request.prompt_payload.clone();
-        let remaining_tokens = request.budget.remaining_tokens();
 
         tokio::spawn(async move {
             let started_instant = Instant::now();
@@ -707,7 +726,11 @@ impl HarnessAdapter for LocalAnvilAdapter {
                     run_id,
                     execution_generation,
                     initial_versions,
-                    started_instant,
+                    BudgetUsage {
+                        elapsed_ms: elapsed_ms(&started_instant),
+                        tokens_used: 0,
+                        tool_calls_used: 0,
+                    },
                     reason,
                 )
                 .await;
@@ -728,15 +751,6 @@ impl HarnessAdapter for LocalAnvilAdapter {
                 return;
             }
 
-            let schema = structured_output_schema(expected_output_type);
-            let request_json = build_chat_completions_body(
-                selected_model.model_id(),
-                &bot_instructions,
-                &prompt_payload,
-                expected_output_type,
-                &schema,
-                remaining_tokens,
-            );
             let body_bytes = match serde_json::to_vec(&request_json) {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -791,7 +805,11 @@ impl HarnessAdapter for LocalAnvilAdapter {
                         run_id,
                         execution_generation,
                         initial_versions,
-                        started_instant,
+                        BudgetUsage {
+                            elapsed_ms: elapsed_ms(&started_instant),
+                            tokens_used: 0,
+                            tool_calls_used: 0,
+                        },
                         reason,
                     )
                     .await;
@@ -839,13 +857,18 @@ impl HarnessAdapter for LocalAnvilAdapter {
                 let reason = cancel_token
                     .reason()
                     .unwrap_or_else(|| "cancelled".to_owned());
+                let tokens_used = extract_tokens_used_from_body(&response.body);
                 finish_cancelled(
                     &mut event_tx,
                     outcome_tx,
                     run_id,
                     execution_generation,
                     initial_versions,
-                    started_instant,
+                    BudgetUsage {
+                        elapsed_ms: elapsed_ms(&started_instant),
+                        tokens_used,
+                        tool_calls_used: 0,
+                    },
                     reason,
                 )
                 .await;
@@ -853,6 +876,7 @@ impl HarnessAdapter for LocalAnvilAdapter {
             }
 
             if response.status_code != 200 {
+                let tokens_used = extract_tokens_used_from_body(&response.body);
                 let detail = map_http_error_status(
                     response.status_code,
                     &response.body,
@@ -867,7 +891,7 @@ impl HarnessAdapter for LocalAnvilAdapter {
                     initial_versions,
                     BudgetUsage {
                         elapsed_ms: elapsed_ms(&started_instant),
-                        tokens_used: 0,
+                        tokens_used,
                         tool_calls_used: 0,
                     },
                     detail,
@@ -947,13 +971,15 @@ impl HarnessAdapter for LocalAnvilAdapter {
                     .await;
                 }
                 Err(err) => {
-                    let detail = match err {
-                        CompletionParseError::Guard(guard_err) => {
-                            guard_err.to_terminal_detail(harness_id.clone(), selected_model.clone())
-                        }
-                        CompletionParseError::InvalidOutput(reason) => {
-                            TerminalOutcomeDetail::InvalidOutput { reason }
-                        }
+                    let (detail, tokens_used) = match err {
+                        CompletionParseError::Guard { error, tokens_used } => (
+                            error.to_terminal_detail(harness_id.clone(), selected_model.clone()),
+                            tokens_used,
+                        ),
+                        CompletionParseError::InvalidOutput {
+                            reason,
+                            tokens_used,
+                        } => (TerminalOutcomeDetail::InvalidOutput { reason }, tokens_used),
                     };
                     finish_terminal(
                         &mut event_tx,
@@ -963,7 +989,7 @@ impl HarnessAdapter for LocalAnvilAdapter {
                         initial_versions,
                         BudgetUsage {
                             elapsed_ms: elapsed_ms(&started_instant),
-                            tokens_used: 0,
+                            tokens_used,
                             tool_calls_used: 0,
                         },
                         detail,
@@ -1017,7 +1043,7 @@ async fn finish_cancelled(
     run_id: terminalq_domain::bot_run::BotRunId,
     execution_generation: terminalq_domain::bot_run::ExecutionGeneration,
     versions: RunVersionRecord,
-    started_instant: Instant,
+    usage: BudgetUsage,
     reason: String,
 ) {
     let safe_reason = if crate::harness::events::validate_public_text("reason", &reason).is_ok() {
@@ -1039,14 +1065,28 @@ async fn finish_cancelled(
         run_id,
         execution_generation,
         versions,
-        BudgetUsage {
-            elapsed_ms: elapsed_ms(&started_instant),
-            tokens_used: 0,
-            tool_calls_used: 0,
-        },
+        usage,
         TerminalOutcomeDetail::Cancelled { reason },
     )
     .await;
+}
+
+fn format_system_prompt(bot_instructions: &str, output_type: BotOutputType) -> String {
+    format!(
+        "{bot_instructions}\nReturn strictly valid JSON matching the required schema for {output_type}. Native tool calls are disabled."
+    )
+}
+
+/// Estimates the conservative prompt token budget consumed by the system and
+/// user messages sent to the local Anvil OpenAI-compatible router.
+pub fn estimate_chat_prompt_tokens(
+    bot_instructions: &str,
+    prompt_payload: &str,
+    output_type: BotOutputType,
+) -> u64 {
+    let system_prompt = format_system_prompt(bot_instructions, output_type);
+    crate::context::estimate_tokens(&system_prompt)
+        .saturating_add(crate::context::estimate_tokens(prompt_payload))
 }
 
 fn build_chat_completions_body(
@@ -1056,13 +1096,18 @@ fn build_chat_completions_body(
     output_type: BotOutputType,
     schema: &Value,
     remaining_tokens: u64,
-) -> Value {
-    let max_tokens = remaining_tokens.clamp(1, 32_768);
+) -> Result<Value, u64> {
     let schema_name = format!("terminalq_{}", output_type.as_str());
-    let system_prompt = format!(
-        "{bot_instructions}\nReturn strictly valid JSON matching the required schema for {output_type}. Native tool calls are disabled."
-    );
-    json!({
+    let system_prompt = format_system_prompt(bot_instructions, output_type);
+    let prompt_tokens = crate::context::estimate_tokens(&system_prompt)
+        .saturating_add(crate::context::estimate_tokens(prompt_payload));
+    if prompt_tokens >= remaining_tokens {
+        return Err(prompt_tokens);
+    }
+    let max_tokens = remaining_tokens
+        .saturating_sub(prompt_tokens)
+        .clamp(1, 32_768);
+    Ok(json!({
         "model": model_id,
         "stream": false,
         "temperature": 0,
@@ -1082,7 +1127,7 @@ fn build_chat_completions_body(
             { "role": "system", "content": system_prompt },
             { "role": "user", "content": prompt_payload }
         ]
-    })
+    }))
 }
 
 fn map_http_error_status(
@@ -1210,8 +1255,14 @@ struct ParsedCompletion {
 }
 
 enum CompletionParseError {
-    Guard(DestinationGuardError),
-    InvalidOutput(String),
+    Guard {
+        error: DestinationGuardError,
+        tokens_used: u64,
+    },
+    InvalidOutput {
+        reason: String,
+        tokens_used: u64,
+    },
 }
 
 fn parse_and_validate_completion_response(
@@ -1219,47 +1270,54 @@ fn parse_and_validate_completion_response(
     selected_model: &ModelSelection,
     schema: &Value,
 ) -> Result<ParsedCompletion, CompletionParseError> {
-    let parsed: Value = serde_json::from_slice(body).map_err(|err| {
-        CompletionParseError::InvalidOutput(format!("invalid JSON response: {err}"))
-    })?;
+    let parsed: Value =
+        serde_json::from_slice(body).map_err(|err| CompletionParseError::InvalidOutput {
+            reason: format!("invalid JSON response: {err}"),
+            tokens_used: 0,
+        })?;
+    let tokens_used = extract_tokens_used(&parsed);
 
     let returned_model =
         parsed
             .get("model")
             .and_then(Value::as_str)
-            .ok_or(CompletionParseError::Guard(
-                DestinationGuardError::MissingActualModelIdentity,
-            ))?;
+            .ok_or(CompletionParseError::Guard {
+                error: DestinationGuardError::MissingActualModelIdentity,
+                tokens_used,
+            })?;
 
     let actual_model =
         DestinationGuard::verify_no_model_substitution(selected_model, returned_model)
-            .map_err(CompletionParseError::Guard)?;
+            .map_err(|error| CompletionParseError::Guard { error, tokens_used })?;
 
     let choices = parsed
         .get("choices")
         .and_then(Value::as_array)
         .filter(|arr| !arr.is_empty())
-        .ok_or_else(|| {
-            CompletionParseError::InvalidOutput(
-                "chat completion response missing non-empty 'choices' array".to_owned(),
-            )
+        .ok_or_else(|| CompletionParseError::InvalidOutput {
+            reason: "chat completion response missing non-empty 'choices' array".to_owned(),
+            tokens_used,
         })?;
 
     let first_choice = &choices[0];
     if let Some(finish_reason) = first_choice.get("finish_reason").and_then(Value::as_str) {
         if matches!(finish_reason, "tool_calls" | "function_call") {
-            return Err(CompletionParseError::InvalidOutput(
-                "upstream model attempted native tool execution while native tools are disabled"
-                    .to_owned(),
-            ));
+            return Err(CompletionParseError::InvalidOutput {
+                reason:
+                    "upstream model attempted native tool execution while native tools are disabled"
+                        .to_owned(),
+                tokens_used,
+            });
         }
     }
 
-    let message = first_choice.get("message").ok_or_else(|| {
-        CompletionParseError::InvalidOutput(
-            "chat completion choice missing 'message' object".to_owned(),
-        )
-    })?;
+    let message =
+        first_choice
+            .get("message")
+            .ok_or_else(|| CompletionParseError::InvalidOutput {
+                reason: "chat completion choice missing 'message' object".to_owned(),
+                tokens_used,
+            })?;
 
     if message
         .get("tool_calls")
@@ -1267,29 +1325,33 @@ fn parse_and_validate_completion_response(
         .is_some_and(|calls| !calls.is_empty())
         || message.get("function_call").is_some_and(|fc| !fc.is_null())
     {
-        return Err(CompletionParseError::InvalidOutput(
-            "upstream response contained native tool_calls/function_call while native tools are disabled".to_owned(),
-        ));
+        return Err(CompletionParseError::InvalidOutput {
+            reason: "upstream response contained native tool_calls/function_call while native tools are disabled"
+                .to_owned(),
+            tokens_used,
+        });
     }
 
     let content = message
         .get("content")
         .and_then(Value::as_str)
-        .ok_or_else(|| {
-            CompletionParseError::InvalidOutput(
-                "chat completion message missing string 'content'".to_owned(),
-            )
+        .ok_or_else(|| CompletionParseError::InvalidOutput {
+            reason: "chat completion message missing string 'content'".to_owned(),
+            tokens_used,
         })?;
 
-    let payload: Value = serde_json::from_str(content).map_err(|err| {
-        CompletionParseError::InvalidOutput(format!(
-            "structured output content is not valid JSON: {err}"
-        ))
+    let payload: Value =
+        serde_json::from_str(content).map_err(|err| CompletionParseError::InvalidOutput {
+            reason: format!("structured output content is not valid JSON: {err}"),
+            tokens_used,
+        })?;
+
+    validate_against_schema(&payload, schema).map_err(|reason| {
+        CompletionParseError::InvalidOutput {
+            reason,
+            tokens_used,
+        }
     })?;
-
-    validate_against_schema(&payload, schema).map_err(CompletionParseError::InvalidOutput)?;
-
-    let tokens_used = extract_tokens_used(&parsed);
 
     Ok(ParsedCompletion {
         actual_model,
@@ -1423,6 +1485,12 @@ fn extract_tokens_used(parsed: &Value) -> u64 {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     prompt.saturating_add(completion).min(i64::MAX as u64)
+}
+
+fn extract_tokens_used_from_body(body: &[u8]) -> u64 {
+    serde_json::from_slice::<Value>(body)
+        .map(|parsed| extract_tokens_used(&parsed))
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
