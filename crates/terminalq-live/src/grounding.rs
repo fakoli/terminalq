@@ -1566,15 +1566,19 @@ fn infer_clause_subject(
             }
         }
         if prev == '.' {
-            let is_decimal = clause_start >= 2
-                && chars[clause_start - 2].is_ascii_digit()
+            let dot_idx = clause_start - 1;
+            let is_decimal = dot_idx >= 1
+                && chars[dot_idx - 1].is_ascii_digit()
                 && clause_start < chars.len()
                 && chars[clause_start].is_ascii_digit();
-            let is_dotted_ticker = clause_start >= 2
-                && chars[clause_start - 2].is_ascii_uppercase()
+            let is_dotted_ticker = dot_idx >= 1
+                && chars[dot_idx - 1].is_ascii_uppercase()
                 && clause_start < chars.len()
                 && chars[clause_start].is_ascii_uppercase();
-            if !is_decimal && !is_dotted_ticker {
+            if !is_decimal
+                && !is_dotted_ticker
+                && !is_dotted_abbreviation_trailing_dot(chars, dot_idx)
+            {
                 break;
             }
         }
@@ -1612,7 +1616,10 @@ fn infer_clause_subject(
                 && chars[clause_end - 1].is_ascii_uppercase()
                 && clause_end + 1 < chars.len()
                 && chars[clause_end + 1].is_ascii_uppercase();
-            if !is_decimal && !is_dotted_ticker {
+            if !is_decimal
+                && !is_dotted_ticker
+                && !is_dotted_abbreviation_trailing_dot(chars, clause_end)
+            {
                 break;
             }
         }
@@ -1623,6 +1630,21 @@ fn infer_clause_subject(
     extract_first_subject_after(&after_str, authority)
 }
 
+fn is_dotted_abbreviation_trailing_dot(chars: &[char], dot_idx: usize) -> bool {
+    if dot_idx < 3 || chars[dot_idx] != '.' || chars[dot_idx - 2] != '.' {
+        return false;
+    }
+    let at_boundary =
+        dot_idx == 3 || !(chars[dot_idx - 4].is_ascii_alphanumeric() || chars[dot_idx - 4] == '_');
+    if !at_boundary {
+        return false;
+    }
+    matches!(
+        (chars[dot_idx - 3], chars[dot_idx - 1]),
+        ('U', 'S') | ('U', 'K') | ('E', 'U') | ('A', 'M') | ('P', 'M') | ('E', 'G') | ('I', 'E')
+    )
+}
+
 enum ClassifiedSubject {
     Known(String),
     UnknownTicker(String),
@@ -1631,8 +1653,6 @@ enum ClassifiedSubject {
 struct ClauseToken<'a> {
     trimmed: &'a str,
     had_trailing_dot: bool,
-    followed_by_colon: bool,
-    preceded_by_paren_break: bool,
 }
 
 fn scan_clause_tokens(clause: &str) -> Vec<ClauseToken<'_>> {
@@ -1640,7 +1660,6 @@ fn scan_clause_tokens(clause: &str) -> Vec<ClauseToken<'_>> {
     let len = bytes.len();
     let mut i = 0;
     let mut tokens = Vec::new();
-    let mut saw_paren_since_last_token = false;
 
     while i < len {
         let ch = bytes[i];
@@ -1654,25 +1673,13 @@ fn scan_clause_tokens(clause: &str) -> Vec<ClauseToken<'_>> {
             let raw = &clause[start..i];
             let had_trailing_dot = raw.ends_with('.');
             let trimmed = raw.trim_matches(|c: char| matches!(c, '.' | '-'));
-            // Check whether `:` immediately follows this token (allowing ASCII spaces).
-            let mut after = i;
-            while after < len && bytes[after] == b' ' {
-                after += 1;
-            }
-            let followed_by_colon = after < len && bytes[after] == b':';
             if !trimmed.is_empty() {
                 tokens.push(ClauseToken {
                     trimmed,
                     had_trailing_dot,
-                    followed_by_colon,
-                    preceded_by_paren_break: saw_paren_since_last_token,
                 });
-                saw_paren_since_last_token = false;
             }
         } else {
-            if matches!(ch, b'(' | b')') {
-                saw_paren_since_last_token = true;
-            }
             i += 1;
         }
     }
@@ -1684,42 +1691,22 @@ fn extract_nearest_subject_before(
     authority: &GroundingAuthority,
 ) -> Option<String> {
     let mut nearest_subject: Option<String> = None;
-    let mut allow_field_label = false;
 
     for tok in scan_clause_tokens(before_clause) {
-        if tok.preceded_by_paren_break {
-            allow_field_label = false;
-        }
         let lower = tok.trimmed.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
             "while" | "whereas" | "although" | "but" | "versus" | "vs" | "and" | "or"
         ) {
             nearest_subject = None;
-            allow_field_label = false;
             continue;
         }
         if let Some(classified) =
             classify_subject_token(tok.trimmed, tok.had_trailing_dot, authority)
         {
             match classified {
-                ClassifiedSubject::Known(subj) => {
+                ClassifiedSubject::Known(subj) | ClassifiedSubject::UnknownTicker(subj) => {
                     nearest_subject = Some(subj);
-                    allow_field_label = true;
-                }
-                ClassifiedSubject::UnknownTicker(subj) => {
-                    // Structural uppercase heading label: an unknown uppercase word
-                    // immediately followed by `:` directly after an active subject
-                    // (e.g. `"AAPL PRICE: $224.18"`, `"DGS10 YIELD: 4.24%"`,
-                    // `"AAPL MARKER: $224.18"`) is a field label rather than a ticker.
-                    // Any conjunction or parenthetical break (`"AAPL (NVDA: $224.18)"`,
-                    // `"AAPL and NVDA: $224.18"`) disables field-label skipping.
-                    if tok.followed_by_colon && allow_field_label && nearest_subject.is_some() {
-                        allow_field_label = false;
-                        continue;
-                    }
-                    nearest_subject = Some(subj);
-                    allow_field_label = false;
                 }
             }
         }
