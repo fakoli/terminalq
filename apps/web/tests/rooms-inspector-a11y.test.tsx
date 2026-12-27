@@ -2356,4 +2356,56 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
       expect(content).not.toMatch(/\bfetch\s*\(|\bnew\s+EventSource\b/);
     }
   });
+
+  it("enforces DESIGN.md icon-only chrome on Inspector tabs and composer Send button", () => {
+    const view = render(
+      <RoomsWorkspaceLayout
+        rooms={ROOMS_FIXTURE}
+        activeRoomId="room_night_wire"
+        activeRoomTitle="Night Wire"
+        activeRoomProfile="night_wire"
+        members={MEMBERS_FIXTURE}
+        contributions={CONTRIBUTIONS_FIXTURE}
+        evidence={EVIDENCE_FIXTURE}
+        searchPinsProps={{
+          roomId: "room_night_wire",
+          currentPrincipalId: "prn_owner",
+          currentUserRole: "owner",
+          personalPins: [],
+          roomPins: [],
+          onSearch: vi.fn(),
+        }}
+        composerPolicy={COMPOSER_POLICY_FIXTURE}
+        draftValue=""
+        onDraftChange={vi.fn()}
+        onSelectRoom={vi.fn()}
+        viewportMode="desktop"
+      />,
+    );
+
+    // Every Inspector tab renders an inline SVG icon with aria-label + tooltip and zero visible word text.
+    const inspectorTabs = view.container.querySelectorAll<HTMLButtonElement>(
+      'button[role="tab"][data-inspector-tab]',
+    );
+    expect(inspectorTabs.length).toBeGreaterThanOrEqual(4);
+    for (const tab of inspectorTabs) {
+      expect(tab.querySelector("svg")).toBeTruthy();
+      expect(tab.getAttribute("aria-label")?.trim().length).toBeGreaterThan(0);
+      expect(
+        (tab.getAttribute("title") ?? tab.getAttribute("data-tooltip") ?? "").trim().length,
+      ).toBeGreaterThan(0);
+      // Allow optional numeric count badge (e.g. "3"), never visible word labels like "Overview" or "Evidence".
+      expect(tab.textContent?.trim() ?? "").toMatch(/^\d*$/);
+    }
+
+    // Composer Send button renders an inline SVG icon with aria-label + tooltip and never visible jargon like "File".
+    const sendBtn = view.container.querySelector<HTMLButtonElement>(".tq-composer-send-btn");
+    expect(sendBtn).toBeTruthy();
+    expect(sendBtn?.querySelector("svg")).toBeTruthy();
+    expect(sendBtn?.getAttribute("aria-label")?.trim()).toBe("Send");
+    expect(
+      (sendBtn?.getAttribute("title") ?? sendBtn?.getAttribute("data-tooltip") ?? "").trim().length,
+    ).toBeGreaterThan(0);
+    expect(sendBtn?.textContent?.trim()).toBe("");
+  });
 });

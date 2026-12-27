@@ -609,11 +609,39 @@ test.describe("Night Wire v2 live interactive E2E journeys (real synthetic backe
         await expect(page.getByTestId("masthead-privacy-button")).toBeVisible();
         const roomComposerInput = page.locator(".tq-rooms-composer-dock textarea, .tq-rooms-composer-dock input[type='text']").first();
         await expect(roomComposerInput).toBeVisible();
+        const roomSendButton = page.locator('.tq-rooms-composer-dock button[type="submit"]').first();
+        await expect(roomSendButton).toBeVisible();
+
+        // DESIGN.md check: Send button sits horizontally inline next to the textarea at desktop width.
+        const desktopInputBox = await roomComposerInput.boundingBox();
+        const desktopSendBox = await roomSendButton.boundingBox();
+        expect(desktopInputBox).toBeTruthy();
+        expect(desktopSendBox).toBeTruthy();
+        expect(desktopSendBox!.x).toBeGreaterThanOrEqual(desktopInputBox!.x + desktopInputBox!.width - 2);
+        expect(Math.abs(desktopSendBox!.y - desktopInputBox!.y)).toBeLessThanOrEqual(desktopInputBox!.height);
+
         await roomComposerInput.fill("Checking NVDA margin guide ahead of close.");
-        await page.locator('.tq-rooms-composer-dock button[type="submit"]').click();
+        await roomSendButton.click();
         await expect(page.locator(".tq-rooms-main")).toContainText(
           "Checking NVDA margin guide ahead of close.",
         );
+
+        // DESIGN.md check: at mobile 390x844, Privacy/Inspector collapse into the hamburger menu,
+        // the Send button remains horizontally inline beside the textarea, and overflow is 0px.
+        await page.setViewportSize({ width: 390, height: 844 });
+        await expect(page.getByTestId("mobile-menu-button")).toBeVisible();
+        await expect(page.getByTestId("masthead-privacy-button")).toBeHidden();
+        const mobileInputBox = await roomComposerInput.boundingBox();
+        const mobileSendBox = await roomSendButton.boundingBox();
+        expect(mobileInputBox).toBeTruthy();
+        expect(mobileSendBox).toBeTruthy();
+        expect(mobileSendBox!.x).toBeGreaterThanOrEqual(mobileInputBox!.x + mobileInputBox!.width - 2);
+        expect(Math.abs(mobileSendBox!.y - mobileInputBox!.y)).toBeLessThanOrEqual(mobileInputBox!.height);
+        const mobileOverflow = await page.evaluate(() => ({
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+        }));
+        expect(mobileOverflow.scrollWidth).toBeLessThanOrEqual(mobileOverflow.clientWidth);
 
         expect(externalRequests).toEqual([]);
         expect(pageErrors).toEqual([]);

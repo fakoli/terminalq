@@ -2,7 +2,7 @@
 
 Canonical instructions for coding agents working in this repository. Read this
 file, `README.md`, the relevant PRDs in `prds/`, and `HANDOFF-2026-12-24.md`
-before starting work. If a session-specific handoff exists, it records the exact
+before starting work. Before building or changing UI, read `DESIGN.md`. If a session-specific handoff exists, it records the exact
 stop point; live tool/git state always wins over prose.
 
 ## Mission and scope
