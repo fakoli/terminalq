@@ -1,6 +1,13 @@
 import type { FormEventHandler, KeyboardEventHandler, MouseEvent } from "react";
 
-import { useAskZoneController } from "../hooks/useAddressingPreview";
+import {
+  useAskZoneController,
+  type AskZoneControllerReplyTarget as AskReplyTarget,
+  type AskZoneNormalizedReplyTarget as AskNormalizedReplyTarget,
+  type AskZonePreviewTransport as AskPreviewTransport,
+  type AskZoneResolvedResponderChip as AskResolvedResponderChip,
+  type AskZoneResponderPreviewModel as AskResponderPreviewModel,
+} from "../hooks/useAddressingPreview";
 import type {
   AskZoneSubmitPayload,
   MentionAutocompleteOption,
@@ -12,49 +19,20 @@ import type {
   WireStarterPrompt,
 } from "./mentions";
 
-export type { AskZoneSubmitPayload, WireStarterPrompt, WireProblem };
+export type {
+  AskNormalizedReplyTarget,
+  AskPreviewTransport,
+  AskReplyTarget,
+  AskResolvedResponderChip,
+  AskResponderPreviewModel,
+  AskZoneSubmitPayload,
+  WireProblem,
+  WireStarterPrompt,
+};
 export type AskZoneMode = "synthetic" | "live";
 
 export interface AskInputRef {
   current: HTMLInputElement | null;
-}
-
-export interface AskReplyTarget {
-  readonly contribution_id: string;
-  readonly author_name: string;
-  readonly excerpt?: string | null;
-  readonly restricted_by_history_boundary?: boolean;
-}
-
-export interface AskNormalizedReplyTarget {
-  readonly contribution_id: string;
-  readonly author_name: string;
-  readonly excerpt: string | null;
-  readonly restricted_by_history_boundary: boolean;
-}
-
-export interface AskResolvedResponderChip {
-  readonly id: string;
-  readonly label: string;
-}
-
-export interface AskResponderPreviewModel {
-  readonly visible: boolean;
-  readonly source: "server" | "local-fallback";
-  readonly deskConvened: boolean;
-  readonly responders: readonly AskResolvedResponderChip[];
-  readonly unknownMentions: readonly string[];
-  readonly ambiguousMentions: readonly string[];
-  readonly displayFilterIgnored: true;
-  readonly filterLabel: string;
-  readonly loading: boolean;
-}
-
-export interface AskPreviewTransport {
-  previewMessage(
-    roomId: string,
-    request: WireMessagePreviewRequest,
-  ): Promise<WireMessagePreviewResult>;
 }
 
 export interface AskZoneProps {
@@ -190,13 +168,15 @@ export function AskZoneView({
     (starter) => starter.action_mode === "populate_draft",
   );
   const modeHint =
-    roomPolicyMode === "shared" || hasEditableStarters
+    roomPolicyMode === "shared"
       ? "Shared room: mentions-only · starters edit first"
       : roomPolicyMode === "personal"
         ? "Personal desk: @desk convenes thread + Brief"
-        : mode === "live"
-          ? "live desk"
-          : "authored demo scenarios";
+        : hasEditableStarters
+          ? "Shared room: mentions-only · starters edit first"
+          : mode === "live"
+            ? "live desk"
+            : "authored demo scenarios";
 
   const activeOption =
     mentionMenuOpen && mentionOptions.length > 0

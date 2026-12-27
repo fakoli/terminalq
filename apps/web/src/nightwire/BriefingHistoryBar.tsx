@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-import { RebriefComparison } from "../components/RebriefComparison";
+import { RebriefDeltaTable } from "../components/RebriefComparison";
 import {
   formatWireUtcTimestamp,
   matchVerdictForBriefing,
@@ -110,7 +110,6 @@ function selectCompareTarget(
 function resolveMatchedRebriefComparison(
   activeBriefing: WireBriefingArtifact,
   compareTarget: WireBriefingArtifact | null,
-  sortedBriefings: readonly WireBriefingArtifact[],
   comparisons: readonly WireRebriefComparisonSummary[],
 ): WireRebriefComparisonSummary | null {
   if (comparisons.length === 0) {
@@ -139,17 +138,7 @@ function resolveMatchedRebriefComparison(
     return byActiveArtifact;
   }
 
-  const currentBriefing = sortedBriefings.find((item) => item.status === "current") ?? null;
-  if (currentBriefing) {
-    const byCurrent = comparisons.find(
-      (item) => item.current_briefing_artifact_id === currentBriefing.artifact_id,
-    );
-    if (byCurrent) {
-      return byCurrent;
-    }
-  }
-
-  return comparisons[comparisons.length - 1] ?? null;
+  return null;
 }
 
 export function BriefingHistoryBarView({
@@ -172,11 +161,9 @@ export function BriefingHistoryBarView({
     currentBriefing !== null &&
     currentBriefing.artifact_id !== activeBriefing.artifact_id;
 
-  const preservedPrior = sortedBriefings.find((item) => item.status === "superseded") ?? null;
-  const headerKicker =
-    matchedComparison && preservedPrior
-      ? `RE-BRIEF · v${preservedPrior.version} PRESERVED`
-      : "Briefing history";
+  const headerKicker = matchedComparison
+    ? `RE-BRIEF · v${matchedComparison.previous_version} PRESERVED`
+    : "Briefing history";
 
   const compareButtonLabel = matchedComparison
     ? comparing
@@ -259,11 +246,7 @@ export function BriefingHistoryBarView({
           role="region"
           aria-label={`Re-brief delta v${matchedComparison.previous_version} to v${matchedComparison.current_version}`}
         >
-          <RebriefComparison
-            mandateVersions={[]}
-            syntheses={[]}
-            deltaSummary={matchedComparison}
-          />
+          <RebriefDeltaTable summary={matchedComparison} />
           {compareMissingEvidenceIds.length > 0 ? (
             <div className="nightwire-version-compare-verdict">
               {compareMissingEvidenceIds.map((missingId) => (
@@ -365,14 +348,8 @@ export function BriefingHistoryBar({
     hasHistory && activeBriefing ? selectCompareTarget(activeBriefing, sortedBriefings) : null;
   const matchedComparison =
     hasHistory && activeBriefing
-      ? resolveMatchedRebriefComparison(
-          activeBriefing,
-          compareTarget,
-          sortedBriefings,
-          rebriefComparisons,
-        )
+      ? resolveMatchedRebriefComparison(activeBriefing, compareTarget, rebriefComparisons)
       : null;
-  const matchedComparisonId = matchedComparison?.comparison_id ?? null;
 
   const activeBriefingStatus = activeBriefing?.status ?? null;
   const shouldDefaultOpen = Boolean(
@@ -383,34 +360,29 @@ export function BriefingHistoryBar({
 
   useEffect(() => {
     if (!isControlled) {
-      setUncontrolledComparing(
-        Boolean(defaultShowDelta && matchedComparisonId && activeBriefingStatus === "current"),
-      );
+      setUncontrolledComparing(shouldDefaultOpen);
     }
-  }, [
-    hasHistory,
-    activeBriefingId,
-    matchedComparisonId,
-    defaultShowDelta,
-    isControlled,
-    activeBriefingStatus,
-  ]);
+  }, [hasHistory, activeBriefingId, shouldDefaultOpen, isControlled]);
 
   if (!hasHistory || !activeBriefing) {
     return null;
   }
 
-  const compareTargetVerdict = compareTarget
-    ? matchVerdictForBriefing(compareTarget, verdicts)
-    : null;
-  const compareDispatchCount = compareTarget
-    ? countPreservedDispatches(compareTarget, contributions)
-    : 0;
   const resolvedCompareEvidence = compareTarget
     ? resolveEvidenceForIds(compareTarget.evidence_ids, evidence)
     : { items: [], missingIds: [] };
-  const compareEvidenceNames = resolvedCompareEvidence.items.map((item) => item.source_name);
   const compareMissingEvidenceIds = resolvedCompareEvidence.missingIds;
+  const compareTargetVerdict =
+    !matchedComparison && compareTarget
+      ? matchVerdictForBriefing(compareTarget, verdicts)
+      : null;
+  const compareDispatchCount =
+    !matchedComparison && compareTarget
+      ? countPreservedDispatches(compareTarget, contributions)
+      : 0;
+  const compareEvidenceNames = !matchedComparison
+    ? resolvedCompareEvidence.items.map((item) => item.source_name)
+    : [];
 
   const handleToggleCompare = () => {
     if (isControlled) {

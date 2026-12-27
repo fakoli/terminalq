@@ -560,6 +560,159 @@ describe("AskZone — @mention autocomplete, live RESPONDERS preview, Reply bann
     expect(preview.textContent).toContain("UNKNOWN @macro_typo · IGNORED");
   });
 
+  it("renders authoritative server preview verbatim without fabricating @desk or activeBotRoster when server returns convened_via_desk=false and empty responders (F1)", () => {
+    const emptyServerPreview: WireMessagePreviewResult = {
+      ...SERVER_PREVIEW_VIGIL_AND_TYPO,
+      responders: [],
+      unknown_mentions: [],
+      ambiguous_mentions: [],
+      convened_via_desk: false,
+      estimated_bot_runs: 0,
+    };
+
+    const { rerender } = render(
+      <AskZone
+        roomId="room_night_wire"
+        participants={DESK_PARTICIPANTS}
+        value="@desk check exposure"
+        previewResult={emptyServerPreview}
+        onSubmit={vi.fn()}
+      />,
+    );
+
+    // Server said convened_via_desk=false and responders=[] -> must NOT fabricate @desk or activeBotRoster
+    expect(screen.queryByRole("status", { name: "Addressing preview" })).toBeNull();
+
+    // Even when visible via unknown_mentions, server fields remain verbatim
+    rerender(
+      <AskZone
+        roomId="room_night_wire"
+        participants={DESK_PARTICIPANTS}
+        value="@desk @typo check exposure"
+        previewResult={{
+          ...emptyServerPreview,
+          unknown_mentions: ["@typo"],
+        }}
+        onSubmit={vi.fn()}
+      />,
+    );
+
+    const preview = screen.getByRole("status", { name: "Addressing preview" });
+    expect(preview.getAttribute("data-preview-source")).toBe("server");
+    expect(preview.getAttribute("data-desk-convened")).toBe("false");
+    expect(preview.querySelector("[data-desk-convened-chip]")).toBeNull();
+    expect(preview.querySelectorAll("[data-responder-chip]")).toHaveLength(0);
+    expect(preview.textContent).toContain("UNKNOWN @typo · IGNORED");
+  });
+
+  it("clears stale server preview when disabled becomes true and ignores trailing-whitespace-only edits (F2)", async () => {
+    vi.useFakeTimers();
+    let resolveDeferred!: (res: WireMessagePreviewResult) => void;
+    const onPreviewAddressing = vi
+      .fn<(req: WireMessagePreviewRequest) => Promise<WireMessagePreviewResult>>()
+      .mockResolvedValueOnce(SERVER_PREVIEW_VIGIL_AND_TYPO)
+      .mockImplementationOnce(
+        () =>
+          new Promise<WireMessagePreviewResult>((resolve) => {
+            resolveDeferred = resolve;
+          }),
+      );
+
+    const { rerender } = render(
+      <AskZone
+        roomId="room_night_wire"
+        participants={DESK_PARTICIPANTS}
+        onPreviewAddressing={onPreviewAddressing}
+        previewDebounceMs={100}
+        onSubmit={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByRole("textbox", { name: "Ask the desk" });
+    fireEvent.change(input, { target: { value: "@VIGIL @macro_typo" } });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(onPreviewAddressing).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByRole("status", { name: "Addressing preview" }).getAttribute("data-preview-source"),
+    ).toBe("server");
+
+    // Trailing whitespace edit must NOT trigger a redundant preview fetch
+    fireEvent.change(input, { target: { value: "@VIGIL @macro_typo   " } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    expect(onPreviewAddressing).toHaveBeenCalledTimes(1);
+
+    // Trigger a second in-flight preview, then disable before it resolves
+    fireEvent.change(input, { target: { value: "@VIGIL @macro_typo check" } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(onPreviewAddressing).toHaveBeenCalledTimes(2);
+
+    rerender(
+      <AskZone
+        roomId="room_night_wire"
+        participants={DESK_PARTICIPANTS}
+        onPreviewAddressing={onPreviewAddressing}
+        previewDebounceMs={100}
+        disabled
+        onSubmit={vi.fn()}
+      />,
+    );
+
+    // Late resolution while disabled must be ignored and never restore stale server preview
+    await act(async () => {
+      resolveDeferred(SERVER_PREVIEW_VIGIL_AND_TYPO);
+      await Promise.resolve();
+    });
+    expect(
+      screen.getByRole("status", { name: "Addressing preview" }).getAttribute("data-preview-source"),
+    ).toBe("local-fallback");
+  });
+
+  it("preserves cursorPosition and open @mention autocomplete when typing a new draft during an in-flight async submit (F3)", async () => {
+    let resolveFirstSubmit!: (accepted: boolean) => void;
+    const onSubmit = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveFirstSubmit = resolve;
+        }),
+    );
+
+    render(<AskZone participants={DESK_PARTICIPANTS} onSubmit={onSubmit} />);
+
+    const input = screen.getByRole("textbox", { name: "Ask the desk" }) as HTMLInputElement;
+    input.focus();
+
+    fireEvent.change(input, { target: { value: "First question" } });
+    fireEvent.submit(input.closest("form")!);
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+
+    // User begins typing a new draft with `@v` while first submit is still in flight
+    fireEvent.change(input, { target: { value: "@v" } });
+    expect(screen.getByRole("listbox")).toBeTruthy();
+
+    // Prior submit resolves accepted=true -> must NOT wipe draft OR reset cursorPosition to 0
+    await act(async () => {
+      resolveFirstSubmit(true);
+      await Promise.resolve();
+    });
+
+    expect(input.value).toBe("@v");
+    const listbox = screen.getByRole("listbox");
+    expect(within(listbox).getAllByRole("option")[0]!.getAttribute("data-pick-mention")).toBe(
+      "@VIGIL",
+    );
+
+    // Pressing Enter inserts @VIGIL cleanly at preserved caret
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(input.value).toBe("@VIGIL ");
+  });
+
   it("renders ↳ Replying to banner, attaches parent_contribution_id on submit, and clears cleanly via × or Escape", async () => {
     const submitted: AskZoneSubmitPayload[] = [];
     const onSubmit = vi.fn((payload: AskZoneSubmitPayload) => {
@@ -688,6 +841,26 @@ describe("AskZone — @mention autocomplete, live RESPONDERS preview, Reply bann
       desk_convened: true,
     });
   });
+
+  it("prioritizes explicit roomPolicyMode over starter action_mode for footer hint copy (F7)", () => {
+    render(
+      <AskZone
+        roomPolicyMode="personal"
+        starters={[
+          {
+            starter_id: "str_edit",
+            label: "Lot check",
+            prompt: "Check lots",
+            action_mode: "populate_draft",
+          },
+        ]}
+        participants={DESK_PARTICIPANTS}
+        onSubmit={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Personal desk: @desk convenes thread + Brief")).toBeTruthy();
+  });
 });
 
 describe("RebriefComparison & BriefingHistoryBar — row-aligned v1 -> v2 delta table", () => {
@@ -752,8 +925,9 @@ describe("RebriefComparison & BriefingHistoryBar — row-aligned v1 -> v2 delta 
     const deltaRegion = within(historyBar).getByRole("region", {
       name: "Re-brief delta v1 to v2",
     });
-    expect(within(deltaRegion).getByTestId("rebrief-comparison")).toBeTruthy();
-    expect(within(deltaRegion).getByRole("table")).toBeTruthy();
+    expect(
+      within(deltaRegion).getByRole("table", { name: "Mandate re-brief delta v1 to v2" }),
+    ).toBeTruthy();
     expect(deltaRegion.textContent).toContain("Conservative · 10% cap · 10Y · US+DM");
     expect(deltaRegion.textContent).toContain("+5.0");
     expect(deltaRegion.textContent).not.toContain(
@@ -790,8 +964,8 @@ describe("RebriefComparison & BriefingHistoryBar — row-aligned v1 -> v2 delta 
     ).toBeTruthy();
   });
 
-  it("renders RebriefComparison cleanly with deltaSummary alone or alongside mandateVersions/syntheses", () => {
-    render(
+  it("renders RebriefComparison cleanly with deltaSummary alone or with mandateVersions present and syntheses empty (F5)", () => {
+    const { rerender } = render(
       <RebriefComparison
         mandateVersions={[]}
         syntheses={[]}
@@ -802,5 +976,86 @@ describe("RebriefComparison & BriefingHistoryBar — row-aligned v1 -> v2 delta 
     const container = screen.getByTestId("rebrief-comparison");
     expect(within(container).getByRole("table")).toBeTruthy();
     expect(container.textContent).toContain("CAP NOW · Trim AAPL + MSFT");
+
+    // When mandateVersions is non-empty and syntheses is empty, deltaSummary must still render
+    rerender(
+      <RebriefComparison
+        mandateVersions={[
+          {
+            artifact_id: "mandate_nw_0002",
+            version: 2,
+            revision: 2,
+            status: "current",
+            risk_band: "conservative",
+            summary: "Conservative · 10% cap · 10Y · US+DM",
+            changed_fields: ["risk_band"],
+            created_at: "2026-12-22T22:45:00Z",
+          },
+        ]}
+        syntheses={[]}
+        deltaSummary={REBRIEF_COMPARISON_V1_V2}
+      />,
+    );
+
+    expect(
+      within(screen.getByTestId("rebrief-comparison")).getByRole("table", {
+        name: "Mandate re-brief delta v1 to v2",
+      }),
+    ).toBeTruthy();
+  });
+
+  it("handles 3-briefing history (v1, v2, v3) with only v1->v2 comparison without misattributing v1->v2 to v3 and derives preserved version from matchedComparison (F4)", () => {
+    const briefingsV1ToV3: readonly WireBriefingArtifact[] = [
+      ...BRIEFINGS_V1_V2.map((item) => ({ ...item, status: "superseded" as const })),
+      {
+        artifact_id: "brief_nw_0003",
+        room_id: "room_night_wire",
+        kind: "briefing",
+        revision: 3,
+        created_at: "2026-12-22T22:50:00Z",
+        title: "Active 22% cap restores AAPL headroom.",
+        lede: "Active mandate increases single-name limit to 22%.",
+        version: 3,
+        status: "current",
+        supersedes: "brief_nw_0002",
+        contribution_ids: ["cnt_d5"],
+        evidence_ids: ["evd_positions"],
+      },
+    ];
+
+    const onSelectBriefing = vi.fn();
+
+    const { rerender } = render(
+      <BriefingHistoryBar
+        briefings={briefingsV1ToV3}
+        selectedBriefingId="brief_nw_0003"
+        onSelectBriefing={onSelectBriefing}
+        verdicts={VERDICTS_V1_V2}
+        rebriefComparisons={[REBRIEF_COMPARISON_V1_V2]}
+      />,
+    );
+
+    const historyBar = screen.getByRole("region", { name: "Briefing version history" });
+    // On v3 (no v2->v3 comparison exists), must NOT misattribute v1->v2 delta table
+    expect(historyBar.getAttribute("data-has-delta-summary")).toBe("false");
+    expect(historyBar.textContent).toContain("Briefing history");
+    expect(within(historyBar).queryByRole("table")).toBeNull();
+    expect(within(historyBar).getByRole("button", { name: "Compare v2" })).toBeTruthy();
+
+    // On v2 (which matches v1->v2 comparison), kicker must say v1 PRESERVED (not v2 PRESERVED)
+    rerender(
+      <BriefingHistoryBar
+        briefings={briefingsV1ToV3}
+        selectedBriefingId="brief_nw_0002"
+        onSelectBriefing={onSelectBriefing}
+        verdicts={VERDICTS_V1_V2}
+        rebriefComparisons={[REBRIEF_COMPARISON_V1_V2]}
+      />,
+    );
+
+    expect(historyBar.getAttribute("data-has-delta-summary")).toBe("true");
+    expect(historyBar.textContent).toContain("RE-BRIEF · v1 PRESERVED");
+    expect(historyBar.textContent).not.toContain("RE-BRIEF · v2 PRESERVED");
+    expect(within(historyBar).getByRole("button", { name: "Δ diff v1 → v2" })).toBeTruthy();
   });
 });

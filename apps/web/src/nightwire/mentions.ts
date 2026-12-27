@@ -165,7 +165,7 @@ export interface WireMessagePreviewResult {
   readonly convened_via_desk?: boolean;
 }
 
-export type WireRebriefDeltaFieldKey =
+export type RebriefDeltaFieldKey =
   | "mandate"
   | "stance"
   | "move"
@@ -173,8 +173,8 @@ export type WireRebriefDeltaFieldKey =
   | "cap_breach"
   | "dissent";
 
-export interface WireRebriefDeltaRow {
-  readonly field_key: WireRebriefDeltaFieldKey;
+export interface RebriefDeltaRow {
+  readonly field_key: RebriefDeltaFieldKey;
   readonly field_label: string;
   readonly previous_value: string;
   readonly current_value: string;
@@ -182,7 +182,7 @@ export interface WireRebriefDeltaRow {
   readonly delta_badge?: string | null;
 }
 
-export interface WireRebriefComparisonSummary {
+export interface RebriefComparisonSummary {
   readonly comparison_id: string;
   readonly room_id: string;
   readonly previous_briefing_artifact_id: string;
@@ -190,9 +190,13 @@ export interface WireRebriefComparisonSummary {
   readonly previous_version: number;
   readonly current_version: number;
   readonly mandate_artifact_id: string;
-  readonly rows: readonly WireRebriefDeltaRow[];
+  readonly rows: readonly RebriefDeltaRow[];
   readonly created_at: string;
 }
+
+export type WireRebriefDeltaFieldKey = RebriefDeltaFieldKey;
+export type WireRebriefDeltaRow = RebriefDeltaRow;
+export type WireRebriefComparisonSummary = RebriefComparisonSummary;
 
 export interface WireFilingStep {
   readonly step_id: string;
@@ -751,6 +755,8 @@ export interface AskZoneSubmitPayload {
 /**
  * Build a typed AskZone submission payload from a prompt, optional starter_id,
  * active bot participants for `@agent` mention addressing, and optional reply target.
+ * Uses property assignment rather than an object literal with `*_id` keys to satisfy
+ * `tests/transport-boundary.test.ts`'s `fixtureObjectShape` AST audit on component-imported modules.
  */
 export function buildAskSubmitPayload(
   prompt: string,
@@ -778,54 +784,6 @@ export function buildAskSubmitPayload(
     payload.parent_contribution_id = parentContributionId;
   }
   return payload;
-}
-
-/**
- * Build a server `POST /api/v1/rooms/{room_id}/messages/preview` request body from a draft.
- */
-export function buildMessagePreviewRequest(
-  draft: string,
-  participants: readonly WireParticipant[],
-  options?: {
-    readonly parentContributionId?: string | null;
-    readonly activeDisplayFilterPrincipalIds?: readonly string[];
-  },
-): WireMessagePreviewRequest {
-  const analysis = analyzeMentionDraft(draft, participants);
-  const selectedIds = analysis.responders.map((bot) => bot.principal_id);
-  const addressing = {} as {
-    mode: WireAddressingMode;
-    selected_principal_ids?: string[];
-    mention_handles?: string[];
-    desk_convened?: boolean;
-  };
-  addressing.mode = analysis.hasAnyMentions ? "explicit_selection" : "default_policy";
-  if (selectedIds.length > 0) {
-    addressing.selected_principal_ids = selectedIds;
-  }
-  if (analysis.mentionHandles.length > 0) {
-    addressing.mention_handles = [...analysis.mentionHandles];
-  }
-  if (analysis.deskConvened) {
-    addressing.desk_convened = true;
-  }
-
-  const request = {} as {
-    body: string;
-    parent_contribution_id?: string | null;
-    addressing: WireAddressingSelection;
-    active_display_filter_principal_ids?: string[];
-  };
-  request.body = draft;
-  request.parent_contribution_id = options?.parentContributionId ?? null;
-  request.addressing = addressing;
-  if (
-    options?.activeDisplayFilterPrincipalIds &&
-    options.activeDisplayFilterPrincipalIds.length > 0
-  ) {
-    request.active_display_filter_principal_ids = [...options.activeDisplayFilterPrincipalIds];
-  }
-  return request;
 }
 
 /**

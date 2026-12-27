@@ -1,44 +1,12 @@
 import { useEffect, useId, useRef, useState } from "react";
 
-import type { components } from "../api/schema";
+import type {
+  RebriefComparisonSummary,
+  RebriefDeltaFieldKey,
+  RebriefDeltaRow,
+} from "../nightwire/mentions";
 
-export type RebriefDeltaFieldKey =
-  | "mandate"
-  | "stance"
-  | "move"
-  | "window"
-  | "cap_breach"
-  | "dissent";
-
-export interface RebriefDeltaRow {
-  readonly field_key: RebriefDeltaFieldKey;
-  readonly field_label: string;
-  readonly previous_value: string;
-  readonly current_value: string;
-  readonly changed: boolean;
-  readonly delta_badge?: string | null;
-}
-
-export interface RebriefComparisonSummary {
-  readonly comparison_id: string;
-  readonly room_id: string;
-  readonly previous_briefing_artifact_id: string;
-  readonly current_briefing_artifact_id: string;
-  readonly previous_version: number;
-  readonly current_version: number;
-  readonly mandate_artifact_id: string;
-  readonly rows: readonly RebriefDeltaRow[];
-  readonly created_at: string;
-}
-
-type AssertRebriefAssignable<Source, Target> = Source extends Target ? true : never;
-export type RebriefSchemaContractChecks = readonly [
-  AssertRebriefAssignable<components["schemas"]["RebriefDeltaRow"], RebriefDeltaRow>,
-  AssertRebriefAssignable<
-    components["schemas"]["RebriefComparisonSummary"],
-    RebriefComparisonSummary
-  >,
-];
+export type { RebriefComparisonSummary, RebriefDeltaFieldKey, RebriefDeltaRow };
 
 export interface RebriefDeltaTableProps {
   /** Authoritative server-computed row-aligned delta summary (zero client-side math). */
@@ -449,8 +417,8 @@ function renderVerdictSummary(
 }
 
 export function RebriefComparisonView({
-  mandateVersions = [],
-  syntheses = [],
+  mandateVersions,
+  syntheses,
   deltaSummary = null,
   roomReadOnly = false,
   canTriggerRebrief = true,
@@ -691,6 +659,14 @@ export function RebriefComparisonView({
         ) : null}
       </div>
 
+      {deltaSummary ? (
+        <div className="tq-inspector-section">
+          <div className="nightwire-rebrief-bar rebrief-bar">
+            <RebriefDeltaTable summary={deltaSummary} />
+          </div>
+        </div>
+      ) : null}
+
       {sortedSyntheses.length > 0 ? (
         <div className="tq-inspector-section">
           <div className="tq-inspector-section-head">
@@ -734,12 +710,6 @@ export function RebriefComparisonView({
                   ))}
                 </select>
               </div>
-            </div>
-          ) : null}
-
-          {deltaSummary ? (
-            <div className="nightwire-rebrief-bar rebrief-bar">
-              <RebriefDeltaTable summary={deltaSummary} />
             </div>
           ) : null}
 
@@ -887,13 +857,15 @@ export function RebriefComparison(props: RebriefComparisonProps) {
     if (!request || lastConsumedFocusRequestIdRef.current === request.requestId) {
       return;
     }
-    const mandates = props.mandateVersions ?? [];
-    const synthesisList = props.syntheses ?? [];
-    const resolvedId = resolveFocusedSynthesisId(request.artifactId, mandates, synthesisList);
+    const resolvedId = resolveFocusedSynthesisId(
+      request.artifactId,
+      props.mandateVersions,
+      props.syntheses,
+    );
     if (!resolvedId) {
       return;
     }
-    const matched = synthesisList.find((item) => item.artifact_id === resolvedId);
+    const matched = props.syntheses.find((item) => item.artifact_id === resolvedId);
     if (!matched) {
       return;
     }

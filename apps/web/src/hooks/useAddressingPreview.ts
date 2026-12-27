@@ -5,7 +5,6 @@ import {
   applyMentionSelection,
   buildAskSubmitPayload,
   buildMentionAutocompleteOptions,
-  buildMessagePreviewRequest,
   composeStarterDraft,
   filterMentionAutocompleteOptions,
   findActiveMentionQuery,
@@ -14,6 +13,7 @@ import {
   type AskZoneSubmitPayload,
   type MentionAutocompleteOption,
   type MentionDraftAnalysis,
+  type WireAddressingSelection,
   type WireMessagePreviewRequest,
   type WireMessagePreviewResult,
   type WireParentMessageSummary,
@@ -1375,6 +1375,7 @@ export function useAddressingPreview({
     addressing.mode,
     addressing.selected_principal_ids,
     addressing.mention_handles,
+    addressing.desk_convened,
     broadcastConfirmed,
     starterId,
     resolvedTransport,
@@ -1862,6 +1863,54 @@ function formatAskServerRecipientLabel(
   return `@${recipient.display_name.trim().toUpperCase()}`;
 }
 
+function buildAskMessagePreviewRequest(
+  draft: string,
+  participants: readonly WireParticipant[],
+  options?: {
+    readonly parentContributionId?: string | null;
+    readonly activeDisplayFilterPrincipalIds?: readonly string[];
+  },
+): WireMessagePreviewRequest {
+  const analysis = analyzeMentionDraft(draft, participants);
+  const selectedIds = analysis.responders.map((bot) => bot.principal_id);
+  const addressing: WireAddressingSelection = {
+    mode: analysis.hasAnyMentions ? "explicit_selection" : "default_policy",
+    ...(selectedIds.length > 0 ? { selected_principal_ids: selectedIds } : {}),
+    ...(analysis.mentionHandles.length > 0
+      ? { mention_handles: [...analysis.mentionHandles] }
+      : {}),
+    ...(analysis.deskConvened ? { desk_convened: true } : {}),
+  };
+
+  return {
+    body: draft,
+    parent_contribution_id: options?.parentContributionId ?? null,
+    addressing,
+    ...(options?.activeDisplayFilterPrincipalIds &&
+    options.activeDisplayFilterPrincipalIds.length > 0
+      ? {
+          active_display_filter_principal_ids: [...options.activeDisplayFilterPrincipalIds],
+        }
+      : {}),
+  };
+}
+
+function focusInputAtCaret(input: HTMLInputElement | null, caret: number): void {
+  if (!input) {
+    return;
+  }
+  input.focus();
+  if (typeof input.setSelectionRange === "function") {
+    globalThis.queueMicrotask(() => {
+      try {
+        input.setSelectionRange(caret, caret);
+      } catch {
+        // Ignore selection failures on detached/unsupported inputs.
+      }
+    });
+  }
+}
+
 function buildAskResponderPreviewModel(
   analysis: MentionDraftAnalysis,
   serverPreview: WireMessagePreviewResult | null,
@@ -1877,22 +1926,13 @@ function buildAskResponderPreviewModel(
       : "ALL MESSAGES";
 
   if (serverPreview) {
-    const deskConvened = Boolean(serverPreview.convened_via_desk || analysis.deskConvened);
-    const serverResponders: AskZoneResolvedResponderChip[] = serverPreview.responders.map(
+    const deskConvened = Boolean(serverPreview.convened_via_desk);
+    const responders: AskZoneResolvedResponderChip[] = serverPreview.responders.map(
       (recipient) => ({
         id: recipient.principal_id,
         label: formatAskServerRecipientLabel(recipient, participants),
       }),
     );
-    const activeBotRoster: AskZoneResolvedResponderChip[] = participants
-      .filter((participant) => participant.kind === "bot" && participant.status !== "removed")
-      .map((bot) => ({
-        id: bot.principal_id,
-        label: formatParticipantMentionHandle(bot),
-      }));
-
-    const responders =
-      deskConvened && serverResponders.length === 0 ? activeBotRoster : serverResponders;
     const unknownMentions = serverPreview.unknown_mentions ?? [];
     const ambiguousMentions = serverPreview.ambiguous_mentions ?? [];
     const visible =
@@ -1967,6 +2007,8 @@ export function useAskZoneController({
 
   const isControlled = value !== undefined;
   const [uncontrolledDraft, setUncontrolledDraft] = useState("");
+  const uncontrolledDraftRef = useRef(uncontrolledDraft);
+  uncontrolledDraftRef.current = uncontrolledDraft;
   const currentDraft = isControlled ? value : uncontrolledDraft;
   const [localError, setLocalError] = useState<string | null>(null);
   const [cursorPosition, setCursorPosition] = useState<number | null>(null);
@@ -2018,14 +2060,17 @@ export function useAskZoneController({
   const hasServerPreviewChannel = Boolean(
     !isServerPreviewControlled && (onPreviewAddressing || (previewTransport && roomId)),
   );
-  const previewSignature = `${roomId ?? ""}|${currentDraft}|${normalizedReply?.contribution_id ?? ""}`;
+  const trimmedDraft = currentDraft.trim();
+  const previewSignature = `${roomId ?? ""}|${trimmedDraft}|${normalizedReply?.contribution_id ?? ""}`;
 
   useEffect(() => {
     if (!hasServerPreviewChannel || disabled) {
+      previewSeqRef.current += 1;
+      setFetchedPreview(null);
+      setPreviewLoading(false);
       return;
     }
-    const trimmed = currentDraft.trim();
-    if (!trimmed || (!localAnalysis.hasAnyMentions && !normalizedReply)) {
+    if (!trimmedDraft || (!localAnalysis.hasAnyMentions && !normalizedReply)) {
       previewSeqRef.current += 1;
       setFetchedPreview(null);
       setPreviewLoading(false);
@@ -2037,7 +2082,7 @@ export function useAskZoneController({
     setFetchedPreview(null);
     setPreviewLoading(true);
 
-    const requestBody = buildMessagePreviewRequest(trimmed, participants, {
+    const requestBody = buildAskMessagePreviewRequest(trimmedDraft, participants, {
       parentContributionId: normalizedReply?.contribution_id ?? null,
       activeDisplayFilterPrincipalIds: displayFilterIdsRef.current,
     });
@@ -2200,28 +2245,10 @@ export function useAskZoneController({
         activeMentionQuery,
         option.handle,
       );
-      setMentionDismissedAtText(null);
-      setCursorPosition(nextCursor);
-      if (!isControlled) {
-        setUncontrolledDraft(nextText);
-      }
-      onValueChange?.(nextText);
-
-      const targetInput = internalInputRef.current;
-      if (targetInput) {
-        targetInput.focus();
-        if (typeof targetInput.setSelectionRange === "function") {
-          globalThis.queueMicrotask(() => {
-            try {
-              targetInput.setSelectionRange(nextCursor, nextCursor);
-            } catch {
-              // Ignore selection failures on detached/unsupported inputs.
-            }
-          });
-        }
-      }
+      handleDraftChange(nextText, nextCursor);
+      focusInputAtCaret(internalInputRef.current, nextCursor);
     },
-    [activeMentionQuery, currentDraft, isControlled, onValueChange],
+    [activeMentionQuery, currentDraft, handleDraftChange],
   );
 
   const handleInputKeyDown = useCallback(
@@ -2235,7 +2262,7 @@ export function useAskZoneController({
         return;
       }
 
-      if (mentionMenuOpen && filteredMentionOptions.length > 0) {
+      if (mentionMenuOpen) {
         if (event.key === "ArrowDown") {
           event.preventDefault();
           setActiveMentionIndex((previous) => (previous + 1) % filteredMentionOptions.length);
@@ -2313,8 +2340,13 @@ export function useAskZoneController({
       void Promise.resolve()
         .then(() => onSubmit(payload))
         .then((accepted) => {
-          if (mountedRef.current && !isControlled && accepted === true) {
-            setUncontrolledDraft((current) => (current === currentDraft ? "" : current));
+          if (
+            mountedRef.current &&
+            !isControlled &&
+            accepted === true &&
+            uncontrolledDraftRef.current === currentDraft
+          ) {
+            setUncontrolledDraft("");
             setCursorPosition(0);
           }
         })
@@ -2345,19 +2377,7 @@ export function useAskZoneController({
 
       if (actionMode === "populate_draft" || event.shiftKey) {
         handleDraftChange(composedPrompt, composedPrompt.length);
-        const targetInput = internalInputRef.current;
-        if (targetInput) {
-          targetInput.focus();
-          if (typeof targetInput.setSelectionRange === "function") {
-            globalThis.queueMicrotask(() => {
-              try {
-                targetInput.setSelectionRange(composedPrompt.length, composedPrompt.length);
-              } catch {
-                // Ignore selection failures on detached/unsupported inputs.
-              }
-            });
-          }
-        }
+        focusInputAtCaret(internalInputRef.current, composedPrompt.length);
         return;
       }
 
