@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, KeyboardEventHandler } from "react";
 
 import {
@@ -16,6 +16,11 @@ import type {
   InspectorToolReceipt,
   InspectorVerdictData,
 } from "./RoomInspector";
+import {
+  compareContributionOrder,
+  isSynthesisOrBriefItem,
+  partitionCollapsedThreadContributions,
+} from "./threadPartition";
 import {
   ToolApprovalCard,
   type CardApprovalDecisionInput,
@@ -80,6 +85,10 @@ export interface MessageThreadListProps {
   readonly roomTitle?: string | null;
   readonly highlightedContributionId?: string | null;
   readonly highlightedArtifactId?: string | null;
+  readonly focusRequest?: {
+    readonly contributionId: string;
+    readonly requestId: number;
+  } | null;
   readonly historyVisibleFromSeq?: number;
   /** Presentation-only filter by principal ID; never alters execution or addressing. */
   readonly filterPrincipalIds?: readonly string[];
@@ -106,15 +115,6 @@ export interface MessageThreadListProps {
 interface ThreadGroup {
   readonly root: ThreadContribution;
   readonly replies: readonly ThreadContribution[];
-}
-
-interface PartitionedThreadStream {
-  readonly visibleById: ReadonlyMap<string, ThreadContribution>;
-  readonly turnById: ReadonlyMap<string, TurnActivityData>;
-  readonly turnsByTriggerId: ReadonlyMap<string, readonly TurnActivityData[]>;
-  readonly tuckedByTurnId: ReadonlyMap<string, readonly ThreadContribution[]>;
-  readonly tuckedContributionIds: ReadonlySet<string>;
-  readonly mainContributions: readonly ThreadContribution[];
 }
 
 const DESK_MENTION_RE = /\B@desk\b/i;
@@ -229,7 +229,7 @@ const SIGIL_STYLE: CSSProperties = {
   display: "inline-flex",
   alignItems: "center",
   justifyContent: "center",
-  backgroundColor: "var(--nw-mark-bg)",
+  backgroundColor: "var(--nw-mark-bg, var(--nw-rail-bg, #141009))",
   color: "var(--nw-bone)",
   border: "1px solid var(--nw-hairline)",
   borderRadius: "var(--nw-radius)",
@@ -284,38 +284,8 @@ function formatUtcTimestamp(iso: string): string {
   return `${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())} UTC`;
 }
 
-function compareFilingOrder(a: ThreadContribution, b: ThreadContribution): number {
-  if (a.order !== b.order) {
-    return a.order - b.order;
-  }
-  if (a.created_at !== b.created_at) {
-    return a.created_at.localeCompare(b.created_at);
-  }
-  return a.contribution_id.localeCompare(b.contribution_id);
-}
-
 function isHumanMessageRow(contribution: ThreadContribution): boolean {
   return contribution.kind === "message" && contribution.author.kind === "human";
-}
-
-function isSynthesisOrBriefContribution(
-  contribution: ThreadContribution,
-  turn?: TurnActivityData,
-): boolean {
-  if (contribution.kind === "synthesis") {
-    return true;
-  }
-  if (Boolean(contribution.linked_briefing_artifact_id)) {
-    return true;
-  }
-  if (
-    turn &&
-    (turn.thread_summary?.synthesis_contribution_id === contribution.contribution_id ||
-      turn.coordinator_synthesis_contribution_id === contribution.contribution_id)
-  ) {
-    return true;
-  }
-  return false;
 }
 
 function isDeskPrompt(contribution: ThreadContribution | undefined): boolean {
@@ -345,9 +315,21 @@ function authorSigilText(author: HandoffPrincipalSummary): string {
 }
 
 function formatReceiptCost(receipt: InspectorToolReceipt): string {
-  const amount = (receipt.cost.estimated_cost_micros / 1_000_000).toFixed(2);
-  const currency = receipt.cost.currency || "USD";
-  return `${amount} ${currency}`;
+  const micros = receipt.cost.estimated_cost_micros;
+  if (!Number.isFinite(micros)) {
+    return "";
+  }
+  const intMicros = Math.trunc(micros);
+  const sign = intMicros < 0 ? "-" : "";
+  const abs = Math.abs(intMicros);
+  const whole = Math.floor(abs / 1_000_000);
+  const frac = String(abs % 1_000_000)
+    .padStart(6, "0")
+    .replace(/0+$/, "")
+    .padEnd(2, "0");
+  const currency = receipt.cost.currency.trim();
+  const numeric = `${sign}${whole}.${frac}`;
+  return currency.length > 0 ? `${numeric} ${currency}` : numeric;
 }
 
 function renderFormattedText(text: string) {
@@ -368,7 +350,11 @@ function renderFormattedText(text: string) {
           fontFamily: "var(--nw-font-mono)",
           fontSize: "var(--nw-size-compact)",
           color: isDesk ? "var(--nw-amber)" : "var(--nw-system-blue)",
-          border: `1px solid ${isDesk ? "var(--nw-hairline-amber)" : "var(--nw-system-blue-border)"}`,
+          border: `1px solid ${
+            isDesk
+              ? "var(--nw-hairline-amber)"
+              : "var(--nw-system-blue-border, rgba(143, 178, 214, 0.4))"
+          }`,
           padding: "0 4px",
         }}
       >
@@ -378,95 +364,36 @@ function renderFormattedText(text: string) {
   });
 }
 
-/**
- * Classifies visible contributions into main-stream items vs. specialist dispatches tucked
- * inside Slack-style collapsed turn threads (`D001`). Synthesis/Brief cards ALWAYS remain
- * inline in main chat; direct 1-on-1 `@BOT` replies also remain inline in main chat.
- */
-function partitionCollapsedThreadContributions(
-  contributions: readonly ThreadContribution[],
-  turns: readonly TurnActivityData[],
-  historyVisibleFromSeq = 0,
-): PartitionedThreadStream {
-  const visibleById = new Map<string, ThreadContribution>();
-  for (const item of contributions) {
-    if (item.order >= historyVisibleFromSeq) {
-      visibleById.set(item.contribution_id, item);
-    }
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
   }
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
 
-  const turnsByTriggerId = new Map<string, TurnActivityData[]>();
-  const turnById = new Map<string, TurnActivityData>();
-  const dispatchIdToTurnId = new Map<string, string>();
-  for (const turn of turns) {
-    turnById.set(turn.turn_id, turn);
-    const existing = turnsByTriggerId.get(turn.trigger_contribution_id) ?? [];
-    existing.push(turn);
-    turnsByTriggerId.set(turn.trigger_contribution_id, existing);
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
 
-    if (turn.thread_summary) {
-      for (const dispatchId of turn.thread_summary.dispatch_contribution_ids) {
-        dispatchIdToTurnId.set(dispatchId, turn.turn_id);
-      }
-    }
+function scrollAndFocusElement(element: HTMLElement): void {
+  if (typeof element.scrollIntoView === "function") {
+    element.scrollIntoView({
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
+      block: "center",
+    });
   }
-
-  const sorted = [...visibleById.values()].sort(compareFilingOrder);
-  const tuckedByTurnId = new Map<string, ThreadContribution[]>();
-  const tuckedContributionIds = new Set<string>();
-  const mainContributions: ThreadContribution[] = [];
-
-  for (const item of sorted) {
-    const summaryTurnId = dispatchIdToTurnId.get(item.contribution_id);
-    const directTurn = item.turn_id ? turnById.get(item.turn_id) : undefined;
-    const summaryTurn = summaryTurnId ? turnById.get(summaryTurnId) : undefined;
-    const associatedTurn = summaryTurn ?? directTurn;
-
-    // Synthesis / inline Brief cards ALWAYS render directly in the main chat stream.
-    if (isSynthesisOrBriefContribution(item, associatedTurn)) {
-      mainContributions.push(item);
-      continue;
-    }
-
-    let resolvedTuckTurnId: string | null = null;
-    if (summaryTurnId && turnById.has(summaryTurnId)) {
-      resolvedTuckTurnId = summaryTurnId;
-    } else if (item.in_collapsed_thread) {
-      if (item.turn_id && turnById.has(item.turn_id)) {
-        resolvedTuckTurnId = item.turn_id;
-      } else {
-        const triggerCandidate = item.root_contribution_id ?? item.parent_contribution_id;
-        const triggerTurns = triggerCandidate ? turnsByTriggerId.get(triggerCandidate) : undefined;
-        if (triggerTurns && triggerTurns.length > 0) {
-          resolvedTuckTurnId = triggerTurns[0]!.turn_id;
-        }
-      }
-    }
-
-    if (resolvedTuckTurnId !== null) {
-      const list = tuckedByTurnId.get(resolvedTuckTurnId) ?? [];
-      list.push(item);
-      tuckedByTurnId.set(resolvedTuckTurnId, list);
-      tuckedContributionIds.add(item.contribution_id);
-    } else {
-      mainContributions.push(item);
-    }
-  }
-
-  return {
-    visibleById,
-    turnById,
-    turnsByTriggerId,
-    tuckedByTurnId,
-    tuckedContributionIds,
-    mainContributions,
-  };
+  element.focus();
 }
 
 export interface MessageThreadListViewProps extends MessageThreadListProps {
-  readonly expandedTurnIds?: ReadonlySet<string>;
+  readonly turnExpansionOverrides?: Readonly<Record<string, boolean>>;
   readonly expandedReceiptIds?: ReadonlySet<string>;
-  readonly onToggleTurnExpand?: (turnId: string) => void;
+  readonly onToggleTurnExpand?: (turnId: string, currentlyExpanded: boolean) => void;
   readonly onToggleReceiptExpand?: (receiptKey: string) => void;
   readonly onItemElement?: (contributionId: string) => (element: HTMLElement | null) => void;
   readonly onFocusContribution?: (contributionId: string) => void;
@@ -495,7 +422,7 @@ export function MessageThreadListView({
   canCancelTurns = true,
   cancellingTurnId = null,
   cancellingRunIds,
-  expandedTurnIds,
+  turnExpansionOverrides = {},
   expandedReceiptIds,
   onReply,
   onSelectEvidence,
@@ -517,6 +444,7 @@ export function MessageThreadListView({
     turnById,
     turnsByTriggerId,
     tuckedByTurnId,
+    tuckedContributionIds,
     mainContributions,
   } = partitionCollapsedThreadContributions(contributions, turns, historyVisibleFromSeq);
 
@@ -530,7 +458,7 @@ export function MessageThreadListView({
 
   for (const item of mainContributions) {
     const linkedTurn = item.turn_id ? turnById.get(item.turn_id) : undefined;
-    if (isSynthesisOrBriefContribution(item, linkedTurn)) {
+    if (isSynthesisOrBriefItem(item, linkedTurn)) {
       roots.push(item);
       continue;
     }
@@ -547,7 +475,7 @@ export function MessageThreadListView({
       candidateRootId !== null &&
       candidateRootId !== item.contribution_id &&
       visibleById.has(candidateRootId) &&
-      mainContributions.some((entry) => entry.contribution_id === candidateRootId);
+      !tuckedContributionIds.has(candidateRootId);
 
     if (isReplyUnderVisibleRoot) {
       const list = repliesByRoot.get(candidateRootId) ?? [];
@@ -560,7 +488,7 @@ export function MessageThreadListView({
 
   const threadGroups: readonly ThreadGroup[] = roots.map((root) => ({
     root,
-    replies: (repliesByRoot.get(root.contribution_id) ?? []).sort(compareFilingOrder),
+    replies: (repliesByRoot.get(root.contribution_id) ?? []).sort(compareContributionOrder),
   }));
 
   const turnMatchesFilter = (turn: TurnActivityData): boolean => {
@@ -593,7 +521,12 @@ export function MessageThreadListView({
           ? group.replies
           : group.replies.filter((reply) => filterSet.has(reply.author.principal_id));
       const rootTurns = turnsByTriggerId.get(group.root.contribution_id) ?? [];
-      const hasMatchingTurn = rootTurns.some(turnMatchesFilter);
+      const ownTurn = group.root.turn_id ? turnById.get(group.root.turn_id) : undefined;
+      const candidateTurns =
+        ownTurn && !rootTurns.some((entry) => entry.turn_id === ownTurn.turn_id)
+          ? [...rootTurns, ownTurn]
+          : rootTurns;
+      const hasMatchingTurn = candidateTurns.some(turnMatchesFilter);
       const showRoot =
         filterSet.size === 0 ||
         filterSet.has(group.root.author.principal_id) ||
@@ -727,8 +660,43 @@ export function MessageThreadListView({
                     {receipt.status}
                   </span>
                   <span style={{ color: "var(--nw-dim)" }}>
-                    {costDisplay} · {receipt.cost.duration_ms}ms
+                    {costDisplay ? `${costDisplay} · ` : ""}
+                    {receipt.cost.duration_ms}ms
                   </span>
+                  {receipt.post_revocation_redacted ? (
+                    <span
+                      data-receipt-redacted="true"
+                      style={{
+                        color: "var(--nw-amber)",
+                        border: "1px solid var(--nw-hairline-amber)",
+                        padding: "0 5px",
+                      }}
+                    >
+                      Details redacted after evidence revocation
+                    </span>
+                  ) : null}
+                  {receipt.isolation.limit_exceeded ? (
+                    <span
+                      data-receipt-limit-exceeded="true"
+                      style={{
+                        color: "var(--nw-dissent-red)",
+                        border: "1px solid var(--nw-dissent-border, var(--nw-dissent-red, #F07A64))",
+                        padding: "0 5px",
+                      }}
+                    >
+                      Limit exceeded: {receipt.isolation.limit_exceeded}
+                    </span>
+                  ) : null}
+                  {receipt.warnings.length > 0 ? (
+                    <span
+                      data-receipt-warnings-badge="true"
+                      style={{
+                        color: "var(--nw-amber)",
+                      }}
+                    >
+                      {receipt.warnings.length} {receipt.warnings.length === 1 ? "warning" : "warnings"}
+                    </span>
+                  ) : null}
                 </span>
                 <span aria-hidden="true" style={{ color: "var(--nw-dim)" }}>
                   {isOpen ? "−" : "+"}
@@ -739,17 +707,48 @@ export function MessageThreadListView({
                   <dt style={{ color: "var(--nw-dim)", textTransform: "uppercase" }}>Isolation</dt>
                   <dd style={{ margin: 0, color: "var(--nw-bone-2)", overflowWrap: "anywhere" }}>
                     {receipt.isolation.backend} · {receipt.isolation.network_egress} · read-only root
+                    {receipt.isolation.limit_exceeded
+                      ? ` · limit exceeded: ${receipt.isolation.limit_exceeded}`
+                      : ""}
                   </dd>
                   <dt style={{ color: "var(--nw-dim)", textTransform: "uppercase" }}>Safe Args</dt>
                   <dd style={{ margin: 0, color: "var(--nw-bone-2)", overflowWrap: "anywhere" }}>
                     {receipt.safe_input_summary}
                   </dd>
+                  {receipt.outcome_summary ? (
+                    <>
+                      <dt style={{ color: "var(--nw-dim)", textTransform: "uppercase" }}>Outcome</dt>
+                      <dd style={{ margin: 0, color: "var(--nw-bone-2)", overflowWrap: "anywhere" }}>
+                        {receipt.outcome_summary}
+                      </dd>
+                    </>
+                  ) : null}
                   <dt style={{ color: "var(--nw-dim)", textTransform: "uppercase" }}>Digest</dt>
                   <dd style={{ margin: 0, color: "var(--nw-bone-2)", overflowWrap: "anywhere" }}>
                     {receipt.canonical_args_digest}
                   </dd>
-                  <dt style={{ color: "var(--nw-dim)", textTransform: "uppercase" }}>Cost</dt>
-                  <dd style={{ margin: 0, color: "var(--nw-bone-2)" }}>{costDisplay}</dd>
+                  {costDisplay ? (
+                    <>
+                      <dt style={{ color: "var(--nw-dim)", textTransform: "uppercase" }}>Cost</dt>
+                      <dd style={{ margin: 0, color: "var(--nw-bone-2)" }}>{costDisplay}</dd>
+                    </>
+                  ) : null}
+                  {receipt.post_revocation_redacted ? (
+                    <>
+                      <dt style={{ color: "var(--nw-amber)", textTransform: "uppercase" }}>Redaction</dt>
+                      <dd style={{ margin: 0, color: "var(--nw-amber)", overflowWrap: "anywhere" }}>
+                        Details redacted after evidence revocation
+                      </dd>
+                    </>
+                  ) : null}
+                  {receipt.warnings.length > 0 ? (
+                    <>
+                      <dt style={{ color: "var(--nw-amber)", textTransform: "uppercase" }}>Warnings</dt>
+                      <dd style={{ margin: 0, color: "var(--nw-bone-2)", overflowWrap: "anywhere" }}>
+                        {receipt.warnings.join(" · ")}
+                      </dd>
+                    </>
+                  ) : null}
                 </dl>
               ) : null}
             </div>
@@ -806,7 +805,7 @@ export function MessageThreadListView({
     const verdict =
       (Object.hasOwn(verdictsByArtifactId, brief.artifact_id)
         ? verdictsByArtifactId[brief.artifact_id]
-        : undefined) ?? defaultVerdict;
+        : undefined) ?? (brief.status === "current" ? defaultVerdict : null);
     const allEvidenceIds = Array.from(new Set([...brief.evidence_ids, ...item.evidence_ids]));
 
     return (
@@ -1148,7 +1147,7 @@ export function MessageThreadListView({
                   ? {
                       ...SIGIL_STYLE,
                       color: "var(--nw-dissent-red)",
-                      borderColor: "var(--nw-dissent-border)",
+                      borderColor: "var(--nw-dissent-border, var(--nw-dissent-red, #F07A64))",
                     }
                   : SIGIL_STYLE
               }
@@ -1315,6 +1314,9 @@ export function MessageThreadListView({
         {item.handoff ? (
           <HandoffCard
             handoff={item.handoff}
+            maxHandoffHops={
+              item.turn_id ? (turnById.get(item.turn_id)?.budget_usage.max_handoff_hops ?? null) : null
+            }
             idPrefix={`contrib-${item.contribution_id}`}
             participantsById={participantsById}
             onSelectMessage={focusContribution}
@@ -1327,10 +1329,10 @@ export function MessageThreadListView({
 
   const renderTurnBar = (turn: TurnActivityData, triggerContribution: ThreadContribution) => {
     const tuckedItems = tuckedByTurnId.get(turn.turn_id) ?? [];
-    const visibleTuckedItems =
-      filterSet.size === 0
-        ? tuckedItems
-        : tuckedItems.filter((entry) => filterSet.has(entry.author.principal_id));
+    const displayFilterActive = filterSet.size > 0;
+    const visibleTuckedItems = displayFilterActive
+      ? tuckedItems.filter((entry) => filterSet.has(entry.author.principal_id))
+      : tuckedItems;
     const isCollapsible =
       Boolean(turn.thread_summary) ||
       tuckedItems.length > 0 ||
@@ -1354,17 +1356,26 @@ export function MessageThreadListView({
       );
     }
 
-    // Build chronological entries inside the expanded amber-rail thread:
-    // tucked specialist dispatches + turn-level handoffs not already attached to a tucked contribution.
+    // F04: Build attachedHandoffIds from UNFILTERED tuckedItems so hidden dispatches'
+    // handoffs are never promoted to standalone, and filter standalone handoffs by filterSet.
     const attachedHandoffIds = new Set<string>();
-    for (const entry of visibleTuckedItems) {
+    for (const entry of tuckedItems) {
       if (entry.handoff) {
         attachedHandoffIds.add(entry.handoff.handoff_id);
       }
     }
-    const standaloneHandoffs = turn.handoffs.filter(
-      (handoff) => !attachedHandoffIds.has(handoff.handoff_id),
-    );
+    const standaloneHandoffs = turn.handoffs.filter((handoff) => {
+      if (attachedHandoffIds.has(handoff.handoff_id)) {
+        return false;
+      }
+      if (!displayFilterActive) {
+        return true;
+      }
+      return (
+        filterSet.has(handoff.requester_principal_id) ||
+        filterSet.has(handoff.target_principal_id)
+      );
+    });
 
     type ThreadEntry =
       | { readonly kind: "contribution"; readonly created_at: string; readonly tieOrder: number; readonly item: ThreadContribution }
@@ -1390,9 +1401,17 @@ export function MessageThreadListView({
       return a.tieOrder - b.tieOrder;
     });
 
-    const threadDissentCount = tuckedItems.filter((entry) =>
+    const visibleAttachedHandoffCount = visibleTuckedItems.filter((entry) =>
+      Boolean(entry.handoff),
+    ).length;
+    const threadHandoffCount = standaloneHandoffs.length + visibleAttachedHandoffCount;
+    const threadDissentCount = visibleTuckedItems.filter((entry) =>
       Boolean(entry.dissent || entry.stance === "challenges"),
     ).length;
+
+    const isExpanded = Object.hasOwn(turnExpansionOverrides, turn.turn_id)
+      ? Boolean(turnExpansionOverrides[turn.turn_id])
+      : turn.thread_summary?.default_collapsed === false;
 
     const threadContent =
       timeline.length > 0 ? (
@@ -1431,11 +1450,15 @@ export function MessageThreadListView({
         onSelectMessage={focusContribution}
         onSelectResult={focusContribution}
         collapsible={true}
-        expanded={expandedTurnIds ? expandedTurnIds.has(turn.turn_id) : undefined}
-        onToggleExpand={onToggleTurnExpand}
+        expanded={isExpanded}
+        onToggleExpand={
+          onToggleTurnExpand ? (turnId) => onToggleTurnExpand(turnId, isExpanded) : undefined
+        }
         threadContent={threadContent}
-        threadReplyCount={tuckedItems.length}
+        threadReplyCount={visibleTuckedItems.length}
+        threadHandoffCount={threadHandoffCount}
         threadDissentCount={threadDissentCount}
+        displayFilterActive={displayFilterActive}
       />
     );
   };
@@ -1505,25 +1528,24 @@ export function MessageThreadListView({
 
 export function MessageThreadList(props: MessageThreadListProps) {
   const itemRefs = useRef<Map<string, HTMLElement>>(new Map());
-  // D001: Specialist threads start collapsed by default and preserve manual expand toggles across updates.
-  const [expandedTurnIds, setExpandedTurnIds] = useState<ReadonlySet<string>>(() => new Set());
+  const handledFocusRequestIdRef = useRef<number>(0);
+  const pendingFocusContributionIdRef = useRef<string | null>(null);
+  // D001 + F09: Manual expand/collapse overrides keyed by turn_id; defaults follow server default_collapsed.
+  const [turnExpansionOverrides, setTurnExpansionOverrides] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
   const [expandedReceiptIds, setExpandedReceiptIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
 
-  const handleToggleTurnExpand = useCallback((turnId: string) => {
-    setExpandedTurnIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(turnId)) {
-        next.delete(turnId);
-      } else {
-        next.add(turnId);
-      }
-      return next;
-    });
-  }, []);
+  const handleToggleTurnExpand = (turnId: string, currentlyExpanded: boolean) => {
+    setTurnExpansionOverrides((prev) => ({
+      ...prev,
+      [turnId]: !currentlyExpanded,
+    }));
+  };
 
-  const handleToggleReceiptExpand = useCallback((receiptKey: string) => {
+  const handleToggleReceiptExpand = (receiptKey: string) => {
     setExpandedReceiptIds((prev) => {
       const next = new Set(prev);
       if (next.has(receiptKey)) {
@@ -1533,47 +1555,77 @@ export function MessageThreadList(props: MessageThreadListProps) {
       }
       return next;
     });
-  }, []);
+  };
 
-  const handleItemElement = useCallback(
-    (contributionId: string) => (element: HTMLElement | null) => {
-      if (element) {
-        itemRefs.current.set(contributionId, element);
-      } else {
-        itemRefs.current.delete(contributionId);
+  const handleItemElement = (contributionId: string) => (element: HTMLElement | null) => {
+    if (element) {
+      itemRefs.current.set(contributionId, element);
+      if (pendingFocusContributionIdRef.current === contributionId) {
+        pendingFocusContributionIdRef.current = null;
+        scrollAndFocusElement(element);
       }
-    },
-    [],
-  );
+    } else {
+      itemRefs.current.delete(contributionId);
+    }
+  };
 
-  const handleFocusContribution = useCallback((contributionId: string) => {
-    itemRefs.current.get(contributionId)?.focus();
-  }, []);
+  // F07: Focus mounted contributions immediately, or auto-expand their collapsed turn and focus on mount.
+  const handleFocusContribution = (contributionId: string) => {
+    const mounted = itemRefs.current.get(contributionId);
+    if (mounted) {
+      pendingFocusContributionIdRef.current = null;
+      scrollAndFocusElement(mounted);
+      return;
+    }
+    const { tuckedTurnIdByContributionId } = partitionCollapsedThreadContributions(
+      props.contributions,
+      props.turns ?? [],
+      props.historyVisibleFromSeq ?? 0,
+    );
+    const owningTurnId = tuckedTurnIdByContributionId.get(contributionId);
+    if (owningTurnId) {
+      pendingFocusContributionIdRef.current = contributionId;
+      setTurnExpansionOverrides((prev) =>
+        prev[owningTurnId] === true ? prev : { ...prev, [owningTurnId]: true },
+      );
+    }
+  };
 
-  const handleItemKeyDown = useCallback(
+  useEffect(() => {
+    const request = props.focusRequest;
+    if (!request || request.requestId === handledFocusRequestIdRef.current) {
+      return;
+    }
+    handledFocusRequestIdRef.current = request.requestId;
+    handleFocusContribution(request.contributionId);
+  }, [props.contributions, props.focusRequest, props.historyVisibleFromSeq, props.turns]);
+
+  const handleItemKeyDown =
     (contributionId: string, orderedIds: readonly string[]) =>
-      (event: KeyboardEvent<HTMLElement>) => {
-        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") {
-          return;
-        }
-        const index = orderedIds.indexOf(contributionId);
-        if (index < 0) {
-          return;
-        }
-        const nextIndex = event.key === "ArrowDown" ? index + 1 : index - 1;
-        const nextId = orderedIds[nextIndex];
-        if (nextId) {
-          event.preventDefault();
-          itemRefs.current.get(nextId)?.focus();
-        }
-      },
-    [],
-  );
+    (event: KeyboardEvent<HTMLElement>) => {
+      // F01: Never hijack ArrowUp/ArrowDown inside nested interactive or editable inputs.
+      if (event.target !== event.currentTarget || isEditableElement(event.target)) {
+        return;
+      }
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") {
+        return;
+      }
+      const index = orderedIds.indexOf(contributionId);
+      if (index < 0) {
+        return;
+      }
+      const nextIndex = event.key === "ArrowDown" ? index + 1 : index - 1;
+      const nextId = orderedIds[nextIndex];
+      if (nextId) {
+        event.preventDefault();
+        itemRefs.current.get(nextId)?.focus();
+      }
+    };
 
   return (
     <MessageThreadListView
       {...props}
-      expandedTurnIds={expandedTurnIds}
+      turnExpansionOverrides={turnExpansionOverrides}
       expandedReceiptIds={expandedReceiptIds}
       onToggleTurnExpand={handleToggleTurnExpand}
       onToggleReceiptExpand={handleToggleReceiptExpand}

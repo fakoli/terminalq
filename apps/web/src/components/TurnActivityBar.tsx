@@ -149,7 +149,10 @@ export interface TurnActivityBarProps {
   /** Tucked specialist dispatch contributions and interleaved handoffs rendered inside the expanded amber rail. */
   readonly threadContent?: ReactNode;
   readonly threadReplyCount?: number;
+  readonly threadHandoffCount?: number;
   readonly threadDissentCount?: number;
+  /** When a presentation display filter is active, show filtered summary counts instead of unfiltered server counts. */
+  readonly displayFilterActive?: boolean;
 }
 
 const CONTAINER_STYLE: CSSProperties = {
@@ -223,7 +226,7 @@ const SIGIL_MARK_STYLE: CSSProperties = {
   display: "inline-flex",
   alignItems: "center",
   justifyContent: "center",
-  backgroundColor: "var(--nw-mark-bg)",
+  backgroundColor: "var(--nw-mark-bg, var(--nw-rail-bg, #141009))",
   color: "var(--nw-bone-2)",
   border: "1px solid var(--nw-hairline)",
   borderRadius: "var(--nw-radius)",
@@ -236,7 +239,7 @@ const SIGIL_MARK_STYLE: CSSProperties = {
 const SIGIL_MARK_DISSENT_STYLE: CSSProperties = {
   ...SIGIL_MARK_STYLE,
   color: "var(--nw-dissent-red)",
-  border: "1px solid var(--nw-dissent-border)",
+  border: "1px solid var(--nw-dissent-border, var(--nw-dissent-red, #F07A64))",
   backgroundColor: "var(--nw-dissent-tint)",
 };
 
@@ -544,19 +547,23 @@ function formatLiveThreadProgress(
 function buildFallbackSettledLabel(
   turn: TurnActivityData,
   replyCount: number,
+  handoffCount?: number,
+  displayFilterActive = false,
 ): string {
-  const effectiveReplies = Math.max(replyCount, turn.budget_usage.bot_replies_used);
+  const effectiveReplies = displayFilterActive
+    ? replyCount
+    : Math.max(replyCount, turn.budget_usage.bot_replies_used);
   const replyText = `${effectiveReplies} specialist ${effectiveReplies === 1 ? "reply" : "replies"}`;
-  const handoffCount = turn.handoffs.length;
-  if (handoffCount > 0) {
-    return `${replyText} + ${handoffCount} ${handoffCount === 1 ? "handoff" : "handoffs"}`;
+  const effectiveHandoffs = handoffCount !== undefined ? handoffCount : turn.handoffs.length;
+  if (effectiveHandoffs > 0) {
+    return `${replyText} + ${effectiveHandoffs} ${effectiveHandoffs === 1 ? "handoff" : "handoffs"}`;
   }
   return replyText;
 }
 
 export interface TurnActivityBarViewProps extends TurnActivityBarProps {
   readonly panelId: string;
-  readonly internalExpanded: boolean;
+  readonly manualExpanded: boolean | null;
   readonly onToggle: () => void;
 }
 
@@ -575,14 +582,18 @@ export function TurnActivityBarView({
   expanded,
   threadContent,
   threadReplyCount = 0,
+  threadHandoffCount,
   threadDissentCount = 0,
+  displayFilterActive = false,
   panelId,
-  internalExpanded,
+  manualExpanded,
   onToggle,
 }: TurnActivityBarViewProps) {
   const summary = turn.thread_summary;
   const isCollapsible = collapsible ?? Boolean(summary);
-  const isExpanded = expanded !== undefined ? expanded : internalExpanded;
+  const defaultExpanded = summary?.default_collapsed === false;
+  const isExpanded =
+    expanded !== undefined ? expanded : manualExpanded !== null ? manualExpanded : defaultExpanded;
 
   const statusLabel = formatTurnStatus(turn.status);
   const statusColor = turnStatusColor(turn.status);
@@ -724,11 +735,12 @@ export function TurnActivityBarView({
     const marks = resolveParticipantMarks(turn, summary, participantsById);
     const liveProgress = turnActive ? formatLiveThreadProgress(turn, participantsById) : null;
     const summaryLabel =
-      summary?.summary_label && summary.summary_label.trim().length > 0
+      !displayFilterActive && summary?.summary_label && summary.summary_label.trim().length > 0
         ? summary.summary_label.trim()
-        : buildFallbackSettledLabel(turn, threadReplyCount);
+        : buildFallbackSettledLabel(turn, threadReplyCount, threadHandoffCount, displayFilterActive);
     const convenedLabel = !turnActive ? resolveConvenedLabel(turn, summary) : null;
-    const dissentCount = summary ? summary.dissent_count : threadDissentCount;
+    const dissentCount =
+      !displayFilterActive && summary ? summary.dissent_count : threadDissentCount;
     const showNonCompleteStatusBadge = !turnActive && turn.status !== "complete";
     const showRunDetailsInsidePanel =
       turnActive || turn.runs.some((run) => run.status !== "completed");
@@ -747,7 +759,7 @@ export function TurnActivityBarView({
           <button
             type="button"
             aria-expanded={isExpanded}
-            aria-controls={panelId}
+            aria-controls={isExpanded ? panelId : undefined}
             data-testid={`thread-toggle-${turn.turn_id}`}
             onClick={onToggle}
             style={{
@@ -775,7 +787,6 @@ export function TurnActivityBarView({
               {turnActive ? (
                 <>
                   <span
-                    aria-live="polite"
                     data-thread-live-progress="true"
                     style={{
                       fontFamily: "var(--nw-font-mono)",
@@ -837,7 +848,7 @@ export function TurnActivityBarView({
                         letterSpacing: "0.06em",
                         textTransform: "uppercase",
                         color: "var(--nw-dissent-red)",
-                        border: "1px solid var(--nw-dissent-flag-border)",
+                        border: "1px solid var(--nw-dissent-flag-border, var(--nw-dissent-red, #F07A64))",
                         backgroundColor: "var(--nw-dissent-tint)",
                         padding: "1px 6px",
                         fontWeight: 600,
@@ -896,11 +907,22 @@ export function TurnActivityBarView({
           ) : null}
         </div>
 
+        {turnActive && liveProgress ? (
+          <span
+            className="nw-sr-only"
+            role="status"
+            aria-live="polite"
+            data-thread-live-region={turn.turn_id}
+          >
+            Specialist thread {turn.turn_id}: {liveProgress}
+          </span>
+        ) : null}
+
         {isExpanded ? (
           <div
             id={panelId}
             role="region"
-            aria-label="Specialist thread replies"
+            aria-label={`Specialist thread replies for ${turn.turn_id}`}
             data-testid={`thread-panel-${turn.turn_id}`}
             style={THREAD_PANEL_STYLE}
           >
@@ -975,22 +997,25 @@ export function TurnActivityBarView({
 
 export function TurnActivityBar(props: TurnActivityBarProps) {
   const panelId = useId();
-  // D001: collapsed by default both during and after execution; manual toggles persist across updates.
-  const [internalExpanded, setInternalExpanded] = useState(false);
+  // D001 + F09: honor server default_collapsed (defaulting to true) while preserving manual toggles across updates.
+  const [manualExpanded, setManualExpanded] = useState<boolean | null>(null);
 
   const handleToggle = () => {
     if (props.onToggleExpand) {
       props.onToggleExpand(props.turn.turn_id);
       return;
     }
-    setInternalExpanded((prev) => !prev);
+    setManualExpanded((prev) => {
+      const current = prev !== null ? prev : props.turn.thread_summary?.default_collapsed === false;
+      return !current;
+    });
   };
 
   return (
     <TurnActivityBarView
       {...props}
       panelId={panelId}
-      internalExpanded={internalExpanded}
+      manualExpanded={manualExpanded}
       onToggle={handleToggle}
     />
   );

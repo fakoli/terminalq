@@ -11,6 +11,7 @@ import {
   type ThreadContribution,
   type ThreadParentSummary,
 } from "./MessageThreadList";
+import { partitionCollapsedThreadContributions } from "./threadPartition";
 import type {
   RebriefArtifactFocusRequest,
   RebriefComparisonProps,
@@ -176,6 +177,10 @@ export interface RoomsWorkspaceLayoutViewProps extends RoomsWorkspaceLayoutProps
   readonly highlightedEvidenceId: string | null;
   readonly highlightedContributionId: string | null;
   readonly highlightedArtifactId: string | null;
+  readonly contributionFocusRequest: {
+    readonly contributionId: string;
+    readonly requestId: number;
+  } | null;
   readonly showNewReplyPill: boolean;
   readonly focusedArtifactRequest: RebriefArtifactFocusRequest | null;
   readonly pendingRebriefKeyByScope: Readonly<Record<string, RebriefPendingRetryKey | null>>;
@@ -323,84 +328,32 @@ function formatPinPillText(pin: WorkspaceRoomPin | (PinPanelItem & { readonly su
   return "PINNED";
 }
 
-function collectMainStreamContributionIds(
-  contributions: readonly ThreadContribution[],
-  turns: readonly TurnActivityData[],
-  historyVisibleFromSeq: number,
-): readonly string[] {
-  const turnById = new Map<string, TurnActivityData>();
-  const turnsByTriggerId = new Map<string, TurnActivityData[]>();
-  const tuckedIdsFromSummaries = new Set<string>();
-  const synthesisIds = new Set<string>();
-
-  for (const turn of turns) {
-    turnById.set(turn.turn_id, turn);
-    const existing = turnsByTriggerId.get(turn.trigger_contribution_id) ?? [];
-    existing.push(turn);
-    turnsByTriggerId.set(turn.trigger_contribution_id, existing);
-
-    if (turn.coordinator_synthesis_contribution_id) {
-      synthesisIds.add(turn.coordinator_synthesis_contribution_id);
-    }
-    if (turn.thread_summary) {
-      if (turn.thread_summary.synthesis_contribution_id) {
-        synthesisIds.add(turn.thread_summary.synthesis_contribution_id);
-      }
-      for (const dispatchId of turn.thread_summary.dispatch_contribution_ids) {
-        tuckedIdsFromSummaries.add(dispatchId);
-      }
-    }
-  }
-
-  const mainIds: string[] = [];
-  for (const item of contributions) {
-    if (item.order < historyVisibleFromSeq) {
-      continue;
-    }
-    if (
-      item.kind === "synthesis" ||
-      Boolean(item.linked_briefing_artifact_id) ||
-      synthesisIds.has(item.contribution_id)
-    ) {
-      mainIds.push(item.contribution_id);
-      continue;
-    }
-    if (tuckedIdsFromSummaries.has(item.contribution_id)) {
-      continue;
-    }
-    if (item.in_collapsed_thread) {
-      const hasMatchingTurn =
-        (item.turn_id ? turnById.has(item.turn_id) : false) ||
-        Boolean(
-          turnsByTriggerId.get(item.root_contribution_id ?? item.parent_contribution_id ?? "")
-            ?.length,
-        );
-      if (hasMatchingTurn) {
-        continue;
-      }
-    }
-    mainIds.push(item.contribution_id);
-  }
-  return mainIds;
-}
-
 function resolvePrimaryHeaderPin(
   pins: readonly WorkspaceRoomPin[] | undefined,
   searchPinsProps: RoomSearchPinsPanelProps | null | undefined,
   contributions: readonly ThreadContribution[],
-  briefing: InspectorBriefingData | null | undefined,
+  briefingsById: Readonly<Record<string, InspectorBriefingData>>,
+  historyVisibleFromSeq: number,
 ): ResolvedHeaderPin | null {
   if (pins && pins.length > 0) {
-    const preferred = pins.find((pin) => pin.scope === "room") ?? pins[0]!;
-    return {
-      targetKind: preferred.target_kind,
-      targetId: preferred.target_id,
-      label: formatPinPillText(preferred),
-    };
+    const visiblePins = pins.filter((pin) => pin.target_seq >= historyVisibleFromSeq);
+    if (visiblePins.length > 0) {
+      const preferred = visiblePins.find((pin) => pin.scope === "room") ?? visiblePins[0]!;
+      return {
+        targetKind: preferred.target_kind,
+        targetId: preferred.target_id,
+        label: formatPinPillText(preferred),
+      };
+    }
   }
 
-  const fallbackPanelPin =
-    searchPinsProps?.roomPins[0] ?? searchPinsProps?.personalPins[0] ?? null;
+  const visibleRoomPanelPin = searchPinsProps?.roomPins.find(
+    (pin) => pin.target_seq >= historyVisibleFromSeq,
+  );
+  const visiblePersonalPanelPin = searchPinsProps?.personalPins.find(
+    (pin) => pin.target_seq >= historyVisibleFromSeq,
+  );
+  const fallbackPanelPin = visibleRoomPanelPin ?? visiblePersonalPanelPin ?? null;
   if (fallbackPanelPin) {
     return {
       targetKind: fallbackPanelPin.target_kind,
@@ -410,14 +363,21 @@ function resolvePrimaryHeaderPin(
   }
 
   const pinnedContribution = contributions.find(
-    (entry) => Boolean(entry.pinned_in_room || entry.pinned_by_me),
+    (entry) =>
+      entry.order >= historyVisibleFromSeq &&
+      Boolean(entry.pinned_in_room || entry.pinned_by_me),
   );
   if (pinnedContribution) {
     if (pinnedContribution.linked_briefing_artifact_id) {
-      const briefTitle =
-        briefing && briefing.artifact_id === pinnedContribution.linked_briefing_artifact_id
-          ? `PINNED · ${briefing.title} (v${briefing.version})`
-          : `PINNED · ${pinnedContribution.title}`;
+      const linkedBrief = Object.hasOwn(
+        briefingsById,
+        pinnedContribution.linked_briefing_artifact_id,
+      )
+        ? briefingsById[pinnedContribution.linked_briefing_artifact_id]
+        : undefined;
+      const briefTitle = linkedBrief
+        ? `PINNED · ${linkedBrief.title} (v${linkedBrief.version})`
+        : `PINNED · ${pinnedContribution.title}`;
       return {
         targetKind: "artifact",
         targetId: pinnedContribution.linked_briefing_artifact_id,
@@ -432,6 +392,39 @@ function resolvePrimaryHeaderPin(
   }
 
   return null;
+}
+
+function contributionVisibleUnderPrincipalFilter(
+  contribution: ThreadContribution,
+  principalId: string | null,
+  turns: readonly TurnActivityData[],
+  tuckedByTurnId: ReadonlyMap<string, readonly ThreadContribution[]>,
+): boolean {
+  if (!principalId) {
+    return true;
+  }
+  if (contribution.author.principal_id === principalId) {
+    return true;
+  }
+  if (!contribution.turn_id) {
+    return false;
+  }
+  const turn = turns.find((entry) => entry.turn_id === contribution.turn_id);
+  if (!turn) {
+    return false;
+  }
+  const tucked = tuckedByTurnId.get(turn.turn_id) ?? [];
+  if (tucked.some((entry) => entry.author.principal_id === principalId)) {
+    return true;
+  }
+  if (turn.runs.some((run) => run.bot_principal_id === principalId)) {
+    return true;
+  }
+  return turn.handoffs.some(
+    (handoff) =>
+      handoff.requester_principal_id === principalId ||
+      handoff.target_principal_id === principalId,
+  );
 }
 
 function detectViewportMode(): WorkspaceViewportMode {
@@ -687,6 +680,7 @@ export function RoomsWorkspaceLayoutView({
   highlightedEvidenceId,
   highlightedContributionId,
   highlightedArtifactId,
+  contributionFocusRequest,
   showNewReplyPill,
   focusedArtifactRequest,
   pendingRebriefKeyByScope,
@@ -771,10 +765,26 @@ export function RoomsWorkspaceLayoutView({
     toolReceiptsById[receipt.tool_call_id] = receipt;
   }
 
+  const { tuckedByTurnId } = partitionCollapsedThreadContributions(
+    contributions,
+    turns,
+    historyVisibleFromSeq,
+  );
+
+  // F05: Only suppress top synthesis banner when an inline Brief is actually visible
+  // within historyVisibleFromSeq and the active display filter.
   const hasInlineBriefContribution = Boolean(
     briefing &&
       contributions.some(
-        (item) => item.linked_briefing_artifact_id === briefing.artifact_id,
+        (item) =>
+          item.order >= historyVisibleFromSeq &&
+          item.linked_briefing_artifact_id === briefing.artifact_id &&
+          contributionVisibleUnderPrincipalFilter(
+            item,
+            selectedPrincipalId,
+            turns,
+            tuckedByTurnId,
+          ),
       ),
   );
 
@@ -782,7 +792,8 @@ export function RoomsWorkspaceLayoutView({
     pins,
     searchPinsProps,
     contributions,
-    briefing,
+    mergedBriefingsById,
+    historyVisibleFromSeq,
   );
 
   // Only offer local jump buttons for individually resolvable targets when no external handler is supplied (F08).
@@ -1158,6 +1169,7 @@ export function RoomsWorkspaceLayoutView({
             ) : null}
 
             <MessageThreadList
+              key={activeRoomId ?? "no-room"}
               contributions={contributions}
               turns={turns}
               parentSummariesById={parentSummariesById}
@@ -1171,6 +1183,7 @@ export function RoomsWorkspaceLayoutView({
               roomTitle={activeRoomTitle}
               highlightedContributionId={highlightedContributionId}
               highlightedArtifactId={highlightedArtifactId}
+              focusRequest={contributionFocusRequest}
               historyVisibleFromSeq={historyVisibleFromSeq}
               filterPrincipalIds={selectedPrincipalId ? [selectedPrincipalId] : []}
               onReply={onReply}
@@ -1181,7 +1194,7 @@ export function RoomsWorkspaceLayoutView({
               onRefreshApproval={onRefreshApproval}
               onDecideDisclosure={onDecideDisclosure}
               onRefreshDisclosure={onRefreshDisclosure}
-              onInspectBriefing={() => onOpenInspectorToTab("overview")}
+              onInspectBriefing={(artifactId) => onJumpToTarget("artifact", artifactId)}
             />
           </div>
 
@@ -1300,6 +1313,10 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const [highlightedEvidenceId, setHighlightedEvidenceId] = useState<string | null>(null);
   const [highlightedContributionId, setHighlightedContributionId] = useState<string | null>(null);
   const [highlightedArtifactId, setHighlightedArtifactId] = useState<string | null>(null);
+  const [contributionFocusRequest, setContributionFocusRequest] = useState<{
+    readonly contributionId: string;
+    readonly requestId: number;
+  } | null>(null);
   const [showNewReplyPill, setShowNewReplyPill] = useState<boolean>(false);
   const [focusedArtifactRequest, setFocusedArtifactRequest] =
     useState<RebriefArtifactFocusRequest | null>(null);
@@ -1328,6 +1345,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const prevRoomIdRef = useRef<string | null>(props.activeRoomId);
   const prevPrincipalIdRef = useRef<string | null>(props.searchPinsProps?.currentPrincipalId ?? null);
   const artifactFocusSeqRef = useRef(0);
+  const contributionFocusSeqRef = useRef(0);
   const searchEpochSeqRef = useRef(0);
   const searchGenByScopeRef = useRef<Record<string, number>>({});
   const readOpEpochRef = useRef(0);
@@ -1340,6 +1358,8 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const lastScrollTopRef = useRef<number>(0);
   const lastScrollHeightRef = useRef<number>(0);
   const hasObservedScrollRef = useRef<boolean>(false);
+  const programmaticScrollTargetRef = useRef<number | null>(null);
+  const programmaticPrevTopRef = useRef<number>(0);
   const knownVisibleIdsRef = useRef<Set<string> | null>(null);
   const knownIdsRoomIdRef = useRef<string | null>(props.activeRoomId);
 
@@ -1497,6 +1517,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     setHighlightedEvidenceId(null);
     setHighlightedContributionId(null);
     setHighlightedArtifactId(null);
+    setContributionFocusRequest(null);
     setShowNewReplyPill(false);
     setFocusedArtifactRequest(null);
     searchGenByScopeRef.current = {};
@@ -1504,22 +1525,25 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     setMarkingRead(false);
     setReadStateError(null);
     hasObservedScrollRef.current = false;
+    programmaticScrollTargetRef.current = null;
 
-    const initialMainIds = collectMainStreamContributionIds(
+    const initialMain = partitionCollapsedThreadContributions(
       props.contributions,
       props.turns ?? [],
       props.historyVisibleFromSeq ?? 0,
-    );
+    ).mainContributions;
     knownIdsRoomIdRef.current = props.activeRoomId;
-    knownVisibleIdsRef.current = new Set(initialMainIds);
+    knownVisibleIdsRef.current = new Set(initialMain.map((entry) => entry.contribution_id));
 
     if (!props.activeRoomId) {
       return;
     }
     const saved =
       props.readingPosition ?? localReadingPositionsRef.current[props.activeRoomId] ?? null;
-    if (wireScrollRef.current && saved) {
-      wireScrollRef.current.scrollTop = saved.scrollTop;
+    if (wireScrollRef.current) {
+      if (saved) {
+        wireScrollRef.current.scrollTop = saved.scrollTop;
+      }
       const distance = Math.max(
         0,
         wireScrollRef.current.scrollHeight -
@@ -1532,18 +1556,28 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     }
   }, [props.activeRoomId, props.contributions, props.historyVisibleFromSeq, props.readingPosition, props.turns]);
 
-  // D004: Conditional auto-scroll on newly arrived main-stream replies (<= 120px near bottom)
+  // D004 + F06: Conditional auto-scroll on newly arrived main-stream replies (<= 120px near bottom)
   // or surface an accessible "↓ New reply" jump pill while preserving scroll position.
   useLayoutEffect(() => {
-    const currentIds = collectMainStreamContributionIds(
+    const currentMain = partitionCollapsedThreadContributions(
       props.contributions,
       props.turns ?? [],
       props.historyVisibleFromSeq ?? 0,
-    );
+    ).mainContributions;
+    const currentIds = currentMain.map((entry) => entry.contribution_id);
+
+    const el = wireScrollRef.current;
 
     if (knownVisibleIdsRef.current === null || knownIdsRoomIdRef.current !== props.activeRoomId) {
       knownVisibleIdsRef.current = new Set(currentIds);
       knownIdsRoomIdRef.current = props.activeRoomId;
+      if (el) {
+        lastScrollTopRef.current = el.scrollTop;
+        lastScrollHeightRef.current = el.scrollHeight;
+        isNearBottomRef.current =
+          Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight) <=
+          NEAR_BOTTOM_AUTO_SCROLL_THRESHOLD_PX;
+      }
       return;
     }
 
@@ -1558,28 +1592,50 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     knownVisibleIdsRef.current = new Set(currentIds);
 
     if (!hasNewlyAdded) {
+      if (el) {
+        lastScrollHeightRef.current = el.scrollHeight;
+      }
       return;
     }
 
-    const el = wireScrollRef.current;
     if (!el) {
       return;
     }
 
-    const nearBottom =
-      hasObservedScrollRef.current && el.scrollTop === lastScrollTopRef.current
-        ? isNearBottomRef.current
-        : Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight) <=
-          NEAR_BOTTOM_AUTO_SCROLL_THRESHOLD_PX;
+    let nearBottom: boolean;
+    if (programmaticScrollTargetRef.current !== null) {
+      nearBottom = true;
+    } else if (hasObservedScrollRef.current && el.scrollTop === lastScrollTopRef.current) {
+      nearBottom = isNearBottomRef.current;
+    } else if (
+      !hasObservedScrollRef.current &&
+      el.scrollTop === lastScrollTopRef.current &&
+      lastScrollHeightRef.current > 0
+    ) {
+      nearBottom =
+        Math.max(0, lastScrollHeightRef.current - el.scrollTop - el.clientHeight) <=
+        NEAR_BOTTOM_AUTO_SCROLL_THRESHOLD_PX;
+    } else {
+      nearBottom =
+        Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight) <=
+        NEAR_BOTTOM_AUTO_SCROLL_THRESHOLD_PX;
+    }
 
     if (nearBottom) {
+      const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      programmaticScrollTargetRef.current = targetTop;
+      programmaticPrevTopRef.current = el.scrollTop;
       scrollElementToBottom(el, true);
+      if (el.scrollTop >= targetTop - 1) {
+        programmaticScrollTargetRef.current = null;
+      }
       isNearBottomRef.current = true;
       lastScrollTopRef.current = el.scrollTop;
       lastScrollHeightRef.current = el.scrollHeight;
       hasObservedScrollRef.current = true;
       setShowNewReplyPill(false);
     } else {
+      lastScrollHeightRef.current = el.scrollHeight;
       setShowNewReplyPill(true);
     }
   }, [props.activeRoomId, props.contributions, props.historyVisibleFromSeq, props.turns]);
@@ -1700,12 +1756,19 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       if (openMobileDrawer === "inspector") {
         handleCloseDrawer();
       }
+      setHighlightedContributionId(targetId);
+      setHighlightedArtifactId(null);
       const element = findElementByDataAttr(mainRef.current, "data-contribution-id", targetId);
       if (element) {
-        setHighlightedContributionId(targetId);
-        setHighlightedArtifactId(null);
         scrollTargetIntoViewAndFocus(element);
+        return;
       }
+      // F07: Contribution may be tucked inside a collapsed specialist thread -> ask MessageThreadList to expand & focus.
+      contributionFocusSeqRef.current += 1;
+      setContributionFocusRequest({
+        contributionId: targetId,
+        requestId: contributionFocusSeqRef.current,
+      });
       return;
     }
     // Resolve artifact target to its matching inspector tab without closing/reopening drawer (F08).
@@ -1742,20 +1805,19 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       handleJumpToTarget("artifact", targetId);
       return;
     }
-    const contribEl = findElementByDataAttr(mainRef.current, "data-contribution-id", targetId);
-    if (contribEl) {
-      setHighlightedContributionId(targetId);
-      setHighlightedArtifactId(null);
-      scrollTargetIntoViewAndFocus(contribEl);
-      return;
-    }
     handleJumpToTarget("contribution", targetId);
   };
 
   const handleJumpToLatestReply = () => {
     const el = wireScrollRef.current;
     if (el) {
+      const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      programmaticScrollTargetRef.current = targetTop;
+      programmaticPrevTopRef.current = el.scrollTop;
       scrollElementToBottom(el, true);
+      if (el.scrollTop >= targetTop - 1) {
+        programmaticScrollTargetRef.current = null;
+      }
       isNearBottomRef.current = true;
       lastScrollTopRef.current = el.scrollTop;
       lastScrollHeightRef.current = el.scrollHeight;
@@ -1771,7 +1833,22 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     }
     const nextTop = el.scrollTop;
     const distanceFromBottom = Math.max(0, el.scrollHeight - nextTop - el.clientHeight);
-    const nearBottom = distanceFromBottom <= NEAR_BOTTOM_AUTO_SCROLL_THRESHOLD_PX;
+    let nearBottom = distanceFromBottom <= NEAR_BOTTOM_AUTO_SCROLL_THRESHOLD_PX;
+
+    if (programmaticScrollTargetRef.current !== null) {
+      if (nearBottom || nextTop >= programmaticScrollTargetRef.current - 1) {
+        programmaticScrollTargetRef.current = null;
+        nearBottom = true;
+      } else if (nextTop < programmaticPrevTopRef.current) {
+        // User scrolled upward mid-animation -> honor user scroll immediately.
+        programmaticScrollTargetRef.current = null;
+      } else {
+        // Intermediate frame of smooth scroll downward -> keep near-bottom guard active.
+        programmaticPrevTopRef.current = nextTop;
+        nearBottom = true;
+      }
+    }
+
     isNearBottomRef.current = nearBottom;
     lastScrollTopRef.current = nextTop;
     lastScrollHeightRef.current = el.scrollHeight;
@@ -1884,6 +1961,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       highlightedEvidenceId={highlightedEvidenceId}
       highlightedContributionId={highlightedContributionId}
       highlightedArtifactId={highlightedArtifactId}
+      contributionFocusRequest={contributionFocusRequest}
       showNewReplyPill={showNewReplyPill}
       focusedArtifactRequest={focusedArtifactRequest}
       pendingRebriefKeyByScope={pendingRebriefKeyByScope}

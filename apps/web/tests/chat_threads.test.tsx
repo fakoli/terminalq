@@ -1107,4 +1107,446 @@ describe("Chronological chat stream & Slack-style collapsed specialist threads (
     expect(document.activeElement).toBe(targetEl);
     expect(targetEl.getAttribute("data-highlighted")).toBe("true");
   });
+
+  it("does not hijack ArrowUp/ArrowDown when typing inside an inline approval note textarea (F01)", () => {
+    render(
+      <MessageThreadList
+        contributions={[DIRECT_VIGIL_PROMPT, DIRECT_VIGIL_REPLY]}
+        participantsById={PARTICIPANTS_BY_ID}
+        approvalsById={{ [TAX_APPROVAL_FIXTURE.approval_id]: TAX_APPROVAL_FIXTURE }}
+        onDecideApproval={vi.fn()}
+        roomTitle="Night Wire"
+      />,
+    );
+
+    const noteTextarea = screen.getByLabelText(/Decision note/i) as HTMLTextAreaElement;
+    noteTextarea.focus();
+    expect(document.activeElement).toBe(noteTextarea);
+
+    fireEvent.keyDown(noteTextarea, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(noteTextarea);
+
+    fireEvent.keyDown(noteTextarea, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(noteTextarea);
+  });
+
+  it("formats exact receipt micros without lossy rounding or fabricated currency and surfaces safety disclosures (F02, F03)", () => {
+    const subCentReceipt: InspectorToolReceipt = {
+      ...TOOL_RECEIPT_FIXTURE,
+      tool_call_id: "tc_subcent_disclosed",
+      tool_id: "connector.sec_edgar.fetch_filing",
+      cost: {
+        tokens_used: 420,
+        duration_ms: 42,
+        estimated_cost_micros: 1500,
+        currency: "USD",
+      },
+      post_revocation_redacted: true,
+      isolation: {
+        backend: "docker",
+        network_egress: "brokered_allowlist",
+        read_only_root_fs: true,
+        limit_exceeded: "max_output_bytes",
+      },
+      warnings: ["Truncated payload to 64 KB", "Cached fallback header"],
+      outcome_summary: "Returned redacted filing summary",
+    };
+
+    const blankCurrencyReceipt: InspectorToolReceipt = {
+      ...TOOL_RECEIPT_FIXTURE,
+      tool_call_id: "tc_blank_currency",
+      tool_id: "local.calc.weight",
+      cost: {
+        tokens_used: 0,
+        duration_ms: 5,
+        estimated_cost_micros: 1500,
+        currency: "",
+      },
+    };
+
+    const replyWithReceipts: ThreadContribution = {
+      ...DIRECT_VIGIL_REPLY,
+      linked_approval_ids: [],
+      linked_tool_call_ids: ["tc_subcent_disclosed", "tc_blank_currency"],
+    };
+
+    render(
+      <MessageThreadList
+        contributions={[DIRECT_VIGIL_PROMPT, replyWithReceipts]}
+        participantsById={PARTICIPANTS_BY_ID}
+        toolReceiptsById={{
+          [subCentReceipt.tool_call_id]: subCentReceipt,
+          [blankCurrencyReceipt.tool_call_id]: blankCurrencyReceipt,
+        }}
+      />,
+    );
+
+    const subCentEl = document.querySelector(
+      '[data-inline-receipt-id="tc_subcent_disclosed"]',
+    ) as HTMLElement;
+    expect(subCentEl.textContent).toContain("0.0015 USD");
+    expect(subCentEl.textContent).not.toMatch(/\(local\)/i);
+    expect(subCentEl.textContent).toContain("Details redacted after evidence revocation");
+    expect(subCentEl.textContent).toContain("Limit exceeded: max_output_bytes");
+    expect(subCentEl.textContent).toContain("2 warnings");
+
+    fireEvent.click(within(subCentEl).getByRole("button"));
+    expect(within(subCentEl).getByText(/Returned redacted filing summary/)).toBeTruthy();
+    expect(within(subCentEl).getByText(/Truncated payload to 64 KB · Cached fallback header/)).toBeTruthy();
+    expect(within(subCentEl).getByText(/limit exceeded: max_output_bytes/)).toBeTruthy();
+
+    const blankCurEl = document.querySelector(
+      '[data-inline-receipt-id="tc_blank_currency"]',
+    ) as HTMLElement;
+    expect(blankCurEl.textContent).toContain("0.0015");
+    expect(blankCurEl.textContent).not.toContain("USD");
+  });
+
+  it("prevents display filter from promoting hidden tucked handoffs, filters standalone handoffs, and keeps turn synthesis root visible (F04, F10)", () => {
+    const attachedHandoff = {
+      handoff_id: "hof_attached_to_mara",
+      turn_id: "trn_desk_aapl",
+      room_id: ROOM_ID,
+      requester_principal_id: "prn_mara",
+      target_principal_id: "prn_quill",
+      task: "Cross-check Services margin footnote.",
+      parent_run_id: "run_mara",
+      originating_message_id: "ctb_desk_prompt",
+      child_run_id: "run_quill",
+      result_contribution_id: "ctb_quill_1",
+      hop_depth: 1,
+      status: "completed" as const,
+      rejection_reason: null,
+      created_at: "2026-12-22T22:41:09Z",
+    };
+
+    const unrelatedStandaloneHandoff = {
+      handoff_id: "hof_quill_ledger",
+      turn_id: "trn_desk_aapl",
+      room_id: ROOM_ID,
+      requester_principal_id: "prn_quill",
+      target_principal_id: "prn_ledger",
+      task: "Verify EPS variance.",
+      parent_run_id: "run_quill",
+      originating_message_id: "ctb_desk_prompt",
+      child_run_id: "run_ledger",
+      result_contribution_id: "ctb_ledger_1",
+      hop_depth: 1,
+      status: "completed" as const,
+      rejection_reason: null,
+      created_at: "2026-12-22T22:41:10Z",
+    };
+
+    const maraWithAttachedHandoff: ThreadContribution = {
+      ...MARA_DISPATCH,
+      handoff: attachedHandoff,
+    };
+
+    const turnWithBothHandoffs: TurnActivityData = {
+      ...buildCompletedDeskTurn(),
+      handoffs: [
+        ...buildCompletedDeskTurn().handoffs,
+        attachedHandoff,
+        unrelatedStandaloneHandoff,
+      ],
+    };
+
+    render(
+      <MessageThreadList
+        contributions={[
+          DESK_PROMPT,
+          maraWithAttachedHandoff,
+          VIGIL_DESK_DISPATCH,
+          QUILL_DISPATCH,
+          LEDGER_DISPATCH,
+          ATLAS_BRIEF_CONTRIBUTION,
+        ]}
+        turns={[turnWithBothHandoffs]}
+        participantsById={PARTICIPANTS_BY_ID}
+        briefingsById={{ [BRIEFING_FIXTURE.artifact_id]: BRIEFING_FIXTURE }}
+        defaultVerdict={VERDICT_FIXTURE}
+        filterPrincipalIds={["prn_vigil"]}
+      />,
+    );
+
+    // F10: ATLAS synthesis/Brief root card stays visible because VIGIL participated in trn_desk_aapl
+    expect(
+      screen.getByText(/Hold the line on Apple — trim forty shares before the print/i),
+    ).toBeTruthy();
+
+    // F04: Filtered summary reflects visible VIGIL counts (1 reply + 1 handoff), not unfiltered 4 replies
+    const toggleBtn = screen.getByTestId("thread-toggle-trn_desk_aapl");
+    expect(toggleBtn.textContent).toContain("1 specialist reply + 1 handoff");
+    expect(toggleBtn.textContent).not.toContain("4 specialist replies");
+
+    fireEvent.click(toggleBtn);
+    const panel = screen.getByTestId("thread-panel-trn_desk_aapl");
+    expect(within(panel).getByText(/Concentration is the real trade/i)).toBeTruthy();
+    expect(panel.querySelector('[data-handoff-id="hof_quill_vigil"]')).not.toBeNull();
+    // Hidden MARA's attached handoff and unrelated QUILL->LEDGER handoff are NOT rendered
+    expect(panel.querySelector('[data-handoff-id="hof_attached_to_mara"]')).toBeNull();
+    expect(panel.querySelector('[data-handoff-id="hof_quill_ledger"]')).toBeNull();
+  });
+
+  it("auto-expands collapsed specialist thread when jumping to a tucked contribution via PINNED pill (F07)", () => {
+    const tuckedPin: RoomPin = {
+      ...BRIEF_PIN,
+      pin_id: "pin_tucked_vigil",
+      target_kind: "contribution",
+      target_id: VIGIL_DESK_DISPATCH.contribution_id,
+      target_seq: VIGIL_DESK_DISPATCH.order,
+      summary_pill: "PINNED · VIGIL dissent",
+    };
+
+    render(
+      <RoomsWorkspaceLayout
+        rooms={ROOMS_FIXTURE}
+        activeRoomId={ROOM_ID}
+        activeRoomTitle="Night Wire"
+        activeRoomProfile="night_wire"
+        members={MEMBERS_FIXTURE}
+        contributions={[
+          DESK_PROMPT,
+          MARA_DISPATCH,
+          VIGIL_DESK_DISPATCH,
+          QUILL_DISPATCH,
+          LEDGER_DISPATCH,
+          ATLAS_BRIEF_CONTRIBUTION,
+        ]}
+        turns={[buildCompletedDeskTurn()]}
+        briefing={BRIEFING_FIXTURE}
+        verdict={VERDICT_FIXTURE}
+        pins={[tuckedPin]}
+        evidence={EVIDENCE_FIXTURE}
+        viewportMode="desktop"
+        onSelectRoom={vi.fn()}
+      />,
+    );
+
+    const toggleBtn = screen.getByTestId("thread-toggle-trn_desk_aapl");
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+
+    fireEvent.click(screen.getByTestId("pinned-jump-pill"));
+
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    const tuckedEl = document.querySelector(
+      `[data-contribution-id="${VIGIL_DESK_DISPATCH.contribution_id}"]`,
+    ) as HTMLElement;
+    expect(tuckedEl).not.toBeNull();
+    expect(document.activeElement).toBe(tuckedEl);
+  });
+
+  it("does not apply defaultVerdict to historical superseded Brief cards without explicit verdict mapping (F08)", () => {
+    const historicalBrief: InspectorBriefingData = {
+      ...BRIEFING_FIXTURE,
+      artifact_id: "art_brief_aapl_v0",
+      title: "Historical prior brief (v0)",
+      lede: "Earlier stance before mandate update.",
+      version: 0,
+      status: "superseded",
+    };
+
+    const historicalBriefContrib: ThreadContribution = {
+      ...ATLAS_BRIEF_CONTRIBUTION,
+      contribution_id: "ctb_atlas_brief_v0",
+      order: 2,
+      linked_briefing_artifact_id: historicalBrief.artifact_id,
+    };
+
+    render(
+      <MessageThreadList
+        contributions={[historicalBriefContrib, ATLAS_BRIEF_CONTRIBUTION]}
+        participantsById={PARTICIPANTS_BY_ID}
+        briefingsById={{
+          [historicalBrief.artifact_id]: historicalBrief,
+          [BRIEFING_FIXTURE.artifact_id]: BRIEFING_FIXTURE,
+        }}
+        defaultVerdict={VERDICT_FIXTURE}
+      />,
+    );
+
+    const historicalEl = document.querySelector(
+      `[data-briefing-artifact-id="${historicalBrief.artifact_id}"]`,
+    ) as HTMLElement;
+    const currentEl = document.querySelector(
+      `[data-briefing-artifact-id="${BRIEFING_FIXTURE.artifact_id}"]`,
+    ) as HTMLElement;
+
+    expect(within(historicalEl).queryByTestId(`inline-brief-verdict-${historicalBrief.artifact_id}`)).toBeNull();
+    expect(within(currentEl).getByTestId(`inline-brief-verdict-${BRIEFING_FIXTURE.artifact_id}`)).toBeTruthy();
+  });
+
+  it("honors server default_collapsed=false while preserving manual collapse and clean ARIA attributes (F09, F13)", () => {
+    const expandedByDefaultTurn: TurnActivityData = {
+      ...buildCompletedDeskTurn(),
+      thread_summary: {
+        ...COMPLETED_SUMMARY,
+        default_collapsed: false,
+      },
+    };
+
+    const { rerender } = render(
+      <MessageThreadList
+        contributions={[DESK_PROMPT, MARA_DISPATCH, VIGIL_DESK_DISPATCH]}
+        turns={[expandedByDefaultTurn]}
+        participantsById={PARTICIPANTS_BY_ID}
+      />,
+    );
+
+    const toggleBtn = screen.getByTestId("thread-toggle-trn_desk_aapl");
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    const panel = screen.getByTestId("thread-panel-trn_desk_aapl");
+    expect(toggleBtn.getAttribute("aria-controls")).toBe(panel.id);
+    expect(panel.getAttribute("aria-label")).toContain("trn_desk_aapl");
+
+    // Manual collapse must remove dangling aria-controls and persist across updates
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(toggleBtn.getAttribute("aria-controls")).toBeNull();
+
+    rerender(
+      <MessageThreadList
+        contributions={[DESK_PROMPT, MARA_DISPATCH, VIGIL_DESK_DISPATCH, QUILL_DISPATCH]}
+        turns={[{ ...expandedByDefaultTurn, revision: 6 }]}
+        participantsById={PARTICIPANTS_BY_ID}
+      />,
+    );
+    expect(screen.getByTestId("thread-toggle-trn_desk_aapl").getAttribute("aria-expanded")).toBe(
+      "false",
+    );
+
+    // Running turn places aria-live="polite" outside the toggle button (F13)
+    const runningTurn = buildRunningDeskTurn();
+    rerender(
+      <MessageThreadList
+        contributions={[DESK_PROMPT]}
+        turns={[runningTurn]}
+        participantsById={PARTICIPANTS_BY_ID}
+      />,
+    );
+    const runningBtn = screen.getByTestId("thread-toggle-trn_desk_aapl");
+    expect(runningBtn.querySelector("[aria-live]")).toBeNull();
+    const liveRegion = document.querySelector('[data-thread-live-region="trn_desk_aapl"]');
+    expect(liveRegion?.getAttribute("aria-live")).toBe("polite");
+  });
+
+  it("respects historyVisibleFromSeq for inline Brief suppression and header PINNED fallback (F05)", () => {
+    render(
+      <RoomsWorkspaceLayout
+        rooms={ROOMS_FIXTURE}
+        activeRoomId={ROOM_ID}
+        activeRoomTitle="Night Wire"
+        activeRoomProfile="night_wire"
+        historyVisibleFromSeq={7}
+        members={MEMBERS_FIXTURE}
+        contributions={[
+          DESK_PROMPT,
+          ATLAS_BRIEF_CONTRIBUTION,
+          DIRECT_VIGIL_PROMPT,
+          DIRECT_VIGIL_REPLY,
+        ]}
+        briefing={BRIEFING_FIXTURE}
+        verdict={VERDICT_FIXTURE}
+        evidence={EVIDENCE_FIXTURE}
+        viewportMode="desktop"
+        onSelectRoom={vi.fn()}
+      />,
+    );
+
+    // ATLAS_BRIEF_CONTRIBUTION has order=6 (< historyVisibleFromSeq=7), so legacy top synthesis banner stays visible
+    // and the hidden pinned contribution does NOT surface a PINNED jump pill.
+    expect(screen.getByTestId("workspace-synthesis-lede")).toBeTruthy();
+    expect(screen.queryByTestId("pinned-jump-pill")).toBeNull();
+  });
+
+  it("auto-scrolls tall (>120px) replies arriving before any manual scroll event and guards smooth-scroll intermediate frames (F06)", () => {
+    const baseContributions: readonly ThreadContribution[] = [
+      DESK_PROMPT,
+      DIRECT_VIGIL_PROMPT,
+      DIRECT_VIGIL_REPLY,
+    ];
+
+    const { rerender } = render(
+      <RoomsWorkspaceLayout
+        rooms={ROOMS_FIXTURE}
+        activeRoomId={ROOM_ID}
+        activeRoomTitle="Night Wire"
+        activeRoomProfile="night_wire"
+        members={MEMBERS_FIXTURE}
+        contributions={baseContributions}
+        evidence={EVIDENCE_FIXTURE}
+        viewportMode="desktop"
+        onSelectRoom={vi.fn()}
+      />,
+    );
+
+    const wireScroll = screen.getByTestId("rooms-wire-scroll");
+    // Initial geometry at bottom (scrollHeight=400, clientHeight=400, scrollTop=0) WITHOUT firing any scroll event.
+    // Then a tall 300px follow-up arrives (scrollHeight grows to 700 while scrollTop is still 0!).
+    // Re-sync initial baseline via a non-adding render first, then simulate tall reply arrival.
+    setScrollMetrics(wireScroll, { scrollHeight: 400, clientHeight: 400, scrollTop: 0 });
+    rerender(
+      <RoomsWorkspaceLayout
+        rooms={ROOMS_FIXTURE}
+        activeRoomId={ROOM_ID}
+        activeRoomTitle="Night Wire"
+        activeRoomProfile="night_wire"
+        members={MEMBERS_FIXTURE}
+        contributions={[...baseContributions]}
+        evidence={EVIDENCE_FIXTURE}
+        viewportMode="desktop"
+        onSelectRoom={vi.fn()}
+      />,
+    );
+
+    const scrollToSpy = vi.fn();
+    wireScroll.scrollTo = scrollToSpy as unknown as typeof wireScroll.scrollTo;
+
+    // Tall 300px reply arrives before any manual scroll event -> pre-append distance was 0 (<= 120px)
+    setScrollMetrics(wireScroll, { scrollHeight: 700, clientHeight: 400, scrollTop: 0 });
+    rerender(
+      <RoomsWorkspaceLayout
+        rooms={ROOMS_FIXTURE}
+        activeRoomId={ROOM_ID}
+        activeRoomTitle="Night Wire"
+        activeRoomProfile="night_wire"
+        members={MEMBERS_FIXTURE}
+        contributions={[...baseContributions, APPROVE_ONCE_FOLLOWUP]}
+        evidence={EVIDENCE_FIXTURE}
+        viewportMode="desktop"
+        onSelectRoom={vi.fn()}
+      />,
+    );
+
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 300, behavior: "smooth" });
+    expect(screen.queryByTestId("new-reply-jump-pill")).toBeNull();
+
+    // Intermediate smooth-scroll frame (scrollTop=100, still 200px from bottom) must NOT flip near-bottom to false
+    wireScroll.scrollTop = 100;
+    fireEvent.scroll(wireScroll);
+
+    const secondFollowup: ThreadContribution = {
+      ...APPROVE_ONCE_FOLLOWUP,
+      contribution_id: "ctb_vigil_approve_followup_2",
+      order: 10,
+      created_at: "2026-12-22T22:42:22Z",
+    };
+    setScrollMetrics(wireScroll, { scrollHeight: 900, clientHeight: 400, scrollTop: 100 });
+    rerender(
+      <RoomsWorkspaceLayout
+        rooms={ROOMS_FIXTURE}
+        activeRoomId={ROOM_ID}
+        activeRoomTitle="Night Wire"
+        activeRoomProfile="night_wire"
+        members={MEMBERS_FIXTURE}
+        contributions={[...baseContributions, APPROVE_ONCE_FOLLOWUP, secondFollowup]}
+        evidence={EVIDENCE_FIXTURE}
+        viewportMode="desktop"
+        onSelectRoom={vi.fn()}
+      />,
+    );
+
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 500, behavior: "smooth" });
+    expect(screen.queryByTestId("new-reply-jump-pill")).toBeNull();
+  });
 });
