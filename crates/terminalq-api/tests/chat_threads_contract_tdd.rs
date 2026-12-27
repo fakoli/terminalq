@@ -33,6 +33,9 @@ use terminalq_api::rooms_messages::{
 use terminalq_api::rooms_search_pins::{
     RoomsSearchPinsState, router_with_state as search_pins_router_with_state,
 };
+use terminalq_api::rooms_state::{
+    RoomsStateRouterState, router_with_state as rooms_state_router_with_state,
+};
 use terminalq_api::rooms_turns::{RoomsTurnsState, router_with_state as turns_router_with_state};
 use terminalq_api::routes;
 use terminalq_api::server::{initialize_services, router_with_auth_and_services};
@@ -40,11 +43,12 @@ use terminalq_domain::room::RoomId;
 use terminalq_store::membership::MembershipStore;
 use terminalq_store::messages::{BotContributionKind, ContributionStance, MessageStore};
 use terminalq_store::room_lifecycle::RoomLifecycleStore;
-use terminalq_store::search_pins::SearchPinsStore;
+use terminalq_store::search_pins::{SearchPinsStore, format_pin_summary_pill};
 use terminalq_store::startup::{self, SEED_ROOM_ID};
 use terminalq_store::turns::{
     CompleteRunAndPublishCommand, SettleTurnCommand, StartRunCommand, TurnStore,
 };
+use terminalq_store::user_room_state::UserRoomStateStore;
 use tower::ServiceExt;
 
 const SECRET_OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -144,16 +148,25 @@ async fn boot_rooms_harness(label: &str, initial_iso: &str) -> RoomsTestHarness 
         });
 
     let clock_e = Arc::clone(&clock_epoch);
-    let pins_state = RoomsSearchPinsState::new(owner_auth, SearchPinsStore::new(pool.clone()))
+    let pins_state =
+        RoomsSearchPinsState::new(owner_auth.clone(), SearchPinsStore::new(pool.clone()))
+            .with_clock(move || {
+                DateTime::<Utc>::from_timestamp(clock_e.load(Ordering::SeqCst), 0)
+                    .expect("valid ts")
+            });
+
+    let clock_f = Arc::clone(&clock_epoch);
+    let rooms_state = RoomsStateRouterState::new(owner_auth, UserRoomStateStore::new(pool.clone()))
         .with_clock(move || {
-            DateTime::<Utc>::from_timestamp(clock_e.load(Ordering::SeqCst), 0).expect("valid ts")
+            DateTime::<Utc>::from_timestamp(clock_f.load(Ordering::SeqCst), 0).expect("valid ts")
         });
 
     let app = lifecycle_router_with_state(lifecycle_state)
         .merge(membership_router_with_state(membership_state))
         .merge(messages_router_with_state(messages_state))
         .merge(turns_router_with_state(turns_state))
-        .merge(search_pins_router_with_state(pins_state));
+        .merge(search_pins_router_with_state(pins_state))
+        .merge(rooms_state_router_with_state(rooms_state));
 
     RoomsTestHarness {
         app,
@@ -1093,4 +1106,325 @@ async fn night_wire_snapshot_emits_action_mode_summary_pill_thread_summary_and_r
     assert_eq!(noop_body["changed"], json!(false));
     assert_eq!(noop_body["rebrief_status"], json!("unchanged"));
     assert!(noop_body.get("comparison").is_none());
+
+    // 7. A second mandate change (v2 -> v3) preserves BOTH v1->v2 and v2->v3 comparisons.
+    let (v3_status, _, v3_body) = send_json(
+        &nw.app,
+        Method::PATCH,
+        &format!("/api/v1/rooms/{SEED_ROOM_ID}/mandate"),
+        &nw.cookie,
+        Some(json!({
+            "risk_band": "active",
+            "expected_revision": rev_v2,
+            "idempotency_key": "t906-mandate-v3:0001"
+        })),
+    )
+    .await;
+    assert_eq!(
+        v3_status,
+        StatusCode::OK,
+        "PATCH /mandate v2->v3 failed: {v3_body}"
+    );
+    let cmp_v3 = &v3_body["comparison"];
+    assert_eq!(cmp_v3["previous_version"], json!(2));
+    assert_eq!(cmp_v3["current_version"], json!(3));
+
+    let (snap3_status, _, snap3) = send_json(
+        &nw.app,
+        Method::GET,
+        &format!("/api/v1/rooms/{SEED_ROOM_ID}/snapshot"),
+        &nw.cookie,
+        None,
+    )
+    .await;
+    assert_eq!(snap3_status, StatusCode::OK);
+    let comparisons_v3 = snap3["rebrief_comparisons"]
+        .as_array()
+        .expect("v3 snapshot rebrief_comparisons");
+    assert_eq!(
+        comparisons_v3.len(),
+        2,
+        "v1->v2 comparison must be preserved alongside v2->v3: {comparisons_v3:?}"
+    );
+    assert_eq!(comparisons_v3[0]["previous_version"], json!(1));
+    assert_eq!(comparisons_v3[0]["current_version"], json!(2));
+    assert_eq!(comparisons_v3[1]["previous_version"], json!(2));
+    assert_eq!(comparisons_v3[1]["current_version"], json!(3));
+}
+
+#[tokio::test]
+async fn draft_invalid_desk_convened_reports_correct_field_and_pin_prefix_respects_word_boundary() {
+    let harness = boot_rooms_harness("draft-pin-regression", "2026-12-22T23:30:00Z").await;
+    let (room_id, _, _) = create_room_with_three_bots(&harness, "Desk Draft Check").await;
+
+    // Invalid string for addressing.desk_convened on PUT /draft must blame
+    // `addressing.desk_convened`, never `mark_all_read` (F001).
+    let (bad_str_status, _, bad_str_body) = send_json(
+        &harness.app,
+        Method::PUT,
+        &format!("/api/v1/rooms/{room_id}/draft"),
+        &harness.owner_cookie,
+        Some(json!({
+            "body": "Draft check",
+            "addressing": {
+                "mode": "explicit_selection",
+                "desk_convened": "yes"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(bad_str_status, StatusCode::BAD_REQUEST);
+    let str_fields: Vec<&str> = bad_str_body["errors"]
+        .as_array()
+        .expect("validation errors")
+        .iter()
+        .filter_map(|e| e["field"].as_str())
+        .collect();
+    assert_eq!(str_fields, vec!["addressing.desk_convened"]);
+
+    // Explicit JSON null for addressing.desk_convened must also report `addressing.desk_convened`.
+    let (bad_null_status, _, bad_null_body) = send_json(
+        &harness.app,
+        Method::PUT,
+        &format!("/api/v1/rooms/{room_id}/draft"),
+        &harness.owner_cookie,
+        Some(json!({
+            "body": "Draft check",
+            "addressing": {
+                "mode": "explicit_selection",
+                "desk_convened": null
+            }
+        })),
+    )
+    .await;
+    assert_eq!(bad_null_status, StatusCode::BAD_REQUEST);
+    let null_fields: Vec<&str> = bad_null_body["errors"]
+        .as_array()
+        .expect("validation errors")
+        .iter()
+        .filter_map(|e| e["field"].as_str())
+        .collect();
+    assert_eq!(null_fields, vec!["addressing.desk_convened"]);
+
+    // Word-boundary check on pin summary_pill prefix (F008).
+    assert_eq!(
+        format_pin_summary_pill(Some("pinned_note"), "contribution", "ctb_1"),
+        "PINNED · pinned_note"
+    );
+    assert_eq!(
+        format_pin_summary_pill(Some("PINNED · Trim 40 AAPL (v1)"), "artifact", "brief_1"),
+        "PINNED · Trim 40 AAPL (v1)"
+    );
+    assert_eq!(
+        format_pin_summary_pill(Some("pinned: Desk brief"), "artifact", "brief_1"),
+        "pinned: Desk brief"
+    );
+    assert_eq!(
+        format_pin_summary_pill(Some("PINNED"), "artifact", "brief_1"),
+        "PINNED"
+    );
+}
+
+#[tokio::test]
+async fn handoff_escalated_single_bot_turn_agrees_between_turns_and_messages_endpoints() {
+    let harness = boot_rooms_harness("handoff-collapsed", "2026-12-22T23:40:00Z").await;
+    let (room_id, roster_rev, policy_rev) =
+        create_room_with_three_bots(&harness, "Handoff Thread Check").await;
+    let parsed_room = RoomId::parse(&room_id).expect("room id");
+
+    // 1. Start a direct single-bot turn (@VIGIL only, not @desk).
+    let (create_status, _, created) = send_json(
+        &harness.app,
+        Method::POST,
+        &format!("/api/v1/rooms/{room_id}/messages"),
+        &harness.owner_cookie,
+        Some(json!({
+            "body": "@VIGIL check AAPL concentration and pull macro if needed.",
+            "addressing": {
+                "mode": "explicit_selection",
+                "selected_principal_ids": ["prn_vigil_bot"]
+            },
+            "expected_roster_revision": roster_rev,
+            "expected_policy_revision": policy_rev,
+            "idempotency_key": "t906-handoff-single-0001"
+        })),
+    )
+    .await;
+    assert_eq!(
+        create_status,
+        StatusCode::CREATED,
+        "create single-bot turn failed: {created}"
+    );
+    let trigger_id = created["contribution"]["contribution_id"]
+        .as_str()
+        .expect("trigger id")
+        .to_owned();
+    let turn_id = created["turn"]["turn_id"]
+        .as_str()
+        .expect("turn id")
+        .to_owned();
+    let parent_run_id = created["turn"]["runs"][0]["run_id"]
+        .as_str()
+        .expect("parent run id")
+        .to_owned();
+
+    // Start VIGIL's run so an explicit handoff can be created from it.
+    harness
+        .turn_store
+        .start_run(StartRunCommand {
+            room_id: parsed_room.clone(),
+            run_id: parent_run_id.clone(),
+            expected_execution_generation: Some(1),
+            disclosure: None,
+            now: "2026-12-22T23:40:01Z".to_owned(),
+        })
+        .await
+        .expect("start vigil run");
+
+    // 2. Escalate the single-bot turn via an explicit handoff to MARA.
+    let (handoff_status, _, handoff_body) = send_json(
+        &harness.app,
+        Method::POST,
+        &format!("/api/v1/rooms/{room_id}/handoffs"),
+        &harness.owner_cookie,
+        Some(json!({
+            "turn_id": turn_id,
+            "parent_run_id": parent_run_id,
+            "target_principal_id": "prn_mara_bot",
+            "task": "Verify macro rate sensitivity for AAPL.",
+            "originating_message_id": trigger_id,
+            "idempotency_key": "t906-handoff-esc-0001"
+        })),
+    )
+    .await;
+    assert_eq!(
+        handoff_status,
+        StatusCode::CREATED,
+        "handoff create failed: {handoff_body}"
+    );
+    let child_run_id = handoff_body["child_run"]["run_id"]
+        .as_str()
+        .expect("child run id")
+        .to_owned();
+
+    // 3. Complete both runs and settle the turn.
+    harness
+        .turn_store
+        .start_run(StartRunCommand {
+            room_id: parsed_room.clone(),
+            run_id: child_run_id.clone(),
+            expected_execution_generation: Some(1),
+            disclosure: None,
+            now: "2026-12-22T23:40:02Z".to_owned(),
+        })
+        .await
+        .expect("start mara child run");
+
+    harness
+        .turn_store
+        .complete_run_and_publish(CompleteRunAndPublishCommand {
+            room_id: parsed_room.clone(),
+            run_id: parent_run_id,
+            expected_execution_generation: 1,
+            kind: BotContributionKind::Dispatch,
+            title: "VIGIL cap check".to_owned(),
+            summary: "Over cap by 7.1 pts; escalated macro check".to_owned(),
+            body: "Position breaches 15% cap.".to_owned(),
+            stance: Some(ContributionStance::Challenges),
+            dissent: true,
+            evidence_ids: vec![],
+            linked_contribution_ids: vec![],
+            latency_ms: Some(1_100),
+            latency_display: None,
+            query: None,
+            tool_calls_used: 0,
+            tokens_used: 180,
+            elapsed_ms: 1_100,
+            requires_private_disclosure: false,
+            disclosure: None,
+            now: "2026-12-22T23:40:03Z".to_owned(),
+        })
+        .await
+        .expect("complete vigil run");
+
+    harness
+        .turn_store
+        .complete_run_and_publish(CompleteRunAndPublishCommand {
+            room_id: parsed_room.clone(),
+            run_id: child_run_id,
+            expected_execution_generation: 1,
+            kind: BotContributionKind::Dispatch,
+            title: "MARA macro check".to_owned(),
+            summary: "Rates steady into earnings".to_owned(),
+            body: "Real yields unchanged.".to_owned(),
+            stance: Some(ContributionStance::Neutral),
+            dissent: false,
+            evidence_ids: vec![],
+            linked_contribution_ids: vec![],
+            latency_ms: Some(1_400),
+            latency_display: None,
+            query: None,
+            tool_calls_used: 0,
+            tokens_used: 160,
+            elapsed_ms: 1_400,
+            requires_private_disclosure: false,
+            disclosure: None,
+            now: "2026-12-22T23:40:04Z".to_owned(),
+        })
+        .await
+        .expect("complete mara run");
+
+    harness
+        .turn_store
+        .settle_turn(SettleTurnCommand {
+            room_id: parsed_room,
+            turn_id: turn_id.clone(),
+            now: "2026-12-22T23:40:04Z".to_owned(),
+        })
+        .await
+        .expect("settle handoff turn");
+
+    // 4. Both GET /turns/{turn_id} and GET /messages must agree the turn is collapsed (F005).
+    let (turn_status, _, turn_json) = send_json(
+        &harness.app,
+        Method::GET,
+        &format!("/api/v1/rooms/{room_id}/turns/{turn_id}"),
+        &harness.owner_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(turn_status, StatusCode::OK);
+    assert_eq!(
+        turn_json["thread_summary"]["default_collapsed"],
+        json!(true)
+    );
+    assert_eq!(turn_json["thread_summary"]["handoff_count"], json!(1));
+
+    let (msgs_status, _, msgs_json) = send_json(
+        &harness.app,
+        Method::GET,
+        &format!("/api/v1/rooms/{room_id}/messages"),
+        &harness.owner_cookie,
+        None,
+    )
+    .await;
+    assert_eq!(msgs_status, StatusCode::OK);
+    let items = msgs_json["items"].as_array().expect("message items");
+    let trigger_item = items
+        .iter()
+        .find(|m| m["contribution_id"] == trigger_id)
+        .expect("trigger contribution");
+    assert_eq!(trigger_item["in_collapsed_thread"], json!(false));
+    let dispatch_items: Vec<&Value> = items
+        .iter()
+        .filter(|m| m["turn_id"] == turn_id && m["kind"] == "dispatch")
+        .collect();
+    assert_eq!(dispatch_items.len(), 2);
+    for dispatch in dispatch_items {
+        assert_eq!(
+            dispatch["in_collapsed_thread"],
+            json!(true),
+            "handoff-escalated dispatch must set in_collapsed_thread=true: {dispatch}"
+        );
+    }
 }

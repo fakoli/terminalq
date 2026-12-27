@@ -1448,3 +1448,73 @@ async fn unkeyed_synthetic_runs_reproduce_identical_ids_and_guards_handle_overfl
     assert_eq!(parsed.superseded_artifact_id, None);
     assert_eq!(parsed.briefing_artifact_id, None);
 }
+
+#[tokio::test]
+async fn consecutive_mandate_updates_preserve_prior_rebrief_comparisons_on_supersede() {
+    let harness = setup_harness("preserve-comparisons").await;
+    let room = RoomId::parse("room_night_wire").unwrap();
+    let actor = terminalq_domain::identity::PrincipalId::parse("prn_owner_human").unwrap();
+
+    // Seed v1 (moderate).
+    harness
+        .coordinator
+        .seed_initial_mandate(
+            "room_night_wire",
+            "prn_owner_human",
+            MandateConfig::default(),
+            "seed-preserve-cmp-v1",
+        )
+        .await
+        .expect("seed v1");
+
+    // Update v1 -> v2 (conservative).
+    let v2 = harness
+        .coordinator
+        .update_mandate(update_cmd(
+            Some("conservative"),
+            None,
+            None,
+            None,
+            Some("preserve-cmp-v2-0001"),
+        ))
+        .await
+        .expect("update v2");
+    assert!(v2.changed);
+
+    // Update v2 -> v3 (active): superseding v2 must preserve v2's comparison!
+    let v3 = harness
+        .coordinator
+        .update_mandate(update_cmd(
+            Some("active"),
+            None,
+            None,
+            None,
+            Some("preserve-cmp-v3-0001"),
+        ))
+        .await
+        .expect("update v3");
+    assert!(v3.changed);
+
+    // Inspect persisted night_wire_mandate resource states directly: both v2 and v3
+    // must retain their persisted RebriefComparisonSummary.
+    let snapshot = harness
+        .store
+        .authorized_room_snapshot(&room, &actor)
+        .await
+        .expect("room snapshot");
+    let mut persisted_comparisons = Vec::new();
+    for resource in snapshot.resources() {
+        let value: serde_json::Value =
+            serde_json::from_str(resource.state_json()).expect("valid resource json");
+        if value.get("kind").and_then(serde_json::Value::as_str) == Some("night_wire_mandate") {
+            if let Some(cmp) = value.get("comparison").filter(|c| !c.is_null()) {
+                persisted_comparisons.push((
+                    cmp["previous_version"].as_u64().unwrap(),
+                    cmp["current_version"].as_u64().unwrap(),
+                ));
+            }
+        }
+    }
+    persisted_comparisons.sort();
+    assert_eq!(persisted_comparisons, vec![(1, 2), (2, 3)]);
+}

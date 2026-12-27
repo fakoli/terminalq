@@ -1653,7 +1653,12 @@ enum DurableMandateResource {
 }
 
 struct ParsedMandateResources {
-    mandates: Vec<(MandateVersionRecord, Revision, Box<MandateUpdateResult>)>,
+    mandates: Vec<(
+        MandateVersionRecord,
+        Revision,
+        Box<MandateUpdateResult>,
+        Option<RebriefComparisonSummary>,
+    )>,
     briefings: Vec<(BriefingArtifact, Revision, Vec<EvidenceArtifact>)>,
     books: Vec<(BookArtifact, u64, Option<String>, Revision)>,
     verdicts: Vec<(RebriefVerdictArtifact, u64, Option<String>, Revision)>,
@@ -1935,7 +1940,7 @@ fn parse_resources(
                 supersedes,
                 mandate,
                 committed_result,
-                comparison: _,
+                comparison,
             } => {
                 parsed.mandates.push((
                     MandateVersionRecord {
@@ -1945,6 +1950,7 @@ fn parse_resources(
                     },
                     resource.revision(),
                     committed_result,
+                    comparison.map(|c| *c),
                 ));
             }
             DurableMandateResource::Book {
@@ -2031,7 +2037,11 @@ fn build_room_state(
         room_id: metadata.room_id().as_str().to_string(),
         room_revision: metadata.revision().get(),
         last_event_sequence: metadata.last_event_sequence(),
-        mandates: parsed.mandates.iter().map(|(r, _, _)| r.clone()).collect(),
+        mandates: parsed
+            .mandates
+            .iter()
+            .map(|(r, _, _, _)| r.clone())
+            .collect(),
         briefings,
         books: parsed.books.iter().map(|(b, _, _, _)| b.clone()).collect(),
         verdicts: parsed
@@ -2286,8 +2296,10 @@ fn build_atomic_batch(
         .mandates
         .iter()
         .rev()
-        .find(|(record, _, _)| record.mandate.status == "current");
-    if let Some((prior_mandate, prior_entity_rev, prior_committed_result)) = current_mandate {
+        .find(|(record, _, _, _)| record.mandate.status == "current");
+    if let Some((prior_mandate, prior_entity_rev, prior_committed_result, prior_comparison)) =
+        current_mandate
+    {
         let next_rev = prior_entity_rev
             .checked_next()
             .map_err(|_| MandateError::Persistence(MutationError::RevisionExhausted))?
@@ -2300,7 +2312,7 @@ fn build_atomic_batch(
             supersedes: prior_mandate.supersedes.clone(),
             mandate: Box::new(superseded),
             committed_result: prior_committed_result.clone(),
-            comparison: None,
+            comparison: prior_comparison.clone().map(Box::new),
         };
         updates.push(build_superseded_update(
             room_id,
@@ -3083,7 +3095,7 @@ fn compute_mandate_room_rebrief_comparison(
         .unwrap_or_else(|| "Within cap".to_string());
     let prev_cap_over = prev_book
         .and_then(|b| b.cap_status.as_ref().and_then(|c| c.over_pts))
-        .map(|pts| (pts * 10.0).round() as i64);
+        .and_then(float_pts_to_tenths_i64);
     let prev_dissent = prev_verdict
         .and_then(|v| v.dissent.first().map(|d| d.position.clone()))
         .unwrap_or_else(|| "No dissent recorded".to_string());
@@ -3092,7 +3104,11 @@ fn compute_mandate_room_rebrief_comparison(
         mandate_summary: prev_mandate_summary,
         risk_band: Some(active_config.risk_band),
         stance_label: prev_verdict
-            .and_then(|v| v.stance_label.clone())
+            .and_then(|v| {
+                v.stance_label
+                    .clone()
+                    .or_else(|| Some(v.verdict_code.clone()))
+            })
             .unwrap_or_else(|| "HOLD & TRIM".to_string()),
         move_summary: prev_verdict
             .and_then(|v| v.move_summary.clone())
@@ -3116,7 +3132,7 @@ fn compute_mandate_room_rebrief_comparison(
         .cap_status
         .as_ref()
         .and_then(|c| c.over_pts)
-        .map(|pts| (pts * 10.0).round() as i64);
+        .and_then(float_pts_to_tenths_i64);
     let curr_dissent = bundle
         .verdict
         .dissent
@@ -3157,6 +3173,19 @@ fn compute_mandate_room_rebrief_comparison(
     compute_rebrief_comparison_summary(&meta, &previous_fields, &current_fields)
         .map(Some)
         .map_err(|error| MandateError::CorruptState(error.to_string()))
+}
+
+fn float_pts_to_tenths_i64(pts: f64) -> Option<i64> {
+    if !pts.is_finite() {
+        return None;
+    }
+    let scaled = (pts * 10.0).round();
+    if !scaled.is_finite()
+        || !(-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&scaled)
+    {
+        return None;
+    }
+    format!("{scaled:.0}").parse::<i64>().ok()
 }
 
 fn map_mutation_error(error: MutationError) -> MandateError {

@@ -161,12 +161,23 @@ pub struct RoomPinRecord {
     pub summary_pill: Option<String>,
 }
 
+fn has_pinned_prefix(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.len() < 6 || !bytes[..6].eq_ignore_ascii_case(b"PINNED") {
+        return false;
+    }
+    match label[6..].chars().next() {
+        None => true,
+        Some(ch) => ch.is_whitespace() || matches!(ch, '·' | ':' | '-'),
+    }
+}
+
 /// Formats a concise server-authored channel header pill label for a pin
 /// matching `RoomPin.summary_pill` (`maxLength: 120`).
 pub fn format_pin_summary_pill(label: Option<&str>, target_kind: &str, target_id: &str) -> String {
     let raw = match label.map(str::trim).filter(|s| !s.is_empty()) {
         Some(lbl) => {
-            if lbl.to_ascii_uppercase().starts_with("PINNED") {
+            if has_pinned_prefix(lbl) {
                 lbl.to_owned()
             } else {
                 format!("PINNED · {lbl}")
@@ -662,6 +673,53 @@ impl SearchPinsStore {
             hits,
             next_cursor,
         })
+    }
+
+    /// Lists visible room and personal pins for snapshot enrichment, returning an
+    /// empty list only when the SQLite database predates the pins/room-settings
+    /// schema or the legacy seeded room has no `room_settings`/`room_member_details`
+    /// metadata rows yet. Real authorization, room-expiry, corruption, and SQLite
+    /// storage errors are propagated faithfully.
+    pub async fn list_visible_pins_for_snapshot(
+        &self,
+        query: ListPinsQuery,
+    ) -> Result<Vec<RoomPinRecord>, SearchPinsError> {
+        let mut conn = self.pool.acquire().await?;
+        let table_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_schema \
+             WHERE type = 'table' AND name IN ('room_pins', 'room_settings', 'room_member_details')",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if table_count < 3 {
+            return Ok(Vec::new());
+        }
+
+        let has_settings: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM room_settings WHERE room_id = ?)")
+                .bind(query.room_id.as_str())
+                .fetch_one(&mut *conn)
+                .await?;
+        if !has_settings {
+            return Ok(Vec::new());
+        }
+
+        let has_member_detail: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM room_member_details WHERE room_id = ? AND principal_id = ?)",
+        )
+        .bind(query.room_id.as_str())
+        .bind(query.actor_principal_id.as_str())
+        .fetch_one(&mut *conn)
+        .await?;
+        if !has_member_detail {
+            return Ok(Vec::new());
+        }
+        drop(conn);
+
+        let list = self.list_pins(query).await?;
+        let mut pins = list.room_pins;
+        pins.extend(list.personal_pins);
+        Ok(pins)
     }
 
     /// Lists the caller's personal pins and shared room pins, omitting any

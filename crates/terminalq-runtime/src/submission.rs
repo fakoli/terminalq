@@ -714,13 +714,15 @@ impl NightWireSubmissionService {
             .await
             .map_err(map_mutation_error)?;
         if has_night_wire_desk_or_mandate_resources(stored.resources()) {
+            let now_utc = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             let pins = load_visible_room_pins_for_snapshot(
                 &self.store,
                 &parsed_room,
                 &parsed_actor,
-                stored.metadata().created_at(),
+                &now_utc,
             )
-            .await;
+            .await?;
             return build_enriched_desk_snapshot(&stored, pins);
         }
         let metadata = stored.metadata();

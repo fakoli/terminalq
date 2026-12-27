@@ -33,7 +33,7 @@ use terminalq_store::messages::{
     format_convened_display, format_thread_summary_label,
 };
 use terminalq_store::search_pins::{
-    ListPinsQuery, RoomPinRecord, SearchPinsStore, format_pin_summary_pill,
+    ListPinsQuery, RoomPinRecord, SearchPinsError, SearchPinsStore, format_pin_summary_pill,
 };
 use terminalq_store::tx::{
     AtomicMutationStore, AuthorizedRoomSnapshot, CreateResourceMutation, MutationError, NewEvent,
@@ -323,7 +323,7 @@ impl NightWireDeskRuntime {
                 &parsed_actor,
                 &self.clock.now_utc(),
             )
-            .await;
+            .await?;
             return build_enriched_desk_snapshot(&stored, pins);
         }
 
@@ -356,7 +356,7 @@ impl NightWireDeskRuntime {
                         &parsed_actor,
                         &self.clock.now_utc(),
                     )
-                    .await;
+                    .await?;
                     build_enriched_desk_snapshot(&refreshed, pins)
                 } else {
                     Err(SubmissionError::StaleRevision {
@@ -914,7 +914,7 @@ impl NightWireDeskRuntime {
             &parsed_actor,
             &self.clock.now_utc(),
         )
-        .await;
+        .await?;
         build_enriched_desk_snapshot(&stored, pins)
     }
 
@@ -1194,30 +1194,39 @@ pub(crate) fn has_night_wire_desk_or_mandate_resources(resources: &[RoomResource
     })
 }
 
-/// Loads visible room and personal pins for snapshot enrichment without failing
-/// when a legacy seeded room does not yet have `room_member_details` rows.
+/// Loads visible room and personal pins for snapshot enrichment, returning an
+/// empty list only for legacy schemas/rooms that lack pin metadata rows while
+/// propagating real storage, authorization, expiry, and corruption failures.
 pub(crate) async fn load_visible_room_pins_for_snapshot(
     store: &AtomicMutationStore,
     room_id: &RoomId,
     actor_principal_id: &PrincipalId,
     now: &str,
-) -> Vec<RoomPinRecord> {
-    let store = SearchPinsStore::new(store.pool().clone());
-    match store
-        .list_pins(ListPinsQuery {
+) -> Result<Vec<RoomPinRecord>, SubmissionError> {
+    let pin_store = SearchPinsStore::new(store.pool().clone());
+    pin_store
+        .list_visible_pins_for_snapshot(ListPinsQuery {
             room_id: room_id.clone(),
             actor_principal_id: actor_principal_id.clone(),
             now: now.to_owned(),
         })
         .await
-    {
-        Ok(list) => {
-            let mut pins = list.room_pins;
-            pins.extend(list.personal_pins);
-            pins
-        }
-        Err(_) => Vec::new(),
-    }
+        .map_err(|error| match error {
+            SearchPinsError::Forbidden => SubmissionError::ActorNotRoomMember,
+            SearchPinsError::RoomNotFound => SubmissionError::RoomNotFound,
+            SearchPinsError::RoomExpired => SubmissionError::Script("room has expired".to_string()),
+            SearchPinsError::Validation(_) => SubmissionError::InvalidRequest,
+            SearchPinsError::Storage(sqlx_err) => {
+                SubmissionError::Persistence(MutationError::Storage(sqlx_err))
+            }
+            SearchPinsError::CorruptData(msg) => {
+                SubmissionError::Persistence(MutationError::CorruptData(msg))
+            }
+            SearchPinsError::Conflict { code } => {
+                SubmissionError::Script(format!("pin store conflict: {code:?}"))
+            }
+            SearchPinsError::NotFound => SubmissionError::SnapshotNotFound,
+        })
 }
 
 /// Assembles the contract-exact enriched Night Wire [`RoomSnapshot`] from one
@@ -1441,9 +1450,8 @@ pub(crate) fn build_enriched_desk_snapshot(
         let mut synthesis_id: Option<String> = None;
         let mut trigger_id: Option<String> = None;
         let mut marks: Vec<ThreadParticipantMarkRecord> = Vec::new();
-        let mut seen_mark_principals: BTreeSet<String> = BTreeSet::new();
+        let mut mark_index_by_principal: BTreeMap<String, usize> = BTreeMap::new();
         let mut max_parallel_latency_ms: u64 = 0;
-        let mut dissent_count: u32 = 0;
 
         for cid in &briefing.contribution_ids {
             let Some(item) = contrib_by_id.get(cid.as_str()) else {
@@ -1468,10 +1476,11 @@ pub(crate) fn build_enriched_desk_snapshot(
                     }
                     let is_dissent =
                         item.dissent == Some(true) || item.stance.as_deref() == Some("challenges");
-                    if is_dissent {
-                        dissent_count = dissent_count.saturating_add(1);
-                    }
-                    if seen_mark_principals.insert(item.author.principal_id.clone()) {
+                    if let Some(&idx) = mark_index_by_principal.get(&item.author.principal_id) {
+                        if is_dissent {
+                            marks[idx].dissent = true;
+                        }
+                    } else {
                         let mark = if let Some(bot) =
                             preset_by_id.get(item.author.principal_id.as_str())
                         {
@@ -1488,6 +1497,8 @@ pub(crate) fn build_enriched_desk_snapshot(
                                 is_dissent,
                             )
                         };
+                        mark_index_by_principal
+                            .insert(item.author.principal_id.clone(), marks.len());
                         marks.push(mark);
                     }
                 }
@@ -1502,6 +1513,8 @@ pub(crate) fn build_enriched_desk_snapshot(
             .or_else(|| dispatch_ids.first().cloned())
             .unwrap_or_else(|| briefing.artifact_id.clone());
         let reply_count = u32::try_from(dispatch_ids.len()).unwrap_or(u32::MAX);
+        let dissent_count =
+            u32::try_from(marks.iter().filter(|m| m.dissent).count()).unwrap_or(u32::MAX);
         let turn_suffix = briefing
             .artifact_id
             .strip_prefix("brief_")

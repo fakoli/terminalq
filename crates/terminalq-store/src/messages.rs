@@ -3090,8 +3090,19 @@ fn resolve_preview_read_only(
                 });
             }
             if explicit_desk_requested {
+                if let Some(coordinator_id) = policy.reply_policy().coordinator_principal_id() {
+                    if u32::try_from(responder_reasons.len()).unwrap_or(u32::MAX) < max_direct {
+                        if let Some(coordinator) = active_by_id.get(coordinator_id) {
+                            if coordinator.is_eligible_bot_responder() {
+                                responder_reasons
+                                    .entry(coordinator_id.clone())
+                                    .or_insert(RecipientReason::Mention);
+                            }
+                        }
+                    }
+                }
                 for (id, member) in &active_by_id {
-                    if (responder_reasons.len() as u32) >= max_direct {
+                    if u32::try_from(responder_reasons.len()).unwrap_or(u32::MAX) >= max_direct {
                         break;
                     }
                     if member.is_eligible_bot_responder() {
@@ -3780,7 +3791,7 @@ async fn project_contribution_row(
     let in_collapsed_thread = match row.turn_id.as_deref() {
         Some(tid) => {
             let convened = load_turn_convened_via_desk_tx(conn, room_id, tid).await?;
-            let is_multi_bot = if convened {
+            let is_collapsed_turn = if convened {
                 true
             } else {
                 let planned_json: Option<String> = sqlx::query_scalar(
@@ -3790,12 +3801,35 @@ async fn project_contribution_row(
                 .bind(tid)
                 .fetch_optional(&mut *conn)
                 .await?;
-                planned_json
+                let multi_planned = planned_json
                     .as_deref()
                     .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
-                    .is_some_and(|ids| ids.len() > 1)
+                    .is_some_and(|ids| ids.len() > 1);
+                if multi_planned {
+                    true
+                } else {
+                    let run_count: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM room_bot_runs WHERE room_id = ? AND turn_id = ?",
+                    )
+                    .bind(room_id.as_str())
+                    .bind(tid)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                    if run_count > 1 {
+                        true
+                    } else {
+                        let handoff_exists: bool = sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM room_handoffs WHERE room_id = ? AND turn_id = ?)",
+                        )
+                        .bind(room_id.as_str())
+                        .bind(tid)
+                        .fetch_one(&mut *conn)
+                        .await?;
+                        handoff_exists
+                    }
+                }
             };
-            if is_multi_bot {
+            if is_collapsed_turn {
                 Some(row.contribution_kind == "dispatch")
             } else {
                 Some(false)
