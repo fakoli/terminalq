@@ -52,14 +52,19 @@ test.describe("TerminalQ real synthetic backend journeys", () => {
       });
       expect(replayResponse.status()).toBe(401);
 
-      // 3. Empty journey: fresh isolated synthetic home has no saved room selected.
+      // 3. Default private room entry: fresh isolated synthetic home automatically opens the
+      //    user's private Night Wire room with a visible left chat/rooms list and + NEW control.
       const main = page.locator("main#night-wire-main");
-      await expect(main).toHaveAttribute("data-room-state", "empty");
-      await expect(page.getByText("THE DESK IS IDLE")).toBeVisible();
-      await expect(
-        page.getByRole("heading", { name: "No saved room is selected." }),
-      ).toBeVisible();
-      await expect(page.getByText("No book loaded.")).toBeVisible();
+      await expect(page.getByRole("tab", { name: /^ROOMS · 1$/ })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
+      const activeRoomCard = page.locator(`button[data-room-id="${SEED_ROOM_ID}"]`);
+      await expect(activeRoomCard).toBeVisible();
+      await expect(activeRoomCard).toHaveAttribute("aria-current", "page");
+      await expect(page.getByTestId("rail-new-room-button")).toBeVisible();
+      await expect(page.getByTestId("masthead-privacy-button")).toBeVisible();
+      await expect(page.getByText("No saved room is selected.")).toHaveCount(0);
 
       // 4. Seed the scripted Night Wire room and persist last-selected room preference in SQLite.
       await seedNightWireRoomAndSelect(context, backend.origin, "e2e-night-wire-starter-1");

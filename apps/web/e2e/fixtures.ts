@@ -96,7 +96,7 @@ export async function authenticateViaHandoff(
       }
     }
 
-    await appPage.waitForLoadState("networkidle");
+    await appPage.waitForLoadState("load");
 
     const sessionResponse = await context.request.get(`${target.origin}/api/v1/session`, {
       headers: { Accept: "application/json" },

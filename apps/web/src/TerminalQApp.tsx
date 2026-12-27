@@ -656,6 +656,21 @@ function createFallbackRoomDescriptor(
   };
 }
 
+function createSummaryFallbackRoomDescriptor(
+  roomId: string,
+  title: string,
+  profile: "night_wire" | "general",
+  revision: number,
+): FallbackRoomDescriptor {
+  return {
+    room_id: roomId,
+    title,
+    profile,
+    revision,
+    owner_principal_id: "",
+  };
+}
+
 function createPromotionTarget(
   roomId: string,
   matched: WorkspaceRoomEntryView | undefined,
@@ -699,7 +714,7 @@ function buildDeskRailRooms(
   rooms: readonly WorkspaceRoomEntryView[],
   unreadByRoomId: Readonly<Record<string, RailUnreadCounts>>,
   hasUnsentDraftByRoomId: Readonly<Record<string, boolean>>,
-  fallbackRoom: FallbackRoomDescriptor,
+  fallbackRoom: FallbackRoomDescriptor | null,
 ): readonly DeskRailRoomSummary[] {
   if (rooms.length > 0) {
     return rooms.map((room) => {
@@ -717,6 +732,9 @@ function buildDeskRailRooms(
         has_draft: Boolean(hasUnsentDraftByRoomId[room.room_id]),
       };
     });
+  }
+  if (!fallbackRoom) {
+    return [];
   }
   return [
     {
@@ -978,9 +996,10 @@ function RoomsWorkspaceRoomHost(props: RoomsWorkspaceRoomHostProps) {
 
 interface MultiRoomWorkspaceViewProps extends SharedRoomsBridgeProps, SharedRuntimeBridgeProps {
   readonly productName: string;
-  readonly initialRoomId: string;
-  readonly initialSnapshot: NonNullable<LastRoomState["snapshot"]>;
+  readonly initialRoomId: string | null;
+  readonly initialSnapshot: NonNullable<LastRoomState["snapshot"]> | null;
   readonly initialIsNightWireEnriched: boolean;
+  readonly roomsLoading: boolean;
   readonly principalId?: string | null;
   readonly assetState?: ShellAssetState;
   readonly nightWireOptions?: NightWireAppOptions;
@@ -995,6 +1014,7 @@ function MultiRoomWorkspaceView({
   initialRoomId,
   initialSnapshot,
   initialIsNightWireEnriched,
+  roomsLoading,
   principalId,
   rooms,
   activeRoomId,
@@ -1043,25 +1063,41 @@ function MultiRoomWorkspaceView({
   const activeDetail =
     activeRoomDetail?.room.room_id === effectiveActiveRoomId ? activeRoomDetail : null;
 
-  const fallbackRoom = createFallbackRoomDescriptor(initialRoomId, initialSnapshot.room);
+  const fallbackRoom =
+    initialRoomId !== null && initialSnapshot !== null
+      ? createFallbackRoomDescriptor(initialRoomId, initialSnapshot.room)
+      : null;
 
   const activeProfile: "night_wire" | "general" =
     activeDetail?.room.profile ??
     activeSummary?.profile ??
-    (effectiveActiveRoomId === initialRoomId ? fallbackRoom.profile : "general");
+    (effectiveActiveRoomId !== null && effectiveActiveRoomId === initialRoomId && fallbackRoom
+      ? fallbackRoom.profile
+      : "general");
 
-  const isSameInitialRoom = effectiveActiveRoomId === initialRoomId;
+  const isSameInitialRoom =
+    initialRoomId !== null && effectiveActiveRoomId === initialRoomId;
+  const initialHasLegacyContent =
+    initialSnapshot !== null &&
+    (initialSnapshot.contributions.length > 0 || initialSnapshot.artifacts.length > 0);
   const useNightWireDeskLayout =
-    activeProfile === "night_wire" && (isSameInitialRoom ? initialIsNightWireEnriched : true);
+    effectiveActiveRoomId !== null &&
+    activeProfile === "night_wire" &&
+    (isSameInitialRoom ? initialIsNightWireEnriched || !initialHasLegacyContent : true);
   const useBaselineFallbackShell =
-    activeProfile === "night_wire" && isSameInitialRoom && !initialIsNightWireEnriched;
+    effectiveActiveRoomId !== null &&
+    activeProfile === "night_wire" &&
+    isSameInitialRoom &&
+    !initialIsNightWireEnriched &&
+    initialHasLegacyContent &&
+    initialSnapshot !== null;
 
   useEffect(() => {
     onPendingApprovalCountChange?.(pendingApprovalCount);
   }, [onPendingApprovalCountChange, pendingApprovalCount]);
 
   useEffect(() => {
-    if (!useBaselineFallbackShell) {
+    if (!useBaselineFallbackShell || initialRoomId === null || initialSnapshot === null) {
       return;
     }
     onActiveRoomChange?.({
@@ -1073,8 +1109,7 @@ function MultiRoomWorkspaceView({
     });
   }, [
     initialRoomId,
-    initialSnapshot.room.revision,
-    initialSnapshot.room.title,
+    initialSnapshot,
     onActiveRoomChange,
     principalId,
     useBaselineFallbackShell,
@@ -1123,6 +1158,9 @@ function MultiRoomWorkspaceView({
   };
 
   const handleCreateInvitation = async (request: InviteCreatePayload) => {
+    if (!effectiveActiveRoomId) {
+      return;
+    }
     setDialogSubmitting(true);
     setDialogError(null);
     try {
@@ -1142,9 +1180,46 @@ function MultiRoomWorkspaceView({
     fallbackRoom,
   );
 
+  const resolvedFallbackRoom =
+    fallbackRoom ??
+    (effectiveActiveRoomId !== null
+      ? createSummaryFallbackRoomDescriptor(
+          effectiveActiveRoomId,
+          activeDetail?.room.title ?? activeSummary?.title ?? effectiveActiveRoomId,
+          activeProfile,
+          Number(activeDetail?.room.revision ?? activeSummary?.revision ?? 1),
+        )
+      : null);
+
   return (
     <>
-      {useBaselineFallbackShell ? (
+      {effectiveActiveRoomId === null ? (
+        roomsLoading ? (
+          <NightWireShell
+            productName={productName}
+            state={{ status: "loading", roomId: null, snapshot: null, notice: null }}
+            assetState={assetState}
+            privacyTrigger={privacyTrigger}
+          />
+        ) : (
+          <RoomsWorkspaceLayout
+            productName={productName}
+            rooms={[]}
+            activeRoomId={null}
+            activeRoomTitle="Choose or create a room"
+            activeRoomProfile="general"
+            activeRoomKind="persistent"
+            activeRoomStatus="active"
+            activeRoomMode="synthetic"
+            members={[]}
+            contributions={[]}
+            evidence={[]}
+            onSelectRoom={onSelectRoom}
+            onOpenCreateRoom={handleOpenCreateRoom}
+            privacyTrigger={privacyTrigger}
+          />
+        )
+      ) : useBaselineFallbackShell && initialRoomId !== null && initialSnapshot !== null ? (
         <NightWireShell
           productName={productName}
           state={{
@@ -1162,7 +1237,10 @@ function MultiRoomWorkspaceView({
           roomId={effectiveActiveRoomId}
           principalId={principalId}
           initialSnapshot={
-            isSameInitialRoom && isNightWireWorkspaceSnapshot(initialSnapshot, initialRoomId)
+            isSameInitialRoom &&
+            initialRoomId !== null &&
+            initialSnapshot !== null &&
+            isNightWireWorkspaceSnapshot(initialSnapshot, initialRoomId)
               ? initialSnapshot
               : null
           }
@@ -1199,7 +1277,10 @@ function MultiRoomWorkspaceView({
           activeRoomId={effectiveActiveRoomId}
           principalId={principalId}
           initialSnapshot={
-            isSameInitialRoom && isNightWireWorkspaceSnapshot(initialSnapshot, initialRoomId)
+            isSameInitialRoom &&
+            initialRoomId !== null &&
+            initialSnapshot !== null &&
+            isNightWireWorkspaceSnapshot(initialSnapshot, initialRoomId)
               ? initialSnapshot
               : null
           }
@@ -1230,7 +1311,15 @@ function MultiRoomWorkspaceView({
           onRefreshApprovals={onRefreshApprovals}
           onCancelRun={onCancelRun}
           onRefreshRuntimeState={onRefreshRuntimeState}
-          fallbackRoom={fallbackRoom}
+          fallbackRoom={
+            resolvedFallbackRoom ??
+            createSummaryFallbackRoomDescriptor(
+              effectiveActiveRoomId,
+              effectiveActiveRoomId,
+              activeProfile,
+              1,
+            )
+          }
           nightWireOptions={nightWireOptions}
           privacyTrigger={privacyTrigger}
           onOpenCreateRoom={handleOpenCreateRoom}
@@ -1258,7 +1347,12 @@ function MultiRoomWorkspaceView({
       <RoomInviteDialog
         open={inviteDialogOpen}
         mode="create"
-        roomTitle={activeDetail?.room.title ?? activeSummary?.title ?? fallbackRoom.title}
+        roomTitle={
+          activeDetail?.room.title ??
+          activeSummary?.title ??
+          resolvedFallbackRoom?.title ??
+          "Room"
+        }
         rosterRevision={activeDetail?.policy.roster_revision ?? 1}
         submitting={dialogSubmitting}
         error={dialogError}
@@ -1271,9 +1365,10 @@ function MultiRoomWorkspaceView({
 
 interface MultiRoomRuntimeHostProps extends SharedRoomsBridgeProps {
   readonly productName: string;
-  readonly initialRoomId: string;
-  readonly initialSnapshot: NonNullable<LastRoomState["snapshot"]>;
+  readonly initialRoomId: string | null;
+  readonly initialSnapshot: NonNullable<LastRoomState["snapshot"]> | null;
   readonly initialIsNightWireEnriched: boolean;
+  readonly roomsLoading: boolean;
   readonly principalId?: string | null;
   readonly assetState?: ShellAssetState;
   readonly nightWireOptions?: NightWireAppOptions;
@@ -1289,13 +1384,15 @@ function MultiRoomRuntimeHost(props: MultiRoomRuntimeHostProps) {
   const activeProfile =
     props.activeRoomDetail?.room.profile ??
     activeSummary?.profile ??
-    (activeRoomId === props.initialRoomId ? props.initialSnapshot.room.profile : "general");
-  const useRoomsStream = activeProfile === "general";
+    (activeRoomId !== null && activeRoomId === props.initialRoomId && props.initialSnapshot
+      ? props.initialSnapshot.room.profile
+      : "general");
+  const useRoomsStream = activeRoomId !== null && activeProfile === "general";
 
   const runtimeState = useRuntimeControls({
     roomId: activeRoomId,
     baseUrl: props.nightWireOptions?.baseUrl,
-    autoLoad: true,
+    autoLoad: activeRoomId !== null,
     autoConnectStream: useRoomsStream,
     onAuthorizationLost: props.onAuthorizationLost,
   });
@@ -1320,8 +1417,8 @@ function MultiRoomRuntimeHost(props: MultiRoomRuntimeHostProps) {
 
 interface MultiRoomWorkspaceHostProps {
   readonly productName: string;
-  readonly initialRoomId: string;
-  readonly initialSnapshot: NonNullable<LastRoomState["snapshot"]>;
+  readonly initialRoomId: string | null;
+  readonly initialSnapshot: NonNullable<LastRoomState["snapshot"]> | null;
   readonly initialIsNightWireEnriched: boolean;
   readonly principalId?: string | null;
   readonly resolvedPrincipalId: string | null;
@@ -1363,7 +1460,7 @@ function MultiRoomWorkspaceHost({
   const roomsState = useRoomsWorkspace({
     principalId: roomsPrincipalId,
     baseUrl: nightWireOptions?.baseUrl,
-    initialActiveRoomId: initialRoomId,
+    initialActiveRoomId: initialRoomId ?? undefined,
     autoLoad: true,
     onAuthorizationLost,
   });
@@ -1374,6 +1471,7 @@ function MultiRoomWorkspaceHost({
       initialRoomId={initialRoomId}
       initialSnapshot={initialSnapshot}
       initialIsNightWireEnriched={initialIsNightWireEnriched}
+      roomsLoading={roomsState.loading}
       principalId={deskPrincipalId}
       rooms={roomsState.rooms}
       activeRoomId={roomsState.activeRoomId}
@@ -1404,8 +1502,8 @@ function MultiRoomWorkspaceHost({
 
 interface MultiRoomPrincipalResolverProps {
   readonly productName: string;
-  readonly initialRoomId: string;
-  readonly initialSnapshot: NonNullable<LastRoomState["snapshot"]>;
+  readonly initialRoomId: string | null;
+  readonly initialSnapshot: NonNullable<LastRoomState["snapshot"]> | null;
   readonly initialIsNightWireEnriched: boolean;
   readonly principalId?: string | null;
   readonly resolvedPrincipalId: string | null;
@@ -1477,27 +1575,35 @@ export function TerminalQAppView({
   onPendingApprovalCountChange,
   onAuthorizationLost,
 }: TerminalQAppViewProps) {
-  if (state.status === "ready") {
-    if (enableMultiRoom) {
-      const isEnriched = isNightWireWorkspaceSnapshot(state.snapshot, state.roomId);
-      return (
-        <MultiRoomPrincipalResolver
-          productName={productName}
-          initialRoomId={state.roomId}
-          initialSnapshot={state.snapshot}
-          initialIsNightWireEnriched={isEnriched}
-          principalId={principalId}
-          resolvedPrincipalId={resolvedPrincipalId}
-          assetState={assetState}
-          nightWireOptions={nightWireOptions}
-          privacyTrigger={privacyTrigger}
-          onActiveRoomChange={onActiveRoomChange}
-          onPendingApprovalCountChange={onPendingApprovalCountChange}
-          onAuthorizationLost={onAuthorizationLost}
-        />
-      );
-    }
+  if (
+    enableMultiRoom &&
+    (state.status === "ready" || state.status === "empty" || state.status === "unavailable")
+  ) {
+    const initialRoomId = state.status === "ready" ? state.roomId : null;
+    const initialSnapshot = state.status === "ready" ? state.snapshot : null;
+    const isEnriched =
+      initialRoomId !== null && initialSnapshot !== null
+        ? isNightWireWorkspaceSnapshot(initialSnapshot, initialRoomId)
+        : false;
+    return (
+      <MultiRoomPrincipalResolver
+        productName={productName}
+        initialRoomId={initialRoomId}
+        initialSnapshot={initialSnapshot}
+        initialIsNightWireEnriched={isEnriched}
+        principalId={principalId}
+        resolvedPrincipalId={resolvedPrincipalId}
+        assetState={assetState}
+        nightWireOptions={nightWireOptions}
+        privacyTrigger={privacyTrigger}
+        onActiveRoomChange={onActiveRoomChange}
+        onPendingApprovalCountChange={onPendingApprovalCountChange}
+        onAuthorizationLost={onAuthorizationLost}
+      />
+    );
+  }
 
+  if (state.status === "ready") {
     if (isNightWireWorkspaceSnapshot(state.snapshot, state.roomId)) {
       return (
         <NightWireWorkspace

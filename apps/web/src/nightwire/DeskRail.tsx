@@ -205,7 +205,7 @@ function resolveActivityText(
 
 interface DeskRailViewProps extends DeskRailProps {
   readonly railBaseId: string;
-  readonly uncontrolledRailTab: "desk" | "rooms";
+  readonly uncontrolledRailTab: "desk" | "rooms" | null;
   readonly onUncontrolledRailTabChange: (tab: "desk" | "rooms") => void;
   readonly onRailTabButtonRef: (tab: "desk" | "rooms", element: HTMLButtonElement | null) => void;
   readonly onFocusRailTab: (tab: "desk" | "rooms") => void;
@@ -257,8 +257,12 @@ function DeskRailView({
   const { label: openedLabel, dateTime: openedDateTime } = formatSessionOpenedUtc(openedAt);
 
   const showDualModeTabs = rooms !== undefined || onOpenCreateRoom !== undefined;
-  const resolvedRailTab = showDualModeTabs ? (activeRailTab ?? uncontrolledRailTab) : "desk";
   const roomList = rooms ?? [];
+  const defaultRailTab: "desk" | "rooms" =
+    !loading && agents.length === 0 && roomList.length > 0 ? "rooms" : "desk";
+  const resolvedRailTab = showDualModeTabs
+    ? (activeRailTab ?? uncontrolledRailTab ?? defaultRailTab)
+    : "desk";
 
   const handleChooseRailTab = (nextTab: "desk" | "rooms") => {
     if (onSelectRailTab) {
@@ -566,7 +570,7 @@ function DeskRailView({
 
 export function DeskRail(props: DeskRailProps) {
   const railBaseId = useId();
-  const [uncontrolledRailTab, setUncontrolledRailTab] = useState<"desk" | "rooms">("desk");
+  const [uncontrolledRailTab, setUncontrolledRailTab] = useState<"desk" | "rooms" | null>(null);
   const railTabRefs = useRef<Partial<Record<"desk" | "rooms", HTMLButtonElement | null>>>({});
 
   const handleRailTabButtonRef = useCallback(

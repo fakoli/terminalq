@@ -176,6 +176,10 @@ function unreadMapFromRooms(rooms: readonly RoomSummary[]): Record<string, Unrea
   return map;
 }
 
+function isActiveRoom(room: RoomSummary): boolean {
+  return room.room_status !== "archived" && room.room_status !== "expired";
+}
+
 function pickInitialRoomId(
   rooms: readonly RoomSummary[],
   explicitId: Identifier | null | undefined,
@@ -183,8 +187,23 @@ function pickInitialRoomId(
   if (explicitId !== undefined) {
     return explicitId;
   }
-  const lastSelected = rooms.find((room) => room.last_selected);
-  return lastSelected?.room_id ?? rooms[0]?.room_id ?? null;
+  const lastSelected = rooms.find((room) => room.last_selected && isActiveRoom(room));
+  if (lastSelected) {
+    return lastSelected.room_id;
+  }
+  // Automatically start in the user's private active Night Wire room by default,
+  // falling back to the first active owned room, then any active room.
+  const privateNightWire = rooms.find(
+    (room) => room.profile === "night_wire" && room.role === "owner" && isActiveRoom(room),
+  );
+  if (privateNightWire) {
+    return privateNightWire.room_id;
+  }
+  const activeOwned = rooms.find((room) => room.role === "owner" && isActiveRoom(room));
+  if (activeOwned) {
+    return activeOwned.room_id;
+  }
+  return rooms.find(isActiveRoom)?.room_id ?? rooms[0]?.room_id ?? null;
 }
 
 function summaryFromDetail(detail: RoomDetail, lastSelected: boolean): RoomSummary {

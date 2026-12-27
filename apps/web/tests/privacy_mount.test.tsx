@@ -1495,4 +1495,217 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
     });
     expect(emittedForMember).not.toContain("prn_owner_human");
   });
+
+  it("auto-enters the user's private default room with a visible left rooms list when no last room is saved", async () => {
+    const sseStreams: Array<{ readonly close: () => void }> = [];
+    const emptyNightWireSnapshot = {
+      room: {
+        room_id: "room_night_wire",
+        title: "Night Wire",
+        profile: "night_wire",
+        owner_principal_id: "prn_owner_human",
+        revision: 1,
+        created_at: "2026-01-10T09:00:00Z",
+      },
+      mode: "synthetic",
+      synthetic: true,
+      revision: 1,
+      watermark: {
+        event_seq: 1,
+        captured_at: "2026-01-10T09:00:00Z",
+      },
+      participants: [
+        {
+          principal_id: "prn_owner_human",
+          kind: "human",
+          display_name: "Demo Owner",
+          handle: "@owner",
+          role: "owner",
+          specialty: null,
+          status: "active",
+          joined_at: "2026-01-10T09:00:00Z",
+        },
+      ],
+      contributions: [],
+      artifacts: [],
+      evidence: [],
+      counts: {
+        participants: 1,
+        human_participants: 1,
+        bot_participants: 0,
+        contributions: 0,
+        messages: 0,
+        dispatches: 0,
+        syntheses: 0,
+        evidence_items: 0,
+        dissent_items: 0,
+      },
+      generated_at: "2026-01-10T09:00:00Z",
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/api/v1/session")) {
+        return jsonResponse(goldenSession, 200);
+      }
+      if (url.endsWith("/api/v1/preferences")) {
+        return jsonResponse(
+          {
+            ...goldenPreferences,
+            last_selected_room_id: null,
+            last_selected_status: "none",
+          },
+          200,
+        );
+      }
+      if (url.endsWith("/api/v1/rooms")) {
+        return jsonResponse(
+          {
+            rooms: [
+              {
+                room_id: "room_night_wire",
+                title: "Night Wire",
+                profile: "night_wire",
+                revision: 1,
+                role: "owner",
+                room_role: "owner",
+                room_kind: "persistent",
+                room_status: "active",
+                participant_count: 1,
+                contribution_count: 0,
+                last_selected: false,
+                updated_at: "2026-01-10T09:00:00Z",
+              },
+            ],
+          },
+          200,
+        );
+      }
+      if (url.endsWith("/api/v1/rooms/room_night_wire")) {
+        return jsonResponse(
+          {
+            room: {
+              room_id: "room_night_wire",
+              title: "Night Wire",
+              profile: "night_wire",
+              owner_principal_id: "prn_owner_human",
+              revision: 1,
+              created_at: "2026-01-10T09:00:00Z",
+              room_kind: "persistent",
+              room_status: "active",
+            },
+            policy: {
+              room_id: "room_night_wire",
+              roster_revision: 1,
+              visibility: "private",
+              allow_member_invites: false,
+            },
+            members: [
+              {
+                principal_id: "prn_owner_human",
+                kind: "human",
+                display_name: "Demo Owner",
+                handle: "@owner",
+                role: "owner",
+                status: "active",
+                joined_at: "2026-01-10T09:00:00Z",
+              },
+            ],
+          },
+          200,
+        );
+      }
+      if (url.endsWith("/api/v1/rooms/room_night_wire/snapshot")) {
+        return jsonResponse(emptyNightWireSnapshot, 200);
+      }
+      if (url.includes("/api/v1/rooms/room_night_wire/events")) {
+        const controlled = createControlledSseResponse();
+        sseStreams.push(controlled);
+        return controlled.response;
+      }
+      if (url.endsWith("/api/v1/rooms/room_night_wire/draft")) {
+        return jsonResponse({ room_id: "room_night_wire", body: "", updated_at: null }, 200);
+      }
+      if (url.endsWith("/api/v1/rooms/room_night_wire/reading-position")) {
+        return jsonResponse(
+          { room_id: "room_night_wire", last_read_event_seq: 0, updated_at: null },
+          200,
+        );
+      }
+      if (url.endsWith("/api/v1/rooms/room_night_wire/presence")) {
+        return jsonResponse({ room_id: "room_night_wire", items: [] }, 200);
+      }
+      if (url.endsWith("/api/v1/rooms/room_night_wire/bots")) {
+        return jsonResponse({ items: [] }, 200);
+      }
+      if (url.endsWith("/api/v1/rooms/room_night_wire/runs")) {
+        return jsonResponse({ room_id: "room_night_wire", items: [] }, 200);
+      }
+      if (url.endsWith("/api/v1/rooms/room_night_wire/tool-calls")) {
+        return jsonResponse({ items: [] }, 200);
+      }
+      if (url.endsWith("/api/v1/me/approvals")) {
+        return jsonResponse({ principal_id: "prn_owner_human", items: [] }, 200);
+      }
+      if (url.includes("/api/v1/memories")) {
+        return jsonResponse(goldenMemories, 200);
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App productName="TerminalQ" />);
+
+    const roomsTab = await screen.findByRole("tab", { name: /^ROOMS · 1$/ });
+    await waitFor(() => {
+      expect(roomsTab.getAttribute("aria-selected")).toBe("true");
+    });
+    const activeRoomButton = await screen.findByRole("button", { name: /Night Wire/i });
+    expect(activeRoomButton.getAttribute("data-room-id")).toBe("room_night_wire");
+    expect(activeRoomButton.getAttribute("aria-current")).toBe("page");
+    expect(screen.queryByText("No saved room is selected.")).toBeNull();
+    expect(screen.getByTestId("rail-new-room-button")).toBeTruthy();
+    expect(screen.getByTestId("masthead-privacy-button")).toBeTruthy();
+
+    for (const stream of sseStreams) {
+      stream.close();
+    }
+  });
+
+  it("renders the rooms workspace with a + NEW trigger instead of a dead-end empty shell when zero rooms exist", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/api/v1/session")) {
+        return jsonResponse(goldenSession, 200);
+      }
+      if (url.endsWith("/api/v1/preferences")) {
+        return jsonResponse(
+          {
+            ...goldenPreferences,
+            last_selected_room_id: null,
+            last_selected_status: "none",
+          },
+          200,
+        );
+      }
+      if (url.endsWith("/api/v1/rooms")) {
+        return jsonResponse({ rooms: [] }, 200);
+      }
+      if (url.endsWith("/api/v1/me/approvals")) {
+        return jsonResponse({ principal_id: "prn_owner_human", items: [] }, 200);
+      }
+      if (url.includes("/api/v1/memories")) {
+        return jsonResponse(goldenMemories, 200);
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App productName="TerminalQ" />);
+
+    await screen.findByTestId("rooms-workspace-layout");
+    expect(screen.queryByText("No saved room is selected.")).toBeNull();
+    expect(screen.getByTestId("open-create-room-button")).toBeTruthy();
+    expect(screen.getByTestId("rooms-count").textContent).toBe("0 rooms");
+  });
 });
