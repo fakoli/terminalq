@@ -272,12 +272,6 @@ where
         CacheLookup::Miss => None,
     };
 
-    let _epoch = cache
-        .revocation_bus()
-        .verify_key_durable(&cache_key, ctx.now)
-        .await
-        .map_err(CachedFetchError::Revoked)?;
-
     let response = match http.execute(&request).await {
         Ok(resp) => resp,
         Err(http_err) => {

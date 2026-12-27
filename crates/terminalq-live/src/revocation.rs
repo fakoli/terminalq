@@ -22,7 +22,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use terminalq_domain::identity::PrincipalId;
-use terminalq_runtime::revocation_bus::RevocationBus as RuntimeRevocationBus;
+use terminalq_runtime::revocation_bus::{
+    RevocationBus as RuntimeRevocationBus, RevocationError as RuntimeRevocationError,
+};
 use thiserror::Error;
 
 use crate::cache::{AdapterCacheKey, RevocationBus, RevocationEvent, RevocationReason};
@@ -215,7 +217,7 @@ impl SqliteRevocationStore {
         binding_id: &str,
         revoked_at: DateTime<Utc>,
     ) -> Result<RevocationEvent, RevocationStoreError> {
-        let binding_id = normalize_non_empty(binding_id, "binding_id")?;
+        let binding_id = normalize_prefixed_binding_id(binding_id)?;
         let owner_principal_id = normalize_non_empty(owner_principal_id, "owner_principal_id")?;
         let revoked_at_str = format_utc(revoked_at);
 
@@ -429,7 +431,8 @@ impl SqliteRevocationStore {
             .await
             .map_err(map_store_err)?;
             if let Some(row) = binding_row {
-                let row_epoch_opt: Option<i64> = row.get("revocation_epoch");
+                let row_epoch_opt: Option<i64> =
+                    row.try_get("revocation_epoch").map_err(map_store_err)?;
                 let rev_epoch = row_epoch_opt
                     .and_then(|v| u64::try_from(v).ok())
                     .filter(|&v| v >= 1)
@@ -451,8 +454,8 @@ impl SqliteRevocationStore {
         .await
         .map_err(map_store_err)?;
         if let Some(row) = floor_row {
-            let min_pv_i64: i64 = row.get("min_policy_version");
-            let rev_epoch_i64: i64 = row.get("revocation_epoch");
+            let min_pv_i64: i64 = row.try_get("min_policy_version").map_err(map_store_err)?;
+            let rev_epoch_i64: i64 = row.try_get("revocation_epoch").map_err(map_store_err)?;
             let min_pv = i64_to_positive_u64(min_pv_i64, "min_policy_version").map_err(|err| {
                 RevocationReason::RevocationStoreUnavailable {
                     detail: err.to_string(),
@@ -504,10 +507,10 @@ impl SqliteRevocationStore {
 
         let mut bindings_by_id: BTreeMap<String, PersistedRevokedBinding> = BTreeMap::new();
         for row in binding_rows {
-            let binding_id: String = row.get("binding_id");
-            let owner_principal_id: String = row.get("owner_principal_id");
-            let revoked_at_raw: String = row.get("revoked_at");
-            let row_epoch_opt: Option<i64> = row.get("revocation_epoch");
+            let binding_id: String = row.try_get("binding_id")?;
+            let owner_principal_id: String = row.try_get("owner_principal_id")?;
+            let revoked_at_raw: String = row.try_get("revoked_at")?;
+            let row_epoch_opt: Option<i64> = row.try_get("revocation_epoch")?;
             let revoked_at =
                 parse_rfc3339_utc(&revoked_at_raw, "live_revoked_bindings.revoked_at")?;
             let revocation_epoch = match row_epoch_opt {
@@ -535,9 +538,9 @@ impl SqliteRevocationStore {
         .await?;
         let mut revoked_principals = Vec::with_capacity(principal_rows.len());
         for row in principal_rows {
-            let principal_id: String = row.get("principal_id");
-            let rev_epoch_i64: i64 = row.get("revocation_epoch");
-            let revoked_at_raw: String = row.get("revoked_at");
+            let principal_id: String = row.try_get("principal_id")?;
+            let rev_epoch_i64: i64 = row.try_get("revocation_epoch")?;
+            let revoked_at_raw: String = row.try_get("revoked_at")?;
             let revocation_epoch =
                 i64_to_positive_u64(rev_epoch_i64, "live_revoked_principals.revocation_epoch")?;
             let revoked_at =
@@ -559,10 +562,10 @@ impl SqliteRevocationStore {
         .await?;
         let mut policy_version_floors = Vec::with_capacity(floor_rows.len());
         for row in floor_rows {
-            let principal_id: String = row.get("principal_id");
-            let min_pv_i64: i64 = row.get("min_policy_version");
-            let rev_epoch_i64: i64 = row.get("revocation_epoch");
-            let updated_at_raw: String = row.get("updated_at");
+            let principal_id: String = row.try_get("principal_id")?;
+            let min_pv_i64: i64 = row.try_get("min_policy_version")?;
+            let rev_epoch_i64: i64 = row.try_get("revocation_epoch")?;
+            let updated_at_raw: String = row.try_get("updated_at")?;
             let min_policy_version =
                 i64_to_positive_u64(min_pv_i64, "live_policy_version_floors.min_policy_version")?;
             let revocation_epoch =
@@ -603,26 +606,60 @@ impl SqliteRevocationStore {
 
     /// Hydrates a `terminalq-runtime` [`RuntimeRevocationBus`] from durable SQLite
     /// revocation state across server restarts.
+    ///
+    /// Fails closed on any unparseable identifier or rejected revocation replay
+    /// (allowing only idempotent `PolicyVersionRegression` when re-hydrating an
+    /// already-advanced bus).
     pub async fn hydrate_runtime_bus(
         &self,
         runtime_bus: &RuntimeRevocationBus,
     ) -> Result<u64, RevocationStoreError> {
         let snapshot = self.load_snapshot().await?;
         for binding in &snapshot.revoked_bindings {
-            let _ = runtime_bus.revoke_service_binding(&binding.binding_id, binding.revoked_at);
+            runtime_bus
+                .revoke_service_binding(&binding.binding_id, binding.revoked_at)
+                .map_err(|err| {
+                    RevocationStoreError::CorruptState(format!(
+                        "failed to hydrate revoked service binding {:?}: {err}",
+                        binding.binding_id
+                    ))
+                })?;
         }
         for principal in &snapshot.revoked_principals {
-            if let Ok(parsed) = PrincipalId::parse(&principal.principal_id) {
-                let _ = runtime_bus.revoke_principal(&parsed, principal.revoked_at);
-            }
+            let parsed = PrincipalId::parse(&principal.principal_id).map_err(|err| {
+                RevocationStoreError::CorruptState(format!(
+                    "invalid persisted revoked principal_id {:?}: {err}",
+                    principal.principal_id
+                ))
+            })?;
+            runtime_bus
+                .revoke_principal(&parsed, principal.revoked_at)
+                .map_err(|err| {
+                    RevocationStoreError::CorruptState(format!(
+                        "failed to hydrate revoked principal {:?}: {err}",
+                        principal.principal_id
+                    ))
+                })?;
         }
         for floor in &snapshot.policy_version_floors {
-            if let Ok(parsed) = PrincipalId::parse(&floor.principal_id) {
-                let _ = runtime_bus.advance_policy_version(
-                    &parsed,
-                    floor.min_policy_version,
-                    floor.updated_at,
-                );
+            let parsed = PrincipalId::parse(&floor.principal_id).map_err(|err| {
+                RevocationStoreError::CorruptState(format!(
+                    "invalid persisted policy_version_floor principal_id {:?}: {err}",
+                    floor.principal_id
+                ))
+            })?;
+            match runtime_bus.advance_policy_version(
+                &parsed,
+                floor.min_policy_version,
+                floor.updated_at,
+            ) {
+                Ok(_) | Err(RuntimeRevocationError::PolicyVersionRegression { .. }) => {}
+                Err(err) => {
+                    return Err(RevocationStoreError::CorruptState(format!(
+                        "failed to hydrate policy_version_floor for {:?}: {err}",
+                        floor.principal_id
+                    )));
+                }
             }
         }
         Ok(snapshot.epoch)
@@ -652,6 +689,37 @@ async fn advance_epoch_in_tx(
         ));
     };
     i64_to_positive_u64(epoch_i64, "live_revocation_state.epoch")
+}
+
+fn normalize_prefixed_binding_id(raw: &str) -> Result<String, RevocationStoreError> {
+    let trimmed = normalize_non_empty(raw, "binding_id")?;
+    let Some((prefix, rest)) = trimmed.split_once('_') else {
+        return Err(RevocationStoreError::InvalidIdentifier {
+            field: "binding_id",
+            reason: "identifier must match ^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+        });
+    };
+    let prefix_ok = prefix
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase())
+        && prefix
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let rest_ok = rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'));
+    if !prefix_ok || !rest_ok {
+        return Err(RevocationStoreError::InvalidIdentifier {
+            field: "binding_id",
+            reason: "identifier must match ^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$",
+        });
+    }
+    Ok(trimmed)
 }
 
 fn normalize_non_empty(raw: &str, field: &'static str) -> Result<String, RevocationStoreError> {

@@ -36,11 +36,12 @@ use terminalq_live::adapters::{
     MarketQuote, parse_fred_series_json,
 };
 use terminalq_live::{
-    BoundedHttpClient, ConflictLedgerConfig, DenyAllDisclosureVerifier, DisclosureBarrier,
-    DisclosureGateOutcome, GroundingAuthority, GroundingDiscrepancy, HttpClientConfig,
-    LedgerArtifactStatus, LiveAccessContext, LiveObservationBatch, NumericUnit, RevocationBus,
-    RevocationReason, RevocationStoreError, SqliteRevocationStore, aggregate_conflict_ledger,
-    extract_numeric_tokens, parse_dispatch_draft_from_contribution, validate_dispatch_draft,
+    AdapterCacheKey, BoundedHttpClient, ConflictLedgerConfig, DenyAllDisclosureVerifier,
+    DisclosureBarrier, DisclosureGateOutcome, GroundingAuthority, GroundingDiscrepancy,
+    HttpClientConfig, LedgerArtifactStatus, LiveAccessContext, LiveObservationBatch, NumericUnit,
+    RevocationBus, RevocationReason, RevocationStoreError, SqliteRevocationStore,
+    aggregate_conflict_ledger, extract_numeric_tokens, parse_dispatch_draft_from_contribution,
+    validate_dispatch_draft,
 };
 use terminalq_runtime::revocation_bus::{
     DisclosureAudienceScope, RevocationBus as RuntimeRevocationBus,
@@ -1072,4 +1073,349 @@ fn grounding_extracts_unit_suffixes_and_rejects_mismatched_partial_suffixes_and_
         "valid draft with exact suffixes and subject binding must pass: {:?}",
         rep_valid.discrepancies
     );
+}
+
+// ===========================================================================
+// Round 2 Regressions (F1, F2, F3): Non-panicking decode, fail-closed runtime
+// hydration, uppercase prose headings, 1-letter & dotted ticker subject binding
+// ===========================================================================
+
+#[tokio::test]
+async fn corrupt_or_null_revocation_columns_fail_closed_without_panicking() {
+    let dir = TempDir::new("revocation-corrupt-columns");
+    let db_path = dir.file("corrupt.sqlite3");
+
+    let store = SqliteRevocationStore::open(&db_path)
+        .await
+        .expect("open durable revocation store");
+
+    // 1. Recreate `live_policy_version_floors` without NOT NULL / CHECK constraints
+    //    and inject a NULL `min_policy_version` so row decoding fails cleanly via `try_get`.
+    sqlx::query("DROP TABLE live_policy_version_floors")
+        .execute(store.pool())
+        .await
+        .expect("drop floors table");
+    sqlx::query(
+        "CREATE TABLE live_policy_version_floors (
+            principal_id TEXT,
+            min_policy_version INTEGER,
+            revocation_epoch INTEGER,
+            updated_at TEXT
+        )",
+    )
+    .execute(store.pool())
+    .await
+    .expect("recreate permissive floors table");
+    sqlx::query(
+        "INSERT INTO live_policy_version_floors (principal_id, min_policy_version, revocation_epoch, updated_at)
+         VALUES ('usr_corrupt_1', NULL, 2, '2026-12-20T18:00:00Z')",
+    )
+    .execute(store.pool())
+    .await
+    .expect("insert null min_policy_version row");
+
+    let key = AdapterCacheKey::for_binding(
+        &principal("usr_corrupt_1"),
+        "bnd_corrupt_1",
+        1,
+        "fred_macro",
+        "series_id=DGS10",
+    )
+    .expect("valid cache key");
+
+    let verify_err = store
+        .verify_key_active(&key)
+        .await
+        .expect_err("NULL min_policy_version must fail closed without panicking");
+    assert!(matches!(
+        verify_err,
+        RevocationReason::RevocationStoreUnavailable { .. }
+    ));
+
+    let snap_err = store
+        .load_snapshot()
+        .await
+        .expect_err("load_snapshot must fail closed on NULL column without panicking");
+    assert!(
+        matches!(
+            snap_err,
+            RevocationStoreError::Storage(_) | RevocationStoreError::CorruptState(_)
+        ),
+        "expected Storage or CorruptState error, got {snap_err:?}"
+    );
+
+    // 2. Inject a NULL `revoked_at` TEXT column (which triggers sqlx UnexpectedNullError
+    //    inside `row.try_get::<String, _>` and would have panicked under `row.get`),
+    //    plus a corrupt non-integer string `revocation_epoch`.
+    sqlx::query("DELETE FROM live_policy_version_floors")
+        .execute(store.pool())
+        .await
+        .expect("clear floors table");
+    sqlx::query("DROP TABLE live_revoked_bindings")
+        .execute(store.pool())
+        .await
+        .expect("drop bindings table");
+    sqlx::query(
+        "CREATE TABLE live_revoked_bindings (
+            binding_id TEXT,
+            owner_principal_id TEXT,
+            revoked_at TEXT
+        )",
+    )
+    .execute(store.pool())
+    .await
+    .expect("recreate permissive bindings table");
+    sqlx::query("DROP TABLE live_revoked_binding_epochs")
+        .execute(store.pool())
+        .await
+        .expect("drop binding epochs table");
+    sqlx::query(
+        "CREATE TABLE live_revoked_binding_epochs (
+            binding_id TEXT,
+            owner_principal_id TEXT,
+            revocation_epoch TEXT,
+            revoked_at TEXT
+        )",
+    )
+    .execute(store.pool())
+    .await
+    .expect("recreate corrupt binding epochs table");
+    sqlx::query(
+        "INSERT INTO live_revoked_bindings (binding_id, owner_principal_id, revoked_at)
+         VALUES ('bnd_corrupt_1', 'usr_corrupt_1', NULL)",
+    )
+    .execute(store.pool())
+    .await
+    .expect("insert revoked binding with NULL revoked_at");
+    sqlx::query(
+        "INSERT INTO live_revoked_binding_epochs (binding_id, owner_principal_id, revocation_epoch, revoked_at)
+         VALUES ('bnd_corrupt_1', 'usr_corrupt_1', 'not_an_integer', '2026-12-20T18:00:00Z')",
+    )
+    .execute(store.pool())
+    .await
+    .expect("insert corrupt string epoch");
+
+    let binding_verify_err = store
+        .verify_key_active(&key)
+        .await
+        .expect_err("wrong-type revocation_epoch must fail closed without panicking");
+    assert!(matches!(
+        binding_verify_err,
+        RevocationReason::RevocationStoreUnavailable { .. }
+    ));
+
+    let binding_snap_err = store
+        .load_snapshot()
+        .await
+        .expect_err("load_snapshot must fail closed on NULL TEXT column without panicking");
+    assert!(matches!(binding_snap_err, RevocationStoreError::Storage(_)));
+}
+
+#[tokio::test]
+async fn hydrate_runtime_bus_fails_closed_on_corrupt_rows_and_handles_idempotent_rehydration() {
+    let dir = TempDir::new("revocation-hydrate-fail-closed");
+    let now = ts("2026-12-20T18:00:00Z");
+
+    // 1. Corrupt persisted `principal_id` in `live_revoked_principals` must fail closed.
+    let bad_principal_store = SqliteRevocationStore::open(&dir.file("bad_principal.sqlite3"))
+        .await
+        .expect("open bad principal store");
+    sqlx::query(
+        "INSERT INTO live_revoked_principals (principal_id, revocation_epoch, revoked_at)
+         VALUES ('INVALID PRINCIPAL!', 2, '2026-12-20T18:00:00Z')",
+    )
+    .execute(bad_principal_store.pool())
+    .await
+    .expect("insert corrupt principal row");
+
+    let err_principal = bad_principal_store
+        .hydrate_runtime_bus(&RuntimeRevocationBus::new())
+        .await
+        .expect_err("corrupt principal_id must fail closed instead of silently skipping");
+    assert!(matches!(
+        err_principal,
+        RevocationStoreError::CorruptState(_)
+    ));
+
+    // 2. Corrupt unprefixed `binding_id` in `live_revoked_bindings` must fail closed.
+    let bad_binding_store = SqliteRevocationStore::open(&dir.file("bad_binding.sqlite3"))
+        .await
+        .expect("open bad binding store");
+    sqlx::query(
+        "INSERT INTO live_revoked_bindings (binding_id, owner_principal_id, revoked_at)
+         VALUES ('notprefixed', 'usr_owner_1', '2026-12-20T18:00:00Z')",
+    )
+    .execute(bad_binding_store.pool())
+    .await
+    .expect("insert corrupt binding row");
+
+    let err_binding = bad_binding_store
+        .hydrate_runtime_bus(&RuntimeRevocationBus::new())
+        .await
+        .expect_err("corrupt binding_id rejected by RuntimeRevocationBus must fail closed");
+    assert!(matches!(err_binding, RevocationStoreError::CorruptState(_)));
+
+    // 3. Valid write rejects unprefixed binding_id consistently too.
+    let write_err = bad_binding_store
+        .revoke_service_binding("usr_owner_1", "notprefixed", now)
+        .await
+        .expect_err("unprefixed binding_id must be rejected at write time");
+    assert!(matches!(
+        write_err,
+        RevocationStoreError::InvalidIdentifier {
+            field: "binding_id",
+            ..
+        }
+    ));
+
+    // 4. Re-hydrating an already-advanced RuntimeRevocationBus (policy version already >= stored floor)
+    //    succeeds idempotently instead of failing on PolicyVersionRegression.
+    let valid_store = SqliteRevocationStore::open(&dir.file("idempotent.sqlite3"))
+        .await
+        .expect("open valid store");
+    valid_store
+        .advance_policy_version(&principal("usr_owner_1"), 3, now)
+        .await
+        .expect("persist floor 3");
+
+    let runtime_bus = RuntimeRevocationBus::new();
+    runtime_bus
+        .advance_policy_version(&principal("usr_owner_1"), 5, now)
+        .expect("advance runtime bus to 5");
+    let hydrated_epoch = valid_store
+        .hydrate_runtime_bus(&runtime_bus)
+        .await
+        .expect("re-hydrating lower persisted floor into advanced bus is idempotent");
+    assert_eq!(hydrated_epoch, 2);
+}
+
+#[test]
+fn grounding_handles_uppercase_prose_labels_and_one_letter_or_dotted_tickers() {
+    let now = ts("2026-12-20T18:00:00Z");
+    let obs_time = ts("2026-12-20T17:55:00Z");
+
+    let mut batch = LiveObservationBatch::new();
+    batch.quotes.push(quote_envelope(
+        "ev_quote_aapl_r2",
+        "market_quotes",
+        "AAPL",
+        224.18,
+        obs_time,
+        now,
+    ));
+    batch.quotes.push(quote_envelope(
+        "ev_quote_v_r2",
+        "market_quotes",
+        "V",
+        310.00,
+        obs_time,
+        now,
+    ));
+    batch.quotes.push(quote_envelope(
+        "ev_quote_f_r2",
+        "market_quotes",
+        "F",
+        11.20,
+        obs_time,
+        now,
+    ));
+    batch.quotes.push(quote_envelope(
+        "ev_quote_brkb_r2",
+        "market_quotes",
+        "BRK.B",
+        450.00,
+        obs_time,
+        now,
+    ));
+
+    let fred_payload =
+        parse_fred_series_json(real_fred_dgs10_with_holidays(), "DGS10", now).expect("parse FRED");
+    batch.macro_series.push(EvidenceEnvelope {
+        evidence_id: "ev_fred_dgs10_r2".to_string(),
+        provider_id: "fred_macro".to_string(),
+        provider_kind: LiveProviderKind::MacroFred,
+        source_name: "St. Louis Fed FRED".to_string(),
+        source_kind: EvidenceSourceKind::MarketData,
+        locator: "https://api.stlouisfed.org/fred/series/observations".to_string(),
+        query: "file_type=json&series_id=DGS10".to_string(),
+        observation_time: Some(fred_payload.observation_time),
+        retrieved_at: now,
+        freshness_status: EvidenceFreshnessStatus::Fresh,
+        cache_status: EvidenceCacheStatus::LiveFetch,
+        staleness_seconds: Some(66 * 3600),
+        diagnostic_code: None,
+        diagnostic_summary: None,
+        payload: Some(fred_payload),
+    });
+
+    let ledger = aggregate_conflict_ledger(&batch, &ConflictLedgerConfig::default(), now)
+        .expect("aggregate ledger");
+    let mandate = MandateConfig::new(RiskBand::Balanced, Horizon::TenYear, Coverage::Us);
+    let auth = GroundingAuthority::from_live_context(&batch, &ledger, mandate, None, false)
+        .expect("build grounding authority");
+
+    // 1. Valid grounded clauses with uppercase prose labels ("PRICE", "YIELD", "CLOSE", "TRIM")
+    //    or arbitrary uppercase heading words after a known subject MUST PASS!
+    let valid_labels_draft = parse_dispatch_draft_from_contribution(
+        NightWireAgent::Mara,
+        &json!({
+            "summary": "AAPL PRICE: $224.18; DGS10 YIELD: 4.24%.",
+            "observations": [
+                "AAPL CLOSE: $224.18 and AAPL MARKER: $224.18.",
+                "V trades at $310.00, F trades at $11.20, and BRK.B trades at $450.00."
+            ],
+            "interpretations": ["STANCE: neutral"],
+            "citations": [
+                "ev_quote_aapl_r2",
+                "ev_quote_v_r2",
+                "ev_quote_f_r2",
+                "ev_quote_brkb_r2",
+                "ev_fred_dgs10_r2"
+            ]
+        }),
+        false,
+        None,
+    )
+    .expect("parse valid labels draft");
+    let valid_rep = validate_dispatch_draft(&valid_labels_draft, &auth);
+    assert!(
+        valid_rep.passed,
+        "uppercase prose labels and valid 1-letter/dotted tickers must pass: {:?}",
+        valid_rep.discrepancies
+    );
+
+    // 2. Cross-ticker swaps on 1-letter (`V`, `F`) and dotted (`BRK.B`, unknown `BF.B`)
+    //    tickers MUST FAIL CLOSED as UngroundedNumber!
+    for swap_sentence in [
+        "V trades at $224.18.",
+        "F trades at $224.18.",
+        "BRK.B trades at $224.18.",
+        "BF.B trades at $224.18.",
+    ] {
+        let swap_draft = parse_dispatch_draft_from_contribution(
+            NightWireAgent::Mara,
+            &json!({
+                "summary": swap_sentence,
+                "observations": ["DGS10 YIELD: 4.24%."],
+                "interpretations": ["STANCE: neutral"],
+                "citations": ["ev_quote_aapl_r2", "ev_quote_v_r2", "ev_quote_f_r2", "ev_quote_brkb_r2", "ev_fred_dgs10_r2"]
+            }),
+            false,
+            None,
+        )
+        .expect("parse swap draft");
+        let rep = validate_dispatch_draft(&swap_draft, &auth);
+        assert!(
+            !rep.passed,
+            "cross-ticker swap {swap_sentence:?} must be rejected"
+        );
+        assert!(
+            rep.discrepancies.iter().any(|d| matches!(
+                d,
+                GroundingDiscrepancy::UngroundedNumber { raw_token, .. } if raw_token == "$224.18"
+            )),
+            "expected UngroundedNumber($224.18) for {swap_sentence:?}, got {:?}",
+            rep.discrepancies
+        );
+    }
 }
