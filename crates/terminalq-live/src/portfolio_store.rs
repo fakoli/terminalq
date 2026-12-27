@@ -594,6 +594,11 @@ impl LivePortfolioStore {
             wl.content_sha256 = wl.recompute_content_sha256();
         }
         let canonical_book_sha256 = request.book.recompute_content_sha256();
+        let legacy_v2_book_sha256 = if request.book.has_fx_provenance() {
+            None
+        } else {
+            Some(request.book.recompute_content_sha256_v2())
+        };
         request.book.content_sha256 = canonical_book_sha256.clone();
 
         // Semantic request fingerprint excludes wall-clock timestamps so transport
@@ -644,7 +649,7 @@ impl LivePortfolioStore {
                 access_mode: BindingAccessMode::ReadOnly,
                 automatic_bot_access: false,
                 automatic_room_access: false,
-                vault_ref: validated_vault_ref,
+                vault_ref: validated_vault_ref.clone(),
             },
             book: request.book,
         };
@@ -677,12 +682,42 @@ impl LivePortfolioStore {
             events: vec![event],
         };
 
-        let outcome = match self.mutations.create_resource(mutation).await {
+        let outcome = match self.mutations.create_resource(mutation.clone()).await {
             Ok(outcome) => outcome,
             Err(MutationError::IdempotencyConflict) => {
-                return Err(LivePortfolioStoreError::ImportConflict {
-                    idempotency_key: request.idempotency_key.as_str().to_string(),
-                });
+                // Backwards-compatible historical v2 digest replay check: if an existing
+                // pre-T908 record was committed under `terminalq-live-book-v2`, allow
+                // an exact unchanged retry to replay cleanly while preventing any new
+                // write via `unmatchable_expected_room_revision`.
+                let mut replayed_legacy = None;
+                if let Some(ref v2_sha256) = legacy_v2_book_sha256 {
+                    let v2_payload = serde_json::json!({
+                        "operation": LIVE_PORTFOLIO_OPERATION,
+                        "owner_principal_id": request.owner_principal_id.as_str(),
+                        "room_id": self.room_id.as_str(),
+                        "source_format": request.source_format,
+                        "book_sha256": v2_sha256,
+                        "vault_ref": validated_vault_ref,
+                    });
+                    let v2_bytes = serde_json::to_vec(&v2_payload)
+                        .map_err(|e| LivePortfolioStoreError::CorruptState(e.to_string()))?;
+                    let mut v2_probe = mutation;
+                    v2_probe.request_fingerprint = RequestFingerprint::from_bytes(&v2_bytes);
+                    v2_probe.unmatchable_expected_room_revision = Some(u64::MAX);
+                    if let Ok(legacy_outcome) = self.mutations.create_resource(v2_probe).await {
+                        if legacy_outcome.replayed() {
+                            replayed_legacy = Some(legacy_outcome);
+                        }
+                    }
+                }
+                match replayed_legacy {
+                    Some(outcome) => outcome,
+                    None => {
+                        return Err(LivePortfolioStoreError::ImportConflict {
+                            idempotency_key: request.idempotency_key.as_str().to_string(),
+                        });
+                    }
+                }
             }
             Err(MutationError::ActorNotRoomMember) => {
                 return Err(LivePortfolioStoreError::Unauthorized);

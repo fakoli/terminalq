@@ -145,8 +145,9 @@ pub use scenarios::{
 };
 pub use valuation::{
     AssetClass, HoldingInput, ValuedHolding, ValuedPortfolio, currency_minor_unit_exponent,
-    currency_minor_unit_scale, demo_holdings, format_approx_usd_50, format_change_bps,
-    format_currency_minor_units, format_price_cents, format_price_minor_units, format_signed_pts,
-    format_tenths_pct, format_unsigned_pts, format_usd_cents, format_usd_whole, minor_units_to_f64,
+    currency_minor_unit_scale, demo_holdings, format_approx_move_50, format_approx_usd_50,
+    format_change_bps, format_currency_minor_units, format_currency_whole, format_price_cents,
+    format_price_minor_units, format_signed_pts, format_tenths_pct, format_unsigned_pts,
+    format_usd_cents, format_usd_whole, minor_units_to_f64, round_move_currency_50,
     round_move_dollars_50, round_weight_tenths_pct, value_demo_book, value_portfolio,
 };

@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::FinanceError;
 use crate::MINUS_SIGN;
 use crate::valuation::{
-    ValuedHolding, ValuedPortfolio, format_approx_usd_50, format_signed_pts, format_tenths_pct,
-    format_unsigned_pts, round_move_dollars_50, tenths_to_f64,
+    ValuedHolding, ValuedPortfolio, format_approx_move_50, format_signed_pts, format_tenths_pct,
+    format_unsigned_pts, round_move_currency_50, tenths_to_f64,
 };
 
 /// Forced-trim tolerance band in tenths of a percent (`5` = `0.5 pts`, PRD D008).
@@ -187,10 +187,16 @@ pub fn evaluate_cap_policy(
     for holding in &eligible {
         let over_tenths = holding.weight_tenths_pct - cap_tenths;
         if over_tenths > 0 {
-            let approx_trim_dollars =
-                round_move_dollars_50(over_tenths, portfolio.total_value_cents)?;
-            let approx_trim_display =
-                format_approx_usd_50(over_tenths, portfolio.total_value_cents)?;
+            let approx_trim_dollars = round_move_currency_50(
+                over_tenths,
+                portfolio.total_value_cents,
+                &portfolio.currency,
+            )?;
+            let approx_trim_display = format_approx_move_50(
+                over_tenths,
+                portfolio.total_value_cents,
+                &portfolio.currency,
+            )?;
             let within_tolerance = over_tenths <= FORCED_TRIM_TOLERANCE_TENTHS_PCT;
             let trim_move_summary = if within_tolerance {
                 format!("no forced trim · cap {cap_pct}%")

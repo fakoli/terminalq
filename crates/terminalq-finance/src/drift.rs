@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::FinanceError;
 use crate::cap_policy::RiskBand;
 use crate::valuation::{
-    ValuedPortfolio, format_approx_usd_50, format_signed_pts, format_tenths_pct,
-    round_move_dollars_50, round_weight_tenths_pct, tenths_to_f64,
+    ValuedPortfolio, format_approx_move_50, format_signed_pts, format_tenths_pct,
+    round_move_currency_50, round_weight_tenths_pct, tenths_to_f64,
 };
 
 /// Default megacap equity cluster symbols tracked in the Night Wire demo book.
@@ -392,10 +392,16 @@ pub fn compute_portfolio_drift(
 
     let target_equity_tenths = i64::from(target_mix.equity_pct) * 10;
     let equity_drift_tenths_pct = equity_tenths_pct - target_equity_tenths;
-    let approx_transfer_dollars =
-        round_move_dollars_50(equity_drift_tenths_pct, portfolio.total_value_cents)?;
-    let approx_transfer_display =
-        format_approx_usd_50(equity_drift_tenths_pct, portfolio.total_value_cents)?;
+    let approx_transfer_dollars = round_move_currency_50(
+        equity_drift_tenths_pct,
+        portfolio.total_value_cents,
+        &portfolio.currency,
+    )?;
+    let approx_transfer_display = format_approx_move_50(
+        equity_drift_tenths_pct,
+        portfolio.total_value_cents,
+        &portfolio.currency,
+    )?;
 
     Ok(PortfolioDrift {
         equity_value_cents,

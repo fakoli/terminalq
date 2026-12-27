@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use terminalq_finance::{
     AssetClass, CapEvaluation, FinanceError, HoldingInput, PortfolioDrift, RiskBand, TargetMix,
     ValuedPortfolio, apply_cap_policy, compute_portfolio_drift, currency_minor_unit_scale,
-    minor_units_to_f64, value_portfolio,
+    value_portfolio,
 };
 use thiserror::Error;
 
@@ -311,6 +311,38 @@ impl ValidatedTargetMix {
     }
 }
 
+fn serialize_openapi_asset_class<S>(
+    asset_class: &AssetClass,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let wire = match asset_class {
+        AssetClass::SingleNameEquity => "single_name_equity",
+        AssetClass::BroadMarketEtf => "equity_etf",
+        AssetClass::FixedIncomeEtf => "fixed_income_etf",
+        AssetClass::Cash => "cash",
+    };
+    serializer.serialize_str(wire)
+}
+
+fn deserialize_openapi_asset_class<'de, D>(deserializer: D) -> Result<AssetClass, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "single_name_equity" | "singlenameequity" => Ok(AssetClass::SingleNameEquity),
+        "equity_etf" | "broad_market_etf" | "broadmarketetf" => Ok(AssetClass::BroadMarketEtf),
+        "fixed_income_etf" | "fixedincomeetf" | "bond" => Ok(AssetClass::FixedIncomeEtf),
+        "cash" => Ok(AssetClass::Cash),
+        other => Err(serde::de::Error::custom(format!(
+            "invalid PortfolioAssetClass {other:?}"
+        ))),
+    }
+}
+
 /// Contract-aligned imported holding view matching `PortfolioImportedHolding`
 /// in `contracts/openapi.yaml`, including optional FX normalization provenance
 /// populated exclusively when a holding's original currency differed from the
@@ -319,6 +351,10 @@ impl ValidatedTargetMix {
 pub struct PortfolioImportedHolding {
     pub symbol: String,
     pub name: String,
+    #[serde(
+        serialize_with = "serialize_openapi_asset_class",
+        deserialize_with = "deserialize_openapi_asset_class"
+    )]
     pub asset_class: AssetClass,
     pub cap_eligible: bool,
     pub quantity: f64,
@@ -328,6 +364,8 @@ pub struct PortfolioImportedHolding {
     pub weight_display: String,
     pub currency: String,
     pub cost_basis: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sector: Option<String>,
     pub flags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_currency: Option<String>,
@@ -373,6 +411,7 @@ impl ValidatedPortfolioBook {
                 weight_display: h.weight_display.clone(),
                 currency: self.currency.clone(),
                 cost_basis: h.cost_basis,
+                sector: h.sector.clone(),
                 flags: h.flags.clone(),
                 source_currency: h.source_currency.clone(),
                 source_market_value: h.source_market_value,
@@ -380,6 +419,28 @@ impl ValidatedPortfolioBook {
                 fx_as_of: h.fx_as_of.clone(),
             })
             .collect()
+    }
+
+    /// Returns `true` when any holding in this book carries cross-currency FX provenance.
+    pub fn has_fx_provenance(&self) -> bool {
+        self.valued_portfolio
+            .holdings
+            .iter()
+            .any(|h| h.source_currency.is_some())
+    }
+
+    /// Recomputes the legacy `v2` SHA-256 content digest (`terminalq-live-book-v2`)
+    /// used exclusively for backwards-compatible idempotent retry matching against
+    /// historical pre-FX/pre-fractional-share store records.
+    pub fn recompute_content_sha256_v2(&self) -> String {
+        compute_book_digest_v2(
+            &self.as_of,
+            &self.currency,
+            &self.valued_portfolio,
+            self.cap_evaluation.risk_band,
+            self.target_mix.as_ref(),
+            self.watchlist.as_ref(),
+        )
     }
 
     /// Attaches a validated target mix, computes exact drift via `terminalq-finance`,
@@ -973,15 +1034,15 @@ fn parse_asset_class(
 ) -> Result<AssetClass, ValidationIssue> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "single_name_equity" | "singlenameequity" => Ok(AssetClass::SingleNameEquity),
-        "broad_market_etf" | "broadmarketetf" => Ok(AssetClass::BroadMarketEtf),
-        "fixed_income_etf" | "fixedincomeetf" => Ok(AssetClass::FixedIncomeEtf),
+        "broad_market_etf" | "broadmarketetf" | "equity_etf" => Ok(AssetClass::BroadMarketEtf),
+        "fixed_income_etf" | "fixedincomeetf" | "bond" => Ok(AssetClass::FixedIncomeEtf),
         "cash" => Ok(AssetClass::Cash),
         other => Err(ValidationIssue {
             field: field.to_string(),
             row,
             code: "invalid_asset_class".to_string(),
             message: format!(
-                "unknown asset_class {other:?}; expected one of single_name_equity, broad_market_etf, fixed_income_etf, cash"
+                "unknown asset_class {other:?}; expected one of single_name_equity, equity_etf, broad_market_etf, fixed_income_etf, bond, cash"
             ),
         }),
     }
@@ -1164,10 +1225,25 @@ struct NormalizedHoldingRow {
     market_value: Option<f64>,
     last_price: Option<f64>,
     cost_basis: Option<f64>,
+    sector: Option<String>,
     change_bps: Option<i64>,
     currency: Option<String>,
     as_of: Option<String>,
     row_index: usize,
+}
+
+enum Stage1Valuation {
+    SameCurrency {
+        mv_cents: i64,
+        lp_cents: Option<i64>,
+        cb_cents: Option<i64>,
+    },
+    CrossCurrency {
+        holding_currency: String,
+        raw_source_mv: f64,
+        raw_last_price: Option<f64>,
+        raw_cost_basis: Option<f64>,
+    },
 }
 
 struct ValidatedRowStage1 {
@@ -1175,11 +1251,9 @@ struct ValidatedRowStage1 {
     display_name: String,
     asset_class: AssetClass,
     shares: Option<f64>,
-    source_market_value: f64,
-    last_price: Option<f64>,
-    cost_basis: Option<f64>,
+    sector: Option<String>,
     change_bps: Option<i64>,
-    holding_currency: Option<String>,
+    valuation: Stage1Valuation,
     row_index: usize,
 }
 
@@ -1208,6 +1282,8 @@ fn finalize_portfolio_book(
     let mut validated_rows: Vec<ValidatedRowStage1> = Vec::with_capacity(rows.len());
 
     // Phase 1: Validate syntax, symbols, duplicates, currencies, as_of dates, and numeric bounds.
+    // Same-currency rows convert to integer minor units once here; cross-currency rows retain
+    // raw validated f64 values so Phase 2 performs a single FX multiplication and rounding step.
     for row in rows {
         let r = Some(row.row_index);
 
@@ -1275,10 +1351,11 @@ fn finalize_portfolio_book(
             }
         }
 
-        let effective_source_ccy = validated_row_currency
+        let effective_base_ccy = book_currency.as_deref().unwrap_or("USD");
+        let effective_row_ccy = validated_row_currency
             .as_deref()
-            .or(book_currency.as_deref())
-            .unwrap_or("USD");
+            .unwrap_or(effective_base_ccy);
+        let is_same_currency = effective_row_ccy == effective_base_ccy;
 
         let mut row_numeric_error = false;
         let validated_shares = match row.shares {
@@ -1293,88 +1370,168 @@ fn finalize_portfolio_book(
             None => None,
         };
 
-        let validated_last_price = match row.last_price {
-            Some(p) => match amount_to_minor_units(p, effective_source_ccy, r, "last_price") {
-                Ok(_) => Some(normalize_zero(p)),
-                Err(issue) => {
-                    issues.push(issue);
-                    row_numeric_error = true;
-                    None
-                }
-            },
-            None => None,
+        let display_name = if row.name.trim().is_empty() {
+            symbol.clone()
+        } else {
+            row.name.trim().to_string()
         };
+        let normalized_sector = row
+            .sector
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
 
-        let validated_cost_basis = match row.cost_basis {
-            Some(cb) => match amount_to_minor_units(cb, effective_source_ccy, r, "cost_basis") {
-                Ok(_) => Some(normalize_zero(cb)),
-                Err(issue) => {
-                    issues.push(issue);
-                    None
-                }
-            },
-            None => None,
-        };
-
-        let source_market_value = match row.market_value {
-            Some(mv) => match amount_to_minor_units(mv, effective_source_ccy, r, "market_value") {
-                Ok(minor) => Some(normalize_zero(minor_units_to_f64(
-                    minor,
-                    effective_source_ccy,
-                ))),
-                Err(issue) => {
-                    issues.push(issue);
-                    None
-                }
-            },
-            None if row_numeric_error => None,
-            None => match (validated_shares, validated_last_price) {
-                (Some(qty), Some(price)) => {
-                    let computed = qty * price;
-                    match amount_to_minor_units(computed, effective_source_ccy, r, "market_value") {
-                        Ok(minor) => Some(normalize_zero(minor_units_to_f64(
-                            minor,
-                            effective_source_ccy,
-                        ))),
+        if is_same_currency {
+            let lp_cents = match row.last_price {
+                Some(p) => match amount_to_minor_units(p, effective_base_ccy, r, "last_price") {
+                    Ok(c) => Some(c),
+                    Err(issue) => {
+                        issues.push(issue);
+                        row_numeric_error = true;
+                        None
+                    }
+                },
+                None => None,
+            };
+            let cb_cents = match row.cost_basis {
+                Some(cb) => match amount_to_minor_units(cb, effective_base_ccy, r, "cost_basis") {
+                    Ok(c) => Some(c),
+                    Err(issue) => {
+                        issues.push(issue);
+                        None
+                    }
+                },
+                None => None,
+            };
+            let mv_cents = match row.market_value {
+                Some(mv) => {
+                    match amount_to_minor_units(mv, effective_base_ccy, r, "market_value") {
+                        Ok(c) => Some(c),
                         Err(issue) => {
                             issues.push(issue);
                             None
                         }
                     }
                 }
-                _ => {
-                    issues.push(ValidationIssue {
-                        field: "market_value".to_string(),
-                        row: r,
-                        code: "missing_valuation".to_string(),
-                        message: format!(
-                            "holding {symbol} must provide market_value or both quantity and last_price (live mode never fabricates missing prices)"
-                        ),
-                    });
-                    None
-                }
-            },
-        };
+                None if row_numeric_error => None,
+                None => match (validated_shares, lp_cents, row.last_price) {
+                    (Some(qty), Some(_), Some(price)) => {
+                        match amount_to_minor_units(
+                            qty * price,
+                            effective_base_ccy,
+                            r,
+                            "market_value",
+                        ) {
+                            Ok(c) => Some(c),
+                            Err(issue) => {
+                                issues.push(issue);
+                                None
+                            }
+                        }
+                    }
+                    _ => {
+                        issues.push(ValidationIssue {
+                            field: "market_value".to_string(),
+                            row: r,
+                            code: "missing_valuation".to_string(),
+                            message: format!(
+                                "holding {symbol} must provide market_value or both quantity and last_price (live mode never fabricates missing prices)"
+                            ),
+                        });
+                        None
+                    }
+                },
+            };
 
-        let display_name = if row.name.trim().is_empty() {
-            symbol.clone()
+            if let Some(mv_cents) = mv_cents {
+                validated_rows.push(ValidatedRowStage1 {
+                    symbol,
+                    display_name,
+                    asset_class: row.asset_class,
+                    shares: validated_shares,
+                    sector: normalized_sector,
+                    change_bps: row.change_bps,
+                    valuation: Stage1Valuation::SameCurrency {
+                        mv_cents,
+                        lp_cents,
+                        cb_cents,
+                    },
+                    row_index: row.row_index,
+                });
+            }
         } else {
-            row.name.trim().to_string()
-        };
+            let raw_last_price = match row.last_price {
+                Some(p) => match validate_non_negative_f64(p, r, "last_price") {
+                    Ok(v) => Some(normalize_zero(v)),
+                    Err(issue) => {
+                        issues.push(issue);
+                        row_numeric_error = true;
+                        None
+                    }
+                },
+                None => None,
+            };
+            let raw_cost_basis = match row.cost_basis {
+                Some(cb) => match validate_non_negative_f64(cb, r, "cost_basis") {
+                    Ok(v) => Some(normalize_zero(v)),
+                    Err(issue) => {
+                        issues.push(issue);
+                        None
+                    }
+                },
+                None => None,
+            };
+            let raw_source_mv = match row.market_value {
+                Some(mv) => match validate_non_negative_f64(mv, r, "market_value") {
+                    Ok(v) => Some(normalize_zero(v)),
+                    Err(issue) => {
+                        issues.push(issue);
+                        None
+                    }
+                },
+                None if row_numeric_error => None,
+                None => match (validated_shares, raw_last_price) {
+                    (Some(qty), Some(price)) => {
+                        match validate_non_negative_f64(qty * price, r, "market_value") {
+                            Ok(v) => Some(normalize_zero(v)),
+                            Err(issue) => {
+                                issues.push(issue);
+                                None
+                            }
+                        }
+                    }
+                    _ => {
+                        issues.push(ValidationIssue {
+                            field: "market_value".to_string(),
+                            row: r,
+                            code: "missing_valuation".to_string(),
+                            message: format!(
+                                "holding {symbol} must provide market_value or both quantity and last_price (live mode never fabricates missing prices)"
+                            ),
+                        });
+                        None
+                    }
+                },
+            };
 
-        if let Some(source_mv) = source_market_value {
-            validated_rows.push(ValidatedRowStage1 {
-                symbol,
-                display_name,
-                asset_class: row.asset_class,
-                shares: validated_shares,
-                source_market_value: source_mv,
-                last_price: validated_last_price,
-                cost_basis: validated_cost_basis,
-                change_bps: row.change_bps,
-                holding_currency: validated_row_currency,
-                row_index: row.row_index,
-            });
+            if let Some(raw_source_mv) = raw_source_mv {
+                validated_rows.push(ValidatedRowStage1 {
+                    symbol,
+                    display_name,
+                    asset_class: row.asset_class,
+                    shares: validated_shares,
+                    sector: normalized_sector,
+                    change_bps: row.change_bps,
+                    valuation: Stage1Valuation::CrossCurrency {
+                        holding_currency: effective_row_ccy.to_string(),
+                        raw_source_mv,
+                        raw_last_price,
+                        raw_cost_basis,
+                    },
+                    row_index: row.row_index,
+                });
+            }
         }
     }
 
@@ -1385,163 +1542,160 @@ fn finalize_portfolio_book(
     let as_of = book_as_of.expect("non-empty validated rows always yield as_of");
     let currency = book_currency.expect("non-empty validated rows always yield currency");
 
-    // Phase 2: Normalize mixed-currency holdings deterministically into the base currency.
+    // Phase 2: Normalize cross-currency holdings deterministically into the base currency
+    // in a single multiply-and-round pass (zero double-rounding; same-currency rows reuse
+    // Phase 1 integer minor units directly).
     let mut fx_issues = Vec::new();
     let mut inputs: Vec<HoldingInput> = Vec::with_capacity(validated_rows.len());
 
     for row in validated_rows {
         let r = Some(row.row_index);
-        let holding_ccy = row.holding_currency.as_deref().unwrap_or(&currency);
+        match row.valuation {
+            Stage1Valuation::SameCurrency {
+                mv_cents,
+                lp_cents,
+                cb_cents,
+            } => {
+                inputs.push(HoldingInput {
+                    symbol: row.symbol,
+                    name: row.display_name,
+                    asset_class: row.asset_class,
+                    shares: row.shares,
+                    market_value_cents: mv_cents,
+                    last_price_cents: lp_cents,
+                    change_bps: row.change_bps,
+                    cost_basis_cents: cb_cents,
+                    sector: row.sector,
+                    source_currency: None,
+                    source_market_value: None,
+                    fx_rate_applied: None,
+                    fx_as_of: None,
+                });
+            }
+            Stage1Valuation::CrossCurrency {
+                holding_currency,
+                raw_source_mv,
+                raw_last_price,
+                raw_cost_basis,
+            } => {
+                let Some(provider) = fx_provider else {
+                    fx_issues.push(ValidationIssue {
+                        field: "currency".to_string(),
+                        row: r,
+                        code: "mixed_currency".to_string(),
+                        message: format!(
+                            "mixed currencies in portfolio: expected {currency}, found {holding_currency}"
+                        ),
+                    });
+                    continue;
+                };
 
-        if holding_ccy == currency {
-            let mv_cents = match amount_to_minor_units(
-                row.source_market_value,
-                &currency,
-                r,
-                "market_value",
-            ) {
-                Ok(c) => c,
-                Err(issue) => {
-                    fx_issues.push(issue);
+                let quote = match provider.rate(&holding_currency, &currency, Some(&as_of)) {
+                    Ok(q) => q,
+                    Err(FxError::UnsupportedCurrency { currency: bad_ccy }) => {
+                        fx_issues.push(ValidationIssue {
+                            field: "currency".to_string(),
+                            row: r,
+                            code: "unsupported_currency".to_string(),
+                            message: format!(
+                                "unsupported ISO 4217 currency for FX normalization: {bad_ccy}"
+                            ),
+                        });
+                        continue;
+                    }
+                    Err(FxError::InvalidAsOf { as_of: bad_as_of }) => {
+                        fx_issues.push(ValidationIssue {
+                            field: "as_of".to_string(),
+                            row: r,
+                            code: "invalid_as_of".to_string(),
+                            message: format!("invalid FX as_of date: {bad_as_of:?}"),
+                        });
+                        continue;
+                    }
+                    Err(FxError::RateUnavailable {
+                        from_currency,
+                        to_currency,
+                        reason,
+                    }) => {
+                        fx_issues.push(ValidationIssue {
+                            field: "currency".to_string(),
+                            row: r,
+                            code: "fx_rate_unavailable".to_string(),
+                            message: format!(
+                                "FX rate unavailable for {from_currency}->{to_currency}: {reason}"
+                            ),
+                        });
+                        continue;
+                    }
+                };
+
+                if !quote.rate.is_finite() || quote.rate <= 0.0 {
+                    fx_issues.push(ValidationIssue {
+                        field: "currency".to_string(),
+                        row: r,
+                        code: "fx_rate_unavailable".to_string(),
+                        message: format!(
+                            "FX provider returned invalid rate {} for {holding_currency}->{currency}",
+                            quote.rate
+                        ),
+                    });
                     continue;
                 }
-            };
-            let lp_cents = match row.last_price {
-                Some(p) => match amount_to_minor_units(p, &currency, r, "last_price") {
-                    Ok(c) => Some(c),
+
+                let mv_cents = match amount_to_minor_units(
+                    raw_source_mv * quote.rate,
+                    &currency,
+                    r,
+                    "market_value",
+                ) {
+                    Ok(c) => c,
                     Err(issue) => {
                         fx_issues.push(issue);
                         continue;
                     }
-                },
-                None => None,
-            };
-            let cb_cents = match row.cost_basis {
-                Some(cb) => match amount_to_minor_units(cb, &currency, r, "cost_basis") {
-                    Ok(c) => Some(c),
-                    Err(issue) => {
-                        fx_issues.push(issue);
-                        continue;
+                };
+                let lp_cents = match raw_last_price {
+                    Some(p) => {
+                        match amount_to_minor_units(p * quote.rate, &currency, r, "last_price") {
+                            Ok(c) => Some(c),
+                            Err(issue) => {
+                                fx_issues.push(issue);
+                                continue;
+                            }
+                        }
                     }
-                },
-                None => None,
-            };
+                    None => None,
+                };
+                let cb_cents = match raw_cost_basis {
+                    Some(cb) => {
+                        match amount_to_minor_units(cb * quote.rate, &currency, r, "cost_basis") {
+                            Ok(c) => Some(c),
+                            Err(issue) => {
+                                fx_issues.push(issue);
+                                continue;
+                            }
+                        }
+                    }
+                    None => None,
+                };
 
-            inputs.push(HoldingInput {
-                symbol: row.symbol,
-                name: row.display_name,
-                asset_class: row.asset_class,
-                shares: row.shares,
-                market_value_cents: mv_cents,
-                last_price_cents: lp_cents,
-                change_bps: row.change_bps,
-                cost_basis_cents: cb_cents,
-                source_currency: None,
-                source_market_value: None,
-                fx_rate_applied: None,
-                fx_as_of: None,
-            });
-            continue;
-        }
-
-        let Some(provider) = fx_provider else {
-            fx_issues.push(ValidationIssue {
-                field: "currency".to_string(),
-                row: r,
-                code: "mixed_currency".to_string(),
-                message: format!(
-                    "mixed currencies in portfolio: expected {currency}, found {holding_ccy}"
-                ),
-            });
-            continue;
-        };
-
-        let quote = match provider.rate(holding_ccy, &currency, Some(&as_of)) {
-            Ok(q) => q,
-            Err(FxError::UnsupportedCurrency { currency: bad_ccy }) => {
-                fx_issues.push(ValidationIssue {
-                    field: "currency".to_string(),
-                    row: r,
-                    code: "unsupported_currency".to_string(),
-                    message: format!(
-                        "unsupported ISO 4217 currency for FX normalization: {bad_ccy}"
-                    ),
+                inputs.push(HoldingInput {
+                    symbol: row.symbol,
+                    name: row.display_name,
+                    asset_class: row.asset_class,
+                    shares: row.shares,
+                    market_value_cents: mv_cents,
+                    last_price_cents: lp_cents,
+                    change_bps: row.change_bps,
+                    cost_basis_cents: cb_cents,
+                    sector: row.sector,
+                    source_currency: Some(holding_currency),
+                    source_market_value: Some(normalize_zero(raw_source_mv)),
+                    fx_rate_applied: Some(quote.rate),
+                    fx_as_of: Some(quote.as_of),
                 });
-                continue;
             }
-            Err(FxError::RateUnavailable {
-                from_currency,
-                to_currency,
-                reason,
-            }) => {
-                fx_issues.push(ValidationIssue {
-                    field: "currency".to_string(),
-                    row: r,
-                    code: "fx_rate_unavailable".to_string(),
-                    message: format!(
-                        "FX rate unavailable for {from_currency}->{to_currency}: {reason}"
-                    ),
-                });
-                continue;
-            }
-        };
-
-        if !quote.rate.is_finite() || quote.rate <= 0.0 {
-            fx_issues.push(ValidationIssue {
-                field: "currency".to_string(),
-                row: r,
-                code: "fx_rate_unavailable".to_string(),
-                message: format!(
-                    "FX provider returned invalid rate {} for {holding_ccy}->{currency}",
-                    quote.rate
-                ),
-            });
-            continue;
         }
-
-        let normalized_mv = row.source_market_value * quote.rate;
-        let mv_cents = match amount_to_minor_units(normalized_mv, &currency, r, "market_value") {
-            Ok(c) => c,
-            Err(issue) => {
-                fx_issues.push(issue);
-                continue;
-            }
-        };
-        let lp_cents = match row.last_price {
-            Some(p) => match amount_to_minor_units(p * quote.rate, &currency, r, "last_price") {
-                Ok(c) => Some(c),
-                Err(issue) => {
-                    fx_issues.push(issue);
-                    continue;
-                }
-            },
-            None => None,
-        };
-        let cb_cents = match row.cost_basis {
-            Some(cb) => match amount_to_minor_units(cb * quote.rate, &currency, r, "cost_basis") {
-                Ok(c) => Some(c),
-                Err(issue) => {
-                    fx_issues.push(issue);
-                    continue;
-                }
-            },
-            None => None,
-        };
-
-        inputs.push(HoldingInput {
-            symbol: row.symbol,
-            name: row.display_name,
-            asset_class: row.asset_class,
-            shares: row.shares,
-            market_value_cents: mv_cents,
-            last_price_cents: lp_cents,
-            change_bps: row.change_bps,
-            cost_basis_cents: cb_cents,
-            source_currency: Some(holding_ccy.to_string()),
-            source_market_value: Some(normalize_zero(row.source_market_value)),
-            fx_rate_applied: Some(quote.rate),
-            fx_as_of: Some(quote.as_of),
-        });
     }
 
     if !fx_issues.is_empty() {
@@ -1644,6 +1798,7 @@ fn parse_portfolio_csv_internal(
         "market_value",
         "last_price",
         "cost_basis",
+        "sector",
         "change_bps",
         "currency",
         "as_of",
@@ -1778,6 +1933,11 @@ fn parse_portfolio_csv_internal(
             }
         };
 
+        let sector = csv_cell(&col_map, row, "sector")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
         normalized_rows.push(NormalizedHoldingRow {
             symbol,
             name,
@@ -1786,6 +1946,7 @@ fn parse_portfolio_csv_internal(
             market_value,
             last_price,
             cost_basis,
+            sector,
             change_bps,
             currency: Some(currency),
             as_of: Some(as_of),
@@ -1836,6 +1997,8 @@ struct RawHoldingJson {
     #[serde(default)]
     cost_basis: Option<f64>,
     #[serde(default)]
+    sector: Option<String>,
+    #[serde(default)]
     change_bps: Option<i64>,
     #[serde(default)]
     currency: Option<String>,
@@ -1849,7 +2012,7 @@ pub fn parse_portfolio_json(
     json_text: &str,
     options: &PortfolioIngestOptions,
 ) -> Result<ValidatedPortfolioBook, IngestError> {
-    parse_portfolio_json_internal(json_text, options, None)
+    parse_portfolio_json_internal(json_text, options, None, None)
 }
 
 /// Parses and validates a local portfolio JSON payload with explicit FX rate
@@ -1859,12 +2022,13 @@ pub fn parse_portfolio_json_with_fx(
     options: &PortfolioIngestOptions,
     fx_provider: &dyn FxRateProvider,
 ) -> Result<ValidatedPortfolioBook, IngestError> {
-    parse_portfolio_json_internal(json_text, options, Some(fx_provider))
+    parse_portfolio_json_internal(json_text, options, None, Some(fx_provider))
 }
 
 fn parse_portfolio_json_internal(
     json_text: &str,
     options: &PortfolioIngestOptions,
+    base_currency_override: Option<String>,
     fx_provider: Option<&dyn FxRateProvider>,
 ) -> Result<ValidatedPortfolioBook, IngestError> {
     if json_text.len() > options.max_bytes {
@@ -1884,7 +2048,7 @@ fn parse_portfolio_json_internal(
     let mut issues = Vec::new();
 
     // Always validate top-level `currency` and `as_of` even if every holding
-    // specifies its own overrides.
+    // specifies its own overrides or a caller supplies a base currency override.
     let top_currency = match validate_currency(&raw.currency, None, "currency") {
         Ok(c) => Some(c),
         Err(issue) => {
@@ -1925,6 +2089,15 @@ fn parse_portfolio_json_internal(
             }
         };
 
+        // When a base_currency_override is applied to a JSON book, holdings that
+        // omitted per-holding `currency` inherit the JSON file's top-level currency
+        // as their original source currency prior to FX normalization.
+        let effective_holding_currency = if base_currency_override.is_some() {
+            item.currency.or_else(|| top_currency.clone())
+        } else {
+            item.currency
+        };
+
         normalized_rows.push(NormalizedHoldingRow {
             symbol: item.symbol,
             name: item.name.unwrap_or_default(),
@@ -1933,8 +2106,9 @@ fn parse_portfolio_json_internal(
             market_value: item.market_value,
             last_price: item.last_price,
             cost_basis: item.cost_basis,
+            sector: item.sector,
             change_bps: item.change_bps,
-            currency: item.currency,
+            currency: effective_holding_currency,
             as_of: item.as_of,
             row_index: row_num,
         });
@@ -1944,10 +2118,11 @@ fn parse_portfolio_json_internal(
         return Err(IngestError::ValidationFailed { issues });
     }
 
+    let expected_currency = base_currency_override.or(top_currency);
     let mut book = finalize_portfolio_book(
         normalized_rows,
         options,
-        top_currency,
+        expected_currency,
         top_as_of,
         fx_provider,
     )?;
@@ -1977,19 +2152,32 @@ pub fn ingest_portfolio_file(
 
 /// Reads and validates a portfolio CSV or JSON file from disk with explicit FX
 /// normalization for mixed ISO 4217 holding currencies.
+///
+/// Validates `base_currency` upfront for both CSV and JSON files; when `Some`,
+/// all holdings are normalized into that validated base currency.
 pub fn ingest_portfolio_file_with_fx(
     path: &Path,
     options: &PortfolioIngestOptions,
     base_currency: Option<&str>,
     fx_provider: &dyn FxRateProvider,
 ) -> Result<ValidatedPortfolioBook, IngestError> {
+    let validated_base = match base_currency {
+        Some(raw) => Some(validate_currency(raw, None, "currency").map_err(|issue| {
+            IngestError::ValidationFailed {
+                issues: vec![issue],
+            }
+        })?),
+        None => None,
+    };
     let format = PortfolioIngestFormat::from_path(path)?;
     let text = read_bounded_utf8_file(path, options.allowed_root.as_deref(), options.max_bytes)?;
     match format {
         PortfolioIngestFormat::Csv => {
-            parse_portfolio_csv_with_fx(&text, options, base_currency, fx_provider)
+            parse_portfolio_csv_internal(&text, options, validated_base, Some(fx_provider))
         }
-        PortfolioIngestFormat::Json => parse_portfolio_json_with_fx(&text, options, fx_provider),
+        PortfolioIngestFormat::Json => {
+            parse_portfolio_json_internal(&text, options, validated_base, Some(fx_provider))
+        }
     }
 }
 
@@ -2193,12 +2381,69 @@ fn compute_book_digest(
         update_opt_f64(&mut hasher, h.shares);
         hasher.update(h.market_value_cents.to_le_bytes());
         update_opt_i64(&mut hasher, h.cost_basis_cents);
+        update_opt_str(&mut hasher, h.sector.as_deref());
         update_opt_i64(&mut hasher, h.last_price_cents);
         update_opt_i64(&mut hasher, h.change_bps);
         update_opt_str(&mut hasher, h.source_currency.as_deref());
         update_opt_f64(&mut hasher, h.source_market_value);
         update_opt_f64(&mut hasher, h.fx_rate_applied);
         update_opt_str(&mut hasher, h.fx_as_of.as_deref());
+    }
+
+    match target_mix {
+        None => hasher.update([0u8]),
+        Some(tm) => {
+            hasher.update([1u8]);
+            hasher.update(normalize_zero(tm.equity_pct()).to_bits().to_le_bytes());
+            hasher.update(
+                normalize_zero(tm.fixed_income_pct())
+                    .to_bits()
+                    .to_le_bytes(),
+            );
+            hasher.update(normalize_zero(tm.cash_pct()).to_bits().to_le_bytes());
+        }
+    }
+
+    match watchlist {
+        None => hasher.update([0u8]),
+        Some(wl) => {
+            hasher.update([1u8]);
+            let recomputed = wl.recompute_content_sha256();
+            update_len_prefixed(&mut hasher, recomputed.as_bytes());
+        }
+    }
+
+    hex_lower(&hasher.finalize())
+}
+
+/// Computes the legacy `v2` canonical book digest (`terminalq-live-book-v2`)
+/// to preserve backwards-compatible idempotency replay for historical pre-T908
+/// persisted imports.
+pub fn compute_book_digest_v2(
+    as_of: &str,
+    currency: &str,
+    valued: &ValuedPortfolio,
+    risk_band: RiskBand,
+    target_mix: Option<&ValidatedTargetMix>,
+    watchlist: Option<&ValidatedWatchlist>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"terminalq-live-book-v2\n");
+    update_len_prefixed(&mut hasher, as_of.as_bytes());
+    update_len_prefixed(&mut hasher, currency.as_bytes());
+    update_len_prefixed(&mut hasher, risk_band.value().as_bytes());
+
+    let mut sorted_holdings: Vec<_> = valued.holdings.iter().collect();
+    sorted_holdings.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+    hasher.update((sorted_holdings.len() as u64).to_le_bytes());
+    for h in sorted_holdings {
+        update_len_prefixed(&mut hasher, h.symbol.as_bytes());
+        update_len_prefixed(&mut hasher, h.name.as_bytes());
+        update_len_prefixed(&mut hasher, asset_class_tag(h.asset_class).as_bytes());
+        hasher.update([u8::from(h.cap_eligible)]);
+        hasher.update(h.market_value_cents.to_le_bytes());
+        update_opt_i64(&mut hasher, h.last_price_cents);
+        update_opt_i64(&mut hasher, h.change_bps);
     }
 
     match target_mix {

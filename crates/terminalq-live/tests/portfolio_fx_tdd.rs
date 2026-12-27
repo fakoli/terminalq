@@ -2,22 +2,30 @@
 //! fractional-share preservation (PRD `terminalq-09-runtime-live-wiring:T908`,
 //! `D004`, `TQ-132`).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{NaiveDate, TimeZone, Utc};
+use terminalq_domain::ids::{EventId, IdempotencyKey};
+use terminalq_domain::room::ResourceId;
 use terminalq_finance::{
-    AssetClass, HoldingInput, RiskBand, format_currency_minor_units, value_portfolio,
+    AssetClass, FinanceError, HoldingInput, NBSP, RiskBand, TargetMix, compute_portfolio_drift,
+    format_currency_minor_units, value_portfolio,
 };
 use terminalq_live::{
-    BoundedHttpClient, DEFAULT_FRED_FX_OBSERVATIONS_PATH, FredFxRateProvider, FxError,
-    FxRateProvider, HttpClientConfig, InMemoryFredFixtureFetcher, PortfolioIngestOptions,
-    StaticSyntheticFxProvider, fred_fx_series_for_currency, ingest_portfolio_file_with_fx,
-    parse_portfolio_csv, parse_portfolio_csv_with_fx, parse_portfolio_json,
-    parse_portfolio_json_with_fx,
+    BindingAccessMode, BoundedHttpClient, DEFAULT_FRED_FX_OBSERVATIONS_PATH,
+    DEFAULT_SYNTHETIC_FX_AS_OF, FredFxRateProvider, FxError, FxRateProvider, HttpClientConfig,
+    ImportPortfolioRequest, InMemoryFredFixtureFetcher, LIVE_PORTFOLIO_OPERATION,
+    LivePortfolioStore, LivePortfolioStoreError, PersistedPortfolioImport, PortfolioIngestFormat,
+    PortfolioIngestOptions, PortfolioServiceBinding, StaticSyntheticFxProvider,
+    fred_fx_series_for_currency, ingest_portfolio_file_with_fx, parse_portfolio_csv,
+    parse_portfolio_csv_with_fx, parse_portfolio_json, parse_portfolio_json_with_fx,
 };
+use terminalq_store::idempotency::RequestFingerprint;
+use terminalq_store::tx::{CreateResourceMutation, NewEvent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -99,12 +107,13 @@ fn mixed_currency_json_import_normalizes_with_fx_provenance_and_fractional_share
           "quantity": 12.3456,
           "market_value": 10000.0,
           "cost_basis": 8000.0,
+          "sector": "Information Technology",
           "currency": "USD"
         },
         {
           "symbol": "SAP",
           "name": "SAP SE",
-          "asset_class": "single_name_equity",
+          "asset_class": "broad_market_etf",
           "quantity": 15.5,
           "market_value": 5000.0,
           "cost_basis": 4000.0,
@@ -140,29 +149,42 @@ fn mixed_currency_json_import_normalizes_with_fx_provenance_and_fractional_share
     assert!((aapl.quantity - 12.3456).abs() < 1e-12);
     assert_eq!(aapl.market_value, 10_000.0);
     assert_eq!(aapl.cost_basis, Some(8_000.0));
+    assert_eq!(aapl.sector.as_deref(), Some("Information Technology"));
     assert_eq!(aapl.source_currency, None);
     assert_eq!(aapl.source_market_value, None);
     assert_eq!(aapl.fx_rate_applied, None);
     assert_eq!(aapl.fx_as_of, None);
 
-    // Serialized same-currency holding omits optional FX provenance keys (golden compatibility).
+    // Serialized same-currency holding omits optional FX provenance keys (golden compatibility)
+    // and preserves sector when supplied.
     let aapl_json = serde_json::to_value(aapl).expect("serialize AAPL");
     let aapl_obj = aapl_json.as_object().expect("JSON object");
+    assert_eq!(aapl_obj["asset_class"], "single_name_equity");
+    assert_eq!(aapl_obj["sector"], "Information Technology");
     assert!(!aapl_obj.contains_key("source_currency"));
     assert!(!aapl_obj.contains_key("source_market_value"));
     assert!(!aapl_obj.contains_key("fx_rate_applied"));
     assert!(!aapl_obj.contains_key("fx_as_of"));
 
-    // EUR holding normalized into USD with full FX provenance and normalized cost_basis.
+    // EUR holding normalized into USD with full FX provenance, normalized cost_basis,
+    // and OpenAPI PortfolioAssetClass vocabulary ("equity_etf" for BroadMarketEtf, F1).
     let sap = imported.iter().find(|h| h.symbol == "SAP").expect("SAP");
     assert_eq!(sap.currency, "USD");
     assert!((sap.quantity - 15.5).abs() < 1e-12);
     assert_eq!(sap.market_value, 5_400.0);
     assert_eq!(sap.cost_basis, Some(4_320.0));
+    assert_eq!(sap.sector, None);
     assert_eq!(sap.source_currency.as_deref(), Some("EUR"));
     assert_eq!(sap.source_market_value, Some(5_000.0));
     assert_eq!(sap.fx_rate_applied, Some(1.08));
     assert_eq!(sap.fx_as_of.as_deref(), Some("2026-12-20"));
+    let sap_json = serde_json::to_value(sap).expect("serialize SAP");
+    let sap_obj = sap_json.as_object().expect("SAP JSON object");
+    assert_eq!(
+        sap_obj["asset_class"], "equity_etf",
+        "BroadMarketEtf must serialize as OpenAPI PortfolioAssetClass 'equity_etf'"
+    );
+    assert!(!sap_obj.contains_key("sector"));
 
     // GBP holding normalized into USD with full FX provenance and normalized cost_basis.
     let azn = imported.iter().find(|h| h.symbol == "AZN").expect("AZN");
@@ -558,6 +580,25 @@ CASH,JPY Cash,cash,,,42500,JPY,2026-12-20
     assert_eq!(sony.market_value_display, "¥157,500");
     assert_eq!(sony.last_display, "15,000");
 
+    // Verify cap-trim and drift-transfer approximations for zero-decimal JPY have zero 100x
+    // distortion and use the ¥ symbol (F3):
+    // SONY is 78.8% vs 15% cap => +63.8 pts of ¥200,000 = ¥127,600.
+    let jpy_breach = jpy_book
+        .cap_evaluation
+        .primary_breach
+        .as_ref()
+        .expect("SONY breaches 15% cap");
+    assert_eq!(jpy_breach.approx_trim_dollars, 127_600);
+    assert_eq!(jpy_breach.approx_trim_display, format!("≈{NBSP}¥127,600"));
+    let jpy_drift = compute_portfolio_drift(
+        &jpy_book.valued_portfolio,
+        TargetMix::new(60, 20, 20).unwrap(),
+    )
+    .expect("JPY drift");
+    // 78.8% - 60.0% = +18.8 pts of ¥200,000 = ¥37,600.
+    assert_eq!(jpy_drift.approx_transfer_dollars, 37_600);
+    assert_eq!(jpy_drift.approx_transfer_display, format!("≈{NBSP}¥37,600"));
+
     assert_eq!(format_currency_minor_units(150_000, "JPY"), "¥150,000");
     assert_eq!(format_currency_minor_units(-500, "JPY"), "−¥500");
     assert_eq!(format_currency_minor_units(123_456, "EUR"), "€1,234.56");
@@ -571,9 +612,10 @@ async fn fred_fx_prefetch_over_loopback_http_normalizes_and_fails_closed_on_503(
         .expect("bind loopback listener");
     let addr = listener.local_addr().expect("local addr");
 
-    let eur_body = fred_series_json(&[("2026-12-19", "."), ("2026-12-20", "1.1200")]);
+    let eur_body = fred_series_json(&[("2025-06-13", "."), ("2025-06-14", "1.1200")]);
     let server = tokio::spawn(async move {
-        // Serve 2 requests: DEXUSEU (200 OK) and DEXUSUK (503 Service Unavailable).
+        // Serve requests: DEXUSEU (200 OK only when observation_end=2025-06-15 is forwarded)
+        // and DEXUSUK (503 Service Unavailable).
         for _ in 0..4 {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
@@ -581,7 +623,9 @@ async fn fred_fx_prefetch_over_loopback_http_normalizes_and_fails_closed_on_503(
             let mut buf = [0u8; 4096];
             let n = stream.read(&mut buf).await.unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]);
-            let response = if req.contains("series_id=DEXUSEU") {
+            let response = if req.contains("series_id=DEXUSEU")
+                && req.contains("observation_end=2025-06-15")
+            {
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     eur_body.len(),
@@ -609,27 +653,360 @@ async fn fred_fx_prefetch_over_loopback_http_normalizes_and_fails_closed_on_503(
     .expect("build loopback http client");
 
     let base_url = format!("http://{addr}");
+
+    // Malformed as_of must fail closed upfront with HTTP 400 (F5 / F6).
+    let bad_as_of_err = FredFxRateProvider::prefetch_from_http(
+        &http,
+        &base_url,
+        DEFAULT_FRED_FX_OBSERVATIONS_PATH,
+        None,
+        &["USD", "EUR"],
+        Some("not-a-date"),
+    )
+    .await
+    .expect_err("malformed as_of must fail closed before HTTP prefetch");
+    assert!(matches!(bad_as_of_err, FxError::InvalidAsOf { .. }));
+    assert_eq!(bad_as_of_err.http_status(), 400);
+
+    // Historical as_of forwards observation_end=2025-06-15 and resolves cleanly (F5).
     let provider = FredFxRateProvider::prefetch_from_http(
         &http,
         &base_url,
         DEFAULT_FRED_FX_OBSERVATIONS_PATH,
         None,
         &["USD", "EUR", "GBP"],
+        Some("2025-06-15"),
     )
     .await
     .expect("prefetch completes with per-series status");
 
     let eur = provider
-        .rate("EUR", "USD", Some("2026-12-20"))
-        .expect("EUR rate resolved via loopback FRED");
+        .rate("EUR", "USD", Some("2025-06-15"))
+        .expect("EUR rate resolved via loopback FRED with historical observation_end");
     assert_eq!(eur.rate, 1.12);
-    assert_eq!(eur.as_of, "2026-12-20");
+    assert_eq!(eur.as_of, "2025-06-14");
 
     let gbp_err = provider
-        .rate("GBP", "USD", Some("2026-12-20"))
+        .rate("GBP", "USD", Some("2025-06-15"))
         .expect_err("GBP 503 from FRED must fail closed");
     assert!(matches!(gbp_err, FxError::RateUnavailable { .. }));
     assert_eq!(gbp_err.http_status(), 503);
 
     server.abort();
+}
+
+#[test]
+fn ingest_json_file_applies_and_validates_base_currency_and_avoids_double_rounding() {
+    let opts = fixed_options();
+    let fx = StaticSyntheticFxProvider::with_as_of(NaiveDate::from_ymd_opt(2026, 12, 20).unwrap());
+    let tmp = FxTestDir::new();
+    let json_path = tmp.path.join("mixed-book.json");
+    fs::write(
+        &json_path,
+        r#"{
+          "as_of": "2026-12-20",
+          "currency": "USD",
+          "holdings": [
+            {"symbol": "AAPL", "asset_class": "single_name_equity", "quantity": 10.0, "market_value": 1080.0},
+            {"symbol": "SAP", "asset_class": "single_name_equity", "quantity": 5.0, "market_value": 1000.0, "currency": "EUR"}
+          ]
+        }"#,
+    )
+    .expect("write json book");
+
+    // F2: base_currency override applies to JSON files; holdings without explicit currency
+    // inherit the JSON top-level currency ("USD") and convert into "EUR".
+    let eur_book = ingest_portfolio_file_with_fx(&json_path, &opts, Some("EUR"), &fx)
+        .expect("JSON base_currency override should normalize into EUR");
+    assert_eq!(eur_book.currency, "EUR");
+    assert_eq!(eur_book.valued_portfolio.total_value_cents, 200_000);
+    assert_eq!(eur_book.valued_portfolio.total_value_display, "€2,000.00");
+    let aapl = eur_book.valued_portfolio.holding("AAPL").expect("AAPL");
+    assert_eq!(aapl.source_currency.as_deref(), Some("USD"));
+    assert_eq!(aapl.source_market_value, Some(1_080.0));
+    assert_eq!(aapl.market_value_cents, 100_000);
+    let sap = eur_book.valued_portfolio.holding("SAP").expect("SAP");
+    assert_eq!(sap.source_currency, None);
+    assert_eq!(sap.market_value_cents, 100_000);
+
+    // F2: invalid base_currency on JSON file fails closed with HTTP 400.
+    let bad_base = ingest_portfolio_file_with_fx(&json_path, &opts, Some("INVALID"), &fx)
+        .expect_err("invalid base_currency must fail closed for JSON");
+    assert_eq!(bad_base.http_status(), 400);
+    assert!(
+        bad_base
+            .issues()
+            .iter()
+            .any(|i| i.code == "invalid_currency")
+    );
+
+    // F8: cross-currency derived market value avoids double-rounding:
+    // 1.004 shares * 1.00 EUR = 1.004 EUR; at 1.50 USD/EUR => 1.506 USD -> 151 cents ($1.51).
+    // Pre-rounding 1.004 EUR to 1.00 EUR before FX multiplication would wrongly yield 150 cents.
+    let mut custom_rates = BTreeMap::new();
+    custom_rates.insert("EUR".to_string(), 1.50);
+    let custom_fx = StaticSyntheticFxProvider::from_usd_rates(
+        NaiveDate::from_ymd_opt(2026, 12, 20).unwrap(),
+        custom_rates,
+    )
+    .expect("custom FX table");
+    let single_round_json = r#"{
+      "as_of": "2026-12-20",
+      "currency": "USD",
+      "holdings": [
+        {"symbol": "FRAC", "asset_class": "single_name_equity", "quantity": 1.004, "last_price": 1.0, "currency": "EUR"}
+      ]
+    }"#;
+    let book = parse_portfolio_json_with_fx(single_round_json, &opts, &custom_fx)
+        .expect("single-round cross-currency book");
+    let frac = book.valued_portfolio.holding("FRAC").expect("FRAC");
+    assert_eq!(frac.market_value_cents, 151);
+    assert!((frac.source_market_value.unwrap() - 1.004).abs() < 1e-12);
+}
+
+#[test]
+fn fx_as_of_validation_identity_date_and_fx_provenance_tuple_completeness() {
+    // F6: malformed as_of fails closed with InvalidAsOf (HTTP 400) on both providers.
+    let synthetic = StaticSyntheticFxProvider::default();
+    let fred = FredFxRateProvider::from_fixtures(InMemoryFredFixtureFetcher::new());
+    for bad_date in ["", "   ", "not-a-date", "2026-02-30"] {
+        let s_err = synthetic
+            .rate("EUR", "USD", Some(bad_date))
+            .expect_err("synthetic provider must reject malformed as_of");
+        assert!(matches!(s_err, FxError::InvalidAsOf { .. }));
+        assert_eq!(s_err.http_status(), 400);
+
+        let f_err = fred
+            .rate("USD", "USD", Some(bad_date))
+            .expect_err("FRED provider must reject malformed as_of");
+        assert!(matches!(f_err, FxError::InvalidAsOf { .. }));
+        assert_eq!(f_err.http_status(), 400);
+    }
+
+    // F6: live FRED identity quote without as_of must not stamp DEFAULT_SYNTHETIC_FX_AS_OF.
+    let identity = fred.rate("USD", "USD", None).expect("live identity quote");
+    assert_eq!(identity.rate, 1.0);
+    assert_ne!(
+        identity.as_of, DEFAULT_SYNTHETIC_FX_AS_OF,
+        "live FRED identity quote must not emit hardcoded synthetic date"
+    );
+
+    // F9: value_portfolio enforces all-or-none FX provenance tuple completeness and validity.
+    let partial = HoldingInput {
+        symbol: "SAP".to_string(),
+        name: "SAP SE".to_string(),
+        asset_class: AssetClass::SingleNameEquity,
+        shares: Some(10.0),
+        market_value_cents: 108_000,
+        last_price_cents: None,
+        change_bps: None,
+        cost_basis_cents: None,
+        sector: None,
+        source_currency: Some("EUR".to_string()),
+        source_market_value: Some(1_000.0),
+        fx_rate_applied: None,
+        fx_as_of: None,
+    };
+    assert!(matches!(
+        value_portfolio("2026-12-20", "USD", &[partial]),
+        Err(FinanceError::InvalidFxProvenance { .. })
+    ));
+
+    let bad_ccy = HoldingInput {
+        symbol: "SAP".to_string(),
+        name: "SAP SE".to_string(),
+        asset_class: AssetClass::SingleNameEquity,
+        shares: Some(10.0),
+        market_value_cents: 108_000,
+        last_price_cents: None,
+        change_bps: None,
+        cost_basis_cents: None,
+        sector: None,
+        source_currency: Some("eur".to_string()),
+        source_market_value: Some(1_000.0),
+        fx_rate_applied: Some(1.08),
+        fx_as_of: Some("2026-12-20".to_string()),
+    };
+    assert!(matches!(
+        value_portfolio("2026-12-20", "USD", &[bad_ccy]),
+        Err(FinanceError::InvalidFxProvenance { .. })
+    ));
+
+    let bad_fx_date = HoldingInput {
+        symbol: "SAP".to_string(),
+        name: "SAP SE".to_string(),
+        asset_class: AssetClass::SingleNameEquity,
+        shares: Some(10.0),
+        market_value_cents: 108_000,
+        last_price_cents: None,
+        change_bps: None,
+        cost_basis_cents: None,
+        sector: None,
+        source_currency: Some("EUR".to_string()),
+        source_market_value: Some(1_000.0),
+        fx_rate_applied: Some(1.08),
+        fx_as_of: Some("2026-02-30".to_string()),
+    };
+    assert!(matches!(
+        value_portfolio("2026-12-20", "USD", &[bad_fx_date]),
+        Err(FinanceError::InvalidFxProvenance { .. })
+    ));
+}
+
+#[tokio::test]
+async fn live_portfolio_store_replays_historical_v2_idempotency_and_conflicts_on_v3_share_change() {
+    let tmp = FxTestDir::new();
+    let live_db = tmp.path.join("legacy-v2-compat.sqlite3");
+    let store = LivePortfolioStore::open(&live_db)
+        .await
+        .expect("open live store");
+    let owner = store.owner_principal_id().clone();
+    let opts = fixed_options();
+
+    let book = parse_portfolio_json(
+        r#"{"as_of":"2026-12-20","currency":"USD","holdings":[{"symbol":"VTI","asset_class":"broad_market_etf","quantity":10,"market_value":2500.0}]}"#,
+        &opts,
+    )
+    .expect("valid single-currency book");
+
+    // Seed a historical pre-T908 v2 record directly into AtomicMutationStore with v2 fingerprint.
+    let v2_sha256 = book.recompute_content_sha256_v2();
+    assert_ne!(v2_sha256, book.content_sha256);
+
+    let mut legacy_book = book.clone();
+    legacy_book.content_sha256 = v2_sha256.clone();
+    let legacy_key = IdempotencyKey::parse("imp_legacy_v2_0001").unwrap();
+    let legacy_fp_bytes = serde_json::to_vec(&serde_json::json!({
+        "operation": LIVE_PORTFOLIO_OPERATION,
+        "owner_principal_id": owner.as_str(),
+        "room_id": store.room_id().as_str(),
+        "source_format": PortfolioIngestFormat::Json,
+        "book_sha256": v2_sha256,
+        "vault_ref": serde_json::Value::Null,
+    }))
+    .unwrap();
+    let legacy_record = PersistedPortfolioImport {
+        kind: "live_portfolio_import".to_string(),
+        import_id: "book_live_legacy0001".to_string(),
+        room_revision: 0,
+        owner_principal_id: owner.as_str().to_string(),
+        source_format: PortfolioIngestFormat::Json,
+        imported_at: "2026-12-20T12:00:00Z".to_string(),
+        service_binding: PortfolioServiceBinding {
+            binding_id: "svc_live_portfolio_legacy01".to_string(),
+            owner_principal_id: owner.as_str().to_string(),
+            access_mode: BindingAccessMode::ReadOnly,
+            automatic_bot_access: false,
+            automatic_room_access: false,
+            vault_ref: None,
+        },
+        book: legacy_book,
+    };
+    let legacy_event = NewEvent::new(
+        EventId::parse("evt_live_book_legacy01").unwrap(),
+        "artifact.published",
+        serde_json::json!({
+            "artifact_id": "book_live_legacy0001",
+            "artifact_kind": "book",
+            "revision": 1u64,
+            "version": 1u64,
+            "status": "current",
+        })
+        .to_string(),
+        "2026-12-20T12:00:00Z",
+    )
+    .unwrap();
+    store
+        .mutations()
+        .create_resource(CreateResourceMutation {
+            actor_principal_id: owner.clone(),
+            operation: LIVE_PORTFOLIO_OPERATION.to_string(),
+            idempotency_key: legacy_key.clone(),
+            request_fingerprint: RequestFingerprint::from_bytes(&legacy_fp_bytes),
+            room_id: store.room_id().clone(),
+            resource_id: ResourceId::parse("book_live_legacy0001").unwrap(),
+            expected_room_revision: None,
+            unmatchable_expected_room_revision: None,
+            final_room_revision_json_pointer: Some("/room_revision".to_string()),
+            state_json: serde_json::to_string(&legacy_record).unwrap(),
+            occurred_at: "2026-12-20T12:00:00Z".to_string(),
+            events: vec![legacy_event],
+        })
+        .await
+        .expect("seed legacy v2 record");
+
+    // F7: Retrying the unchanged historical book with the same idempotency key replays cleanly.
+    let replayed = store
+        .import_book(ImportPortfolioRequest {
+            owner_principal_id: owner.clone(),
+            idempotency_key: legacy_key.clone(),
+            source_format: PortfolioIngestFormat::Json,
+            book: book.clone(),
+            imported_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 0, 0).unwrap(),
+            vault_ref: None,
+        })
+        .await
+        .expect("unchanged historical v2 import must replay cleanly");
+    assert!(replayed.replayed);
+    assert_eq!(replayed.import_id, "book_live_legacy0001");
+
+    // Modifying market_value under the legacy key still fails closed with ImportConflict (409).
+    let changed_mv_book = parse_portfolio_json(
+        r#"{"as_of":"2026-12-20","currency":"USD","holdings":[{"symbol":"VTI","asset_class":"broad_market_etf","quantity":10,"market_value":3000.0}]}"#,
+        &opts,
+    )
+    .expect("changed market value book");
+    let legacy_conflict = store
+        .import_book(ImportPortfolioRequest {
+            owner_principal_id: owner.clone(),
+            idempotency_key: legacy_key,
+            source_format: PortfolioIngestFormat::Json,
+            book: changed_mv_book,
+            imported_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 5, 0).unwrap(),
+            vault_ref: None,
+        })
+        .await
+        .expect_err("changed historical book must conflict");
+    assert!(matches!(
+        legacy_conflict,
+        LivePortfolioStoreError::ImportConflict { .. }
+    ));
+
+    // New v3 import: changing only fractional shares under the same key fails closed with ImportConflict.
+    let v3_key = IdempotencyKey::parse("imp_v3_shares_0001").unwrap();
+    let v3_first = store
+        .import_book(ImportPortfolioRequest {
+            owner_principal_id: owner.clone(),
+            idempotency_key: v3_key.clone(),
+            source_format: PortfolioIngestFormat::Json,
+            book,
+            imported_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 10, 0).unwrap(),
+            vault_ref: None,
+        })
+        .await
+        .expect("v3 import");
+    assert!(!v3_first.replayed);
+
+    let v3_diff_shares = parse_portfolio_json(
+        r#"{"as_of":"2026-12-20","currency":"USD","holdings":[{"symbol":"VTI","asset_class":"broad_market_etf","quantity":10.5,"market_value":2500.0}]}"#,
+        &opts,
+    )
+    .expect("different fractional shares");
+    let v3_conflict = store
+        .import_book(ImportPortfolioRequest {
+            owner_principal_id: owner.clone(),
+            idempotency_key: v3_key,
+            source_format: PortfolioIngestFormat::Json,
+            book: v3_diff_shares,
+            imported_at: Utc.with_ymd_and_hms(2026, 12, 25, 10, 11, 0).unwrap(),
+            vault_ref: None,
+        })
+        .await
+        .expect_err("v3 fractional share change under same key must conflict");
+    assert!(matches!(
+        v3_conflict,
+        LivePortfolioStoreError::ImportConflict { .. }
+    ));
+
+    store.close().await;
 }

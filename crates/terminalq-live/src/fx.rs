@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, NaiveDate};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -108,6 +108,10 @@ pub enum FxError {
     #[error("unsupported ISO 4217 currency for FX normalization: {currency}")]
     UnsupportedCurrency { currency: String },
 
+    /// Supplied `as_of` date or timestamp is malformed (HTTP `400`).
+    #[error("invalid FX as_of date {as_of:?}: expected YYYY-MM-DD or RFC 3339 timestamp")]
+    InvalidAsOf { as_of: String },
+
     /// Required live FX observation is missing, invalid, or upstream is unavailable (HTTP `503`).
     #[error("FX rate unavailable for {from_currency}->{to_currency}: {reason}")]
     RateUnavailable {
@@ -119,11 +123,11 @@ pub enum FxError {
 
 impl FxError {
     /// Canonical HTTP status code per PRD-09 D004:
-    /// - `UnsupportedCurrency` -> `400`
+    /// - `UnsupportedCurrency` / `InvalidAsOf` -> `400`
     /// - `RateUnavailable` -> `503`
     pub const fn http_status(&self) -> u16 {
         match self {
-            Self::UnsupportedCurrency { .. } => 400,
+            Self::UnsupportedCurrency { .. } | Self::InvalidAsOf { .. } => 400,
             Self::RateUnavailable { .. } => 503,
         }
     }
@@ -132,6 +136,7 @@ impl FxError {
     pub const fn error_code(&self) -> &'static str {
         match self {
             Self::UnsupportedCurrency { .. } => "unsupported_currency",
+            Self::InvalidAsOf { .. } => "invalid_as_of",
             Self::RateUnavailable { .. } => "fx_rate_unavailable",
         }
     }
@@ -187,19 +192,27 @@ fn normalize_supported_currency(raw: &str) -> Result<String, FxError> {
     }
 }
 
-/// Parses an optional `YYYY-MM-DD` or RFC 3339 `as_of` string into a `NaiveDate`.
-fn parse_optional_as_of_date(raw: Option<&str>) -> Option<NaiveDate> {
-    let trimmed = raw?.trim();
+/// Parses an optional `YYYY-MM-DD` or RFC 3339 `as_of` string into a `NaiveDate`,
+/// failing closed with [`FxError::InvalidAsOf`] (HTTP `400`) on any malformed input.
+fn parse_optional_as_of_date(raw: Option<&str>) -> Result<Option<NaiveDate>, FxError> {
+    let Some(raw_str) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw_str.trim();
     if trimmed.is_empty() {
-        return None;
+        return Err(FxError::InvalidAsOf {
+            as_of: raw_str.to_string(),
+        });
     }
     if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-        return Some(date);
+        return Ok(Some(date));
     }
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.date_naive());
+        return Ok(Some(dt.date_naive()));
     }
-    None
+    Err(FxError::InvalidAsOf {
+        as_of: raw_str.to_string(),
+    })
 }
 
 /// Internal deterministic quote entry relative to `USD` for [`StaticSyntheticFxProvider`].
@@ -347,10 +360,11 @@ impl FxRateProvider for StaticSyntheticFxProvider {
         &self,
         from_currency: &str,
         to_currency: &str,
-        _as_of: Option<&str>,
+        as_of: Option<&str>,
     ) -> Result<FxQuote, FxError> {
         let from = normalize_supported_currency(from_currency)?;
         let to = normalize_supported_currency(to_currency)?;
+        let _ = parse_optional_as_of_date(as_of)?;
         let as_of_str = self.as_of.format("%Y-%m-%d").to_string();
 
         if from == to {
@@ -688,19 +702,24 @@ impl FredFxRateProvider<InMemoryFredFixtureFetcher> {
     }
 
     /// Prefetches the required read-only FRED FX series over [`BoundedHttpClient`]
-    /// for the supplied ISO 4217 currencies and returns an immutable
-    /// [`FredFxRateProvider`] for deterministic synchronous ingestion.
+    /// for the supplied ISO 4217 currencies and optional historical `as_of` cutoff
+    /// (`observation_end=YYYY-MM-DD`), returning an immutable [`FredFxRateProvider`]
+    /// for deterministic synchronous ingestion.
     ///
     /// Strictly uses HTTP `GET` and never fabricates missing rates: HTTP/network
     /// errors are recorded per series so requesting that currency fails closed
-    /// with [`FxError::RateUnavailable`] (HTTP `503`).
+    /// with [`FxError::RateUnavailable`] (HTTP `503`). Malformed `as_of` inputs
+    /// fail closed upfront with [`FxError::InvalidAsOf`] (HTTP `400`).
     pub async fn prefetch_from_http(
         http: &BoundedHttpClient,
         base_url: &str,
         observations_path: &str,
         api_key: Option<&str>,
         currencies: &[&str],
+        as_of: Option<&str>,
     ) -> Result<Self, FxError> {
+        let observation_end = parse_optional_as_of_date(as_of)?;
+
         let mut required_series = BTreeSet::new();
         for raw in currencies {
             let ccy = normalize_supported_currency(raw)?;
@@ -727,6 +746,10 @@ impl FredFxRateProvider<InMemoryFredFixtureFetcher> {
                 .with_query_param("file_type", "json")
                 .with_query_param("sort_order", "desc")
                 .with_query_param("limit", "10");
+            if let Some(end_date) = observation_end {
+                request = request
+                    .with_query_param("observation_end", end_date.format("%Y-%m-%d").to_string());
+            }
             if let Some(key) = api_key {
                 let trimmed_key = key.trim();
                 if !trimmed_key.is_empty() {
@@ -760,12 +783,13 @@ impl<F: FredSeriesFetcher> FxRateProvider for FredFxRateProvider<F> {
     ) -> Result<FxQuote, FxError> {
         let from = normalize_supported_currency(from_currency)?;
         let to = normalize_supported_currency(to_currency)?;
-        let requested_date = parse_optional_as_of_date(as_of);
+        let requested_date = parse_optional_as_of_date(as_of)?;
 
         if from == to {
             let resolved_date = requested_date
-                .map(|d| d.format("%Y-%m-%d").to_string())
-                .unwrap_or_else(|| DEFAULT_SYNTHETIC_FX_AS_OF.to_string());
+                .unwrap_or_else(|| DateTime::<Utc>::from(std::time::SystemTime::now()).date_naive())
+                .format("%Y-%m-%d")
+                .to_string();
             return Ok(FxQuote {
                 from_currency: from,
                 to_currency: to,

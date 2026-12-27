@@ -94,10 +94,11 @@ pub use orchestrator::{
 };
 pub use portfolio_ingest::{
     IngestError, PortfolioImportedHolding, PortfolioIngestFormat, PortfolioIngestOptions,
-    ValidatedPortfolioBook, ValidatedTargetMix, ValidationIssue, ingest_portfolio_file,
-    ingest_portfolio_file_with_fx, ingest_target_mix_file, parse_portfolio_csv,
-    parse_portfolio_csv_with_fx, parse_portfolio_json, parse_portfolio_json_with_fx,
-    parse_rfc4180_csv, parse_target_mix_csv, parse_target_mix_json, read_bounded_utf8_file,
+    ValidatedPortfolioBook, ValidatedTargetMix, ValidationIssue, compute_book_digest_v2,
+    ingest_portfolio_file, ingest_portfolio_file_with_fx, ingest_target_mix_file,
+    parse_portfolio_csv, parse_portfolio_csv_with_fx, parse_portfolio_json,
+    parse_portfolio_json_with_fx, parse_rfc4180_csv, parse_target_mix_csv, parse_target_mix_json,
+    read_bounded_utf8_file,
 };
 pub use portfolio_store::{
     BindingAccessMode, ImportPortfolioRequest, LIVE_PORTFOLIO_OPERATION, LIVE_PORTFOLIO_ROOM_ID,
