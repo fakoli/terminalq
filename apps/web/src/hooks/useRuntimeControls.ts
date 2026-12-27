@@ -19,9 +19,12 @@ import {
   type Timestamp,
 } from "../api/client";
 import {
+  DECIMAL_CURSOR_PATTERN,
   DEFAULT_POLLING_INTERVAL_MS,
   DEFAULT_RECONNECT_DELAYS_MS,
   MAX_SSE_FRAME_BYTES,
+  parseHeartbeatFrame,
+  parseResetFrame,
   subscribeBoundedSseStream,
 } from "../api/sse";
 
@@ -263,8 +266,13 @@ export interface UseRuntimeControlsResult {
 
 const DEFAULT_API_BASE_URL = "/api/v1";
 const DEFAULT_MAX_JITTER_RATIO = 0.2;
-const DECIMAL_CURSOR_PATTERN = /^[0-9]+$/;
 const MAX_RUNTIME_PAYLOAD_BYTES = 1_000_000;
+const NON_RUNTIME_ROOM_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "submission.filing",
+  "contribution.created",
+  "artifact.published",
+  "mandate.updated",
+]);
 const MAX_PROBLEM_PAYLOAD_BYTES = 64 * 1024;
 const RUNTIME_CONFLICT_TYPE = "https://terminalq.local/problems/runtime-conflict";
 const ROOM_CONFLICT_TYPE = "https://terminalq.local/problems/room-conflict";
@@ -339,20 +347,7 @@ function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
 }
 
-function restAuthLossReasonFromError(error: unknown): RuntimeAuthorizationLossReason | null {
-  if (!(error instanceof ApiResponseError)) {
-    return null;
-  }
-  if (error.status === 401) {
-    return "unauthorized";
-  }
-  if (error.status === 403) {
-    return "forbidden";
-  }
-  return null;
-}
-
-function streamAuthLossReasonFromError(error: unknown): RuntimeAuthorizationLossReason | null {
+function authLossReasonFromError(error: unknown): RuntimeAuthorizationLossReason | null {
   if (!(error instanceof ApiResponseError)) {
     return null;
   }
@@ -929,23 +924,30 @@ function parseRuntimeSseEventFrame(
   eventName: string,
   idField: string | null,
   data: string,
-): RuntimeSseEvent | null {
+): RuntimeSseEvent {
   if (
     eventName !== "botrun.status" &&
     eventName !== "toolcall.status" &&
     eventName !== "approval.requested" &&
     eventName !== "approval.resolved"
   ) {
-    return null;
+    throw new ApiPayloadError();
+  }
+  if (idField === null || !DECIMAL_CURSOR_PATTERN.test(idField)) {
+    throw new ApiPayloadError();
+  }
+  const frameSeq = Number(idField);
+  if (!Number.isSafeInteger(frameSeq) || frameSeq < 1 || String(frameSeq) !== idField) {
+    throw new ApiPayloadError();
   }
   if (!hasJsonObjectWithoutDuplicateKeys(data)) {
-    return null;
+    throw new ApiPayloadError();
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(data) as unknown;
   } catch {
-    return null;
+    throw new ApiPayloadError();
   }
   if (
     !isRecord(parsed) ||
@@ -953,6 +955,7 @@ function parseRuntimeSseEventFrame(
     !isIdentifier(parsed.room_id) ||
     parsed.room_id !== expectedRoomId ||
     !isSafeIntegerAtLeast(parsed.room_seq, 1) ||
+    parsed.room_seq !== frameSeq ||
     parsed.event_type !== eventName ||
     !isIdentifier(parsed.entity_id) ||
     !isSafeIntegerAtLeast(parsed.entity_revision, 1) ||
@@ -961,33 +964,9 @@ function parseRuntimeSseEventFrame(
     !isRecord(parsed.payload) ||
     !isValidRuntimeEventPayload(eventName, parsed.payload)
   ) {
-    return null;
-  }
-  if (idField !== null) {
-    if (!DECIMAL_CURSOR_PATTERN.test(idField)) {
-      return null;
-    }
-    const frameSeq = Number(idField);
-    if (!Number.isSafeInteger(frameSeq) || frameSeq !== parsed.room_seq || String(frameSeq) !== idField) {
-      return null;
-    }
+    throw new ApiPayloadError();
   }
   return parsed as unknown as RuntimeSseEvent;
-}
-
-function parseRuntimeResetReason(data: string): string {
-  if (!hasJsonObjectWithoutDuplicateKeys(data)) {
-    return "reset";
-  }
-  try {
-    const parsed = JSON.parse(data) as unknown;
-    if (isRecord(parsed) && typeof parsed.reason === "string" && parsed.reason.trim().length > 0) {
-      return parsed.reason.trim();
-    }
-  } catch {
-    // Fall back to generic reset reason when payload is non-JSON.
-  }
-  return "reset";
 }
 
 function createFetchRuntimeStreamTransport(
@@ -995,6 +974,9 @@ function createFetchRuntimeStreamTransport(
   fetchImpl: FetchImplementation,
   maxFrameBytes: number = MAX_SSE_FRAME_BYTES,
 ): RuntimeStreamTransport {
+  if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0) {
+    throw new RangeError("Invalid maxFrameBytes bound");
+  }
   return {
     subscribe(roomId, handlers, options) {
       return subscribeBoundedSseStream(
@@ -1003,33 +985,18 @@ function createFetchRuntimeStreamTransport(
           onOpen: handlers.onOpen,
           onFrame(rawFrame, closeStream) {
             if (rawFrame.event === "heartbeat") {
-              if (rawFrame.id !== null) {
-                throw new ApiPayloadError();
-              }
-              if (hasJsonObjectWithoutDuplicateKeys(rawFrame.data)) {
-                try {
-                  const parsed = JSON.parse(rawFrame.data) as unknown;
-                  if (
-                    isRecord(parsed) &&
-                    parsed.room_id === roomId &&
-                    typeof parsed.at === "string" &&
-                    isUtcTimestamp(parsed.at)
-                  ) {
-                    handlers.onHeartbeat?.();
-                  }
-                } catch {
-                  // Ignore malformed heartbeat payload.
-                }
-              }
+              parseHeartbeatFrame(roomId, rawFrame.id, rawFrame.data);
+              handlers.onHeartbeat?.();
               return false;
             }
             if (rawFrame.event === "reset") {
-              if (rawFrame.id !== null) {
-                throw new ApiPayloadError();
-              }
+              const parsedReset = parseResetFrame(roomId, rawFrame.id, rawFrame.data);
               closeStream();
-              handlers.onReset?.(parseRuntimeResetReason(rawFrame.data));
+              handlers.onReset?.(parsedReset.reset.reason);
               return true;
+            }
+            if (NON_RUNTIME_ROOM_EVENT_TYPES.has(rawFrame.event)) {
+              return false;
             }
             const parsed = parseRuntimeSseEventFrame(
               roomId,
@@ -1037,9 +1004,7 @@ function createFetchRuntimeStreamTransport(
               rawFrame.id,
               rawFrame.data,
             );
-            if (parsed) {
-              handlers.onEvent(parsed);
-            }
+            handlers.onEvent(parsed);
             return false;
           },
           onClose: handlers.onClose,
@@ -1119,6 +1084,7 @@ export function useRuntimeControls(
   const mountedRef = useRef(true);
   const activeRoomRef = useRef<Identifier | null>(roomId);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const stateEpochRef = useRef(0);
   const seenEventIdsRef = useRef<Set<string>>(new Set());
   const lastRoomSeqRef = useRef<number | null>(null);
   const prevRoomIdRef = useRef<Identifier | null>(roomId);
@@ -1129,6 +1095,10 @@ export function useRuntimeControls(
   const randomRef = useRef(random);
   randomRef.current = random;
 
+  if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0) {
+    throw new RangeError("Invalid maxFrameBytes bound");
+  }
+
   const reconnectDelaysKey = reconnectDelaysMs.join(",");
   const effectivePollingIntervalMs =
     pollingIntervalMs !== null && Number.isFinite(pollingIntervalMs) && pollingIntervalMs > 0
@@ -1138,6 +1108,7 @@ export function useRuntimeControls(
     Number.isFinite(maxJitterRatio) && maxJitterRatio >= 0 ? maxJitterRatio : DEFAULT_MAX_JITTER_RATIO;
 
   const clearRuntimeState = useCallback(() => {
+    stateEpochRef.current += 1;
     loadAbortRef.current?.abort();
     loadAbortRef.current = null;
     seenEventIdsRef.current.clear();
@@ -1170,7 +1141,7 @@ export function useRuntimeControls(
 
   const handleRequestError = useCallback(
     (err: unknown): boolean => {
-      const authReason = restAuthLossReasonFromError(err);
+      const authReason = authLossReasonFromError(err);
       if (authReason !== null) {
         handleAuthLoss(authReason, toSurfaceError(err));
         return true;
@@ -1247,9 +1218,14 @@ export function useRuntimeControls(
       if (!targetRoomId) {
         return null;
       }
+      const stateEpoch = stateEpochRef.current;
       try {
         const receipt = await fetchToolCall(targetRoomId, toolCallId);
-        if (!mountedRef.current || activeRoomRef.current !== targetRoomId) {
+        if (
+          !mountedRef.current ||
+          activeRoomRef.current !== targetRoomId ||
+          stateEpochRef.current !== stateEpoch
+        ) {
           return null;
         }
         setReceipts((current) =>
@@ -1262,7 +1238,12 @@ export function useRuntimeControls(
         );
         return receipt;
       } catch (err) {
-        if (!isAbortError(err) && mountedRef.current && activeRoomRef.current === targetRoomId) {
+        if (
+          !isAbortError(err) &&
+          mountedRef.current &&
+          activeRoomRef.current === targetRoomId &&
+          stateEpochRef.current === stateEpoch
+        ) {
           handleRequestError(err);
         }
         return null;
@@ -1276,6 +1257,7 @@ export function useRuntimeControls(
     if (!targetRoomId) {
       return;
     }
+    const stateEpoch = stateEpochRef.current;
     try {
       const list = await requestJson<ApprovalList>(
         `/me/approvals?room_id=${encodeURIComponent(targetRoomId)}`,
@@ -1286,7 +1268,11 @@ export function useRuntimeControls(
           Array.isArray(value.items) &&
           value.items.every(isSafeApproval),
       );
-      if (!mountedRef.current || activeRoomRef.current !== targetRoomId) {
+      if (
+        !mountedRef.current ||
+        activeRoomRef.current !== targetRoomId ||
+        stateEpochRef.current !== stateEpoch
+      ) {
         return;
       }
       setApprovals((current) =>
@@ -1300,7 +1286,12 @@ export function useRuntimeControls(
       setConflictByApprovalId({});
       setError(null);
     } catch (err) {
-      if (!isAbortError(err) && mountedRef.current && activeRoomRef.current === targetRoomId) {
+      if (
+        !isAbortError(err) &&
+        mountedRef.current &&
+        activeRoomRef.current === targetRoomId &&
+        stateEpochRef.current === stateEpoch
+      ) {
         handleRequestError(err);
       }
     }
@@ -1312,6 +1303,7 @@ export function useRuntimeControls(
       if (!targetRoomId) {
         return null;
       }
+      const stateEpoch = stateEpochRef.current;
       try {
         const detail = await requestJson<RuntimeBotRunDetail>(
           `/rooms/${encodeURIComponent(targetRoomId)}/runs/${encodeURIComponent(runId)}`,
@@ -1324,7 +1316,11 @@ export function useRuntimeControls(
             Array.isArray(value.approvals) &&
             value.approvals.every(isSafeApproval),
         );
-        if (!mountedRef.current || activeRoomRef.current !== targetRoomId) {
+        if (
+          !mountedRef.current ||
+          activeRoomRef.current !== targetRoomId ||
+          stateEpochRef.current !== stateEpoch
+        ) {
           return null;
         }
         setRuns((current) =>
@@ -1362,7 +1358,12 @@ export function useRuntimeControls(
         });
         return { ...detail, tool_receipts: sanitizedReceipts };
       } catch (err) {
-        if (!isAbortError(err) && mountedRef.current && activeRoomRef.current === targetRoomId) {
+        if (
+          !isAbortError(err) &&
+          mountedRef.current &&
+          activeRoomRef.current === targetRoomId &&
+          stateEpochRef.current === stateEpoch
+        ) {
           handleRequestError(err);
         }
         return null;
@@ -1376,6 +1377,7 @@ export function useRuntimeControls(
     if (!targetRoomId) {
       return "aborted";
     }
+    const stateEpoch = stateEpochRef.current;
     loadAbortRef.current?.abort();
     const controller = new AbortController();
     loadAbortRef.current = controller;
@@ -1416,7 +1418,8 @@ export function useRuntimeControls(
       if (
         !mountedRef.current ||
         activeRoomRef.current !== targetRoomId ||
-        loadAbortRef.current !== controller
+        loadAbortRef.current !== controller ||
+        stateEpochRef.current !== stateEpoch
       ) {
         return "aborted";
       }
@@ -1463,7 +1466,8 @@ export function useRuntimeControls(
         isAbortError(err) ||
         !mountedRef.current ||
         activeRoomRef.current !== targetRoomId ||
-        loadAbortRef.current !== controller
+        loadAbortRef.current !== controller ||
+        stateEpochRef.current !== stateEpoch
       ) {
         return "aborted";
       }
@@ -1475,7 +1479,8 @@ export function useRuntimeControls(
       if (
         mountedRef.current &&
         activeRoomRef.current === targetRoomId &&
-        loadAbortRef.current === controller
+        loadAbortRef.current === controller &&
+        stateEpochRef.current === stateEpoch
       ) {
         setLoading(false);
         setRefreshing(false);
@@ -1502,6 +1507,7 @@ export function useRuntimeControls(
       if (!targetRoomId) {
         return null;
       }
+      const stateEpoch = stateEpochRef.current;
       setBusyApprovalIds((current) => new Set(current).add(approvalId));
       setError(null);
 
@@ -1526,7 +1532,11 @@ export function useRuntimeControls(
             typeof value.idempotent_replay === "boolean",
         );
 
-        if (!mountedRef.current || activeRoomRef.current !== targetRoomId) {
+        if (
+          !mountedRef.current ||
+          activeRoomRef.current !== targetRoomId ||
+          stateEpochRef.current !== stateEpoch
+        ) {
           return null;
         }
 
@@ -1564,7 +1574,12 @@ export function useRuntimeControls(
         );
         return result;
       } catch (err) {
-        if (!isAbortError(err) && mountedRef.current && activeRoomRef.current === targetRoomId) {
+        if (
+          !isAbortError(err) &&
+          mountedRef.current &&
+          activeRoomRef.current === targetRoomId &&
+          stateEpochRef.current === stateEpoch
+        ) {
           if (err instanceof RuntimeConflictError) {
             const detail = describeApprovalConflict(err.code, err.detail);
             setConflictByApprovalId((current) => ({
@@ -1582,7 +1597,11 @@ export function useRuntimeControls(
         }
         return null;
       } finally {
-        if (mountedRef.current && activeRoomRef.current === targetRoomId) {
+        if (
+          mountedRef.current &&
+          activeRoomRef.current === targetRoomId &&
+          stateEpochRef.current === stateEpoch
+        ) {
           setBusyApprovalIds((current) => {
             const next = new Set(current);
             next.delete(approvalId);
@@ -1603,6 +1622,7 @@ export function useRuntimeControls(
       if (!targetRoomId) {
         return null;
       }
+      const stateEpoch = stateEpochRef.current;
       setBusyRunIds((current) => new Set(current).add(runId));
       setError(null);
 
@@ -1630,7 +1650,11 @@ export function useRuntimeControls(
             isSafeIntegerAtLeast(value.room_revision, 1),
         );
 
-        if (!mountedRef.current || activeRoomRef.current !== targetRoomId) {
+        if (
+          !mountedRef.current ||
+          activeRoomRef.current !== targetRoomId ||
+          stateEpochRef.current !== stateEpoch
+        ) {
           return null;
         }
 
@@ -1661,7 +1685,12 @@ export function useRuntimeControls(
         );
         return result;
       } catch (err) {
-        if (!isAbortError(err) && mountedRef.current && activeRoomRef.current === targetRoomId) {
+        if (
+          !isAbortError(err) &&
+          mountedRef.current &&
+          activeRoomRef.current === targetRoomId &&
+          stateEpochRef.current === stateEpoch
+        ) {
           if (err instanceof RuntimeConflictError) {
             const detail = describeRunCancelConflict(err.code, err.detail);
             setConflictByRunId((current) => ({
@@ -1679,7 +1708,11 @@ export function useRuntimeControls(
         }
         return null;
       } finally {
-        if (mountedRef.current && activeRoomRef.current === targetRoomId) {
+        if (
+          mountedRef.current &&
+          activeRoomRef.current === targetRoomId &&
+          stateEpochRef.current === stateEpoch
+        ) {
           setBusyRunIds((current) => {
             const next = new Set(current);
             next.delete(runId);
@@ -2099,7 +2132,7 @@ export function useRuntimeControls(
               return;
             }
             closeSubscription();
-            const authReason = streamAuthLossReasonFromError(streamError);
+            const authReason = authLossReasonFromError(streamError);
             if (authReason !== null) {
               handleAuthLoss(authReason, toSurfaceError(streamError));
               return;

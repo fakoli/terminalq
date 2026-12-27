@@ -271,7 +271,6 @@ export function useLastRoom(options: UseLastRoomOptions = {}): LastRoomState {
 
   useEffect(() => {
     if (principalId === null) {
-      setState(safeState("unauthorized", UNAUTHORIZED_NOTICE));
       return;
     }
 

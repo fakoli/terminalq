@@ -1,5 +1,6 @@
 import {
   ApiPayloadError,
+  ApiResponseError,
   IDENTIFIER_PATTERN,
   UTF8_ENCODER,
   hasAllowedKeys,
@@ -44,7 +45,7 @@ export const MAX_SSE_FRAME_BYTES = 256 * 1024;
 
 const EVENT_ID_PATTERN = /^evt_[a-z0-9][a-z0-9_.-]*$/;
 const REQUEST_ID_PATTERN = /^req_[a-z0-9][a-z0-9_.-]*$/;
-const DECIMAL_CURSOR_PATTERN = /^[0-9]+$/;
+export const DECIMAL_CURSOR_PATTERN = /^[0-9]+$/;
 const SNAPSHOT_URL_PATTERN = /^\/api\/v1\/rooms\/([a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*)\/snapshot$/;
 
 const HEARTBEAT_KEYS = ["at", "room_id"] as const;
@@ -187,11 +188,11 @@ function parseJsonObjectStrict(rawData: string): Record<string, unknown> {
   return parsed;
 }
 
-function parseHeartbeatFrame(
+export function parseHeartbeatFrame(
   expectedRoomId: Identifier,
   idField: string | null,
   rawData: string,
-): ParsedSseFrame {
+): { readonly kind: "heartbeat"; readonly heartbeat: RoomStreamHeartbeat } {
   if (idField !== null) {
     throw new ApiPayloadError();
   }
@@ -213,11 +214,11 @@ function parseHeartbeatFrame(
   };
 }
 
-function parseResetFrame(
+export function parseResetFrame(
   expectedRoomId: Identifier,
   idField: string | null,
   rawData: string,
-): ParsedSseFrame {
+): { readonly kind: "reset"; readonly reset: RoomStreamReset } {
   if (idField !== null) {
     throw new ApiPayloadError();
   }
@@ -447,6 +448,12 @@ function parseDurableEventFrame(
   throw new ApiPayloadError();
 }
 
+function assertValidMaxFrameBytes(maxFrameBytes: number): void {
+  if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0) {
+    throw new RangeError("Invalid maxFrameBytes bound");
+  }
+}
+
 /**
  * Low-level linear-time, byte-bounded blank-line-terminated SSE frame parser.
  * Ignores `:` comment lines, enforces `maxFrameBytes`, and rejects duplicate or
@@ -455,6 +462,8 @@ function parseDurableEventFrame(
 export function createRawSseFrameParser(
   maxFrameBytes: number = MAX_SSE_FRAME_BYTES,
 ): RawSseFrameParser {
+  assertValidMaxFrameBytes(maxFrameBytes);
+
   let lineBuffer = "";
   let lineBytes = 0;
   let pendingCarriageReturn = false;
@@ -624,6 +633,16 @@ export function createRawSseFrameParser(
   };
 }
 
+function parseRoomSseFrame(expectedRoomId: Identifier, raw: RawSseFrame): ParsedSseFrame {
+  if (raw.event === "heartbeat") {
+    return parseHeartbeatFrame(expectedRoomId, raw.id, raw.data);
+  }
+  if (raw.event === "reset") {
+    return parseResetFrame(expectedRoomId, raw.id, raw.data);
+  }
+  return parseDurableEventFrame(expectedRoomId, raw.event, raw.id, raw.data);
+}
+
 /**
  * Incremental blank-line-terminated SSE frame parser for `terminalq-sse-v1`.
  * Ignores `:` comment lines, enforces linear-time UTF-8 frame byte bounds, and validates
@@ -639,19 +658,9 @@ export function createSseFrameParser(
 
   const rawParser = createRawSseFrameParser(maxFrameBytes);
 
-  function parseRawFrame(raw: RawSseFrame): ParsedSseFrame {
-    if (raw.event === "heartbeat") {
-      return parseHeartbeatFrame(expectedRoomId, raw.id, raw.data);
-    }
-    if (raw.event === "reset") {
-      return parseResetFrame(expectedRoomId, raw.id, raw.data);
-    }
-    return parseDurableEventFrame(expectedRoomId, raw.event, raw.id, raw.data);
-  }
-
   return {
     push(chunk: string): readonly ParsedSseFrame[] {
-      return rawParser.push(chunk).map(parseRawFrame);
+      return rawParser.push(chunk).map((raw) => parseRoomSseFrame(expectedRoomId, raw));
     },
 
     finish(): readonly ParsedSseFrame[] {
@@ -847,6 +856,7 @@ export function subscribeBoundedSseStream(
   const baseUrl = options.baseUrl ?? "/api/v1";
   const request = options.fetchImplementation ?? globalThis.fetch.bind(globalThis);
   const maxFrameBytes = options.maxFrameBytes ?? MAX_SSE_FRAME_BYTES;
+  assertValidMaxFrameBytes(maxFrameBytes);
 
   const controller = new AbortController();
   let closed = false;
@@ -895,7 +905,12 @@ export function subscribeBoundedSseStream(
       }
 
       if (!response.ok) {
-        const error = await parseProblemResponse(response);
+        let error: Error;
+        try {
+          error = await parseProblemResponse(response);
+        } catch {
+          error = new ApiResponseError(response.status);
+        }
         if (!closed && !controller.signal.aborted) {
           handlers.onError(error);
         }
@@ -1014,12 +1029,7 @@ export function createFetchRoomStreamTransport(
         {
           onOpen: handlers.onOpen,
           onFrame(rawFrame, closeStream) {
-            const parsed =
-              rawFrame.event === "heartbeat"
-                ? parseHeartbeatFrame(roomId, rawFrame.id, rawFrame.data)
-                : rawFrame.event === "reset"
-                  ? parseResetFrame(roomId, rawFrame.id, rawFrame.data)
-                  : parseDurableEventFrame(roomId, rawFrame.event, rawFrame.id, rawFrame.data);
+            const parsed = parseRoomSseFrame(roomId, rawFrame);
 
             if (parsed.kind === "heartbeat") {
               handlers.onHeartbeat?.(parsed.heartbeat);

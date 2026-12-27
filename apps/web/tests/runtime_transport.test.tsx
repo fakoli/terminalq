@@ -19,7 +19,11 @@ import type {
   ServiceBindingList,
   ServicesPrivacyApiClient,
 } from "../src/api/servicesPrivacy";
-import { MAX_SSE_FRAME_BYTES, subscribeBoundedSseStream } from "../src/api/sse";
+import {
+  MAX_SSE_FRAME_BYTES,
+  createRawSseFrameParser,
+  subscribeBoundedSseStream,
+} from "../src/api/sse";
 import { ToolReceiptCard } from "../src/components/ToolReceiptCard";
 import { useLastRoom } from "../src/hooks/useLastRoom";
 import { useMemoryControls } from "../src/hooks/useMemoryControls";
@@ -629,7 +633,7 @@ describe("Bounded SSE transport and useRuntimeControls resilience (TQ-124)", () 
     expect(onError).not.toHaveBeenCalled();
   });
 
-  it("rejects non-event-stream Content-Type and duplicate-key JSON frames", async () => {
+  it("rejects non-event-stream Content-Type and fails closed on duplicate-key, missing-id, and invalid-reset SSE frames (F6/F8)", async () => {
     let cancelCount = 0;
     const fetchBadType = vi.fn<FetchImplementation>(async () =>
       new Response(
@@ -646,7 +650,7 @@ describe("Bounded SSE transport and useRuntimeControls resilience (TQ-124)", () 
       ),
     );
 
-    const { result: badTypeResult } = renderHook(() =>
+    const { result: badTypeResult, unmount: unmountBadType } = renderHook(() =>
       useRuntimeControls({
         roomId: "room_night_wire",
         baseUrl: "http://127.0.0.1:8000/api/v1",
@@ -661,29 +665,265 @@ describe("Bounded SSE transport and useRuntimeControls resilience (TQ-124)", () 
     });
     expect(badTypeResult.current.error?.code).toBe("invalid_payload");
     expect(cancelCount).toBe(1);
+    unmountBadType();
 
-    // Duplicate JSON keys inside a runtime SSE frame must be rejected cleanly.
-    const dupKeyFrame =
-      `id: 5\n` +
-      `event: toolcall.status\n` +
-      `data: {"event_id":"evt_dup_1","room_id":"room_night_wire","room_id":"room_other","room_seq":5,"event_type":"toolcall.status","entity_id":"tcall_dup_1","entity_revision":1,"occurred_at":"2026-12-26T09:15:00Z","payload":{"tool_call_id":"tcall_dup_1","run_id":"run_demo_01","turn_id":"turn_demo_01","bot_id":"bot_vigil","tool_id":"portfolio.concentration_calc","tool_version":"1.0.0","status":"running","revision":1,"execution_generation":1,"execution_mode":"synthetic"}}\n\n`;
+    const invalidFrames: ReadonlyArray<readonly [string, string]> = [
+      [
+        "duplicate JSON keys",
+        `id: 5\n` +
+          `event: toolcall.status\n` +
+          `data: {"event_id":"evt_dup_1","room_id":"room_night_wire","room_id":"room_other","room_seq":5,"event_type":"toolcall.status","entity_id":"tcall_dup_1","entity_revision":1,"occurred_at":"2026-12-26T09:15:00Z","payload":{"tool_call_id":"tcall_dup_1","run_id":"run_demo_01","turn_id":"turn_demo_01","bot_id":"bot_vigil","tool_id":"portfolio.concentration_calc","tool_version":"1.0.0","status":"running","revision":1,"execution_generation":1,"execution_mode":"synthetic"}}\n\n`,
+      ],
+      [
+        "missing id cursor on durable runtime event",
+        `event: toolcall.status\n` +
+          `data: {"event_id":"evt_noid_1","room_id":"room_night_wire","room_seq":6,"event_type":"toolcall.status","entity_id":"tcall_noid_1","entity_revision":1,"occurred_at":"2026-12-26T09:15:00Z","payload":{"tool_call_id":"tcall_noid_1","run_id":"run_demo_01","turn_id":"turn_demo_01","bot_id":"bot_vigil","tool_id":"portfolio.concentration_calc","tool_version":"1.0.0","status":"running","revision":1,"execution_generation":1,"execution_mode":"synthetic"}}\n\n`,
+      ],
+      [
+        "reset frame with required: false",
+        `event: reset\n` +
+          `data: {"required":false,"reason":"sequence_gap","snapshot_url":"/api/v1/rooms/room_night_wire/snapshot"}\n\n`,
+      ],
+      [
+        "reset frame with mismatched room snapshot_url",
+        `event: reset\n` +
+          `data: {"required":true,"reason":"sequence_gap","snapshot_url":"/api/v1/rooms/room_other/snapshot"}\n\n`,
+      ],
+    ];
 
-    const fetchDupKey = vi.fn<FetchImplementation>(async () =>
-      sseResponseFromChunks([dupKeyFrame], { keepOpen: true }),
-    );
+    for (const [_label, frame] of invalidFrames) {
+      let frameCancelCount = 0;
+      const fetchInvalid = vi.fn<FetchImplementation>(async () =>
+        sseResponseFromChunks([frame], {
+          keepOpen: true,
+          onCancel: () => {
+            frameCancelCount += 1;
+          },
+        }),
+      );
 
-    const { result: dupResult } = renderHook(() =>
+      const { result, unmount } = renderHook(() =>
+        useRuntimeControls({
+          roomId: "room_night_wire",
+          baseUrl: "http://127.0.0.1:8000/api/v1",
+          fetchImplementation: fetchInvalid,
+          autoLoad: false,
+          autoConnectStream: true,
+        }),
+      );
+
+      await waitFor(() => {
+        expect(result.current.streamStatus).toBe("error");
+      });
+      expect(result.current.error?.code).toBe("invalid_payload");
+      expect(result.current.receipts).toHaveLength(0);
+      expect(frameCancelCount).toBe(1);
+      expect(fetchInvalid).toHaveBeenCalledTimes(1);
+      unmount();
+    }
+  });
+
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, 0, -1])(
+    "throws RangeError when maxFrameBytes is invalid (%s) (F7)",
+    (badLimit) => {
+      expect(() => createRawSseFrameParser(badLimit)).toThrow(RangeError);
+      expect(() =>
+        subscribeBoundedSseStream(
+          "room_night_wire",
+          { onOpen: vi.fn(), onFrame: () => false, onError: vi.fn() },
+          { maxFrameBytes: badLimit, fetchImplementation: vi.fn() },
+        ),
+      ).toThrow(RangeError);
+      expect(() =>
+        renderHook(() =>
+          useRuntimeControls({
+            roomId: "room_night_wire",
+            autoLoad: false,
+            autoConnectStream: false,
+            maxFrameBytes: badLimit,
+          }),
+        ),
+      ).toThrow(RangeError);
+    },
+  );
+
+  it.each([
+    [401, "unauthorized" as const],
+    [403, "forbidden" as const],
+    [404, "not_found" as const],
+  ])(
+    "preserves HTTP %i status on non-canonical application/problem+json SSE errors and triggers handleAuthLoss (F1)",
+    async (status, expectedReason) => {
+      vi.useFakeTimers();
+
+      let sseCalls = 0;
+      const onAuthorizationLost = vi.fn();
+      const fetchNonCanonicalProblem = vi.fn<FetchImplementation>(async () => {
+        sseCalls += 1;
+        return new Response(JSON.stringify({ custom_error: "non-canonical proxy body" }), {
+          status,
+          headers: { "Content-Type": "application/problem+json" },
+        });
+      });
+
+      const { result } = renderHook(() =>
+        useRuntimeControls({
+          roomId: "room_night_wire",
+          baseUrl: "http://127.0.0.1:8000/api/v1",
+          fetchImplementation: fetchNonCanonicalProblem,
+          autoLoad: false,
+          autoConnectStream: true,
+          initialBots: [makeBot()],
+          initialReceipts: [makeReceipt()],
+          initialApprovals: [makeApproval()],
+          onAuthorizationLost,
+        }),
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(result.current.streamStatus).toBe("unauthorized");
+      expect(result.current.error?.status).toBe(status);
+      expect(result.current.bots).toHaveLength(0);
+      expect(result.current.receipts).toHaveLength(0);
+      expect(result.current.approvals).toHaveLength(0);
+      expect(onAuthorizationLost).toHaveBeenCalledWith(expectedReason);
+      expect(sseCalls).toBe(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(sseCalls).toBe(1);
+    },
+  );
+
+  it("clears state, notifies onAuthorizationLost('not_found'), and halts polling/reconnect on 404 during reset recovery (F2)", async () => {
+    vi.useFakeTimers();
+
+    let sseCalls = 0;
+    const onAuthorizationLost = vi.fn();
+
+    const fetch404OnReset = vi.fn<FetchImplementation>(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/rooms/room_night_wire/events")) {
+        sseCalls += 1;
+        return sseResponseFromChunks(
+          ['event: reset\ndata: {"required":true,"reason":"sequence_gap","snapshot_url":"/api/v1/rooms/room_night_wire/snapshot"}\n\n'],
+          { keepOpen: true },
+        );
+      }
+      return problemResponse(404, "room_not_found", "The requested resource is not available.");
+    });
+
+    const { result } = renderHook(() =>
       useRuntimeControls({
         roomId: "room_night_wire",
         baseUrl: "http://127.0.0.1:8000/api/v1",
-        fetchImplementation: fetchDupKey,
+        fetchImplementation: fetch404OnReset,
         autoLoad: false,
         autoConnectStream: true,
+        initialBots: [makeBot()],
+        initialRuns: [makeRun()],
+        initialReceipts: [makeReceipt()],
+        initialApprovals: [makeApproval()],
+        onAuthorizationLost,
       }),
     );
 
-    await waitFor(() => expect(dupResult.current.streamStatus).toBe("open"));
-    expect(dupResult.current.receipts).toHaveLength(0);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(result.current.streamStatus).toBe("unauthorized");
+    expect(result.current.error?.status).toBe(404);
+    expect(result.current.bots).toHaveLength(0);
+    expect(result.current.runs).toHaveLength(0);
+    expect(result.current.receipts).toHaveLength(0);
+    expect(result.current.approvals).toHaveLength(0);
+    expect(onAuthorizationLost).toHaveBeenCalledWith("not_found");
+    expect(sseCalls).toBe(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(sseCalls).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("discards late 200 OK non-refresh responses that resolve after 401 auth loss in useRuntimeControls (F3)", async () => {
+    const deferredToolCall: { resolve?: (res: Response) => void } = {};
+    const deferredApprovals: { resolve?: (res: Response) => void } = {};
+    let approvalsCallCount = 0;
+
+    const fetchMock = vi.fn<FetchImplementation>(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/rooms/room_night_wire/tool-calls/tcall_honest_01")) {
+        return new Promise<Response>((resolve) => {
+          deferredToolCall.resolve = resolve;
+        });
+      }
+      if (url.endsWith("/me/approvals?room_id=room_night_wire")) {
+        approvalsCallCount += 1;
+        if (approvalsCallCount === 1) {
+          return new Promise<Response>((resolve) => {
+            deferredApprovals.resolve = resolve;
+          });
+        }
+        return problemResponse(401, "unauthorized", "A valid application session is required.");
+      }
+      return problemResponse(401, "unauthorized", "A valid application session is required.");
+    });
+
+    const { result } = renderHook(() =>
+      useRuntimeControls({
+        roomId: "room_night_wire",
+        baseUrl: "http://127.0.0.1:8000/api/v1",
+        fetchImplementation: fetchMock,
+        autoLoad: false,
+        initialReceipts: [makeReceipt()],
+        initialApprovals: [makeApproval()],
+      }),
+    );
+
+    let toolCallPromise: Promise<ToolCallReceipt | null>;
+    let approvalsPromise: Promise<void>;
+    await act(async () => {
+      toolCallPromise = result.current.refreshToolCall("tcall_honest_01");
+      approvalsPromise = result.current.refreshApprovals();
+      // Trigger 401 auth loss via refresh() while those two requests are in flight.
+      await result.current.refresh();
+    });
+
+    expect(result.current.error?.status).toBe(401);
+    expect(result.current.receipts).toHaveLength(0);
+    expect(result.current.approvals).toHaveLength(0);
+
+    // Late 200 OK resolutions from before auth loss must NOT repopulate state or clear error.
+    await act(async () => {
+      deferredToolCall.resolve?.(jsonResponse(makeReceipt({ revision: 9 })));
+      deferredApprovals.resolve?.(
+        jsonResponse({
+          principal_id: "prn_owner_demo",
+          items: [makeApproval({ revision: 9 })],
+          pending_count: 1,
+          total: 1,
+        } satisfies ApprovalList),
+      );
+      await Promise.all([toolCallPromise!, approvalsPromise!]);
+    });
+
+    expect(result.current.receipts).toHaveLength(0);
+    expect(result.current.approvals).toHaveLength(0);
+    expect(result.current.error?.status).toBe(401);
   });
 
   it("stops reconnecting immediately on 401 after reset and clears all cached runtime state", async () => {
@@ -1085,6 +1325,162 @@ describe("Immediate 401/403 auth-loss clearing across memory, privacy, and last-
     expect(result.current.pendingDisclosureCount).toBe(0);
     expect(result.current.error?.status).toBe(status);
     expect(onAuthorizationLost).toHaveBeenCalledWith(expectedReason);
+  });
+
+  it("discards late in-flight inspectMemory and saveMemory resolutions after 401/403 auth loss (F4)", async () => {
+    const deferredInspect: { resolve?: (item: MemoryItem) => void } = {};
+    const deferredCreate: { resolve?: (item: MemoryItem) => void } = {};
+    let failAuth = false;
+
+    const memoryList: MemoryList = {
+      principal_id: "prn_owner_demo",
+      items: [makeMemoryItem()],
+      policy_version: 2,
+      total: 1,
+      next_cursor: null,
+    };
+    const suggestionList: MemorySuggestionList = {
+      principal_id: "prn_owner_demo",
+      items: [],
+      pending_count: 0,
+      total: 0,
+      next_cursor: null,
+    };
+    const deletionList: DeletionStatusList = {
+      principal_id: "prn_owner_demo",
+      items: [],
+      outstanding_count: 0,
+      completed_count: 0,
+      backup_retention_days: 14,
+      backup_retention_notice: "14-day retention.",
+      total: 0,
+      next_cursor: null,
+    };
+
+    const client = {
+      listMemories: vi.fn(async () => {
+        if (failAuth) {
+          throw new ApiResponseError(401, "Unauthorized");
+        }
+        return memoryList;
+      }),
+      listSuggestions: vi.fn(async () => suggestionList),
+      listDeletions: vi.fn(async () => deletionList),
+      getRoomPrivacyPolicy: vi.fn(async () => makeRoomPrivacyPolicy()),
+      getMemory: vi.fn(
+        () =>
+          new Promise<MemoryItem>((resolve) => {
+            deferredInspect.resolve = resolve;
+          }),
+      ),
+      createMemory: vi.fn(
+        () =>
+          new Promise<MemoryItem>((resolve) => {
+            deferredCreate.resolve = resolve;
+          }),
+      ),
+    } as unknown as MemoryPrivacyApiClient;
+
+    const { result } = renderHook(() =>
+      useMemoryControls({
+        client,
+        roomId: "room_night_wire",
+        autoLoad: true,
+      }),
+    );
+
+    await waitFor(() => expect(result.current.memories).toHaveLength(1));
+
+    let inspectPromise: Promise<MemoryItem | null>;
+    let savePromise: Promise<MemoryItem | null>;
+    await act(async () => {
+      inspectPromise = result.current.inspectMemory("mem_private_01");
+      savePromise = result.current.saveMemory({
+        subject: "Late saved memory",
+        content: "Must not repopulate after 401.",
+        scope: "user_private",
+        idempotency_key: "mem_save_late_01",
+      });
+      failAuth = true;
+      await result.current.refresh();
+    });
+
+    expect(result.current.memories).toHaveLength(0);
+    expect(result.current.error?.status).toBe(401);
+
+    await act(async () => {
+      deferredInspect.resolve?.(makeMemoryItem({ revision: 5 }));
+      deferredCreate.resolve?.(makeMemoryItem({ memory_id: "mem_late_02", revision: 1 }));
+      await Promise.all([inspectPromise!, savePromise!]);
+    });
+
+    expect(result.current.memories).toHaveLength(0);
+    expect(result.current.selectedMemoryId).toBeNull();
+    expect(result.current.error?.status).toBe(401);
+  });
+
+  it("discards late in-flight inspectService resolutions after 401/403 auth loss (F5)", async () => {
+    const deferredInspect: { resolve?: (binding: ServiceBinding) => void } = {};
+    let failAuth = false;
+
+    const serviceList: ServiceBindingList = {
+      principal_id: "prn_owner_demo",
+      items: [makeServiceBinding()],
+      total: 1,
+      next_cursor: null,
+    };
+    const disclosureList: DisclosureList = {
+      principal_id: "prn_owner_demo",
+      items: [],
+      pending_count: 0,
+      total: 0,
+      next_cursor: null,
+    };
+
+    const client = {
+      listServices: vi.fn(async () => {
+        if (failAuth) {
+          throw new ApiResponseError(403, "Forbidden");
+        }
+        return serviceList;
+      }),
+      listDisclosures: vi.fn(async () => disclosureList),
+      getService: vi.fn(
+        () =>
+          new Promise<ServiceBinding>((resolve) => {
+            deferredInspect.resolve = resolve;
+          }),
+      ),
+    } as unknown as ServicesPrivacyApiClient;
+
+    const { result } = renderHook(() =>
+      usePrivacyServices({
+        client,
+        roomId: "room_night_wire",
+        autoLoad: true,
+      }),
+    );
+
+    await waitFor(() => expect(result.current.services).toHaveLength(1));
+
+    let inspectPromise: Promise<ServiceBinding | null>;
+    await act(async () => {
+      inspectPromise = result.current.inspectService("srv_brokerage_01");
+      failAuth = true;
+      await result.current.refresh();
+    });
+
+    expect(result.current.services).toHaveLength(0);
+    expect(result.current.error?.status).toBe(403);
+
+    await act(async () => {
+      deferredInspect.resolve?.(makeServiceBinding({ revision: 8 }));
+      await inspectPromise!;
+    });
+
+    expect(result.current.services).toHaveLength(0);
+    expect(result.current.selectedBindingId).toBeNull();
+    expect(result.current.error?.status).toBe(403);
   });
 
   it("clears useLastRoom on 401/403 and principal switches, sends cache: no-store, and maps malformed 200 snapshots to error", async () => {

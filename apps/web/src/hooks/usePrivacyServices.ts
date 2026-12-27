@@ -304,6 +304,8 @@ export function usePrivacyServices(
   }, [client, roomId]);
 
   const clearSensitiveState = useCallback(() => {
+    clientVersionRef.current += 1;
+    roomScopeVersionRef.current += 1;
     serviceListGenRef.current += 1;
     disclosureListGenRef.current += 1;
     activeRefreshAbortRef.current?.abort();
@@ -473,12 +475,13 @@ export function usePrivacyServices(
 
   const inspectService = useCallback(
     async (bindingId: Identifier): Promise<ServiceBinding | null> => {
+      const clientVersion = clientVersionRef.current;
       setSelectedBindingId(bindingId);
       setBindingBusy(bindingId, true);
       setError(null);
       try {
         const detail = await client.getService(bindingId);
-        if (!mountedRef.current) {
+        if (!mountedRef.current || clientVersion !== clientVersionRef.current) {
           return null;
         }
         setServices((prev) => mergeServiceBinding(prev, detail));
@@ -491,7 +494,7 @@ export function usePrivacyServices(
         });
         return detail;
       } catch (err) {
-        if (!isAbortError(err) && mountedRef.current) {
+        if (!isAbortError(err) && mountedRef.current && clientVersion === clientVersionRef.current) {
           handleSurfaceError(err);
         }
         return null;
@@ -557,11 +560,12 @@ export function usePrivacyServices(
       bindingId: Identifier,
       request: ServiceUpdateRequest,
     ): Promise<ServiceBinding | null> => {
+      const clientVersion = clientVersionRef.current;
       setBindingBusy(bindingId, true);
       setError(null);
       try {
         const updated = await client.updateService(bindingId, request);
-        if (!mountedRef.current) {
+        if (!mountedRef.current || clientVersion !== clientVersionRef.current) {
           return null;
         }
         setServices((prev) => mergeServiceBinding(prev, updated));
@@ -579,7 +583,7 @@ export function usePrivacyServices(
         );
         return updated;
       } catch (err) {
-        if (!isAbortError(err) && mountedRef.current) {
+        if (!isAbortError(err) && mountedRef.current && clientVersion === clientVersionRef.current) {
           if (isPrivacyConflictProblemError(err)) {
             setConflictByBindingId((prev) => ({
               ...prev,

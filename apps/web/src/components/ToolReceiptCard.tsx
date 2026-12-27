@@ -34,7 +34,7 @@ export interface ReceiptCalculationLineage {
 export interface ReceiptWorkerIsolation {
   readonly backend: "synthetic" | "docker" | "podman" | "apple_container";
   readonly network_egress: "none" | "brokered_allowlist";
-  readonly read_only_root_fs: true;
+  readonly read_only_root_fs: boolean;
   readonly limit_exceeded?: "cpu" | "memory" | "pids" | "timeout" | "output_bytes" | null;
   readonly vault_ref?: string | null;
 }

@@ -442,6 +442,8 @@ export function useMemoryControls(
   }, [client, roomId]);
 
   const clearSensitiveState = useCallback(() => {
+    clientVersionRef.current += 1;
+    roomScopeVersionRef.current += 1;
     memoryListGenRef.current += 1;
     suggestionListGenRef.current += 1;
     deletionListGenRef.current += 1;
