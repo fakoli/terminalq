@@ -34,7 +34,7 @@ export interface ReceiptCalculationLineage {
 export interface ReceiptWorkerIsolation {
   readonly backend: "synthetic" | "docker" | "podman" | "apple_container";
   readonly network_egress: "none" | "brokered_allowlist";
-  readonly read_only_root_fs: true;
+  readonly read_only_root_fs: boolean;
   readonly limit_exceeded?: "cpu" | "memory" | "pids" | "timeout" | "output_bytes" | null;
   readonly vault_ref?: string | null;
 }
@@ -187,7 +187,7 @@ function boundText(value: string, maxChars: number): string {
 
 function formatUsdMicros(micros: number, currency: string): string {
   if (micros <= 0) {
-    return `0.00 ${currency} (local)`;
+    return `0.00 ${currency}`;
   }
   const amount = micros / 1_000_000;
   return `${amount.toFixed(4)} ${currency}`;
@@ -534,10 +534,10 @@ function ToolReceiptCardView({
             </div>
 
             <div>
-              <dt style={DT_STYLE}>Worker isolation</dt>
+              <dt style={DT_STYLE}>Isolation</dt>
               <dd style={DD_STYLE}>
-                {receipt.isolation.backend} · egress: {receipt.isolation.network_egress} · read-only
-                root FS
+                {receipt.isolation.backend} · egress: {receipt.isolation.network_egress}
+                {receipt.isolation.read_only_root_fs ? " · read-only root FS" : ""}
                 {receipt.isolation.limit_exceeded
                   ? ` · limit exceeded: ${receipt.isolation.limit_exceeded}`
                   : ""}

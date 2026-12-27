@@ -1,5 +1,6 @@
 import {
   ApiPayloadError,
+  ApiResponseError,
   IDENTIFIER_PATTERN,
   UTF8_ENCODER,
   hasAllowedKeys,
@@ -44,7 +45,7 @@ export const MAX_SSE_FRAME_BYTES = 256 * 1024;
 
 const EVENT_ID_PATTERN = /^evt_[a-z0-9][a-z0-9_.-]*$/;
 const REQUEST_ID_PATTERN = /^req_[a-z0-9][a-z0-9_.-]*$/;
-const DECIMAL_CURSOR_PATTERN = /^[0-9]+$/;
+export const DECIMAL_CURSOR_PATTERN = /^[0-9]+$/;
 const SNAPSHOT_URL_PATTERN = /^\/api\/v1\/rooms\/([a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*)\/snapshot$/;
 
 const HEARTBEAT_KEYS = ["at", "room_id"] as const;
@@ -92,6 +93,17 @@ const MANDATE_UPDATED_OPTIONAL_KEYS = [
   "briefing_artifact_id",
 ] as const;
 
+export interface RawSseFrame {
+  readonly id: string | null;
+  readonly event: string;
+  readonly data: string;
+}
+
+export interface RawSseFrameParser {
+  push(chunk: string): readonly RawSseFrame[];
+  finish(): readonly RawSseFrame[];
+}
+
 export type ParsedSseFrame =
   | { readonly kind: "event"; readonly event: RoomEvent }
   | { readonly kind: "heartbeat"; readonly heartbeat: RoomStreamHeartbeat }
@@ -100,6 +112,20 @@ export type ParsedSseFrame =
 export interface SseFrameParser {
   push(chunk: string): readonly ParsedSseFrame[];
   finish(): readonly ParsedSseFrame[];
+}
+
+export interface BoundedSseStreamHandlers {
+  readonly onOpen: () => void;
+  readonly onFrame: (frame: RawSseFrame, close: () => void) => boolean | void;
+  readonly onClose?: () => void;
+  readonly onError: (error: Error) => void;
+}
+
+export interface BoundedSseStreamOptions {
+  readonly baseUrl?: string;
+  readonly fetchImplementation?: FetchImplementation;
+  readonly maxFrameBytes?: number;
+  readonly lastEventId?: number | null;
 }
 
 export interface FetchRoomStreamTransportOptions {
@@ -162,11 +188,11 @@ function parseJsonObjectStrict(rawData: string): Record<string, unknown> {
   return parsed;
 }
 
-function parseHeartbeatFrame(
+export function parseHeartbeatFrame(
   expectedRoomId: Identifier,
   idField: string | null,
   rawData: string,
-): ParsedSseFrame {
+): { readonly kind: "heartbeat"; readonly heartbeat: RoomStreamHeartbeat } {
   if (idField !== null) {
     throw new ApiPayloadError();
   }
@@ -188,11 +214,11 @@ function parseHeartbeatFrame(
   };
 }
 
-function parseResetFrame(
+export function parseResetFrame(
   expectedRoomId: Identifier,
   idField: string | null,
   rawData: string,
-): ParsedSseFrame {
+): { readonly kind: "reset"; readonly reset: RoomStreamReset } {
   if (idField !== null) {
     throw new ApiPayloadError();
   }
@@ -422,18 +448,21 @@ function parseDurableEventFrame(
   throw new ApiPayloadError();
 }
 
-/**
- * Incremental blank-line-terminated SSE frame parser for `terminalq-sse-v1`.
- * Ignores `:` comment lines, enforces linear-time UTF-8 frame byte bounds, and validates
- * every durable event, `heartbeat`, and `reset` frame against `contracts/events.yaml`.
- */
-export function createSseFrameParser(
-  expectedRoomId: Identifier,
-  maxFrameBytes: number = MAX_SSE_FRAME_BYTES,
-): SseFrameParser {
-  if (!IDENTIFIER_PATTERN.test(expectedRoomId)) {
-    throw new RangeError("Invalid room identifier");
+function assertValidMaxFrameBytes(maxFrameBytes: number): void {
+  if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0) {
+    throw new RangeError("Invalid maxFrameBytes bound");
   }
+}
+
+/**
+ * Low-level linear-time, byte-bounded blank-line-terminated SSE frame parser.
+ * Ignores `:` comment lines, enforces `maxFrameBytes`, and rejects duplicate or
+ * unknown SSE fields before event-specific payload validation.
+ */
+export function createRawSseFrameParser(
+  maxFrameBytes: number = MAX_SSE_FRAME_BYTES,
+): RawSseFrameParser {
+  assertValidMaxFrameBytes(maxFrameBytes);
 
   let lineBuffer = "";
   let lineBytes = 0;
@@ -450,7 +479,7 @@ export function createSseFrameParser(
     frameData = null;
   }
 
-  function dispatchFrame(): ParsedSseFrame | null {
+  function dispatchFrame(): RawSseFrame | null {
     if (frameId === null && frameEvent === null && frameData === null) {
       resetFrameState();
       return null;
@@ -463,16 +492,14 @@ export function createSseFrameParser(
     if (eventField === null || dataField === null) {
       throw new ApiPayloadError();
     }
-    if (eventField === "heartbeat") {
-      return parseHeartbeatFrame(expectedRoomId, idField, dataField);
-    }
-    if (eventField === "reset") {
-      return parseResetFrame(expectedRoomId, idField, dataField);
-    }
-    return parseDurableEventFrame(expectedRoomId, eventField, idField, dataField);
+    return {
+      id: idField,
+      event: eventField,
+      data: dataField,
+    };
   }
 
-  function processLine(line: string, completedLineBytes: number, frames: ParsedSseFrame[]): void {
+  function processLine(line: string, completedLineBytes: number, frames: RawSseFrame[]): void {
     if (line.length === 0) {
       const frame = dispatchFrame();
       if (frame !== null) {
@@ -541,12 +568,12 @@ export function createSseFrameParser(
   }
 
   return {
-    push(chunk: string): readonly ParsedSseFrame[] {
+    push(chunk: string): readonly RawSseFrame[] {
       if (chunk.length === 0) {
         return [];
       }
 
-      const frames: ParsedSseFrame[] = [];
+      const frames: RawSseFrame[] = [];
       let index = 0;
 
       if (pendingCarriageReturn) {
@@ -595,12 +622,49 @@ export function createSseFrameParser(
       return frames;
     },
 
-    finish(): readonly ParsedSseFrame[] {
+    finish(): readonly RawSseFrame[] {
       // Blank-line-terminated frames only: discard any incomplete trailing frame at EOF.
       lineBuffer = "";
       lineBytes = 0;
       pendingCarriageReturn = false;
       resetFrameState();
+      return [];
+    },
+  };
+}
+
+function parseRoomSseFrame(expectedRoomId: Identifier, raw: RawSseFrame): ParsedSseFrame {
+  if (raw.event === "heartbeat") {
+    return parseHeartbeatFrame(expectedRoomId, raw.id, raw.data);
+  }
+  if (raw.event === "reset") {
+    return parseResetFrame(expectedRoomId, raw.id, raw.data);
+  }
+  return parseDurableEventFrame(expectedRoomId, raw.event, raw.id, raw.data);
+}
+
+/**
+ * Incremental blank-line-terminated SSE frame parser for `terminalq-sse-v1`.
+ * Ignores `:` comment lines, enforces linear-time UTF-8 frame byte bounds, and validates
+ * every durable event, `heartbeat`, and `reset` frame against `contracts/events.yaml`.
+ */
+export function createSseFrameParser(
+  expectedRoomId: Identifier,
+  maxFrameBytes: number = MAX_SSE_FRAME_BYTES,
+): SseFrameParser {
+  if (!IDENTIFIER_PATTERN.test(expectedRoomId)) {
+    throw new RangeError("Invalid room identifier");
+  }
+
+  const rawParser = createRawSseFrameParser(maxFrameBytes);
+
+  return {
+    push(chunk: string): readonly ParsedSseFrame[] {
+      return rawParser.push(chunk).map((raw) => parseRoomSseFrame(expectedRoomId, raw));
+    },
+
+    finish(): readonly ParsedSseFrame[] {
+      rawParser.finish();
       return [];
     },
   };
@@ -766,6 +830,183 @@ function isAbortLikeError(error: unknown, signal: AbortSignal): boolean {
 }
 
 /**
+ * Canonical bounded fetch-based SSE stream subscriber shared across room and runtime hooks.
+ * Enforces `credentials: "same-origin"`, `cache: "no-store"`, `Content-Type: text/event-stream`,
+ * `parseProblemResponse` HTTP status preservation, `MAX_SSE_FRAME_BYTES` frame bounds,
+ * `Last-Event-ID` cursor forwarding, and `reader.cancel()` + `AbortController` teardown.
+ */
+export function subscribeBoundedSseStream(
+  roomId: string,
+  handlers: BoundedSseStreamHandlers,
+  options: BoundedSseStreamOptions = {},
+): RoomStreamSubscription {
+  if (!IDENTIFIER_PATTERN.test(roomId)) {
+    throw new RangeError("Invalid room identifier");
+  }
+
+  const lastEventId = options.lastEventId;
+  if (
+    lastEventId !== undefined &&
+    lastEventId !== null &&
+    (!Number.isSafeInteger(lastEventId) || lastEventId < 0)
+  ) {
+    throw new RangeError("Invalid Last-Event-ID cursor");
+  }
+
+  const baseUrl = options.baseUrl ?? "/api/v1";
+  const request = options.fetchImplementation ?? globalThis.fetch.bind(globalThis);
+  const maxFrameBytes = options.maxFrameBytes ?? MAX_SSE_FRAME_BYTES;
+  assertValidMaxFrameBytes(maxFrameBytes);
+
+  const controller = new AbortController();
+  let closed = false;
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+
+  function cancelReader(): void {
+    const reader = activeReader;
+    activeReader = null;
+    if (reader) {
+      try {
+        void Promise.resolve(reader.cancel()).catch(() => undefined);
+      } catch {
+        // Cancellation errors must not mask shutdown or reset handling.
+      }
+    }
+  }
+
+  function closeStream(): void {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    cancelReader();
+    controller.abort();
+  }
+
+  const headers: Record<string, string> = {
+    Accept: `${SSE_MEDIA_TYPE}, application/problem+json`,
+  };
+  if (lastEventId !== undefined && lastEventId !== null) {
+    headers["Last-Event-ID"] = String(lastEventId);
+  }
+
+  void (async () => {
+    try {
+      const response = await request(buildEventsUrl(baseUrl, roomId), {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers,
+        signal: controller.signal,
+      });
+
+      if (closed || controller.signal.aborted) {
+        return;
+      }
+
+      if (!response.ok) {
+        let error: Error;
+        try {
+          error = await parseProblemResponse(response);
+        } catch {
+          error = new ApiResponseError(response.status);
+        }
+        if (!closed && !controller.signal.aborted) {
+          handlers.onError(error);
+        }
+        return;
+      }
+
+      const contentType =
+        response.headers && typeof response.headers.get === "function"
+          ? response.headers.get("content-type")
+          : null;
+      if (!hasMediaType(contentType, SSE_MEDIA_TYPE)) {
+        if (response.body && typeof response.body.getReader === "function") {
+          activeReader = response.body.getReader();
+          cancelReader();
+        }
+        if (!closed && !controller.signal.aborted) {
+          handlers.onError(new ApiPayloadError());
+        }
+        return;
+      }
+
+      handlers.onOpen();
+
+      const parser = createRawSseFrameParser(maxFrameBytes);
+      const dispatchFrames = (frames: readonly RawSseFrame[]): boolean => {
+        for (const frame of frames) {
+          if (closed || controller.signal.aborted) {
+            return true;
+          }
+          const stop = handlers.onFrame(frame, closeStream);
+          if (stop === true || closed || controller.signal.aborted) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      if (response.body && typeof response.body.getReader === "function") {
+        const reader = response.body.getReader();
+        activeReader = reader;
+        const decoder = new TextDecoder("utf-8");
+
+        while (!closed && !controller.signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done) {
+            break;
+          }
+          if (closed || controller.signal.aborted) {
+            break;
+          }
+          const chunk = decoder.decode(value, { stream: true });
+          if (dispatchFrames(parser.push(chunk))) {
+            return;
+          }
+        }
+
+        if (!closed && !controller.signal.aborted) {
+          const trailing = decoder.decode();
+          if (trailing.length > 0 && dispatchFrames(parser.push(trailing))) {
+            return;
+          }
+          parser.finish();
+          activeReader = null;
+          handlers.onClose?.();
+        }
+        return;
+      }
+
+      const rawText = await response.text();
+      if (closed || controller.signal.aborted) {
+        return;
+      }
+      if (dispatchFrames(parser.push(rawText))) {
+        return;
+      }
+      parser.finish();
+      if (!closed && !controller.signal.aborted) {
+        handlers.onClose?.();
+      }
+    } catch (error) {
+      cancelReader();
+      if (closed || isAbortLikeError(error, controller.signal)) {
+        return;
+      }
+      handlers.onError(
+        error instanceof Error ? error : new Error("Room event stream disconnected"),
+      );
+    }
+  })();
+
+  return {
+    close: closeStream,
+  };
+}
+
+/**
  * Fetch-based SSE transport implementing `terminalq-sse-v1`.
  * Uses `fetch` with `credentials: "same-origin"` and `Last-Event-ID` headers so
  * HttpOnly session cookies and custom replay headers work on every request.
@@ -774,7 +1015,7 @@ export function createFetchRoomStreamTransport(
   options: FetchRoomStreamTransportOptions = {},
 ): RoomStreamTransport {
   const baseUrl = options.baseUrl ?? "/api/v1";
-  const request = options.fetchImplementation ?? globalThis.fetch.bind(globalThis);
+  const fetchImplementation = options.fetchImplementation;
   const maxFrameBytes = options.maxFrameBytes ?? MAX_SSE_FRAME_BYTES;
 
   return {
@@ -783,165 +1024,35 @@ export function createFetchRoomStreamTransport(
       handlers: RoomStreamHandlers,
       subscribeOptions?: RoomStreamSubscribeOptions,
     ): RoomStreamSubscription {
-      if (!IDENTIFIER_PATTERN.test(roomId)) {
-        throw new RangeError("Invalid room identifier");
-      }
+      return subscribeBoundedSseStream(
+        roomId,
+        {
+          onOpen: handlers.onOpen,
+          onFrame(rawFrame, closeStream) {
+            const parsed = parseRoomSseFrame(roomId, rawFrame);
 
-      const lastEventId = subscribeOptions?.lastEventId;
-      if (
-        lastEventId !== undefined &&
-        lastEventId !== null &&
-        (!Number.isSafeInteger(lastEventId) || lastEventId < 0)
-      ) {
-        throw new RangeError("Invalid Last-Event-ID cursor");
-      }
-
-      const controller = new AbortController();
-      let closed = false;
-      let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
-
-      function cancelReader(): void {
-        const reader = activeReader;
-        activeReader = null;
-        if (reader) {
-          try {
-            void Promise.resolve(reader.cancel()).catch(() => undefined);
-          } catch {
-            // Cancellation errors must not mask shutdown or reset handling.
-          }
-        }
-      }
-
-      const headers: Record<string, string> = {
-        Accept: `${SSE_MEDIA_TYPE}, application/problem+json`,
-      };
-      if (lastEventId !== undefined && lastEventId !== null) {
-        headers["Last-Event-ID"] = String(lastEventId);
-      }
-
-      void (async () => {
-        try {
-          const response = await request(buildEventsUrl(baseUrl, roomId), {
-            method: "GET",
-            credentials: "same-origin",
-            cache: "no-store",
-            headers,
-            signal: controller.signal,
-          });
-
-          if (closed || controller.signal.aborted) {
-            return;
-          }
-
-          if (!response.ok) {
-            const error = await parseProblemResponse(response);
-            if (!closed && !controller.signal.aborted) {
-              handlers.onError(error);
+            if (parsed.kind === "heartbeat") {
+              handlers.onHeartbeat?.(parsed.heartbeat);
+              return false;
             }
-            return;
-          }
-
-          const contentType =
-            response.headers && typeof response.headers.get === "function"
-              ? response.headers.get("content-type")
-              : null;
-          if (!hasMediaType(contentType, SSE_MEDIA_TYPE)) {
-            if (response.body && typeof response.body.getReader === "function") {
-              activeReader = response.body.getReader();
-              cancelReader();
+            if (parsed.kind === "reset") {
+              closeStream();
+              handlers.onReset?.(parsed.reset);
+              return true;
             }
-            if (!closed && !controller.signal.aborted) {
-              handlers.onError(new ApiPayloadError());
-            }
-            return;
-          }
-
-          handlers.onOpen();
-
-          const parser = createSseFrameParser(roomId, maxFrameBytes);
-          const dispatchFrames = (frames: readonly ParsedSseFrame[]): boolean => {
-            for (const frame of frames) {
-              if (closed || controller.signal.aborted) {
-                return true;
-              }
-              if (frame.kind === "heartbeat") {
-                handlers.onHeartbeat?.(frame.heartbeat);
-              } else if (frame.kind === "reset") {
-                closed = true;
-                cancelReader();
-                controller.abort();
-                handlers.onReset?.(frame.reset);
-                return true;
-              } else {
-                handlers.onEvent(frame.event);
-              }
-            }
+            handlers.onEvent(parsed.event);
             return false;
-          };
-
-          if (response.body && typeof response.body.getReader === "function") {
-            const reader = response.body.getReader();
-            activeReader = reader;
-            const decoder = new TextDecoder("utf-8");
-
-            while (!closed && !controller.signal.aborted) {
-              const { done, value } = await reader.read();
-              if (done) {
-                break;
-              }
-              if (closed || controller.signal.aborted) {
-                break;
-              }
-              const chunk = decoder.decode(value, { stream: true });
-              if (dispatchFrames(parser.push(chunk))) {
-                return;
-              }
-            }
-
-            if (!closed && !controller.signal.aborted) {
-              const trailing = decoder.decode();
-              if (trailing.length > 0 && dispatchFrames(parser.push(trailing))) {
-                return;
-              }
-              parser.finish();
-              activeReader = null;
-              handlers.onClose?.();
-            }
-            return;
-          }
-
-          const rawText = await response.text();
-          if (closed || controller.signal.aborted) {
-            return;
-          }
-          if (dispatchFrames(parser.push(rawText))) {
-            return;
-          }
-          parser.finish();
-          if (!closed && !controller.signal.aborted) {
-            handlers.onClose?.();
-          }
-        } catch (error) {
-          cancelReader();
-          if (closed || isAbortLikeError(error, controller.signal)) {
-            return;
-          }
-          handlers.onError(
-            error instanceof Error ? error : new Error("Room event stream disconnected"),
-          );
-        }
-      })();
-
-      return {
-        close(): void {
-          if (closed) {
-            return;
-          }
-          closed = true;
-          cancelReader();
-          controller.abort();
+          },
+          onClose: handlers.onClose,
+          onError: handlers.onError,
         },
-      };
+        {
+          baseUrl,
+          fetchImplementation,
+          maxFrameBytes,
+          lastEventId: subscribeOptions?.lastEventId,
+        },
+      );
     },
   };
 }

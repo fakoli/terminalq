@@ -6,6 +6,7 @@ import {
   ApiResponseError,
   PROBLEM_MEDIA_TYPE,
   UTF8_ENCODER,
+  hasJsonObjectWithoutDuplicateKeys,
   hasMediaType,
   isIdentifier,
   isRecord,
@@ -17,6 +18,15 @@ import {
   type Identifier,
   type Timestamp,
 } from "../api/client";
+import {
+  DECIMAL_CURSOR_PATTERN,
+  DEFAULT_POLLING_INTERVAL_MS,
+  DEFAULT_RECONNECT_DELAYS_MS,
+  MAX_SSE_FRAME_BYTES,
+  parseHeartbeatFrame,
+  parseResetFrame,
+  subscribeBoundedSseStream,
+} from "../api/sse";
 
 export type { FetchImplementation, Identifier, Timestamp };
 
@@ -145,6 +155,7 @@ export type RuntimeSseEvent =
 export interface RuntimeStreamHandlers {
   readonly onOpen: () => void;
   readonly onEvent: (event: RuntimeSseEvent) => void;
+  readonly onHeartbeat?: () => void;
   readonly onReset?: (reason: string) => void;
   readonly onClose?: () => void;
   readonly onError: (error: Error) => void;
@@ -161,6 +172,20 @@ export interface RuntimeStreamTransport {
     options?: { readonly lastEventId?: number | null },
   ): RuntimeStreamSubscription;
 }
+
+export type RuntimeAuthorizationLossReason =
+  | "unauthorized"
+  | "forbidden"
+  | "not_found"
+  | "authorization_changed";
+
+export type RuntimeStreamStatus =
+  | "idle"
+  | "connecting"
+  | "open"
+  | "polling"
+  | "unauthorized"
+  | "error";
 
 export interface RuntimeSurfaceError {
   readonly status: number | null;
@@ -195,6 +220,12 @@ export interface UseRuntimeControlsOptions {
   readonly streamTransport?: RuntimeStreamTransport;
   readonly autoLoad?: boolean;
   readonly autoConnectStream?: boolean;
+  readonly reconnectDelaysMs?: readonly number[];
+  readonly pollingIntervalMs?: number | null;
+  readonly maxFrameBytes?: number;
+  readonly maxJitterRatio?: number;
+  readonly random?: () => number;
+  readonly onAuthorizationLost?: (reason: RuntimeAuthorizationLossReason) => void;
   readonly initialBots?: readonly BotSummary[];
   readonly initialRuns?: readonly RuntimeBotRun[];
   readonly initialReceipts?: readonly ToolCallReceipt[];
@@ -207,7 +238,7 @@ export interface UseRuntimeControlsResult {
   readonly receipts: readonly ToolCallReceipt[];
   readonly approvals: readonly ApprovalRequestSummary[];
   readonly pendingApprovalCount: number;
-  readonly streamStatus: "idle" | "connecting" | "open" | "error";
+  readonly streamStatus: RuntimeStreamStatus;
   readonly loading: boolean;
   readonly refreshing: boolean;
   readonly busyApprovalIds: ReadonlySet<string>;
@@ -234,7 +265,14 @@ export interface UseRuntimeControlsResult {
 }
 
 const DEFAULT_API_BASE_URL = "/api/v1";
+const DEFAULT_MAX_JITTER_RATIO = 0.2;
 const MAX_RUNTIME_PAYLOAD_BYTES = 1_000_000;
+const NON_RUNTIME_ROOM_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "submission.filing",
+  "contribution.created",
+  "artifact.published",
+  "mandate.updated",
+]);
 const MAX_PROBLEM_PAYLOAD_BYTES = 64 * 1024;
 const RUNTIME_CONFLICT_TYPE = "https://terminalq.local/problems/runtime-conflict";
 const ROOM_CONFLICT_TYPE = "https://terminalq.local/problems/room-conflict";
@@ -307,6 +345,22 @@ class RuntimeConflictError extends ApiResponseError {
 
 function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
+}
+
+function authLossReasonFromError(error: unknown): RuntimeAuthorizationLossReason | null {
+  if (!(error instanceof ApiResponseError)) {
+    return null;
+  }
+  switch (error.status) {
+    case 401:
+      return "unauthorized";
+    case 403:
+      return "forbidden";
+    case 404:
+      return "not_found";
+    default:
+      return null;
+  }
 }
 
 function normalizeBaseUrl(baseUrl: string | undefined): string {
@@ -865,26 +919,43 @@ function isValidRuntimeEventPayload(eventName: string, payload: Record<string, u
   return false;
 }
 
-function parseRuntimeSseEventFrame(eventName: string, data: string): RuntimeSseEvent | null {
+function parseRuntimeSseEventFrame(
+  expectedRoomId: Identifier,
+  eventName: string,
+  idField: string | null,
+  data: string,
+): RuntimeSseEvent {
   if (
     eventName !== "botrun.status" &&
     eventName !== "toolcall.status" &&
     eventName !== "approval.requested" &&
     eventName !== "approval.resolved"
   ) {
-    return null;
+    throw new ApiPayloadError();
+  }
+  if (idField === null || !DECIMAL_CURSOR_PATTERN.test(idField)) {
+    throw new ApiPayloadError();
+  }
+  const frameSeq = Number(idField);
+  if (!Number.isSafeInteger(frameSeq) || frameSeq < 1 || String(frameSeq) !== idField) {
+    throw new ApiPayloadError();
+  }
+  if (!hasJsonObjectWithoutDuplicateKeys(data)) {
+    throw new ApiPayloadError();
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(data) as unknown;
   } catch {
-    return null;
+    throw new ApiPayloadError();
   }
   if (
     !isRecord(parsed) ||
     typeof parsed.event_id !== "string" ||
     !isIdentifier(parsed.room_id) ||
+    parsed.room_id !== expectedRoomId ||
     !isSafeIntegerAtLeast(parsed.room_seq, 1) ||
+    parsed.room_seq !== frameSeq ||
     parsed.event_type !== eventName ||
     !isIdentifier(parsed.entity_id) ||
     !isSafeIntegerAtLeast(parsed.entity_revision, 1) ||
@@ -893,7 +964,7 @@ function parseRuntimeSseEventFrame(eventName: string, data: string): RuntimeSseE
     !isRecord(parsed.payload) ||
     !isValidRuntimeEventPayload(eventName, parsed.payload)
   ) {
-    return null;
+    throw new ApiPayloadError();
   }
   return parsed as unknown as RuntimeSseEvent;
 }
@@ -901,92 +972,51 @@ function parseRuntimeSseEventFrame(eventName: string, data: string): RuntimeSseE
 function createFetchRuntimeStreamTransport(
   baseUrl: string,
   fetchImpl: FetchImplementation,
+  maxFrameBytes: number = MAX_SSE_FRAME_BYTES,
 ): RuntimeStreamTransport {
+  if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0) {
+    throw new RangeError("Invalid maxFrameBytes bound");
+  }
   return {
     subscribe(roomId, handlers, options) {
-      const controller = new AbortController();
-      let closed = false;
-      const url = `${baseUrl}/rooms/${encodeURIComponent(roomId)}/events`;
-      const headers: Record<string, string> = {
-        Accept: "text/event-stream",
-      };
-      if (options?.lastEventId !== null && options?.lastEventId !== undefined) {
-        headers["Last-Event-ID"] = String(options.lastEventId);
-      }
-
-      void (async () => {
-        try {
-          const response = await fetchImpl(url, {
-            method: "GET",
-            credentials: "same-origin",
-            headers,
-            signal: controller.signal,
-          });
-          if (closed) {
-            return;
-          }
-          if (!response.ok) {
-            handlers.onError(new ApiResponseError(response.status, `SSE stream failed (${response.status})`));
-            return;
-          }
-          handlers.onOpen();
-          if (!response.body || typeof response.body.getReader !== "function") {
-            return;
-          }
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder("utf-8");
-          let buffer = "";
-
-          while (!closed) {
-            const { done, value } = await reader.read();
-            if (done) {
-              break;
+      return subscribeBoundedSseStream(
+        roomId,
+        {
+          onOpen: handlers.onOpen,
+          onFrame(rawFrame, closeStream) {
+            if (rawFrame.event === "heartbeat") {
+              parseHeartbeatFrame(roomId, rawFrame.id, rawFrame.data);
+              handlers.onHeartbeat?.();
+              return false;
             }
-            buffer += decoder.decode(value, { stream: true });
-            const blocks = buffer.split(/\r?\n\r?\n/);
-            buffer = blocks.pop() ?? "";
-            for (const block of blocks) {
-              if (!block.trim()) {
-                continue;
-              }
-              let eventName = "";
-              const dataLines: string[] = [];
-              for (const line of block.split(/\r?\n/)) {
-                if (line.startsWith("event:")) {
-                  eventName = line.slice(6).trim();
-                } else if (line.startsWith("data:")) {
-                  dataLines.push(line.slice(5).trimStart());
-                }
-              }
-              const data = dataLines.join("\n");
-              if (eventName === "reset") {
-                handlers.onReset?.(data || "reset");
-                continue;
-              }
-              const parsed = parseRuntimeSseEventFrame(eventName, data);
-              if (parsed) {
-                handlers.onEvent(parsed);
-              }
+            if (rawFrame.event === "reset") {
+              const parsedReset = parseResetFrame(roomId, rawFrame.id, rawFrame.data);
+              closeStream();
+              handlers.onReset?.(parsedReset.reset.reason);
+              return true;
             }
-          }
-          if (!closed) {
-            handlers.onClose?.();
-          }
-        } catch (error) {
-          if (!closed && !isAbortError(error)) {
-            handlers.onError(
-              error instanceof Error ? error : new Error("Runtime SSE stream failed"),
+            if (NON_RUNTIME_ROOM_EVENT_TYPES.has(rawFrame.event)) {
+              return false;
+            }
+            const parsed = parseRuntimeSseEventFrame(
+              roomId,
+              rawFrame.event,
+              rawFrame.id,
+              rawFrame.data,
             );
-          }
-        }
-      })();
-
-      return {
-        close() {
-          closed = true;
-          controller.abort();
+            handlers.onEvent(parsed);
+            return false;
+          },
+          onClose: handlers.onClose,
+          onError: handlers.onError,
         },
-      };
+        {
+          baseUrl,
+          fetchImplementation: fetchImpl,
+          maxFrameBytes,
+          lastEventId: options?.lastEventId,
+        },
+      );
     },
   };
 }
@@ -1001,6 +1031,12 @@ export function useRuntimeControls(
     streamTransport,
     autoLoad = true,
     autoConnectStream = false,
+    reconnectDelaysMs = DEFAULT_RECONNECT_DELAYS_MS,
+    pollingIntervalMs = DEFAULT_POLLING_INTERVAL_MS,
+    maxFrameBytes = MAX_SSE_FRAME_BYTES,
+    maxJitterRatio = DEFAULT_MAX_JITTER_RATIO,
+    random = Math.random,
+    onAuthorizationLost,
     initialBots = [],
     initialRuns = [],
     initialReceipts = [],
@@ -1028,7 +1064,7 @@ export function useRuntimeControls(
   const [approvals, setApprovals] = useState<readonly ApprovalRequestSummary[]>(() =>
     roomId ? initialApprovals.filter((approval) => approval.room_id === roomId) : [],
   );
-  const [streamStatus, setStreamStatus] = useState<"idle" | "connecting" | "open" | "error">(
+  const [streamStatus, setStreamStatus] = useState<RuntimeStreamStatus>(
     roomId && autoConnectStream ? "connecting" : "idle",
   );
   const [loading, setLoading] = useState<boolean>(false);
@@ -1044,20 +1080,83 @@ export function useRuntimeControls(
   >({});
   const [lastCancelResult, setLastCancelResult] = useState<BotRunCancelResult | null>(null);
   const [announcement, setAnnouncement] = useState<string | null>(null);
-  const [streamReconnectNonce, setStreamReconnectNonce] = useState<number>(0);
 
   const mountedRef = useRef(true);
   const activeRoomRef = useRef<Identifier | null>(roomId);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const stateEpochRef = useRef(0);
   const seenEventIdsRef = useRef<Set<string>>(new Set());
   const lastRoomSeqRef = useRef<number | null>(null);
   const prevRoomIdRef = useRef<Identifier | null>(roomId);
   const hasLoadedRef = useRef<boolean>(false);
+  const stopActiveStreamRef = useRef<(() => void) | null>(null);
+  const onAuthorizationLostRef = useRef(onAuthorizationLost);
+  onAuthorizationLostRef.current = onAuthorizationLost;
+  const randomRef = useRef(random);
+  randomRef.current = random;
+
+  if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0) {
+    throw new RangeError("Invalid maxFrameBytes bound");
+  }
+
+  const reconnectDelaysKey = reconnectDelaysMs.join(",");
+  const effectivePollingIntervalMs =
+    pollingIntervalMs !== null && Number.isFinite(pollingIntervalMs) && pollingIntervalMs > 0
+      ? pollingIntervalMs
+      : null;
+  const effectiveMaxJitterRatio =
+    Number.isFinite(maxJitterRatio) && maxJitterRatio >= 0 ? maxJitterRatio : DEFAULT_MAX_JITTER_RATIO;
+
+  const clearRuntimeState = useCallback(() => {
+    stateEpochRef.current += 1;
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
+    seenEventIdsRef.current.clear();
+    lastRoomSeqRef.current = null;
+    hasLoadedRef.current = false;
+    setBots([]);
+    setRuns([]);
+    setReceipts([]);
+    setApprovals([]);
+    setBusyApprovalIds(new Set());
+    setBusyRunIds(new Set());
+    setConflictByApprovalId({});
+    setConflictByRunId({});
+    setLastCancelResult(null);
+    setAnnouncement(null);
+  }, []);
+
+  const handleAuthLoss = useCallback(
+    (reason: RuntimeAuthorizationLossReason, surfaceError: RuntimeSurfaceError) => {
+      stopActiveStreamRef.current?.();
+      clearRuntimeState();
+      setStreamStatus("unauthorized");
+      setError(surfaceError);
+      setLoading(false);
+      setRefreshing(false);
+      onAuthorizationLostRef.current?.(reason);
+    },
+    [clearRuntimeState],
+  );
+
+  const handleRequestError = useCallback(
+    (err: unknown): boolean => {
+      const authReason = authLossReasonFromError(err);
+      if (authReason !== null) {
+        handleAuthLoss(authReason, toSurfaceError(err));
+        return true;
+      }
+      setError(toSurfaceError(err));
+      return false;
+    },
+    [handleAuthLoss],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      stopActiveStreamRef.current?.();
       loadAbortRef.current?.abort();
     };
   }, []);
@@ -1066,24 +1165,11 @@ export function useRuntimeControls(
     activeRoomRef.current = roomId;
     if (prevRoomIdRef.current !== roomId) {
       prevRoomIdRef.current = roomId;
-      loadAbortRef.current?.abort();
-      seenEventIdsRef.current.clear();
-      lastRoomSeqRef.current = null;
-      hasLoadedRef.current = false;
-      setBots([]);
-      setRuns([]);
-      setReceipts([]);
-      setApprovals([]);
-      setBusyApprovalIds(new Set());
-      setBusyRunIds(new Set());
-      setConflictByApprovalId({});
-      setConflictByRunId({});
+      stopActiveStreamRef.current?.();
+      clearRuntimeState();
       setError(null);
-      setLastCancelResult(null);
-      setAnnouncement(null);
-      setStreamReconnectNonce(0);
     }
-  }, [roomId]);
+  }, [roomId, clearRuntimeState]);
 
   const requestJson = useCallback(
     async <T,>(
@@ -1093,6 +1179,7 @@ export function useRuntimeControls(
     ): Promise<T> => {
       const response = await resolvedFetch(`${normalizedBaseUrl}${path}`, {
         credentials: "same-origin",
+        cache: "no-store",
         ...init,
         headers: {
           Accept: "application/json",
@@ -1131,9 +1218,14 @@ export function useRuntimeControls(
       if (!targetRoomId) {
         return null;
       }
+      const stateEpoch = stateEpochRef.current;
       try {
         const receipt = await fetchToolCall(targetRoomId, toolCallId);
-        if (!mountedRef.current || activeRoomRef.current !== targetRoomId) {
+        if (
+          !mountedRef.current ||
+          activeRoomRef.current !== targetRoomId ||
+          stateEpochRef.current !== stateEpoch
+        ) {
           return null;
         }
         setReceipts((current) =>
@@ -1146,13 +1238,18 @@ export function useRuntimeControls(
         );
         return receipt;
       } catch (err) {
-        if (!isAbortError(err) && mountedRef.current) {
-          setError(toSurfaceError(err));
+        if (
+          !isAbortError(err) &&
+          mountedRef.current &&
+          activeRoomRef.current === targetRoomId &&
+          stateEpochRef.current === stateEpoch
+        ) {
+          handleRequestError(err);
         }
         return null;
       }
     },
-    [fetchToolCall],
+    [fetchToolCall, handleRequestError],
   );
 
   const refreshApprovals = useCallback(async (): Promise<void> => {
@@ -1160,6 +1257,7 @@ export function useRuntimeControls(
     if (!targetRoomId) {
       return;
     }
+    const stateEpoch = stateEpochRef.current;
     try {
       const list = await requestJson<ApprovalList>(
         `/me/approvals?room_id=${encodeURIComponent(targetRoomId)}`,
@@ -1170,7 +1268,11 @@ export function useRuntimeControls(
           Array.isArray(value.items) &&
           value.items.every(isSafeApproval),
       );
-      if (!mountedRef.current || activeRoomRef.current !== targetRoomId) {
+      if (
+        !mountedRef.current ||
+        activeRoomRef.current !== targetRoomId ||
+        stateEpochRef.current !== stateEpoch
+      ) {
         return;
       }
       setApprovals((current) =>
@@ -1184,11 +1286,16 @@ export function useRuntimeControls(
       setConflictByApprovalId({});
       setError(null);
     } catch (err) {
-      if (!isAbortError(err) && mountedRef.current) {
-        setError(toSurfaceError(err));
+      if (
+        !isAbortError(err) &&
+        mountedRef.current &&
+        activeRoomRef.current === targetRoomId &&
+        stateEpochRef.current === stateEpoch
+      ) {
+        handleRequestError(err);
       }
     }
-  }, [requestJson]);
+  }, [requestJson, handleRequestError]);
 
   const loadRunDetail = useCallback(
     async (runId: Identifier): Promise<RuntimeBotRunDetail | null> => {
@@ -1196,6 +1303,7 @@ export function useRuntimeControls(
       if (!targetRoomId) {
         return null;
       }
+      const stateEpoch = stateEpochRef.current;
       try {
         const detail = await requestJson<RuntimeBotRunDetail>(
           `/rooms/${encodeURIComponent(targetRoomId)}/runs/${encodeURIComponent(runId)}`,
@@ -1208,7 +1316,11 @@ export function useRuntimeControls(
             Array.isArray(value.approvals) &&
             value.approvals.every(isSafeApproval),
         );
-        if (!mountedRef.current || activeRoomRef.current !== targetRoomId) {
+        if (
+          !mountedRef.current ||
+          activeRoomRef.current !== targetRoomId ||
+          stateEpochRef.current !== stateEpoch
+        ) {
           return null;
         }
         setRuns((current) =>
@@ -1246,20 +1358,26 @@ export function useRuntimeControls(
         });
         return { ...detail, tool_receipts: sanitizedReceipts };
       } catch (err) {
-        if (!isAbortError(err) && mountedRef.current) {
-          setError(toSurfaceError(err));
+        if (
+          !isAbortError(err) &&
+          mountedRef.current &&
+          activeRoomRef.current === targetRoomId &&
+          stateEpochRef.current === stateEpoch
+        ) {
+          handleRequestError(err);
         }
         return null;
       }
     },
-    [requestJson],
+    [requestJson, handleRequestError],
   );
 
-  const refresh = useCallback(async (): Promise<void> => {
+  const refreshInternal = useCallback(async (): Promise<"ok" | "auth_lost" | "error" | "aborted"> => {
     const targetRoomId = activeRoomRef.current;
     if (!targetRoomId) {
-      return;
+      return "aborted";
     }
+    const stateEpoch = stateEpochRef.current;
     loadAbortRef.current?.abort();
     const controller = new AbortController();
     loadAbortRef.current = controller;
@@ -1297,8 +1415,13 @@ export function useRuntimeControls(
         ),
       ]);
 
-      if (!mountedRef.current || activeRoomRef.current !== targetRoomId) {
-        return;
+      if (
+        !mountedRef.current ||
+        activeRoomRef.current !== targetRoomId ||
+        loadAbortRef.current !== controller ||
+        stateEpochRef.current !== stateEpoch
+      ) {
+        return "aborted";
       }
 
       if (
@@ -1337,17 +1460,37 @@ export function useRuntimeControls(
       setConflictByApprovalId({});
       setConflictByRunId({});
       setError(null);
+      return "ok";
     } catch (err) {
-      if (!isAbortError(err) && mountedRef.current && activeRoomRef.current === targetRoomId) {
-        setError(toSurfaceError(err));
+      if (
+        isAbortError(err) ||
+        !mountedRef.current ||
+        activeRoomRef.current !== targetRoomId ||
+        loadAbortRef.current !== controller ||
+        stateEpochRef.current !== stateEpoch
+      ) {
+        return "aborted";
       }
+      if (handleRequestError(err)) {
+        return "auth_lost";
+      }
+      return "error";
     } finally {
-      if (mountedRef.current && activeRoomRef.current === targetRoomId) {
+      if (
+        mountedRef.current &&
+        activeRoomRef.current === targetRoomId &&
+        loadAbortRef.current === controller &&
+        stateEpochRef.current === stateEpoch
+      ) {
         setLoading(false);
         setRefreshing(false);
       }
     }
-  }, [requestJson]);
+  }, [requestJson, handleRequestError]);
+
+  const refresh = useCallback(async (): Promise<void> => {
+    await refreshInternal();
+  }, [refreshInternal]);
 
   useEffect(() => {
     if (autoLoad && roomId) {
@@ -1364,6 +1507,7 @@ export function useRuntimeControls(
       if (!targetRoomId) {
         return null;
       }
+      const stateEpoch = stateEpochRef.current;
       setBusyApprovalIds((current) => new Set(current).add(approvalId));
       setError(null);
 
@@ -1388,7 +1532,11 @@ export function useRuntimeControls(
             typeof value.idempotent_replay === "boolean",
         );
 
-        if (!mountedRef.current || activeRoomRef.current !== targetRoomId) {
+        if (
+          !mountedRef.current ||
+          activeRoomRef.current !== targetRoomId ||
+          stateEpochRef.current !== stateEpoch
+        ) {
           return null;
         }
 
@@ -1426,7 +1574,12 @@ export function useRuntimeControls(
         );
         return result;
       } catch (err) {
-        if (!isAbortError(err) && mountedRef.current && activeRoomRef.current === targetRoomId) {
+        if (
+          !isAbortError(err) &&
+          mountedRef.current &&
+          activeRoomRef.current === targetRoomId &&
+          stateEpochRef.current === stateEpoch
+        ) {
           if (err instanceof RuntimeConflictError) {
             const detail = describeApprovalConflict(err.code, err.detail);
             setConflictByApprovalId((current) => ({
@@ -1439,12 +1592,16 @@ export function useRuntimeControls(
             }));
             setAnnouncement(detail);
           } else {
-            setError(toSurfaceError(err));
+            handleRequestError(err);
           }
         }
         return null;
       } finally {
-        if (mountedRef.current && activeRoomRef.current === targetRoomId) {
+        if (
+          mountedRef.current &&
+          activeRoomRef.current === targetRoomId &&
+          stateEpochRef.current === stateEpoch
+        ) {
           setBusyApprovalIds((current) => {
             const next = new Set(current);
             next.delete(approvalId);
@@ -1453,7 +1610,7 @@ export function useRuntimeControls(
         }
       }
     },
-    [requestJson],
+    [requestJson, handleRequestError],
   );
 
   const cancelRun = useCallback(
@@ -1465,6 +1622,7 @@ export function useRuntimeControls(
       if (!targetRoomId) {
         return null;
       }
+      const stateEpoch = stateEpochRef.current;
       setBusyRunIds((current) => new Set(current).add(runId));
       setError(null);
 
@@ -1492,7 +1650,11 @@ export function useRuntimeControls(
             isSafeIntegerAtLeast(value.room_revision, 1),
         );
 
-        if (!mountedRef.current || activeRoomRef.current !== targetRoomId) {
+        if (
+          !mountedRef.current ||
+          activeRoomRef.current !== targetRoomId ||
+          stateEpochRef.current !== stateEpoch
+        ) {
           return null;
         }
 
@@ -1523,7 +1685,12 @@ export function useRuntimeControls(
         );
         return result;
       } catch (err) {
-        if (!isAbortError(err) && mountedRef.current && activeRoomRef.current === targetRoomId) {
+        if (
+          !isAbortError(err) &&
+          mountedRef.current &&
+          activeRoomRef.current === targetRoomId &&
+          stateEpochRef.current === stateEpoch
+        ) {
           if (err instanceof RuntimeConflictError) {
             const detail = describeRunCancelConflict(err.code, err.detail);
             setConflictByRunId((current) => ({
@@ -1536,12 +1703,16 @@ export function useRuntimeControls(
             }));
             setAnnouncement(detail);
           } else {
-            setError(toSurfaceError(err));
+            handleRequestError(err);
           }
         }
         return null;
       } finally {
-        if (mountedRef.current && activeRoomRef.current === targetRoomId) {
+        if (
+          mountedRef.current &&
+          activeRoomRef.current === targetRoomId &&
+          stateEpochRef.current === stateEpoch
+        ) {
           setBusyRunIds((current) => {
             const next = new Set(current);
             next.delete(runId);
@@ -1550,7 +1721,7 @@ export function useRuntimeControls(
         }
       }
     },
-    [requestJson],
+    [requestJson, handleRequestError],
   );
 
   const applyRuntimeEvent = useCallback(
@@ -1765,75 +1936,230 @@ export function useRuntimeControls(
       return;
     }
 
-    let cancelled = false;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let resetHandled = false;
+    const activeRoomId = roomId;
+    const normalizedReconnectDelays =
+      reconnectDelaysKey.length === 0
+        ? []
+        : reconnectDelaysKey
+            .split(",")
+            .map((entry) => Number(entry))
+            .filter((entry) => Number.isFinite(entry) && entry >= 0);
 
-    const scheduleReconnect = (delayMs: number) => {
-      if (cancelled || !mountedRef.current || activeRoomRef.current !== roomId) {
-        return;
-      }
-      setStreamStatus("connecting");
-      reconnectTimer = setTimeout(() => {
-        if (!cancelled && mountedRef.current && activeRoomRef.current === roomId) {
-          setStreamReconnectNonce((value) => value + 1);
-        }
-      }, delayMs);
-    };
+    let cancelled = false;
+    let stoppedByAuth = false;
+    let activeSubscription: RuntimeStreamSubscription | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectAttempt = 0;
 
     const transport =
-      streamTransport ?? createFetchRuntimeStreamTransport(normalizedBaseUrl, resolvedFetch);
-    setStreamStatus("connecting");
+      streamTransport ??
+      createFetchRuntimeStreamTransport(normalizedBaseUrl, resolvedFetch, maxFrameBytes);
 
-    const subscription = transport.subscribe(
-      roomId,
-      {
-        onOpen() {
-          if (!cancelled && mountedRef.current && activeRoomRef.current === roomId) {
-            setStreamStatus("open");
-          }
-        },
-        onEvent(event) {
-          if (!cancelled) {
-            applyRuntimeEvent(event);
-          }
-        },
-        onReset() {
-          if (cancelled || !mountedRef.current || activeRoomRef.current !== roomId) {
+    function clearTimers(): void {
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    }
+
+    function closeSubscription(): void {
+      const subscription = activeSubscription;
+      activeSubscription = null;
+      if (subscription) {
+        subscription.close();
+      }
+    }
+
+    function stopStreamLoop(): void {
+      stoppedByAuth = true;
+      clearTimers();
+      closeSubscription();
+    }
+
+    stopActiveStreamRef.current = stopStreamLoop;
+
+    function computeBackoffDelayMs(attempt: number): number {
+      const baseDelay = normalizedReconnectDelays[attempt] ?? 0;
+      if (baseDelay <= 0 || effectiveMaxJitterRatio <= 0) {
+        return baseDelay;
+      }
+      const rawRandom = randomRef.current();
+      const clampedRandom = Number.isFinite(rawRandom) ? Math.max(0, Math.min(1, rawRandom)) : 0;
+      return Math.round(baseDelay * (1 + clampedRandom * effectiveMaxJitterRatio));
+    }
+
+    function schedulePollingFallback(): void {
+      if (cancelled || stoppedByAuth || !mountedRef.current || activeRoomRef.current !== activeRoomId) {
+        return;
+      }
+      clearTimers();
+      closeSubscription();
+      if (effectivePollingIntervalMs === null) {
+        setStreamStatus("error");
+        return;
+      }
+      setStreamStatus("polling");
+      pollTimer = setTimeout(() => {
+        pollTimer = null;
+        if (
+          cancelled ||
+          stoppedByAuth ||
+          !mountedRef.current ||
+          activeRoomRef.current !== activeRoomId
+        ) {
+          return;
+        }
+        void refreshInternal().then((outcome) => {
+          if (
+            cancelled ||
+            stoppedByAuth ||
+            !mountedRef.current ||
+            activeRoomRef.current !== activeRoomId ||
+            outcome === "auth_lost"
+          ) {
             return;
           }
-          resetHandled = true;
-          setStreamStatus("connecting");
-          void refresh().finally(() => {
-            scheduleReconnect(50);
-          });
-        },
-        onClose() {
-          if (cancelled || resetHandled) {
-            return;
-          }
-          scheduleReconnect(250);
-        },
-        onError(streamError) {
-          if (!cancelled && mountedRef.current && activeRoomRef.current === roomId) {
-            setStreamStatus("error");
-            setError({
-              status: null,
-              code: "stream_error",
-              detail: streamError.message,
+          schedulePollingFallback();
+        });
+      }, effectivePollingIntervalMs);
+    }
+
+    function scheduleBoundedReconnect(): void {
+      if (cancelled || stoppedByAuth || !mountedRef.current || activeRoomRef.current !== activeRoomId) {
+        return;
+      }
+      clearTimers();
+      closeSubscription();
+      if (reconnectAttempt >= normalizedReconnectDelays.length) {
+        schedulePollingFallback();
+        return;
+      }
+      const delayMs = computeBackoffDelayMs(reconnectAttempt);
+      reconnectAttempt += 1;
+      setStreamStatus("connecting");
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (
+          !cancelled &&
+          !stoppedByAuth &&
+          mountedRef.current &&
+          activeRoomRef.current === activeRoomId
+        ) {
+          openStream();
+        }
+      }, delayMs);
+    }
+
+    function openStream(): void {
+      if (cancelled || stoppedByAuth || !mountedRef.current || activeRoomRef.current !== activeRoomId) {
+        return;
+      }
+      closeSubscription();
+      setStreamStatus("connecting");
+
+      let resetHandled = false;
+      activeSubscription = transport.subscribe(
+        activeRoomId,
+        {
+          onOpen() {
+            if (!cancelled && !stoppedByAuth && mountedRef.current && activeRoomRef.current === activeRoomId) {
+              setStreamStatus("open");
+            }
+          },
+          onHeartbeat() {
+            if (!cancelled && !stoppedByAuth) {
+              reconnectAttempt = 0;
+            }
+          },
+          onEvent(event) {
+            if (!cancelled && !stoppedByAuth) {
+              reconnectAttempt = 0;
+              applyRuntimeEvent(event);
+            }
+          },
+          onReset(reason) {
+            if (
+              cancelled ||
+              stoppedByAuth ||
+              !mountedRef.current ||
+              activeRoomRef.current !== activeRoomId
+            ) {
+              return;
+            }
+            resetHandled = true;
+            closeSubscription();
+            clearTimers();
+            if (reason === "authorization_changed") {
+              handleAuthLoss("authorization_changed", {
+                status: 403,
+                code: "authorization_changed",
+                detail: "Room authorization changed; runtime state cleared.",
+              });
+              return;
+            }
+            setStreamStatus("connecting");
+            void refreshInternal().then((outcome) => {
+              if (
+                cancelled ||
+                stoppedByAuth ||
+                !mountedRef.current ||
+                activeRoomRef.current !== activeRoomId ||
+                outcome === "auth_lost"
+              ) {
+                return;
+              }
+              scheduleBoundedReconnect();
             });
-          }
+          },
+          onClose() {
+            if (cancelled || stoppedByAuth || resetHandled) {
+              return;
+            }
+            scheduleBoundedReconnect();
+          },
+          onError(streamError) {
+            if (
+              cancelled ||
+              stoppedByAuth ||
+              !mountedRef.current ||
+              activeRoomRef.current !== activeRoomId
+            ) {
+              return;
+            }
+            closeSubscription();
+            const authReason = authLossReasonFromError(streamError);
+            if (authReason !== null) {
+              handleAuthLoss(authReason, toSurfaceError(streamError));
+              return;
+            }
+            if (streamError instanceof ApiPayloadError) {
+              clearTimers();
+              setStreamStatus("error");
+              setError(toSurfaceError(streamError));
+              return;
+            }
+            setError(toSurfaceError(streamError));
+            scheduleBoundedReconnect();
+          },
         },
-      },
-      { lastEventId: lastRoomSeqRef.current },
-    );
+        { lastEventId: lastRoomSeqRef.current },
+      );
+    }
+
+    openStream();
 
     return () => {
       cancelled = true;
-      if (reconnectTimer !== null) {
-        clearTimeout(reconnectTimer);
+      if (stopActiveStreamRef.current === stopStreamLoop) {
+        stopActiveStreamRef.current = null;
       }
-      subscription.close();
+      clearTimers();
+      closeSubscription();
     };
   }, [
     roomId,
@@ -1841,9 +2167,13 @@ export function useRuntimeControls(
     streamTransport,
     normalizedBaseUrl,
     resolvedFetch,
+    maxFrameBytes,
+    reconnectDelaysKey,
+    effectivePollingIntervalMs,
+    effectiveMaxJitterRatio,
     applyRuntimeEvent,
-    refresh,
-    streamReconnectNonce,
+    refreshInternal,
+    handleAuthLoss,
   ]);
 
   const pendingApprovalCount = useMemo(

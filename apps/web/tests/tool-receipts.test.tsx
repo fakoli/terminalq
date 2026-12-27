@@ -560,7 +560,7 @@ describe("useRuntimeControls SSE reconnect deduplication", () => {
     }
   });
 
-  it("ignores malformed SSE frames and reconnects with updated cursor after reset/EOF", async () => {
+  it("reconnects with updated cursor after canonical reset and fails closed on malformed SSE frames", async () => {
     let streamCalls = 0;
     const seenLastEventIds: Array<string | null> = [];
 
@@ -601,25 +601,28 @@ describe("useRuntimeControls SSE reconnect deduplication", () => {
         const headers = init?.headers as Record<string, string> | undefined;
         seenLastEventIds.push(headers?.["Last-Event-ID"] ?? null);
         if (streamCalls === 1) {
-          const malformedFrame =
-            `event: toolcall.status\n` +
-            `data: ${JSON.stringify({
-              event_id: "evt_bad_1",
-              room_id: "room_night_wire",
-              room_seq: 40,
-              event_type: "toolcall.status",
-              entity_id: "tcall_bad_1",
-              entity_revision: 1,
-              occurred_at: "2026-12-26T09:19:00Z",
-              payload: { tool_call_id: "tcall_bad_1", status: "not_a_real_status" },
-            })}\n\n`;
-          const resetFrame = `event: reset\ndata: {"reason":"sequence_gap"}\n\n`;
-          return new Response(makeSseBody([malformedFrame, resetFrame]), {
+          const resetFrame =
+            `event: reset\n` +
+            `data: {"required":true,"reason":"sequence_gap","snapshot_url":"/api/v1/rooms/room_night_wire/snapshot"}\n\n`;
+          return new Response(makeSseBody([resetFrame]), {
             status: 200,
             headers: { "Content-Type": "text/event-stream" },
           });
         }
-        return new Response(makeSseBody([]), {
+        const malformedFrame =
+          `id: 43\n` +
+          `event: toolcall.status\n` +
+          `data: ${JSON.stringify({
+            event_id: "evt_bad_1",
+            room_id: "room_night_wire",
+            room_seq: 43,
+            event_type: "toolcall.status",
+            entity_id: "tcall_bad_1",
+            entity_revision: 1,
+            occurred_at: "2026-12-26T09:19:00Z",
+            payload: { tool_call_id: "tcall_bad_1", status: "not_a_real_status" },
+          })}\n\n`;
+        return new Response(makeSseBody([malformedFrame]), {
           status: 200,
           headers: { "Content-Type": "text/event-stream" },
         });
@@ -635,13 +638,19 @@ describe("useRuntimeControls SSE reconnect deduplication", () => {
         autoLoad: false,
         autoConnectStream: true,
       });
-      return <span data-testid="receipt-count">{controls.receipts.length}</span>;
+      return (
+        <div>
+          <span data-testid="receipt-count">{controls.receipts.length}</span>
+          <span data-testid="stream-status">{controls.streamStatus}</span>
+        </div>
+      );
     }
 
     render(<FetchStreamProbe />);
 
     await waitFor(() => {
-      expect(streamCalls).toBeGreaterThanOrEqual(2);
+      expect(streamCalls).toBe(2);
+      expect(screen.getByTestId("stream-status").textContent).toBe("error");
     });
     expect(screen.getByTestId("receipt-count").textContent).toBe("0");
     expect(seenLastEventIds[1]).toBe("42");

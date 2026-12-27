@@ -1745,7 +1745,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     sse.close();
     cleanup();
 
-    // 3. Oversized snapshot response in useLastRoom maps to unavailable consistently (F7)
+    // 3. Oversized HTTP 200 snapshot response in useLastRoom maps to error consistently (TQ-134 / F7)
     const oversizedBody = "x".repeat(1_000_005);
     const oversizedFetch = vi.fn<typeof fetch>(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -1774,7 +1774,7 @@ describe("Night Wire workspace integration, version history, and recovery states
 
     render(<TerminalQApp productName="TerminalQ" />);
     await waitFor(() => {
-      expect(screen.getByText("The saved room is no longer available.")).toBeTruthy();
+      expect(screen.getByText("The saved room could not be restored.")).toBeTruthy();
     });
   });
 });

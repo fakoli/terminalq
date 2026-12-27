@@ -44,6 +44,8 @@ export interface MemoryConflictNotice {
   readonly requiresRefresh: true;
 }
 
+export type MemoryAuthorizationLossReason = "unauthorized" | "forbidden";
+
 export interface UseMemoryControlsOptions {
   readonly client?: MemoryPrivacyApiClient;
   readonly baseUrl?: string;
@@ -52,6 +54,7 @@ export interface UseMemoryControlsOptions {
   readonly autoLoad?: boolean;
   readonly initialIncludeSuperseded?: boolean;
   readonly initialIncludeExcluded?: boolean;
+  readonly onAuthorizationLost?: (reason: MemoryAuthorizationLossReason) => void;
 }
 
 export interface UseMemoryControlsResult {
@@ -134,6 +137,19 @@ const DEFAULT_BACKUP_RETENTION_NOTICE =
 
 function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
+}
+
+function authLossReasonFromError(error: unknown): MemoryAuthorizationLossReason | null {
+  if (!(error instanceof ApiResponseError)) {
+    return null;
+  }
+  if (error.status === 401) {
+    return "unauthorized";
+  }
+  if (error.status === 403) {
+    return "forbidden";
+  }
+  return null;
 }
 
 function toSurfaceError(error: unknown): MemorySurfaceError {
@@ -316,6 +332,7 @@ export function useMemoryControls(
     autoLoad = true,
     initialIncludeSuperseded = true,
     initialIncludeExcluded = true,
+    onAuthorizationLost,
   } = options;
 
   const client = useMemo(
@@ -371,6 +388,8 @@ export function useMemoryControls(
   const [announcement, setAnnouncement] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
+  const onAuthorizationLostRef = useRef(onAuthorizationLost);
+  onAuthorizationLostRef.current = onAuthorizationLost;
   const clientVersionRef = useRef(0);
   const roomScopeVersionRef = useRef(0);
   const roomIdRef = useRef<Identifier | null>(roomId);
@@ -421,6 +440,47 @@ export function useMemoryControls(
     setPolicyConflict(null);
     setRoomLifecycleConflict(null);
   }, [client, roomId]);
+
+  const clearSensitiveState = useCallback(() => {
+    clientVersionRef.current += 1;
+    roomScopeVersionRef.current += 1;
+    memoryListGenRef.current += 1;
+    suggestionListGenRef.current += 1;
+    deletionListGenRef.current += 1;
+    policyGenRef.current += 1;
+    activeRefreshAbortRef.current?.abort();
+    activeRefreshAbortRef.current = null;
+    setMemories([]);
+    setSelectedMemoryId(null);
+    setSuggestions([]);
+    setPendingSuggestionCount(0);
+    setDeletions([]);
+    setOutstandingDeletionCount(0);
+    setCompletedDeletionCount(0);
+    setRoomPrivacyPolicy(null);
+    setPromotedRoomDetail(null);
+    setLastForgetResult(null);
+    setLastExport(null);
+    setConflictByMemoryId({});
+    setConflictBySuggestionId({});
+    setPolicyConflict(null);
+    setRoomLifecycleConflict(null);
+    setAnnouncement(null);
+  }, []);
+
+  const handleSurfaceError = useCallback(
+    (err: unknown) => {
+      const authLossReason = authLossReasonFromError(err);
+      if (authLossReason !== null) {
+        clearSensitiveState();
+        setError(toSurfaceError(err));
+        onAuthorizationLostRef.current?.(authLossReason);
+        return;
+      }
+      setError(toSurfaceError(err));
+    },
+    [clearSensitiveState],
+  );
 
   const setMemoryBusy = useCallback((memoryId: string, busy: boolean) => {
     const counts = memoryBusyCountsRef.current;
@@ -612,14 +672,14 @@ export function useMemoryControls(
       ) {
         return;
       }
-      setError(toSurfaceError(err));
+      handleSurfaceError(err);
     } finally {
-      if (mountedRef.current && activeRefreshAbortRef.current === controller) {
+      if (mountedRef.current && (activeRefreshAbortRef.current === controller || activeRefreshAbortRef.current === null)) {
         setLoading(false);
         setRefreshing(false);
       }
     }
-  }, [client, roomId, buildMemoriesQuery]);
+  }, [client, roomId, buildMemoriesQuery, handleSurfaceError]);
 
   useEffect(() => {
     if (!autoLoad) {
@@ -651,7 +711,7 @@ export function useMemoryControls(
         return detail;
       } catch (err) {
         if (!isAbortError(err) && mountedRef.current && clientVersion === clientVersionRef.current) {
-          setError(toSurfaceError(err));
+          handleSurfaceError(err);
         }
         return null;
       } finally {
@@ -660,7 +720,7 @@ export function useMemoryControls(
         }
       }
     },
-    [client, setMemoryBusy],
+    [client, setMemoryBusy, handleSurfaceError],
   );
 
   const saveMemory = useCallback(
@@ -678,7 +738,7 @@ export function useMemoryControls(
             mountedRef.current &&
             clientVersion === clientVersionRef.current
           ) {
-            setError(toSurfaceError(err));
+            handleSurfaceError(err);
           }
           return null;
         }
@@ -696,7 +756,7 @@ export function useMemoryControls(
             mountedRef.current &&
             clientVersion === clientVersionRef.current
           ) {
-            setError(toSurfaceError(refreshErr));
+            handleSurfaceError(refreshErr);
           }
         }
         return created;
@@ -706,7 +766,7 @@ export function useMemoryControls(
         }
       }
     },
-    [client, syncMemoriesList],
+    [client, syncMemoriesList, handleSurfaceError],
   );
 
   const updateMemory = useCallback(
@@ -755,7 +815,7 @@ export function useMemoryControls(
             }));
             setAnnouncement("Memory state conflict detected. Refresh required.");
           } else {
-            setError(toSurfaceError(err));
+            handleSurfaceError(err);
           }
         }
         return null;
@@ -765,7 +825,7 @@ export function useMemoryControls(
         }
       }
     },
-    [client, setMemoryBusy],
+    [client, setMemoryBusy, handleSurfaceError],
   );
 
   const correctMemory = useCallback(
@@ -810,7 +870,7 @@ export function useMemoryControls(
             }));
             setAnnouncement("Memory correction conflict detected. Refresh required.");
           } else {
-            setError(toSurfaceError(err));
+            handleSurfaceError(err);
           }
         }
         return null;
@@ -820,7 +880,7 @@ export function useMemoryControls(
         }
       }
     },
-    [client, setMemoryBusy],
+    [client, setMemoryBusy, handleSurfaceError],
   );
 
   const forgetMemory = useCallback(
@@ -852,7 +912,7 @@ export function useMemoryControls(
               }));
               setAnnouncement("Memory conflict detected while forgetting. Refresh required.");
             } else {
-              setError(toSurfaceError(err));
+              handleSurfaceError(err);
             }
           }
           return null;
@@ -880,7 +940,7 @@ export function useMemoryControls(
             mountedRef.current &&
             clientVersion === clientVersionRef.current
           ) {
-            setError(toSurfaceError(refreshErr));
+            handleSurfaceError(refreshErr);
           }
         }
         return result;
@@ -890,7 +950,7 @@ export function useMemoryControls(
         }
       }
     },
-    [client, setMemoryBusy, syncDeletionsList],
+    [client, setMemoryBusy, syncDeletionsList, handleSurfaceError],
   );
 
   const decideSuggestion = useCallback(
@@ -922,7 +982,7 @@ export function useMemoryControls(
               }));
               setAnnouncement("Memory suggestion conflict detected. Refresh required.");
             } else {
-              setError(toSurfaceError(err));
+              handleSurfaceError(err);
             }
           }
           return null;
@@ -956,7 +1016,7 @@ export function useMemoryControls(
             mountedRef.current &&
             clientVersion === clientVersionRef.current
           ) {
-            setError(toSurfaceError(refreshErr));
+            handleSurfaceError(refreshErr);
           }
         }
         return result;
@@ -966,7 +1026,7 @@ export function useMemoryControls(
         }
       }
     },
-    [client, setSuggestionBusy, syncSuggestionsList],
+    [client, setSuggestionBusy, syncSuggestionsList, handleSurfaceError],
   );
 
   const exportMemories = useCallback(
@@ -986,7 +1046,7 @@ export function useMemoryControls(
         return exported;
       } catch (err) {
         if (!isAbortError(err) && mountedRef.current && clientVersion === clientVersionRef.current) {
-          setError(toSurfaceError(err));
+          handleSurfaceError(err);
         }
         return null;
       } finally {
@@ -995,7 +1055,7 @@ export function useMemoryControls(
         }
       }
     },
-    [client],
+    [client, handleSurfaceError],
   );
 
   const updateRoomPrivacyPolicy = useCallback(
@@ -1030,7 +1090,7 @@ export function useMemoryControls(
             });
             setAnnouncement("Room privacy policy conflict detected. Refresh required.");
           } else {
-            setError(toSurfaceError(err));
+            handleSurfaceError(err);
           }
         }
         return null;
@@ -1040,7 +1100,7 @@ export function useMemoryControls(
         }
       }
     },
-    [client],
+    [client, handleSurfaceError],
   );
 
   const promoteTemporaryRoom = useCallback(
@@ -1070,7 +1130,7 @@ export function useMemoryControls(
               });
               setAnnouncement("Room promotion conflict detected. Refresh required.");
             } else {
-              setError(toSurfaceError(err));
+              handleSurfaceError(err);
             }
           }
           return null;
@@ -1089,7 +1149,7 @@ export function useMemoryControls(
             mountedRef.current &&
             roomScopeVersion === roomScopeVersionRef.current
           ) {
-            setError(toSurfaceError(refreshErr));
+            handleSurfaceError(refreshErr);
           }
         }
         return detail;
@@ -1099,7 +1159,7 @@ export function useMemoryControls(
         }
       }
     },
-    [client, syncRoomPrivacyPolicy],
+    [client, syncRoomPrivacyPolicy, handleSurfaceError],
   );
 
   const renewTemporaryRoom = useCallback(
@@ -1129,7 +1189,7 @@ export function useMemoryControls(
               });
               setAnnouncement("Temporary room renewal conflict detected. Refresh required.");
             } else {
-              setError(toSurfaceError(err));
+              handleSurfaceError(err);
             }
           }
           return null;
@@ -1150,7 +1210,7 @@ export function useMemoryControls(
             mountedRef.current &&
             roomScopeVersion === roomScopeVersionRef.current
           ) {
-            setError(toSurfaceError(refreshErr));
+            handleSurfaceError(refreshErr);
           }
         }
         return detail;
@@ -1160,7 +1220,7 @@ export function useMemoryControls(
         }
       }
     },
-    [client, syncRoomPrivacyPolicy],
+    [client, syncRoomPrivacyPolicy, handleSurfaceError],
   );
 
   const refreshMemory = useCallback(
@@ -1190,7 +1250,7 @@ export function useMemoryControls(
         setAnnouncement("Memory suggestions refreshed.");
       } catch (err) {
         if (!isAbortError(err) && mountedRef.current && clientVersion === clientVersionRef.current) {
-          setError(toSurfaceError(err));
+          handleSurfaceError(err);
         }
       } finally {
         if (mountedRef.current) {
@@ -1198,7 +1258,7 @@ export function useMemoryControls(
         }
       }
     },
-    [setSuggestionBusy, syncSuggestionsList],
+    [setSuggestionBusy, syncSuggestionsList, handleSurfaceError],
   );
 
   const refreshPolicy = useCallback(async (): Promise<void> => {
@@ -1217,10 +1277,10 @@ export function useMemoryControls(
         mountedRef.current &&
         roomScopeVersion === roomScopeVersionRef.current
       ) {
-        setError(toSurfaceError(err));
+        handleSurfaceError(err);
       }
     }
-  }, [syncRoomPrivacyPolicy]);
+  }, [syncRoomPrivacyPolicy, handleSurfaceError]);
 
   const refreshDeletions = useCallback(async (): Promise<void> => {
     const clientVersion = clientVersionRef.current;
@@ -1232,10 +1292,10 @@ export function useMemoryControls(
       }
     } catch (err) {
       if (!isAbortError(err) && mountedRef.current && clientVersion === clientVersionRef.current) {
-        setError(toSurfaceError(err));
+        handleSurfaceError(err);
       }
     }
-  }, [syncDeletionsList]);
+  }, [syncDeletionsList, handleSurfaceError]);
 
   const clearError = useCallback(() => {
     setError(null);

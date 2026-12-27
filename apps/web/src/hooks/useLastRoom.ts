@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
+import type { FetchImplementation } from "../api/client";
 import {
   parseNightWireSnapshotText,
   readBoundedResponseText,
@@ -44,6 +45,14 @@ export interface RoomSnapshot extends JsonObject {
   generated_at: string;
   filing?: JsonObject;
   starters?: JsonObject[];
+}
+
+export type LastRoomAuthorizationLossReason = "unauthorized" | "forbidden";
+
+export interface UseLastRoomOptions {
+  readonly principalId?: string | null;
+  readonly fetchImplementation?: FetchImplementation;
+  readonly onAuthorizationLost?: (reason: LastRoomAuthorizationLossReason) => void;
 }
 
 export type LastRoomState =
@@ -108,29 +117,56 @@ function hasPreferenceShape(value: unknown): value is JsonObject {
   );
 }
 
-async function get(path: string, signal: AbortSignal): Promise<Response> {
-  return fetch(path, {
+async function get(
+  path: string,
+  signal: AbortSignal,
+  fetchImpl: FetchImplementation,
+): Promise<Response> {
+  return fetchImpl(path, {
     method: "GET",
     credentials: "same-origin",
+    cache: "no-store",
     headers: { Accept: "application/json" },
     signal,
   });
 }
 
-async function restoreLastRoom(signal: AbortSignal): Promise<LastRoomState> {
+interface RestoreLastRoomResult {
+  readonly state: LastRoomState;
+  readonly authLossReason: LastRoomAuthorizationLossReason | null;
+}
+
+async function restoreLastRoom(
+  signal: AbortSignal,
+  fetchImpl: FetchImplementation,
+  expectedPrincipalId?: string,
+): Promise<RestoreLastRoomResult> {
   try {
-    const preferencesResponse = await get(PREFERENCES_PATH, signal);
+    const preferencesResponse = await get(PREFERENCES_PATH, signal, fetchImpl);
     if (preferencesResponse.status === 401 || preferencesResponse.status === 403) {
-      return safeState("unauthorized", UNAUTHORIZED_NOTICE);
+      return {
+        state: safeState("unauthorized", UNAUTHORIZED_NOTICE),
+        authLossReason: preferencesResponse.status === 401 ? "unauthorized" : "forbidden",
+      };
     }
     if (!preferencesResponse.ok) {
-      return safeState("error", ERROR_NOTICE);
+      return { state: safeState("error", ERROR_NOTICE), authLossReason: null };
     }
 
     const rawPreferences = await readBoundedResponseText(preferencesResponse);
     const preferences: unknown = JSON.parse(rawPreferences);
     if (!hasPreferenceShape(preferences)) {
-      return safeState("error", ERROR_NOTICE);
+      return { state: safeState("error", ERROR_NOTICE), authLossReason: null };
+    }
+
+    if (
+      expectedPrincipalId !== undefined &&
+      preferences.principal_id !== expectedPrincipalId
+    ) {
+      return {
+        state: safeState("unauthorized", UNAUTHORIZED_NOTICE),
+        authLossReason: "forbidden",
+      };
     }
 
     if (
@@ -138,19 +174,25 @@ async function restoreLastRoom(signal: AbortSignal): Promise<LastRoomState> {
       preferences.last_selected_room_id === null &&
       preferences.unavailable_notice === null
     ) {
-      return { status: "empty", roomId: null, snapshot: null, notice: null };
+      return {
+        state: { status: "empty", roomId: null, snapshot: null, notice: null },
+        authLossReason: null,
+      };
     }
 
     if (preferences.last_selected_status === "unavailable") {
       const unavailableRoomId = preferences.last_selected_room_id;
       const notice = preferences.unavailable_notice;
       if (!isIdentifier(unavailableRoomId)) {
-        return safeState("unavailable", UNAVAILABLE_NOTICE);
+        return {
+          state: safeState("unavailable", UNAVAILABLE_NOTICE),
+          authLossReason: null,
+        };
       }
       if (typeof notice !== "string" || notice.length === 0) {
-        return safeState("error", ERROR_NOTICE);
+        return { state: safeState("error", ERROR_NOTICE), authLossReason: null };
       }
-      return safeState("unavailable", notice);
+      return { state: safeState("unavailable", notice), authLossReason: null };
     }
 
     const roomId = preferences.last_selected_room_id;
@@ -159,21 +201,28 @@ async function restoreLastRoom(signal: AbortSignal): Promise<LastRoomState> {
       !isIdentifier(roomId) ||
       preferences.unavailable_notice !== null
     ) {
-      return safeState("error", ERROR_NOTICE);
+      return { state: safeState("error", ERROR_NOTICE), authLossReason: null };
     }
 
     const snapshotResponse = await get(
       `/api/v1/rooms/${encodeURIComponent(roomId)}/snapshot`,
       signal,
+      fetchImpl,
     );
-    if (snapshotResponse.status === 401) {
-      return safeState("unauthorized", UNAUTHORIZED_NOTICE);
+    if (snapshotResponse.status === 401 || snapshotResponse.status === 403) {
+      return {
+        state: safeState("unauthorized", UNAUTHORIZED_NOTICE),
+        authLossReason: snapshotResponse.status === 401 ? "unauthorized" : "forbidden",
+      };
     }
-    if (snapshotResponse.status === 403 || snapshotResponse.status === 404) {
-      return safeState("unavailable", UNAVAILABLE_NOTICE);
+    if (snapshotResponse.status === 404) {
+      return {
+        state: safeState("unavailable", UNAVAILABLE_NOTICE),
+        authLossReason: null,
+      };
     }
     if (!snapshotResponse.ok) {
-      return safeState("error", ERROR_NOTICE);
+      return { state: safeState("error", ERROR_NOTICE), authLossReason: null };
     }
 
     let parsedSnapshot: ApiRoomSnapshot;
@@ -181,30 +230,64 @@ async function restoreLastRoom(signal: AbortSignal): Promise<LastRoomState> {
       const rawSnapshot = await readBoundedResponseText(snapshotResponse);
       parsedSnapshot = parseNightWireSnapshotText(rawSnapshot, roomId);
     } catch {
-      return safeState("unavailable", UNAVAILABLE_NOTICE);
+      return { state: safeState("error", ERROR_NOTICE), authLossReason: null };
     }
 
     return {
-      status: "ready",
-      roomId,
-      snapshot: parsedSnapshot as unknown as RoomSnapshot,
-      notice: null,
+      state: {
+        status: "ready",
+        roomId,
+        snapshot: parsedSnapshot as unknown as RoomSnapshot,
+        notice: null,
+      },
+      authLossReason: null,
     };
   } catch {
-    return safeState("error", ERROR_NOTICE);
+    return { state: safeState("error", ERROR_NOTICE), authLossReason: null };
   }
 }
 
-export function useLastRoom(): LastRoomState {
-  const [state, setState] = useState<LastRoomState>(LOADING);
+export function useLastRoom(options: UseLastRoomOptions = {}): LastRoomState {
+  const { principalId, fetchImplementation, onAuthorizationLost } = options;
+  const onAuthorizationLostRef = useRef(onAuthorizationLost);
+  onAuthorizationLostRef.current = onAuthorizationLost;
+
+  const [state, setState] = useState<LastRoomState>(() =>
+    principalId === null ? safeState("unauthorized", UNAUTHORIZED_NOTICE) : LOADING,
+  );
+  const [scopedPrincipalId, setScopedPrincipalId] = useState<string | null | undefined>(
+    principalId,
+  );
+
+  // Immediately drop any previous principal's roomId/snapshot before committing a principal change.
+  let effectiveState = state;
+  if (scopedPrincipalId !== principalId) {
+    const nextScopedState =
+      principalId === null ? safeState("unauthorized", UNAUTHORIZED_NOTICE) : LOADING;
+    setScopedPrincipalId(principalId);
+    setState(nextScopedState);
+    effectiveState = nextScopedState;
+  }
 
   useEffect(() => {
+    if (principalId === null) {
+      return;
+    }
+
     const controller = new AbortController();
     let active = true;
+    const fetchImpl: FetchImplementation =
+      fetchImplementation ?? ((input, init) => fetch(input, init));
 
-    void restoreLastRoom(controller.signal).then((nextState) => {
-      if (active) {
-        setState(nextState);
+    setState(LOADING);
+
+    void restoreLastRoom(controller.signal, fetchImpl, principalId).then((result) => {
+      if (!active || controller.signal.aborted) {
+        return;
+      }
+      setState(result.state);
+      if (result.authLossReason !== null) {
+        onAuthorizationLostRef.current?.(result.authLossReason);
       }
     });
 
@@ -212,7 +295,7 @@ export function useLastRoom(): LastRoomState {
       active = false;
       controller.abort();
     };
-  }, []);
+  }, [principalId, fetchImplementation]);
 
-  return state;
+  return effectiveState;
 }
