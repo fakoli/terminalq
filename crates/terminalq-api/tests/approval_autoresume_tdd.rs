@@ -2369,3 +2369,566 @@ async fn explicit_deny_succeeds_after_service_binding_revocation() {
     assert_eq!(deny_body["published_contribution_id"], Value::Null);
     assert_eq!(deny_body["resumed_run_id"], Value::Null);
 }
+
+struct DelayedDisclosureHook {
+    delay: Duration,
+    fail: bool,
+}
+
+impl DisclosureContinuationHook for DelayedDisclosureHook {
+    fn on_approved(
+        &self,
+        _room_id: RoomId,
+        _source_run_id: String,
+        _published_contribution_id: Option<String>,
+    ) -> BoxedDisclosureContinuationFuture {
+        let delay = self.delay;
+        let fail = self.fail;
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            if fail {
+                return Err(ApprovalResumeError::Executor(
+                    "simulated slow disclosure continuation error".to_owned(),
+                ));
+            }
+            Ok(())
+        })
+    }
+}
+
+struct FlakyDisclosureHook {
+    attempts: Arc<AtomicUsize>,
+    fail_first: usize,
+}
+
+impl DisclosureContinuationHook for FlakyDisclosureHook {
+    fn on_approved(
+        &self,
+        _room_id: RoomId,
+        _source_run_id: String,
+        _published_contribution_id: Option<String>,
+    ) -> BoxedDisclosureContinuationFuture {
+        let attempts = Arc::clone(&self.attempts);
+        let fail_first = self.fail_first;
+        Box::pin(async move {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt <= fail_first {
+                return Err(ApprovalResumeError::Executor(
+                    "simulated transient disclosure continuation error".to_owned(),
+                ));
+            }
+            Ok(())
+        })
+    }
+}
+
+/// F-010 (1/3): Slow-path disclosure completion delivers `botrun.status(completed)`
+/// over live SSE after the bounded inline wait expires.
+#[tokio::test]
+async fn disclosure_slow_path_delivers_botrun_completed_over_sse() {
+    let db = TempDb::new("dsc-slow-ok").await;
+    let auth = AuthState::from_bootstrap_secret(TEST_OWNER_SECRET, Mode::Synthetic);
+    let room_sse = SseService::new(EventStore::new(db.pool.clone()));
+    let disclosure_state = ServicesDisclosureState::new(
+        auth.clone(),
+        ServiceBindingStore::new(db.pool.clone(), PolicyMode::Synthetic),
+        DisclosureStore::new(db.pool.clone(), PolicyMode::Synthetic),
+        RevocationBus::new(),
+    )
+    .with_clock(fixed_clock(default_clock_dt()))
+    .with_sse_sink(room_sse.clone())
+    .with_inline_resume_wait(Duration::from_millis(25))
+    .with_disclosure_continuation_hook(Arc::new(DelayedDisclosureHook {
+        delay: Duration::from_millis(120),
+        fail: false,
+    }));
+
+    let app = terminalq_api::routes::router(auth.clone())
+        .merge(rooms_router(RoomsLifecycleState::new(
+            auth.clone(),
+            RoomLifecycleStore::new(db.pool.clone()),
+        )))
+        .merge(services_disclosure_router(disclosure_state.clone()));
+    let cookie = bootstrap_owner_cookie(&app).await;
+
+    let ctx =
+        seed_room_turn_and_pending_approval(&db.pool, &app, &cookie, "dscslow", "res_aapl_dscslow")
+            .await;
+
+    let summary = "Slow-path approved AAPL disclosure summary.";
+    let sha = compute_content_sha256(summary);
+    let bot_caller = vigil_bot_caller(
+        "bot_vigil",
+        "bot_vigil",
+        ctx.room_id.as_str(),
+        ctx.run_id.as_str(),
+    );
+    let created = disclosure_state
+        .disclosure_store()
+        .create_proposal(
+            &bot_caller,
+            CreateDisclosureProposalRequest {
+                disclosure_id: "dsc_slow_ok_01".to_owned(),
+                requester_bot_id: "bot_vigil".to_owned(),
+                requester_display_name: "Vigil".to_owned(),
+                source_binding_id: None,
+                source_run_id: ctx.run_id.as_str().to_owned(),
+                destination_room_id: ctx.room_id.clone(),
+                audience_scope: DisclosureAudienceScope::RoomMembers,
+                proposed_summary: summary.to_owned(),
+                non_recallable_notice: None,
+                processing_destination: None,
+                expires_at: FIXED_EXPIRES.to_owned(),
+                now: FIXED_NOW.to_owned(),
+                timestamp_epoch_ms: 1_780_315_200_000,
+            },
+        )
+        .await
+        .expect("create disclosure proposal");
+
+    let watermark = created.event.room_sequence().to_string();
+    let mut privacy_sse = disclosure_state
+        .sse()
+        .subscribe(&ctx.owner_id, &ctx.room_id, Some(&watermark), FIXED_NOW)
+        .await
+        .expect("subscribe privacy SSE");
+    let mut room_sse_stream = room_sse
+        .subscribe(&ctx.owner_id, &ctx.room_id, Some(&watermark))
+        .await
+        .expect("subscribe bridged room SSE");
+
+    let (status, _, decided) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/me/disclosures/dsc_slow_ok_01/decide",
+        Some(&cookie),
+        Some(json!({
+            "decision": "approve_once",
+            "expected_revision": created.proposal.revision,
+            "expected_content_sha256": sha,
+            "expected_destination_room_id": ctx.room_id.as_str(),
+            "expected_audience_scope": "room_members",
+            "expected_policy_version": created.proposal.policy_version,
+            "acknowledge_non_recallable": true,
+            "idempotency_key": "idem_dsc_slow_ok_01"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "slow disclosure body={decided}");
+    let published_id = decided["published_contribution_id"]
+        .as_str()
+        .expect("published_contribution_id")
+        .to_owned();
+
+    // Wait on live privacy SSE for `contribution.created`, `disclosure.resolved`,
+    // AND the background `botrun.status(completed)` delivered after the 25ms wait.
+    let mut saw_contribution = false;
+    let mut saw_resolved = false;
+    let mut saw_botrun_completed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let maybe_frame = tokio::time::timeout(remaining, privacy_sse.next_frame())
+            .await
+            .ok()
+            .flatten();
+        let Some(frame) = maybe_frame else {
+            break;
+        };
+        match frame.event.as_str() {
+            "contribution.created"
+                if frame.data["payload"]["contribution_id"] == json!(&published_id) =>
+            {
+                saw_contribution = true;
+            }
+            "disclosure.resolved"
+                if frame.data["payload"]["status"] == json!("approved")
+                    && frame.data["payload"]["resumed_run_id"] == json!(ctx.run_id.as_str()) =>
+            {
+                saw_resolved = true;
+            }
+            "botrun.status"
+                if frame.data["payload"]["run_id"] == json!(ctx.run_id.as_str())
+                    && frame.data["payload"]["status"] == json!("completed")
+                    && frame.data["payload"]["contribution_id"] == json!(&published_id) =>
+            {
+                saw_botrun_completed = true;
+            }
+            _ => {}
+        }
+        if saw_contribution && saw_resolved && saw_botrun_completed {
+            break;
+        }
+    }
+    assert!(saw_contribution, "must emit contribution.created");
+    assert!(saw_resolved, "must emit disclosure.resolved");
+    assert!(
+        saw_botrun_completed,
+        "slow-path disclosure completion must emit botrun.status(completed) over privacy SSE"
+    );
+
+    // Confirm bridged room SSE also received `botrun.status(completed)`.
+    let mut saw_room_botrun = false;
+    let deadline_room = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline_room {
+        let remaining = deadline_room.saturating_duration_since(tokio::time::Instant::now());
+        let maybe_frame = tokio::time::timeout(remaining, room_sse_stream.next_frame())
+            .await
+            .ok()
+            .flatten();
+        let Some(frame) = maybe_frame else {
+            break;
+        };
+        if frame.event() == "botrun.status"
+            && frame.data()["payload"]["run_id"] == json!(ctx.run_id.as_str())
+            && frame.data()["payload"]["status"] == json!("completed")
+            && frame.data()["payload"]["contribution_id"] == json!(&published_id)
+        {
+            saw_room_botrun = true;
+            break;
+        }
+    }
+    assert!(
+        saw_room_botrun,
+        "slow-path disclosure completion must also reach bridged room SSE"
+    );
+
+    let runtime_status: String = sqlx::query_scalar("SELECT status FROM bot_runs WHERE run_id = ?")
+        .bind(ctx.run_id.as_str())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(runtime_status, "completed");
+    let room_run_status: String =
+        sqlx::query_scalar("SELECT status FROM room_bot_runs WHERE run_id = ?")
+            .bind(ctx.run_id.as_str())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(room_run_status, "completed");
+}
+
+/// F-010 (2/3): Slow-path disclosure hook failure settles the blocked `BotRun`
+/// to `failed` and emits `botrun.status(failed)` over live SSE.
+#[tokio::test]
+async fn disclosure_slow_path_hook_failure_fails_run_and_emits_botrun_failed_sse() {
+    let db = TempDb::new("dsc-slow-fail").await;
+    let auth = AuthState::from_bootstrap_secret(TEST_OWNER_SECRET, Mode::Synthetic);
+    let disclosure_state = ServicesDisclosureState::new(
+        auth.clone(),
+        ServiceBindingStore::new(db.pool.clone(), PolicyMode::Synthetic),
+        DisclosureStore::new(db.pool.clone(), PolicyMode::Synthetic),
+        RevocationBus::new(),
+    )
+    .with_clock(fixed_clock(default_clock_dt()))
+    .with_inline_resume_wait(Duration::from_millis(25))
+    .with_disclosure_continuation_hook(Arc::new(DelayedDisclosureHook {
+        delay: Duration::from_millis(120),
+        fail: true,
+    }));
+
+    let app = terminalq_api::routes::router(auth.clone())
+        .merge(rooms_router(RoomsLifecycleState::new(
+            auth.clone(),
+            RoomLifecycleStore::new(db.pool.clone()),
+        )))
+        .merge(services_disclosure_router(disclosure_state.clone()));
+    let cookie = bootstrap_owner_cookie(&app).await;
+
+    let ctx =
+        seed_room_turn_and_pending_approval(&db.pool, &app, &cookie, "dscfail", "res_aapl_dscfail")
+            .await;
+
+    let summary = "Slow-path failing disclosure summary.";
+    let sha = compute_content_sha256(summary);
+    let bot_caller = vigil_bot_caller(
+        "bot_vigil",
+        "bot_vigil",
+        ctx.room_id.as_str(),
+        ctx.run_id.as_str(),
+    );
+    let created = disclosure_state
+        .disclosure_store()
+        .create_proposal(
+            &bot_caller,
+            CreateDisclosureProposalRequest {
+                disclosure_id: "dsc_slow_fail_01".to_owned(),
+                requester_bot_id: "bot_vigil".to_owned(),
+                requester_display_name: "Vigil".to_owned(),
+                source_binding_id: None,
+                source_run_id: ctx.run_id.as_str().to_owned(),
+                destination_room_id: ctx.room_id.clone(),
+                audience_scope: DisclosureAudienceScope::RoomMembers,
+                proposed_summary: summary.to_owned(),
+                non_recallable_notice: None,
+                processing_destination: None,
+                expires_at: FIXED_EXPIRES.to_owned(),
+                now: FIXED_NOW.to_owned(),
+                timestamp_epoch_ms: 1_780_315_200_000,
+            },
+        )
+        .await
+        .expect("create disclosure proposal");
+
+    let watermark = created.event.room_sequence().to_string();
+    let mut privacy_sse = disclosure_state
+        .sse()
+        .subscribe(&ctx.owner_id, &ctx.room_id, Some(&watermark), FIXED_NOW)
+        .await
+        .expect("subscribe privacy SSE");
+
+    let (status, _, decided) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/me/disclosures/dsc_slow_fail_01/decide",
+        Some(&cookie),
+        Some(json!({
+            "decision": "approve_once",
+            "expected_revision": created.proposal.revision,
+            "expected_content_sha256": sha,
+            "expected_destination_room_id": ctx.room_id.as_str(),
+            "expected_audience_scope": "room_members",
+            "expected_policy_version": created.proposal.policy_version,
+            "acknowledge_non_recallable": true,
+            "idempotency_key": "idem_dsc_slow_fail_01"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "slow-fail disclosure body={decided}"
+    );
+
+    let mut saw_botrun_failed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let maybe_frame = tokio::time::timeout(remaining, privacy_sse.next_frame())
+            .await
+            .ok()
+            .flatten();
+        let Some(frame) = maybe_frame else {
+            break;
+        };
+        if frame.event == "botrun.status"
+            && frame.data["payload"]["run_id"] == json!(ctx.run_id.as_str())
+            && frame.data["payload"]["status"] == json!("failed")
+        {
+            assert_eq!(
+                frame.data["payload"]["failure_code"],
+                json!("disclosure_resume_failed")
+            );
+            saw_botrun_failed = true;
+            break;
+        }
+    }
+    assert!(
+        saw_botrun_failed,
+        "slow-path disclosure hook failure must emit botrun.status(failed) over SSE"
+    );
+
+    let (runtime_status, failure_code): (String, Option<String>) =
+        sqlx::query_as("SELECT status, failure_code FROM bot_runs WHERE run_id = ?")
+            .bind(ctx.run_id.as_str())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(runtime_status, "failed");
+    assert_eq!(failure_code.as_deref(), Some("disclosure_resume_failed"));
+
+    let room_run_status: String =
+        sqlx::query_scalar("SELECT status FROM room_bot_runs WHERE run_id = ?")
+            .bind(ctx.run_id.as_str())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(room_run_status, "failed");
+}
+
+/// F-010 (3/3): Inline disclosure hook failure recovers cleanly on idempotent retry
+/// with the same `idempotency_key` and completes the blocked `BotRun` without
+/// publishing duplicate contributions.
+#[tokio::test]
+async fn disclosure_inline_hook_failure_recovers_on_idempotent_retry() {
+    let db = TempDb::new("dsc-flaky-retry").await;
+    let auth = AuthState::from_bootstrap_secret(TEST_OWNER_SECRET, Mode::Synthetic);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let disclosure_state = ServicesDisclosureState::new(
+        auth.clone(),
+        ServiceBindingStore::new(db.pool.clone(), PolicyMode::Synthetic),
+        DisclosureStore::new(db.pool.clone(), PolicyMode::Synthetic),
+        RevocationBus::new(),
+    )
+    .with_clock(fixed_clock(default_clock_dt()))
+    .with_disclosure_continuation_hook(Arc::new(FlakyDisclosureHook {
+        attempts: Arc::clone(&attempts),
+        fail_first: 1,
+    }));
+
+    let app = terminalq_api::routes::router(auth.clone())
+        .merge(rooms_router(RoomsLifecycleState::new(
+            auth.clone(),
+            RoomLifecycleStore::new(db.pool.clone()),
+        )))
+        .merge(services_disclosure_router(disclosure_state.clone()));
+    let cookie = bootstrap_owner_cookie(&app).await;
+
+    let ctx = seed_room_turn_and_pending_approval(
+        &db.pool,
+        &app,
+        &cookie,
+        "dscflaky",
+        "res_aapl_dscflaky",
+    )
+    .await;
+
+    let summary = "Flaky inline disclosure summary that recovers on idempotent retry.";
+    let sha = compute_content_sha256(summary);
+    let bot_caller = vigil_bot_caller(
+        "bot_vigil",
+        "bot_vigil",
+        ctx.room_id.as_str(),
+        ctx.run_id.as_str(),
+    );
+    let created = disclosure_state
+        .disclosure_store()
+        .create_proposal(
+            &bot_caller,
+            CreateDisclosureProposalRequest {
+                disclosure_id: "dsc_flaky_01".to_owned(),
+                requester_bot_id: "bot_vigil".to_owned(),
+                requester_display_name: "Vigil".to_owned(),
+                source_binding_id: None,
+                source_run_id: ctx.run_id.as_str().to_owned(),
+                destination_room_id: ctx.room_id.clone(),
+                audience_scope: DisclosureAudienceScope::RoomMembers,
+                proposed_summary: summary.to_owned(),
+                non_recallable_notice: None,
+                processing_destination: None,
+                expires_at: FIXED_EXPIRES.to_owned(),
+                now: FIXED_NOW.to_owned(),
+                timestamp_epoch_ms: 1_780_315_200_000,
+            },
+        )
+        .await
+        .expect("create disclosure proposal");
+
+    let watermark = created.event.room_sequence().to_string();
+    let mut privacy_sse = disclosure_state
+        .sse()
+        .subscribe(&ctx.owner_id, &ctx.room_id, Some(&watermark), FIXED_NOW)
+        .await
+        .expect("subscribe privacy SSE");
+
+    let decide_payload = json!({
+        "decision": "approve_once",
+        "expected_revision": created.proposal.revision,
+        "expected_content_sha256": sha,
+        "expected_destination_room_id": ctx.room_id.as_str(),
+        "expected_audience_scope": "room_members",
+        "expected_policy_version": created.proposal.policy_version,
+        "acknowledge_non_recallable": true,
+        "idempotency_key": "idem_dsc_flaky_recover_01"
+    });
+
+    // Attempt 1 fails inline inside the continuation hook; blocked BotRun stays awaiting_approval.
+    let (st1, _, body1) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/me/disclosures/dsc_flaky_01/decide",
+        Some(&cookie),
+        Some(decide_payload.clone()),
+    )
+    .await;
+    assert_eq!(
+        st1,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "attempt 1 must surface inline hook error: {body1}"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    let status_after_attempt1: String =
+        sqlx::query_scalar("SELECT status FROM bot_runs WHERE run_id = ?")
+            .bind(ctx.run_id.as_str())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        status_after_attempt1, "awaiting_approval",
+        "blocked run must remain awaiting_approval for idempotent recovery"
+    );
+
+    // Attempt 2 with the SAME idempotency_key replays the disclosure decision AND
+    // re-triggers disclosure resumption, completing the blocked BotRun cleanly!
+    let (st2, _, body2) = send_json(
+        &app,
+        Method::POST,
+        "/api/v1/me/disclosures/dsc_flaky_01/decide",
+        Some(&cookie),
+        Some(decide_payload),
+    )
+    .await;
+    assert_eq!(
+        st2,
+        StatusCode::OK,
+        "idempotent retry must recover cleanly: {body2}"
+    );
+    assert_eq!(body2["disclosure"]["status"], json!("approved"));
+    let published_id = body2["published_contribution_id"]
+        .as_str()
+        .expect("published_contribution_id")
+        .to_owned();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    let runtime_status: String = sqlx::query_scalar("SELECT status FROM bot_runs WHERE run_id = ?")
+        .bind(ctx.run_id.as_str())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(runtime_status, "completed");
+    let room_run_status: String =
+        sqlx::query_scalar("SELECT status FROM room_bot_runs WHERE run_id = ?")
+            .bind(ctx.run_id.as_str())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(room_run_status, "completed");
+
+    // Verify `botrun.status(completed)` was delivered over live SSE.
+    let mut saw_botrun_completed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let maybe_frame = tokio::time::timeout(remaining, privacy_sse.next_frame())
+            .await
+            .ok()
+            .flatten();
+        let Some(frame) = maybe_frame else {
+            break;
+        };
+        if frame.event == "botrun.status"
+            && frame.data["payload"]["run_id"] == json!(ctx.run_id.as_str())
+            && frame.data["payload"]["status"] == json!("completed")
+            && frame.data["payload"]["contribution_id"] == json!(&published_id)
+        {
+            saw_botrun_completed = true;
+            break;
+        }
+    }
+    assert!(
+        saw_botrun_completed,
+        "recovered idempotent retry must emit botrun.status(completed) over SSE"
+    );
+
+    // Verify no duplicate contributions were published on retry.
+    let bot_msg_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM room_messages
+         WHERE room_id = ? AND contribution_kind IN ('dispatch', 'synthesis')",
+    )
+    .bind(ctx.room_id.as_str())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(bot_msg_count, 1);
+}

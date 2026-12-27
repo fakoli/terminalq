@@ -2164,6 +2164,221 @@ impl DisclosureStore {
         Ok((resumed, botrun_event))
     }
 
+    /// Returns `true` when `source_run_id` in `room_id` is currently blocked in
+    /// `awaiting_approval` (either in `bot_runs` or `room_bot_runs`, `F-010`).
+    pub async fn is_run_awaiting_approval(
+        &self,
+        room_id: &RoomId,
+        source_run_id: &str,
+    ) -> Result<bool, DisclosureStoreError> {
+        let runtime_awaiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM bot_runs
+                 WHERE run_id = ? AND room_id = ? AND status = 'awaiting_approval'
+             )",
+        )
+        .bind(source_run_id)
+        .bind(room_id.as_str())
+        .fetch_one(&self.pool)
+        .await?;
+        if runtime_awaiting {
+            return Ok(true);
+        }
+        let room_awaiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM room_bot_runs
+                 WHERE run_id = ? AND room_id = ? AND status = 'awaiting_approval'
+             )",
+        )
+        .bind(source_run_id)
+        .bind(room_id.as_str())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(room_awaiting)
+    }
+
+    /// Atomically transitions a blocked `BotRun` (`bot_runs` and optional
+    /// `room_bot_runs`) to `failed` and emits a contract-validated
+    /// `botrun.status(failed)` durable event when a background disclosure
+    /// continuation fails after the HTTP inline wait elapsed (`F-010`).
+    pub async fn fail_blocked_run_after_disclosure(
+        &self,
+        room_id: &RoomId,
+        source_run_id: &str,
+        failure_code: &str,
+        failure_detail: &str,
+        occurred_at: &str,
+    ) -> Result<Option<PrivacyDurableEvent>, DisclosureStoreError> {
+        let _ = validate_utc_timestamp(occurred_at, "occurred_at")?;
+        let mut connection = self.pool.acquire().await?;
+        let mut tx = sqlx::Transaction::<sqlx::Sqlite>::begin(
+            &mut *connection,
+            Some(std::borrow::Cow::Borrowed("BEGIN IMMEDIATE")),
+        )
+        .await?;
+
+        let mut botrun_event_seq: Option<i64> = None;
+        let bounded_detail: String = failure_detail.chars().take(240).collect();
+
+        type DisclosureFailRunRow = (
+            String,
+            i64,
+            String,
+            String,
+            i64,
+            i64,
+            String,
+            String,
+            i64,
+            Option<String>,
+        );
+        let runtime_run: Option<DisclosureFailRunRow> = sqlx::query_as(
+            "SELECT status, revision, turn_id, bot_id, bot_version, execution_generation,
+                    bot_principal_id, execution_mode, has_uncertain_external_effect, started_at
+             FROM bot_runs
+             WHERE run_id = ? AND room_id = ?",
+        )
+        .bind(source_run_id)
+        .bind(room_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((
+            status,
+            rev,
+            turn_id,
+            bot_id,
+            bot_version,
+            execution_generation,
+            bot_principal_id,
+            execution_mode,
+            has_uncertain,
+            started_at,
+        )) = runtime_run
+        {
+            if matches!(status.as_str(), "queued" | "running" | "awaiting_approval") {
+                let mut current_rev = rev;
+                if status != "running" {
+                    let running_rev = current_rev
+                        .checked_add(1)
+                        .ok_or(DisclosureStoreError::CorruptData("run revision overflow"))?;
+                    let started_val = started_at.as_deref().unwrap_or(occurred_at);
+                    let step = sqlx::query(
+                        "UPDATE bot_runs
+                         SET status = 'running',
+                             revision = ?,
+                             started_at = ?,
+                             updated_at = ?
+                         WHERE run_id = ? AND revision = ?",
+                    )
+                    .bind(running_rev)
+                    .bind(started_val)
+                    .bind(occurred_at)
+                    .bind(source_run_id)
+                    .bind(current_rev)
+                    .execute(&mut *tx)
+                    .await?;
+                    if step.rows_affected() != 1 {
+                        let _ = tx.rollback().await;
+                        return Err(DisclosureStoreError::conflict(
+                            PrivacyConflictCode::StaleRevision,
+                            "bot run changed concurrently during disclosure failure transition",
+                        ));
+                    }
+                    current_rev = running_rev;
+                }
+                let failed_rev = current_rev
+                    .checked_add(1)
+                    .ok_or(DisclosureStoreError::CorruptData("run revision overflow"))?;
+                let fail_step = sqlx::query(
+                    "UPDATE bot_runs
+                     SET status = 'failed',
+                         revision = ?,
+                         failure_code = ?,
+                         failure_detail = ?,
+                         completed_at = ?,
+                         updated_at = ?
+                     WHERE run_id = ? AND revision = ?",
+                )
+                .bind(failed_rev)
+                .bind(failure_code)
+                .bind(&bounded_detail)
+                .bind(occurred_at)
+                .bind(occurred_at)
+                .bind(source_run_id)
+                .bind(current_rev)
+                .execute(&mut *tx)
+                .await?;
+                if fail_step.rows_affected() != 1 {
+                    let _ = tx.rollback().await;
+                    return Err(DisclosureStoreError::conflict(
+                        PrivacyConflictCode::StaleRevision,
+                        "bot run changed concurrently while failing after disclosure",
+                    ));
+                }
+
+                let failed_rev_u64 = u64::try_from(failed_rev)
+                    .map_err(|_| DisclosureStoreError::CorruptData("invalid bot run revision"))?;
+                let bot_version_u64 = u64::try_from(bot_version)
+                    .map_err(|_| DisclosureStoreError::CorruptData("invalid bot_version"))?;
+                let exec_gen_u64 = u64::try_from(execution_generation).map_err(|_| {
+                    DisclosureStoreError::CorruptData("invalid execution_generation")
+                })?;
+                let bot_pid = PrincipalId::parse(&bot_principal_id)
+                    .map_err(|_| DisclosureStoreError::CorruptData("invalid bot_principal_id"))?;
+                let botrun_payload = serde_json::json!({
+                    "run_id": source_run_id,
+                    "turn_id": turn_id,
+                    "bot_id": bot_id,
+                    "bot_version": bot_version_u64,
+                    "status": "failed",
+                    "revision": failed_rev_u64,
+                    "execution_generation": exec_gen_u64,
+                    "execution_mode": execution_mode,
+                    "has_uncertain_external_effect": has_uncertain != 0,
+                    "contribution_id": serde_json::Value::Null,
+                    "failure_code": failure_code,
+                });
+                let seq = append_privacy_durable_event(
+                    &mut tx,
+                    room_id,
+                    source_run_id,
+                    failed_rev_u64,
+                    "botrun.status",
+                    "system",
+                    Some(&bot_pid),
+                    occurred_at,
+                    &botrun_payload,
+                )
+                .await?;
+                botrun_event_seq = Some(seq);
+            }
+        }
+
+        sqlx::query(
+            "UPDATE room_bot_runs
+             SET status = 'failed',
+                 revision = revision + 1,
+                 queue_position = NULL,
+                 failure_reason = ?,
+                 completed_at = ?
+             WHERE run_id = ? AND room_id = ?
+               AND status IN ('queued', 'running', 'awaiting_approval')",
+        )
+        .bind(&bounded_detail)
+        .bind(occurred_at)
+        .bind(source_run_id)
+        .bind(room_id.as_str())
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        let botrun_event = match botrun_event_seq {
+            Some(seq) => Some(load_committed_event(&self.pool, room_id, seq).await?),
+            None => None,
+        };
+        Ok(botrun_event)
+    }
+
     /// Reads the active [`RoomPrivacyPolicy`] for an authorized human room member.
     /// Bots are denied fail-closed; temporary rooms default `memory_capture_mode`
     /// to `disabled` and surface `temporary_room_rules`; expired temporary rooms

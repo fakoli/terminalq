@@ -89,6 +89,13 @@ pub trait ApprovalEventSink: Send + Sync {
     fn on_publish_error(&self, _room_id: &RoomId) {}
 }
 
+/// Post-commit privacy/disclosure durable event sink bridged by the API layer
+/// so both fast-path and slow-path disclosure continuations deliver committed
+/// `botrun.status` frames over live SSE (`F-010`).
+pub trait DisclosureEventSink: Send + Sync {
+    fn publish_privacy_event(&self, event: &PrivacyDurableEvent);
+}
+
 /// Deterministic local/synthetic follow-up executor used by default when no
 /// custom live executor is injected.
 #[derive(Debug, Default, Clone, Copy)]
@@ -246,8 +253,10 @@ pub struct ApprovalAutoResumer {
     executor: Arc<dyn ApprovalContinuationExecutor>,
     disclosure_hook: Option<Arc<dyn DisclosureContinuationHook>>,
     event_sink: Option<Arc<dyn ApprovalEventSink>>,
+    disclosure_event_sink: Option<Arc<dyn DisclosureEventSink>>,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     in_flight: Arc<Mutex<HashSet<String>>>,
+    disclosure_in_flight: Arc<Mutex<HashSet<String>>>,
 }
 
 impl ApprovalAutoResumer {
@@ -261,8 +270,10 @@ impl ApprovalAutoResumer {
             executor: Arc::new(DefaultSyntheticApprovalExecutor),
             disclosure_hook: None,
             event_sink: None,
+            disclosure_event_sink: None,
             clock: Arc::new(|| DateTime::<Utc>::from(SystemTime::now())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
+            disclosure_in_flight: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -293,6 +304,13 @@ impl ApprovalAutoResumer {
     /// Bridges post-commit durable events into live SSE subscribers.
     pub fn with_event_sink(mut self, sink: Arc<dyn ApprovalEventSink>) -> Self {
         self.event_sink = Some(sink);
+        self
+    }
+
+    /// Bridges post-commit disclosure `botrun.status` events into live SSE
+    /// subscribers on both fast and slow paths (`F-010`).
+    pub fn with_disclosure_event_sink(mut self, sink: Arc<dyn DisclosureEventSink>) -> Self {
+        self.disclosure_event_sink = Some(sink);
         self
     }
 
@@ -476,18 +494,42 @@ impl ApprovalAutoResumer {
     /// Triggers automatic resumption for a blocked run associated with an
     /// approved disclosure proposal (`approve_once`), waiting up to
     /// [`Self::inline_wait`] inline before continuing in the background.
+    ///
+    /// Deduplicates concurrent retries per `disclosure_id`, publishes committed
+    /// `botrun.status` frames over [`DisclosureEventSink`] on both fast and slow
+    /// paths, and atomically fails the blocked run + emits `botrun.status(failed)`
+    /// if a background continuation fails after timeout (`F-010`).
     pub async fn trigger_disclosure_resume(
         &self,
         disclosure_store: &DisclosureStore,
+        disclosure_id: &str,
         room_id: &RoomId,
         source_run_id: &str,
         published_contribution_id: Option<&str>,
     ) -> Result<DisclosureResumeDispatch, ApprovalResumeError> {
+        // Deduplicate concurrent retries for the same disclosure_id (F-010).
+        {
+            let mut guard = self
+                .disclosure_in_flight
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if !guard.insert(disclosure_id.to_owned()) {
+                return Ok(DisclosureResumeDispatch::InProgress {
+                    resumed_run_id: source_run_id.to_owned(),
+                });
+            }
+        }
+        let in_flight_guard = InFlightGuard {
+            in_flight: Arc::clone(&self.disclosure_in_flight),
+            approval_id: disclosure_id.to_owned(),
+        };
+
         let store = disclosure_store.clone();
         let room_id_owned = room_id.clone();
         let source_run_owned = source_run_id.to_owned();
         let published_owned = published_contribution_id.map(str::to_owned);
         let hook = self.disclosure_hook.clone();
+        let disclosure_sink = self.disclosure_event_sink.clone();
         let clock = Arc::clone(&self.clock);
 
         let (tx, rx) = oneshot::channel();
@@ -514,7 +556,46 @@ impl ApprovalAutoResumer {
                 Ok(result)
             }
             .await;
-            let _ = tx.send(outcome);
+
+            match outcome {
+                Ok((run_resumed, botrun_event)) => {
+                    if let (Some(sink), Some(evt)) =
+                        (disclosure_sink.as_ref(), botrun_event.as_ref())
+                    {
+                        sink.publish_privacy_event(evt);
+                    }
+                    drop(in_flight_guard);
+                    let _ = tx.send(Ok((run_resumed, botrun_event)));
+                }
+                Err(err) => {
+                    let err_detail = err.to_string();
+                    let occurred_at = (clock)().to_rfc3339_opts(SecondsFormat::Secs, true);
+                    let mut guard = Some(in_flight_guard);
+                    if !tx.is_closed() {
+                        drop(guard.take());
+                        if tx.send(Err(err)).is_ok() {
+                            return;
+                        }
+                    }
+                    // HTTP inline wait already elapsed; atomically fail the blocked
+                    // BotRun and publish `botrun.status(failed)` over SSE (`F-010`).
+                    if let Ok(Some(ref failed_evt)) = store
+                        .fail_blocked_run_after_disclosure(
+                            &room_id_owned,
+                            &source_run_owned,
+                            "disclosure_resume_failed",
+                            &err_detail,
+                            &occurred_at,
+                        )
+                        .await
+                    {
+                        if let Some(ref sink) = disclosure_sink {
+                            sink.publish_privacy_event(failed_evt);
+                        }
+                    }
+                    drop(guard);
+                }
+            }
         });
 
         match tokio::time::timeout(self.inline_wait, rx).await {
