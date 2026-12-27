@@ -894,21 +894,45 @@ async fn load_or_init_live_room(
         }
     }
 
-    // Hydrate persisted state from isolated live sidecar SQLite; fail closed if the
-    // sidecar DB cannot be opened so transient failures never poison service.rooms
-    // with a fresh revision-0 room (F-05, F-17).
+    // Hydrate persisted state from the room's authoritative SQLite store:
+    // - Store-backed rooms (`durable_store` attached and room exists in
+    //   `live/store.sqlite3` `rooms`): read from `live/store.sqlite3` `resource_states`.
+    // - Sidecar-only rooms: read from isolated live sidecar `live_night_wire_rooms`.
+    // Fail closed on any storage error so transient failures never poison
+    // `service.rooms` with a fresh revision-0 room (`F011`, `F-05`, `F-17`).
     if service.portfolio.mode() == Mode::Live {
-        let pool = service
-            .portfolio
-            .sidecar_pool()
+        let use_durable_store = match service.durable_store.as_ref() {
+            Some(bridge) => is_store_backed_room(&bridge.pool, key)
+                .await
+                .map_err(|_| RoomLoadError::Unavailable)?,
+            None => false,
+        };
+        let persisted: Option<String> = if use_durable_store {
+            let bridge = service
+                .durable_store
+                .as_ref()
+                .expect("durable_store checked above");
+            let state_res_id = live_room_state_resource_id(key);
+            sqlx::query_scalar(
+                "SELECT state_json FROM resource_states WHERE resource_id = ? AND room_id = ?",
+            )
+            .bind(&state_res_id)
+            .bind(key)
+            .fetch_optional(&bridge.pool)
             .await
-            .map_err(|_| RoomLoadError::Unavailable)?;
-        let persisted: Option<String> =
+            .map_err(|_| RoomLoadError::Unavailable)?
+        } else {
+            let pool = service
+                .portfolio
+                .sidecar_pool()
+                .await
+                .map_err(|_| RoomLoadError::Unavailable)?;
             sqlx::query_scalar("SELECT state_json FROM live_night_wire_rooms WHERE room_id = ?")
                 .bind(key)
                 .fetch_optional(&pool)
                 .await
-                .map_err(|_| RoomLoadError::Unavailable)?;
+                .map_err(|_| RoomLoadError::Unavailable)?
+        };
 
         if let Some(json_text) = persisted {
             let state: LiveRoomState =
@@ -983,22 +1007,40 @@ async fn latest_durable_store_sequence(
     Ok(seq)
 }
 
-async fn ensure_owner_scope_table(
+fn live_room_state_resource_id(room_id: &str) -> String {
+    format!("nwr_live_{}", live_room_event_tag(room_id))
+}
+
+async fn upsert_live_room_state_in_durable_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    room: &LiveRoomState,
+    state_json: &str,
+    updated_at: &str,
 ) -> Result<(), sqlx::Error> {
+    let state_res_id = live_room_state_resource_id(&room.room_id);
+    let rev_i64 = i64::try_from(room.revision.max(1)).unwrap_or(i64::MAX);
     sqlx::query(
-        "CREATE TABLE IF NOT EXISTS live_owner_only_event_scopes (
-            event_id TEXT PRIMARY KEY NOT NULL,
-            room_id TEXT NOT NULL,
-            owner_principal_id TEXT NOT NULL
-        )",
+        "INSERT OR IGNORE INTO resources (id, owner_principal_id, room_id, created_at) \
+         VALUES (?, NULL, ?, ?)",
     )
+    .bind(&state_res_id)
+    .bind(&room.room_id)
+    .bind(updated_at)
     .execute(&mut **tx)
     .await?;
     sqlx::query(
-        "CREATE INDEX IF NOT EXISTS live_owner_only_event_scopes_room_idx
-         ON live_owner_only_event_scopes (room_id)",
+        "INSERT INTO resource_states (resource_id, room_id, revision, state_json, updated_at) \
+         VALUES (?, ?, ?, ?, ?) \
+         ON CONFLICT(resource_id) DO UPDATE SET \
+             revision = excluded.revision, \
+             state_json = excluded.state_json, \
+             updated_at = excluded.updated_at",
     )
+    .bind(&state_res_id)
+    .bind(&room.room_id)
+    .bind(rev_i64)
+    .bind(state_json)
+    .bind(updated_at)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -1009,8 +1051,30 @@ async fn persist_live_room_state_only(
     room: &LiveRoomState,
     updated_at: &str,
 ) -> Result<(), ()> {
-    let pool = service.portfolio.sidecar_pool().await.map_err(|_| ())?;
     let state_json = serde_json::to_string(room).map_err(|_| ())?;
+    let use_durable_store = match service.durable_store.as_ref() {
+        Some(bridge) => is_store_backed_room(&bridge.pool, &room.room_id)
+            .await
+            .map_err(|_| ())?,
+        None => false,
+    };
+    if use_durable_store {
+        let bridge = service
+            .durable_store
+            .as_ref()
+            .expect("durable_store checked above");
+        let mut tx = bridge
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|_| ())?;
+        upsert_live_room_state_in_durable_tx(&mut tx, room, &state_json, updated_at)
+            .await
+            .map_err(|_| ())?;
+        tx.commit().await.map_err(|_| ())?;
+        return Ok(());
+    }
+    let pool = service.portfolio.sidecar_pool().await.map_err(|_| ())?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(|_| ())?;
     sqlx::query(
         "INSERT INTO live_night_wire_rooms (room_id, state_json, updated_at)
@@ -1029,15 +1093,18 @@ async fn persist_live_room_state_only(
     Ok(())
 }
 
-async fn append_live_events_to_durable_store(
+async fn commit_room_and_events_in_durable_store(
     bridge: &DurableStoreBridge,
-    room_id: &str,
+    room: &LiveRoomState,
+    state_json: &str,
     actor_id: &str,
     events: &[PendingLiveEvent],
+    updated_at: &str,
 ) -> Result<(), ()> {
-    if events.is_empty() {
-        return Ok(());
-    }
+    // Register owner-only event scopes in-memory before commit (and every
+    // OwnerOnly live event also carries the self-describing `evt_live_own_`
+    // prefix so restarts and LRU evictions remain fail-closed without sidecar
+    // writes, `F009`, `F011`).
     if let Some(ref sse) = bridge.sse {
         for evt in events {
             if let Some(ref owner_id) = evt.owner_only_principal_id {
@@ -1051,92 +1118,100 @@ async fn append_live_events_to_durable_store(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|_| ())?;
-    sqlx::query(
-        "INSERT INTO room_mutation_heads (room_id, revision, last_event_sequence) \
-         SELECT id, 0, 0 FROM rooms WHERE id = ? \
-         ON CONFLICT(room_id) DO NOTHING",
-    )
-    .bind(room_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|_| ())?;
 
-    let current_seq: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(\
-            (SELECT MAX(room_sequence) FROM durable_events WHERE room_id = ?), \
-            (SELECT last_event_sequence FROM room_mutation_heads WHERE room_id = ?), \
-            0\
-         )",
-    )
-    .bind(room_id)
-    .bind(room_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|_| ())?;
+    // Persist LiveRoomState (`resource_states`) AND `durable_events` +
+    // `room_mutation_heads` in ONE atomic `BEGIN IMMEDIATE` transaction on
+    // `live/store.sqlite3` so a failure can never half-commit or wedge the room
+    // (`F011`).
+    upsert_live_room_state_in_durable_tx(&mut tx, room, state_json, updated_at)
+        .await
+        .map_err(|_| ())?;
 
-    let mut sequence = current_seq;
-    for evt in events {
-        sequence = sequence.checked_add(1).ok_or(())?;
-        let payload_json = serde_json::to_string(&evt.payload).map_err(|_| ())?;
-        let entity_rev = i64::try_from(evt.entity_revision.max(1)).unwrap_or(i64::MAX);
+    if !events.is_empty() {
         sqlx::query(
-            "INSERT OR IGNORE INTO resources (id, owner_principal_id, room_id, created_at) \
-             VALUES (?, NULL, ?, ?)",
+            "INSERT INTO room_mutation_heads (room_id, revision, last_event_sequence) \
+             SELECT id, 0, 0 FROM rooms WHERE id = ? \
+             ON CONFLICT(room_id) DO NOTHING",
         )
-        .bind(&evt.entity_id)
-        .bind(room_id)
-        .bind(&evt.occurred_at)
+        .bind(&room.room_id)
         .execute(&mut *tx)
         .await
         .map_err(|_| ())?;
-        sqlx::query(
-            "INSERT INTO durable_events ( \
-                 event_id, room_id, room_sequence, event_type, entity_id, entity_revision, \
-                 cause_kind, actor_principal_id, occurred_at, payload_json \
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+
+        let current_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(\
+                (SELECT MAX(room_sequence) FROM durable_events WHERE room_id = ?), \
+                (SELECT last_event_sequence FROM room_mutation_heads WHERE room_id = ?), \
+                0\
+             )",
         )
-        .bind(&evt.event_id)
-        .bind(room_id)
+        .bind(&room.room_id)
+        .bind(&room.room_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| ())?;
+
+        let mut sequence = current_seq;
+        for evt in events {
+            sequence = sequence.checked_add(1).ok_or(())?;
+            let payload_json = serde_json::to_string(&evt.payload).map_err(|_| ())?;
+            let entity_rev = i64::try_from(evt.entity_revision.max(1)).unwrap_or(i64::MAX);
+            sqlx::query(
+                "INSERT OR IGNORE INTO resources (id, owner_principal_id, room_id, created_at) \
+                 VALUES (?, NULL, ?, ?)",
+            )
+            .bind(&evt.entity_id)
+            .bind(&room.room_id)
+            .bind(&evt.occurred_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ())?;
+            sqlx::query(
+                "INSERT INTO durable_events ( \
+                     event_id, room_id, room_sequence, event_type, entity_id, entity_revision, \
+                     cause_kind, actor_principal_id, occurred_at, payload_json \
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&evt.event_id)
+            .bind(&room.room_id)
+            .bind(sequence)
+            .bind(&evt.event_type)
+            .bind(&evt.entity_id)
+            .bind(entity_rev)
+            .bind(&evt.cause_kind)
+            .bind(actor_id)
+            .bind(&evt.occurred_at)
+            .bind(&payload_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ())?;
+        }
+
+        sqlx::query(
+            "UPDATE room_mutation_heads \
+             SET last_event_sequence = ? \
+             WHERE room_id = ?",
+        )
         .bind(sequence)
-        .bind(&evt.event_type)
-        .bind(&evt.entity_id)
-        .bind(entity_rev)
-        .bind(&evt.cause_kind)
-        .bind(actor_id)
-        .bind(&evt.occurred_at)
-        .bind(&payload_json)
+        .bind(&room.room_id)
         .execute(&mut *tx)
         .await
         .map_err(|_| ())?;
     }
-
-    sqlx::query(
-        "UPDATE room_mutation_heads \
-         SET last_event_sequence = ? \
-         WHERE room_id = ?",
-    )
-    .bind(sequence)
-    .bind(room_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|_| ())?;
 
     tx.commit().await.map_err(|_| ())?;
     Ok(())
 }
 
 /// Atomically persists the updated [`LiveRoomState`] AND appends every pending
-/// durable SSE event in the room's single authoritative event space:
+/// durable SSE event in ONE single-database `BEGIN IMMEDIATE` transaction:
 /// - For store-backed rooms (present in `live/store.sqlite3`'s `rooms` table
-///   when `durable_store` is attached):
-///   1. Persist only idempotent owner-only visibility metadata in sidecar SQLite
-///      (never mutating `live_night_wire_rooms` before `durable_events` commits),
-///   2. Commit `durable_events` + `room_mutation_heads` in `live/store.sqlite3`,
-///   3. Only after step 2 commits, persist `live_night_wire_rooms`, update the
-///      in-memory LRU cache, and wake `EventDispatcher` (`F001`, `F010`).
-/// - For sidecar-only rooms (or when no `durable_store` bridge is attached),
-///   events are persisted atomically in sidecar `live_durable_events` and
-///   broadcast via `LiveEventLog` (`F-04`, `F-05`).
+///   when `durable_store` is attached): `resource_states` (`LiveRoomState`),
+///   `durable_events`, and `room_mutation_heads` commit atomically inside ONE
+///   `live/store.sqlite3` transaction with zero cross-DB split (`F001`, `F011`).
+/// - For sidecar-only rooms (or when no `durable_store` bridge is attached):
+///   `live_night_wire_rooms` and `live_durable_events` commit atomically inside
+///   ONE sidecar SQLite transaction and broadcast via `LiveEventLog` (`F-04`, `F-05`).
 async fn commit_room_and_events_atomically(
     service: &LiveNightWireService,
     room: &LiveRoomState,
@@ -1151,7 +1226,6 @@ async fn commit_room_and_events_atomically(
         None => false,
     };
 
-    let sidecar_pool = service.portfolio.sidecar_pool().await.map_err(|_| ())?;
     let state_json = serde_json::to_string(room).map_err(|_| ())?;
 
     if use_durable_store {
@@ -1159,44 +1233,15 @@ async fn commit_room_and_events_atomically(
             .durable_store
             .as_ref()
             .expect("durable_store checked above");
-        // Step 1: Persist ONLY idempotent owner-only event visibility scopes in
-        // sidecar SQLite first (do NOT write `live_night_wire_rooms` yet so a
-        // failed durable-store commit never advances revision or idempotency,
-        // `F010`).
-        let has_owner_scoped = events
-            .iter()
-            .any(|evt| evt.owner_only_principal_id.is_some());
-        if has_owner_scoped {
-            let mut scope_tx = sidecar_pool
-                .begin_with("BEGIN IMMEDIATE")
-                .await
-                .map_err(|_| ())?;
-            ensure_owner_scope_table(&mut scope_tx)
-                .await
-                .map_err(|_| ())?;
-            for evt in &events {
-                if let Some(ref owner_id) = evt.owner_only_principal_id {
-                    sqlx::query(
-                        "INSERT OR REPLACE INTO live_owner_only_event_scopes \
-                         (event_id, room_id, owner_principal_id) VALUES (?, ?, ?)",
-                    )
-                    .bind(&evt.event_id)
-                    .bind(&room.room_id)
-                    .bind(owner_id)
-                    .execute(&mut *scope_tx)
-                    .await
-                    .map_err(|_| ())?;
-                }
-            }
-            scope_tx.commit().await.map_err(|_| ())?;
-        }
-
-        // Step 2: Commit durable events into authoritative `live/store.sqlite3`.
-        append_live_events_to_durable_store(bridge, &room.room_id, actor_id, &events).await?;
-
-        // Step 3: Commit `live_night_wire_rooms` + update LRU cache + wake
-        // dispatcher ONLY after `durable_events` succeeded (`F010`).
-        persist_live_room_state_only(service, room, updated_at).await?;
+        commit_room_and_events_in_durable_store(
+            bridge,
+            room,
+            &state_json,
+            actor_id,
+            &events,
+            updated_at,
+        )
+        .await?;
         {
             let mut rooms = service.rooms.lock().await;
             rooms.insert_bounded(
@@ -1211,6 +1256,7 @@ async fn commit_room_and_events_atomically(
         return Ok(());
     }
 
+    let sidecar_pool = service.portfolio.sidecar_pool().await.map_err(|_| ())?;
     let event_log = service.portfolio.event_log().await.map_err(|_| ())?;
     let mut tx = sidecar_pool
         .begin_with("BEGIN IMMEDIATE")

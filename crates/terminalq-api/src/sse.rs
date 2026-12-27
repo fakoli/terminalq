@@ -386,15 +386,53 @@ async fn room_events(
         }
     }
 
-    // Hydrate any persisted owner-only live Night Wire event scopes for this
-    // room so post-restart Last-Event-ID replay preserves owner isolation
-    // across unified durable_events (`F001`).
-    if let Some(ref live_portfolio) = state.live_portfolio {
-        if live_portfolio.mode() == Mode::Live
-            && hydrate_live_owner_event_scopes(live_portfolio, &state.service, &room_id)
-                .await
-                .is_err()
-        {
+    // Authorize room existence & caller membership FIRST before touching the
+    // sidecar DB or mutating global `owner_only_event_scopes` (`F012`).
+    match state.service.authorize_room(&principal_id, &room_id).await {
+        Ok(()) => {
+            if let Some(ref live_portfolio) = state.live_portfolio {
+                if live_portfolio.mode() == Mode::Live
+                    && hydrate_live_owner_event_scopes(live_portfolio, &state.service, &room_id)
+                        .await
+                        .is_err()
+                {
+                    return crate::routes::problem(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "https://terminalq.local/problems/unavailable",
+                        "Service unavailable",
+                        "The store is temporarily unavailable.",
+                        "store_unavailable",
+                        ROOM_EVENTS_PROBLEM_INSTANCE,
+                    );
+                }
+            }
+        }
+        Err(EventStoreError::Unauthorized) => {
+            return crate::routes::forbidden("forbidden", ROOM_EVENTS_PROBLEM_INSTANCE);
+        }
+        Err(EventStoreError::RoomNotFound) => {
+            if let Some(ref live_portfolio) = state.live_portfolio {
+                if live_portfolio.mode() == Mode::Live {
+                    return subscribe_live_sidecar_events(
+                        live_portfolio,
+                        session.principal.kind,
+                        &principal_id,
+                        &room_id,
+                        last_event_id,
+                    )
+                    .await;
+                }
+            }
+            return crate::routes::problem(
+                StatusCode::NOT_FOUND,
+                "https://terminalq.local/problems/not-found",
+                "Not found",
+                "The requested resource is not available.",
+                "room_not_found",
+                ROOM_EVENTS_PROBLEM_INSTANCE,
+            );
+        }
+        Err(_) => {
             return crate::routes::problem(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "https://terminalq.local/problems/unavailable",
@@ -503,9 +541,10 @@ async fn hydrate_live_owner_event_scopes(
             Ok(())
         }
         Err(err) => {
-            // Table is created lazily on the first store-backed live Night Wire
-            // submission; ignore only missing-table errors and fail closed on
-            // genuine storage corruption.
+            // Legacy sidecar table (new store-backed OwnerOnly events use
+            // self-describing `evt_live_own_` prefixes); ignore only
+            // missing-table errors and fail closed on genuine storage
+            // corruption.
             if err.to_string().contains("no such table") {
                 Ok(())
             } else {
@@ -1803,6 +1842,30 @@ impl SseService {
         assert!(cap > 0, "owner scope cap must be positive");
         self.hub.set_owner_scope_cap(cap);
         self
+    }
+
+    /// Returns the current number of entries in `owner_only_event_scopes`
+    /// (used by tests verifying zero cache churn on unauthorized requests).
+    pub fn owner_scope_cache_len(&self) -> usize {
+        self.hub
+            .inner
+            .lock()
+            .map(|inner| inner.owner_only_event_scopes.len())
+            .unwrap_or(0)
+    }
+
+    /// Verifies room existence and caller membership in `EventStore` without
+    /// consuming subscriber capacity or touching sidecar state (`F012`).
+    async fn authorize_room(
+        &self,
+        principal_id: &PrincipalId,
+        room_id: &RoomId,
+    ) -> Result<(), EventStoreError> {
+        let now = self.clock.now();
+        self.store
+            .authorize_room_with_boundary_at(principal_id, room_id, now)
+            .await
+            .map(|_| ())
     }
 
     /// Publishes an authorized [`PrivacyDurableEvent`] to live subscribers

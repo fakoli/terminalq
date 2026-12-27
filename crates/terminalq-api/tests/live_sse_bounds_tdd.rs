@@ -1264,19 +1264,61 @@ async fn live_sse_sidecar_error_fails_closed_and_evicted_owner_scopes_never_leak
         Mode::Live,
         member_principal(),
     );
+    let auth_outsider = AuthState::from_bootstrap_secret_for_principal(
+        SECRET_OUTSIDER,
+        Mode::Live,
+        outsider_principal(),
+    );
     let app_member = router_with_auth_and_services(
         config.clone(),
         LiveDependencies::default(),
         auth_member,
         services.clone(),
     );
+    let app_outsider = router_with_auth_and_services(
+        config.clone(),
+        LiveDependencies::default(),
+        auth_outsider,
+        services.clone(),
+    );
     let member_cookie = bootstrap_cookie(&app_member, SECRET_MEMBER).await;
+    let outsider_cookie = bootstrap_cookie(&app_outsider, SECRET_OUTSIDER).await;
 
+    // F012: Even while the sidecar DB is obstructed, authorization & existence
+    // checks run BEFORE scope hydration, so a non-member gets 403 and a
+    // nonexistent room gets 404 with ZERO owner-scope cache churn!
+    let scopes_before = services.sse().owner_scope_cache_len();
+    let outsider_resp =
+        HttpSseReader::open_raw(&app_outsider, room_id, Some(&outsider_cookie), Some("0")).await;
+    assert_eq!(
+        outsider_resp.status(),
+        StatusCode::FORBIDDEN,
+        "non-member must receive 403 (not 503) when sidecar DB is obstructed"
+    );
+    let missing_resp = HttpSseReader::open_raw(
+        &app_member,
+        "room_does_not_exist_f012",
+        Some(&member_cookie),
+        Some("0"),
+    )
+    .await;
+    assert_eq!(
+        missing_resp.status(),
+        StatusCode::NOT_FOUND,
+        "nonexistent room must receive 404 (not 503) when sidecar DB is obstructed"
+    );
+    assert_eq!(
+        services.sse().owner_scope_cache_len(),
+        scopes_before,
+        "unauthorized / nonexistent requests must not mutate owner_only_event_scopes"
+    );
+
+    // Authorized member hits obstructed sidecar DB -> fails closed with 503!
     let resp = HttpSseReader::open_raw(&app_member, room_id, Some(&member_cookie), Some("0")).await;
     assert_eq!(
         resp.status(),
         StatusCode::SERVICE_UNAVAILABLE,
-        "unreadable sidecar DB must fail closed with 503 instead of subscribing without owner scopes"
+        "authorized member hitting unreadable sidecar DB must fail closed with 503"
     );
     services.shutdown().await;
 
@@ -1529,9 +1571,25 @@ async fn live_store_backed_commit_failure_does_not_advance_sidecar_room_or_idemp
     );
     assert_eq!(snap_after_fail["watermark"]["event_seq"], 0);
 
-    // Drop the fault trigger and retry with the EXACT SAME `idempotency_key`:
-    // it MUST execute cleanly (NOT serve a phantom cached result from the failed attempt)
-    // and commit both `durable_events` and `live_night_wire_rooms` at revision 1!
+    // Sidecar DB obstruction CANNOT wedge or half-commit a store-backed live room
+    // (`F011`): store-backed rooms persist LiveRoomState (`resource_states`) and
+    // `durable_events` in ONE single `live/store.sqlite3` transaction!
+    let sidecar_path = config
+        .live_root
+        .join("data")
+        .join("live_intelligence.sqlite3");
+    let sidecar_bak = config
+        .live_root
+        .join("data")
+        .join("live_intelligence.sqlite3.f011bak");
+    if sidecar_path.exists() {
+        std::fs::rename(&sidecar_path, &sidecar_bak).expect("move sidecar db aside");
+    }
+    std::fs::create_dir(&sidecar_path).expect("obstruct sidecar db path");
+
+    // Drop the fault trigger and retry with the EXACT SAME `idempotency_key`
+    // while sidecar SQLite is completely obstructed: it MUST execute fresh and
+    // commit BOTH `resource_states` and `durable_events` atomically in `live/store.sqlite3`!
     sqlx::query("DROP TRIGGER fail_f010_durable_insert")
         .execute(&store_pool)
         .await
@@ -1548,7 +1606,7 @@ async fn live_store_backed_commit_failure_does_not_advance_sidecar_room_or_idemp
     assert_eq!(
         status,
         StatusCode::OK,
-        "retry after outage must succeed: {ok_resp}"
+        "store-backed retry must succeed atomically in live/store.sqlite3 even if sidecar DB is obstructed: {ok_resp}"
     );
     assert_eq!(ok_resp["revision"], 1);
     assert!(
@@ -1562,6 +1620,24 @@ async fn live_store_backed_commit_failure_does_not_advance_sidecar_room_or_idemp
             .await
             .expect("count durable_events");
     assert!(durable_cnt > 0);
+    // Snapshot also hydrates cleanly from `live/store.sqlite3` without needing sidecar SQLite!
+    let (status, _, snap_after_ok) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/rooms/{room_id}/snapshot"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(snap_after_ok["revision"], 1);
+    assert_eq!(snap_after_ok["watermark"]["event_seq"], durable_cnt);
+
+    // Clean up obstructed directory.
+    let _ = std::fs::remove_dir(&sidecar_path);
+    if sidecar_bak.exists() {
+        let _ = std::fs::rename(&sidecar_bak, &sidecar_path);
+    }
 }
 
 // ============================================================================
