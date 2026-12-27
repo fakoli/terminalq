@@ -443,12 +443,22 @@ function BotCapabilityBadgeView({
                 ) : null}
 
                 {effective.allowed_tool_ids.length > 0 ? (
-                  <div style={{ fontSize: "var(--nw-size-note)", color: "var(--nw-dim)" }}>
+                  <div
+                    style={{
+                      fontSize: "var(--nw-size-note)",
+                      color: "var(--nw-dim)",
+                      overflowWrap: "anywhere",
+                      wordBreak: "break-word",
+                      minWidth: 0,
+                    }}
+                  >
                     Allowed tools:{" "}
                     {effective.allowed_tool_ids.map((toolId, index) => (
                       <span key={toolId}>
                         {index > 0 ? ", " : ""}
-                        <code>{toolId}</code>
+                        <code style={{ overflowWrap: "anywhere", wordBreak: "break-word" }}>
+                          {toolId}
+                        </code>
                       </span>
                     ))}
                   </div>
@@ -465,6 +475,7 @@ function BotCapabilityBadgeView({
 
       {cancellableRuns.length > 0 ? (
         <div
+          role="region"
           aria-label="Active runs"
           style={{ display: "flex", flexDirection: "column", gap: "var(--nw-space-xs)" }}
         >

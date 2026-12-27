@@ -2316,8 +2316,13 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
   });
 
   it("verifies WCAG 2.2 AA CSS contracts (reduced motion, focus-visible, 320px reflow) and public-safe hygiene across all T214 files", () => {
-    const roomsCss = readFileSync(resolve(WEB_ROOT, "src/styles/rooms.css"), "utf8");
+    const legacyRoomsCss = readFileSync(resolve(WEB_ROOT, "src/styles/rooms.css"), "utf8");
+    const roomsCss = readFileSync(resolve(WEB_ROOT, "src/nightwire/rooms.css"), "utf8");
 
+    expect(legacyRoomsCss).not.toMatch(/:root\s*\{/);
+    expect(legacyRoomsCss).toContain('@import "../nightwire/rooms.css";');
+
+    expect(roomsCss).not.toMatch(/:root\s*\{/);
     expect(roomsCss).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)/);
     expect(roomsCss).toContain("animation: none !important;");
     expect(roomsCss).toContain("transition: none !important;");
@@ -2335,6 +2340,7 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
       "src/components/RoomSearchPinsPanel.tsx",
       "src/components/RoomsWorkspaceLayout.tsx",
       "src/styles/rooms.css",
+      "src/nightwire/rooms.css",
     ];
     for (const relPath of t214Files) {
       const content = readFileSync(resolve(WEB_ROOT, relPath), "utf8");

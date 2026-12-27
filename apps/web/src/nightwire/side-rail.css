@@ -5,7 +5,7 @@
 
 /* ---------- Shared Right Rail Panel Shell ---------- */
 .nightwire-panel {
-  padding: 10px 14px 10px;
+  padding: 8px 14px 8px;
   border-bottom: 1px solid var(--nw-hairline-subtle);
   min-width: 0;
   border-radius: 0;
@@ -22,7 +22,7 @@
   flex-wrap: wrap;
   row-gap: 2px;
   column-gap: 8px;
-  margin-bottom: 6px;
+  margin-bottom: 5px;
   min-width: 0;
 }
 
@@ -132,12 +132,20 @@
 /* ---------- Mandate Panel ---------- */
 .nightwire-field {
   display: block;
-  margin-bottom: 6px;
+  margin-bottom: 5px;
+}
+
+.nightwire-field-row {
+  display: grid;
+  grid-template-columns: 82px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 5px;
 }
 
 .nightwire-field-label {
   display: block;
-  margin-bottom: 3px;
+  margin-bottom: 2px;
 }
 
 .nightwire-select-wrap {
@@ -172,15 +180,15 @@
 
 .nightwire-field-select {
   width: 100%;
-  min-height: 30px;
+  min-height: 28px;
   background-color: var(--nw-input-bg);
   border: 1px solid var(--nw-hairline);
   color: var(--nw-bone);
   font-family: var(--nw-font-mono);
-  font-size: var(--nw-size-note);
+  font-size: var(--nw-size-label);
   letter-spacing: 0.02em;
-  line-height: 1.4;
-  padding: 5px 26px 5px 8px;
+  line-height: 1.35;
+  padding: 4px 24px 4px 7px;
   appearance: none;
   border-radius: 0;
   cursor: pointer;
@@ -206,18 +214,20 @@
 }
 
 .nightwire-mandate-status-wrap {
-  margin-top: 8px;
-  padding-top: 7px;
+  margin-top: 6px;
+  padding-top: 5px;
   border-top: 1px solid var(--nw-hairline-subtle);
 }
 
 .nightwire-mandate-status {
   font-family: var(--nw-font-mono);
-  font-size: var(--nw-size-note);
-  letter-spacing: 0.02em;
-  line-height: 1.4;
-  color: var(--nw-bone-2);
-  overflow-wrap: anywhere;
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.01em;
+  line-height: 1.35;
+  color: var(--nw-amber);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .nightwire-mandate-status.is-flash {
@@ -261,7 +271,7 @@
 }
 
 .nightwire-book-row td {
-  padding: 4px 2px;
+  padding: 3px 2px;
   border-bottom: 1px solid var(--nw-hairline-subtle);
   color: var(--nw-bone-2);
   transition: background-color 0.15s ease, color 0.15s ease;
@@ -382,13 +392,13 @@
 .nightwire-ledger-row {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
-  gap: 8px;
+  gap: 7px;
   align-items: baseline;
-  padding: 5px 0;
+  padding: 4px 0;
   border-bottom: 1px solid var(--nw-hairline-subtle);
   font-family: var(--nw-font-mono);
   font-size: var(--nw-size-label);
-  line-height: 1.45;
+  line-height: 1.38;
   color: var(--nw-bone-2);
 }
 
@@ -455,15 +465,110 @@
 }
 
 .nightwire-synth-note {
-  margin: 12px 0 0;
-  padding-top: 10px;
+  margin: 8px 0 0;
+  padding-top: 7px;
   border-top: 1px solid var(--nw-hairline-subtle);
   font-family: var(--nw-font-mono);
-  font-size: var(--nw-size-note);
+  font-size: var(--nw-size-label);
   letter-spacing: 0.02em;
-  line-height: 1.55;
+  line-height: 1.4;
   color: var(--nw-micro);
   overflow-wrap: anywhere;
+}
+
+/* ---------- Right Rail Inspector Tabs & BOT SPEC Capability Rows ---------- */
+.nightwire-side-tabs {
+  flex: 0 0 auto;
+  height: 38px;
+  display: flex;
+  align-items: stretch;
+  border-bottom: 1px solid var(--nw-hairline);
+}
+
+.nightwire-side-tab {
+  flex: 1 1 0;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-right: 1px solid var(--nw-hairline-subtle);
+  background-color: transparent;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--nw-dim);
+  padding: 0 6px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.nightwire-side-tab:last-child {
+  border-right: 0;
+}
+
+.nightwire-side-tab:hover {
+  background-color: var(--nw-agent-hover-bg);
+  color: var(--nw-bone);
+}
+
+.nightwire-side-tab[aria-selected="true"] {
+  color: var(--nw-amber);
+  border-bottom-color: var(--nw-amber);
+  background-color: var(--nw-agent-selected-bg);
+}
+
+.nightwire-spec-card {
+  border: 1px solid var(--nw-hairline);
+  background-color: var(--nw-card-bg);
+  padding: 10px 11px;
+  margin-bottom: 9px;
+  min-width: 0;
+}
+
+.nightwire-spec-dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: 86px minmax(0, 1fr);
+  gap: 4px 8px;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  min-width: 0;
+}
+
+.nightwire-spec-dl dt {
+  color: var(--nw-micro);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.nightwire-spec-dl dd {
+  margin: 0;
+  color: var(--nw-bone-2);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+
+.nightwire-cap-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--nw-hairline-subtle);
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  min-width: 0;
+}
+
+.nightwire-cap-row:last-child {
+  border-bottom: 0;
+}
+
+.nightwire-cap-name {
+  color: var(--nw-bone);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
 }
 
 /* ---------- Responsive Right Rail Refinements ---------- */
@@ -475,6 +580,11 @@
 }
 
 @media (max-width: 350px) {
+  .nightwire-mandate-status {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
   .nightwire-book-table {
     font-size: var(--nw-size-label);
   }

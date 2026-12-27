@@ -543,7 +543,7 @@ export function RoomInspectorView({
                 </div>
                 <p className="tq-status-note">{selectedMessage.body}</p>
                 {selectedMessage.evidence_ids.length > 0 ? (
-                  <div className="tq-chip-row" aria-label="Inspected message evidence">
+                  <div className="tq-chip-row" role="group" aria-label="Inspected message evidence">
                     {selectedMessage.evidence_ids.map((evidenceId) => {
                       const matched = evidenceById.get(evidenceId);
                       return (
@@ -618,6 +618,7 @@ export function RoomInspectorView({
                   {verdict ? (
                     <div
                       className="tq-verdict-box"
+                      role="region"
                       aria-label="Server-authored verdict"
                       data-verdict-artifact-id={verdict.artifact_id}
                     >
@@ -693,7 +694,7 @@ export function RoomInspectorView({
                 </div>
 
                 {briefing.evidence_ids.length > 0 ? (
-                  <div className="tq-chip-row" aria-label="Synthesis evidence links">
+                  <div className="tq-chip-row" role="group" aria-label="Synthesis evidence links">
                     {briefing.evidence_ids.map((evidenceId) => {
                       const matched = evidenceById.get(evidenceId);
                       return (

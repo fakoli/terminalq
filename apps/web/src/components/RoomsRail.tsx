@@ -332,6 +332,7 @@ export function RoomsRailView({
           {onOpenCreateRoom ? (
             <button
               type="button"
+              className="tq-rooms-rail-action"
               style={ACTION_BUTTON_STYLE}
               onClick={onOpenCreateRoom}
               data-testid="open-create-room-button"
@@ -475,6 +476,7 @@ export function RoomsRailView({
           <div style={{ marginTop: "var(--nw-space-sm)" }}>
             <button
               type="button"
+              className="tq-rooms-rail-action"
               style={ACTION_BUTTON_STYLE}
               onClick={() => onOpenPromoteRoom(activeRoom.room_id)}
               data-testid="open-promote-room-button"
@@ -498,6 +500,7 @@ export function RoomsRailView({
           {onOpenInvite ? (
             <button
               type="button"
+              className="tq-rooms-rail-action"
               style={ACTION_BUTTON_STYLE}
               onClick={onOpenInvite}
               data-testid="open-invite-dialog-button"

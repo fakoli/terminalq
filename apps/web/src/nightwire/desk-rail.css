@@ -123,7 +123,7 @@
 .nightwire-agent-act {
   grid-column: 2;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
   margin-top: 3px;
   font-family: var(--nw-font-mono);
@@ -134,11 +134,15 @@
   min-width: 0;
 }
 
+.nightwire-agent-act > .nightwire-dot {
+  margin-top: 4px;
+}
+
 .nightwire-agent-act-text {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .nightwire-dot {
@@ -220,8 +224,147 @@
   overflow-wrap: anywhere;
 }
 
+/* Night Wire v2 dual-mode left rail tabs (DESK / ROOMS + external + NEW) & split SPEC trigger */
+.nightwire-rail-tabs {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: stretch;
+  border-bottom: 1px solid var(--nw-hairline);
+  height: 38px;
+  min-width: 0;
+}
+
+.nightwire-rail-tablist {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.nightwire-rail-tab {
+  flex: 1 1 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-right: 1px solid var(--nw-hairline-subtle);
+  background-color: transparent;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--nw-dim);
+  padding: 0 6px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.nightwire-rail-tab:hover {
+  background-color: var(--nw-agent-hover-bg);
+  color: var(--nw-bone);
+}
+
+.nightwire-rail-tab[aria-selected="true"] {
+  color: var(--nw-amber);
+  border-bottom-color: var(--nw-amber);
+  background-color: var(--nw-agent-selected-bg);
+}
+
+.nightwire-rail-new-btn {
+  flex: 0 0 auto;
+  border: 0;
+  background-color: transparent;
+  padding: 0 10px;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--nw-positive-green);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.nightwire-rail-new-btn:hover {
+  background-color: var(--nw-green-card-bg);
+  color: var(--nw-positive-green-hover);
+}
+
+.nightwire-roster-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: stretch;
+  border: 1px solid transparent;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.nightwire-roster-row:hover {
+  background-color: var(--nw-agent-hover-bg);
+}
+
+.nightwire-roster-row.is-selected {
+  background-color: var(--nw-agent-selected-bg);
+  border-color: var(--nw-hairline-amber);
+}
+
+.nightwire-agent-spec-btn {
+  border: 0;
+  border-left: 1px solid transparent;
+  background-color: transparent;
+  padding: 0 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--nw-muted);
+  opacity: 1;
+  cursor: pointer;
+}
+
+.nightwire-roster-row:hover .nightwire-agent-spec-btn,
+.nightwire-roster-row.is-selected .nightwire-agent-spec-btn {
+  border-left-color: var(--nw-hairline-subtle);
+  color: var(--nw-dim);
+}
+
+.nightwire-agent-spec-btn:hover {
+  color: var(--nw-amber);
+  background-color: var(--nw-agent-selected-bg);
+}
+
+.nightwire-room-card {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 8px 9px;
+  margin-bottom: 4px;
+  border: 1px solid var(--nw-hairline-subtle);
+  background-color: transparent;
+  color: var(--nw-bone);
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.nightwire-room-card:hover {
+  background-color: var(--nw-agent-hover-bg);
+  border-color: var(--nw-hairline);
+}
+
+.nightwire-room-card.is-selected {
+  background-color: var(--nw-agent-selected-bg);
+  border-color: var(--nw-hairline-amber);
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .nightwire-agent {
+  .nightwire-agent,
+  .nightwire-rail-tab,
+  .nightwire-roster-row,
+  .nightwire-room-card {
     transition-duration: 0.001ms;
   }
 

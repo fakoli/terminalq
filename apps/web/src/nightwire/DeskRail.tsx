@@ -301,7 +301,7 @@ export function DeskRail({
 
       <div className="nightwire-desk-footer">
         <span className="nightwire-micro">READING THE DOTS</span>
-        <div className="nightwire-legend" aria-label="Status dot legend">
+        <div className="nightwire-legend" role="group" aria-label="Status dot legend">
           <span className="nightwire-legend-item">
             <span className="nightwire-dot nightwire-dot-ready" aria-hidden="true" />
             <span>ready</span>

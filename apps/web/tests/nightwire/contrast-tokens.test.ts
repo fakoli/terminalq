@@ -231,6 +231,10 @@ describe("Night Wire DESIGN.md token parity and WCAG 2.2 AA contrast ratios (R01
       ["micro on panel-bg", color("micro"), panelBg],
       ["micro on card-bg", color("micro"), cardBg],
       ["micro on ask-bg", color("micro"), askBg],
+      ["muted on carbon", color("muted"), carbon],
+      ["muted on rail-bg", color("muted"), railBg],
+      ["muted on card-bg", color("muted"), cardBg],
+      ["muted on agent-selected-bg", color("muted"), agentSelectedBg],
       ["placeholder on input-bg", color("placeholder"), inputBg],
 
       // Amber signal & masthead band pairs
@@ -286,6 +290,7 @@ describe("Night Wire DESIGN.md token parity and WCAG 2.2 AA contrast ratios (R01
       "desk-rail.css",
       "wire.css",
       "side-rail.css",
+      "rooms.css",
     ];
     for (const file of cssFiles) {
       const content = readFileSync(resolve(NIGHTWIRE_CSS_DIR, file), "utf8");
