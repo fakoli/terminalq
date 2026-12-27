@@ -299,28 +299,28 @@ impl DispatchFaultInjector {
         self.remaining_sequence_mismatches.load(Ordering::Acquire)
     }
 
+    fn decrement_nonzero(counter: &AtomicUsize) -> bool {
+        let mut current = counter.load(Ordering::Acquire);
+        while let Some(next) = current.checked_sub(1) {
+            match counter.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(observed) => current = observed,
+            }
+        }
+        false
+    }
+
     fn consume_read_failure(&self) -> bool {
-        self.remaining_reads
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
+        Self::decrement_nonzero(&self.remaining_reads)
     }
 
     fn consume_poll_failure(&self) -> bool {
-        self.remaining_polls
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
+        Self::decrement_nonzero(&self.remaining_polls)
     }
 
     fn consume_sequence_mismatch_failure(&self) -> bool {
-        self.remaining_sequence_mismatches
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
+        Self::decrement_nonzero(&self.remaining_sequence_mismatches)
     }
 }
 
