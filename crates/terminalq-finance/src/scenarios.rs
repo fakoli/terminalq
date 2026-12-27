@@ -1124,9 +1124,9 @@ impl RebriefBriefingFields {
             .unwrap_or_else(|| "Within cap".to_string());
         let cap_over_tenths_pct = scenario
             .cap_evaluation
-            .primary_breach
+            .book_cap_status
             .as_ref()
-            .map(|breach| breach.over_tenths_pct);
+            .map(|status| status.over_tenths_pct);
         Self {
             mandate_summary: scenario.mandate_summary.clone(),
             risk_band: Some(scenario.mandate.risk_band),
@@ -1221,19 +1221,19 @@ pub fn compute_rebrief_comparison_summary(
             RebriefDeltaFieldKey::Stance,
             &previous.stance_label,
             &current.stance_label,
-            Some("stance shifted".to_string()),
+            "stance shifted".to_string(),
         ),
         build_delta_row(
             RebriefDeltaFieldKey::Move,
             &previous.move_summary,
             &current.move_summary,
-            Some("sizing updated".to_string()),
+            "sizing updated".to_string(),
         ),
         build_delta_row(
             RebriefDeltaFieldKey::Window,
             &previous.window_label,
             &current.window_label,
-            Some("timing shifted".to_string()),
+            "timing shifted".to_string(),
         ),
         build_delta_row(
             RebriefDeltaFieldKey::CapBreach,
@@ -1245,7 +1245,7 @@ pub fn compute_rebrief_comparison_summary(
             RebriefDeltaFieldKey::Dissent,
             &previous.dissent_summary,
             &current.dissent_summary,
-            Some("dissent updated".to_string()),
+            "dissent updated".to_string(),
         ),
     ];
 
@@ -1278,13 +1278,18 @@ fn build_delta_row(
     field_key: RebriefDeltaFieldKey,
     previous_raw: &str,
     current_raw: &str,
-    changed_badge: Option<String>,
+    changed_badge: String,
 ) -> RebriefDeltaRow {
-    let previous_value = bound_chars(previous_raw.trim(), MAX_REBRIEF_DELTA_VALUE_CHARS);
-    let current_value = bound_chars(current_raw.trim(), MAX_REBRIEF_DELTA_VALUE_CHARS);
-    let changed = previous_value != current_value;
+    let prev_trimmed = previous_raw.trim();
+    let curr_trimmed = current_raw.trim();
+    let changed = prev_trimmed != curr_trimmed;
+    let previous_value = bound_chars(prev_trimmed, MAX_REBRIEF_DELTA_VALUE_CHARS);
+    let current_value = bound_chars(curr_trimmed, MAX_REBRIEF_DELTA_VALUE_CHARS);
     let delta_badge = if changed {
-        changed_badge.map(|badge| bound_chars(badge.trim(), MAX_REBRIEF_DELTA_BADGE_CHARS))
+        Some(bound_chars(
+            changed_badge.trim(),
+            MAX_REBRIEF_DELTA_BADGE_CHARS,
+        ))
     } else {
         None
     };
@@ -1298,18 +1303,18 @@ fn build_delta_row(
     }
 }
 
-fn mandate_delta_badge(prev: Option<RiskBand>, curr: Option<RiskBand>) -> Option<String> {
+fn mandate_delta_badge(prev: Option<RiskBand>, curr: Option<RiskBand>) -> String {
     match (prev, curr) {
-        (Some(p), Some(c)) if c.cap_pct() < p.cap_pct() => Some("tighter cap".to_string()),
-        (Some(p), Some(c)) if c.cap_pct() > p.cap_pct() => Some("wider cap".to_string()),
-        _ => Some("mandate updated".to_string()),
+        (Some(p), Some(c)) if c.cap_pct() < p.cap_pct() => "tighter cap".to_string(),
+        (Some(p), Some(c)) if c.cap_pct() > p.cap_pct() => "wider cap".to_string(),
+        _ => "mandate updated".to_string(),
     }
 }
 
-fn cap_breach_delta_badge(prev: Option<i64>, curr: Option<i64>) -> Option<String> {
+fn cap_breach_delta_badge(prev: Option<i64>, curr: Option<i64>) -> String {
     match (prev, curr) {
-        (Some(p), Some(c)) if c != p => Some(format_signed_pts(c.saturating_sub(p))),
-        _ => Some("cap status shifted".to_string()),
+        (Some(p), Some(c)) if c != p => format_signed_pts(c.saturating_sub(p)),
+        _ => "cap status shifted".to_string(),
     }
 }
 
@@ -1363,13 +1368,64 @@ fn validate_contract_identifier(field: &'static str, value: &str) -> Result<(), 
 
 fn is_utc_timestamp(value: &str) -> bool {
     let bytes = value.as_bytes();
-    bytes.len() >= 20
-        && bytes.get(4) == Some(&b'-')
-        && bytes.get(7) == Some(&b'-')
-        && bytes.get(10) == Some(&b'T')
-        && bytes.get(13) == Some(&b':')
-        && bytes.get(16) == Some(&b':')
-        && bytes.last() == Some(&b'Z')
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[bytes.len() - 1] != b'Z'
+    {
+        return false;
+    }
+
+    let parse_digits = |start: usize, len: usize| -> Option<u32> {
+        let mut acc: u32 = 0;
+        for &b in &bytes[start..start + len] {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            acc = acc * 10 + u32::from(b - b'0');
+        }
+        Some(acc)
+    };
+
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        parse_digits(0, 4),
+        parse_digits(5, 2),
+        parse_digits(8, 2),
+        parse_digits(11, 2),
+        parse_digits(14, 2),
+        parse_digits(17, 2),
+    ) else {
+        return false;
+    };
+
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    if day < 1 || day > max_day {
+        return false;
+    }
+
+    let frac = &bytes[19..bytes.len() - 1];
+    if frac.is_empty() {
+        return true;
+    }
+    frac.len() >= 2 && frac[0] == b'.' && frac[1..].iter().all(u8::is_ascii_digit)
 }
 
 fn derive_comparison_id(
@@ -1380,24 +1436,171 @@ fn derive_comparison_id(
     previous_version: u64,
     current_version: u64,
 ) -> String {
-    // Deterministic FNV-1a 64-bit hash keeps `terminalq-finance` dependency-free
-    // while producing unique, contract-identifier-safe `cmp_*` IDs.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for part in [
-        "terminalq:rebrief_comparison:v1",
-        room_id,
-        previous_briefing_artifact_id,
-        current_briefing_artifact_id,
-        mandate_artifact_id,
-    ] {
-        for byte in part.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        hash ^= 0xff;
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    // Matches `terminalq-store::messages::derive_rebrief_comparison_id` bit-for-bit
+    // using standard FIPS 180-4 SHA-256 without adding runtime dependencies.
+    let mut input = Vec::with_capacity(
+        32 + room_id.len()
+            + previous_briefing_artifact_id.len()
+            + current_briefing_artifact_id.len()
+            + mandate_artifact_id.len()
+            + 4,
+    );
+    input.extend_from_slice(b"terminalq:rebrief_comparison:v1\0");
+    input.extend_from_slice(room_id.as_bytes());
+    input.push(0);
+    input.extend_from_slice(previous_briefing_artifact_id.as_bytes());
+    input.push(0);
+    input.extend_from_slice(current_briefing_artifact_id.as_bytes());
+    input.push(0);
+    input.extend_from_slice(mandate_artifact_id.as_bytes());
+    let digest = sha256(&input);
+    let mut hex = String::with_capacity(16);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in &digest[..8] {
+        hex.push(HEX[(b >> 4) as usize] as char);
+        hex.push(HEX[(b & 0x0f) as usize] as char);
     }
-    format!("cmp_v{previous_version}_v{current_version}_{hash:016x}")
+    format!("cmp_v{previous_version}_v{current_version}_{hex}")
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 keeping `terminalq-finance` dependency-free.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9 + 63) & !63);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0_u32; 64];
+        for (idx, word) in chunk.chunks_exact(4).enumerate() {
+            w[idx] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0_u8; 32];
+    for (idx, word) in h.iter().enumerate() {
+        out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1536,5 +1739,143 @@ mod rebrief_comparison_tests {
             created_at: "2026-12-22T22:46:00Z",
         };
         assert!(compute_scenario_rebrief_comparison(&same_artifact, &v1, &v1).is_err());
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors_and_derives_canonical_comparison_id() {
+        let hex = |bytes: [u8; 32]| -> String {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut out = String::with_capacity(64);
+            for b in bytes {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            out
+        };
+        assert_eq!(
+            hex(sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex(sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // Must match `terminalq-store::messages::compute_rebrief_comparison_summary_record` bit-for-bit.
+        assert_eq!(
+            derive_comparison_id(
+                "room_night_wire",
+                "brief_nw_0001",
+                "brief_nw_0002",
+                "mandate_nw_0002",
+                1,
+                2,
+            ),
+            "cmp_v1_v2_9eba841f8e831b3a"
+        );
+    }
+
+    #[test]
+    fn over_400_char_values_sharing_399_char_prefix_still_mark_changed_true() {
+        let prefix = "x".repeat(399);
+        let prev = RebriefBriefingFields {
+            mandate_summary: "Balanced · 15% cap · 10Y · US+DM".to_string(),
+            risk_band: Some(RiskBand::Balanced),
+            stance_label: "HOLD & TRIM".to_string(),
+            move_summary: "trim ≈ $17,200".to_string(),
+            window_label: "before 06 Jan".to_string(),
+            cap_breach_summary: "AAPL 22.1% — 7.1 pts over 15% cap".to_string(),
+            cap_over_tenths_pct: Some(71),
+            dissent_summary: format!("{prefix}AAA-tail-v1"),
+        };
+        let mut curr = prev.clone();
+        curr.dissent_summary = format!("{prefix}BBB-tail-v2");
+
+        let meta = RebriefComparisonMetadata {
+            comparison_id: None,
+            room_id: "room_night_wire",
+            previous_briefing_artifact_id: "brief_nw_0001",
+            current_briefing_artifact_id: "brief_nw_0002",
+            previous_version: 1,
+            current_version: 2,
+            mandate_artifact_id: "mandate_nw_0002",
+            created_at: "2026-12-22T22:45:00Z",
+        };
+        let summary = compute_rebrief_comparison_summary(&meta, &prev, &curr).expect("summary");
+        let dissent_row = summary
+            .row(RebriefDeltaFieldKey::Dissent)
+            .expect("dissent row");
+        assert!(dissent_row.changed);
+        assert_eq!(dissent_row.delta_badge.as_deref(), Some("dissent updated"));
+        assert_eq!(
+            dissent_row.previous_value.chars().count(),
+            MAX_REBRIEF_DELTA_VALUE_CHARS
+        );
+        assert_eq!(
+            dissent_row.current_value.chars().count(),
+            MAX_REBRIEF_DELTA_VALUE_CHARS
+        );
+    }
+
+    #[test]
+    fn strict_utc_timestamp_rejects_malformed_dates_and_offsets() {
+        for invalid in [
+            "xxxx-xx-xxTxx:xx:xxZ",
+            "2026-99-99T99:99:99Z",
+            "2026-02-29T12:00:00Z",
+            "2026-12-22T22:45:00+02:00Z",
+            "2026-12-22T22:45:00.Z",
+            "2026-12-22T24:00:00Z",
+            "2026-00-10T10:00:00Z",
+            "2026-04-31T10:00:00Z",
+        ] {
+            assert!(!is_utc_timestamp(invalid), "must reject {invalid}");
+        }
+        for valid in [
+            "2024-02-29T23:59:59Z",
+            "2026-12-22T22:45:00Z",
+            "2026-12-22T22:45:00.123456Z",
+        ] {
+            assert!(is_utc_timestamp(valid), "must accept {valid}");
+        }
+    }
+
+    #[test]
+    fn cap_over_to_inside_transition_emits_exact_signed_points_badge() {
+        let prev = RebriefBriefingFields {
+            mandate_summary: "Conservative · 10% cap · 10Y · US+DM".to_string(),
+            risk_band: Some(RiskBand::Conservative),
+            stance_label: "CAP NOW".to_string(),
+            move_summary: "trim ≈ $12,000".to_string(),
+            window_label: "before print".to_string(),
+            cap_breach_summary: "AAPL 15.0% — 5.0 pts over 10% cap".to_string(),
+            cap_over_tenths_pct: Some(50),
+            dissent_summary: "VIGIL dissents — trim now.".to_string(),
+        };
+        let curr = RebriefBriefingFields {
+            mandate_summary: "Active · 22% cap · 10Y · US+DM".to_string(),
+            risk_band: Some(RiskBand::Active),
+            stance_label: "HOLD".to_string(),
+            move_summary: "no trim".to_string(),
+            window_label: "re-check".to_string(),
+            cap_breach_summary: "AAPL 15.0% — 3.0 pts inside 18% cap".to_string(),
+            cap_over_tenths_pct: Some(-30),
+            dissent_summary: "VIGIL dissents — watch vol.".to_string(),
+        };
+        let meta = RebriefComparisonMetadata {
+            comparison_id: None,
+            room_id: "room_night_wire",
+            previous_briefing_artifact_id: "brief_nw_0001",
+            current_briefing_artifact_id: "brief_nw_0002",
+            previous_version: 1,
+            current_version: 2,
+            mandate_artifact_id: "mandate_nw_0002",
+            created_at: "2026-12-22T22:45:00Z",
+        };
+        let summary = compute_rebrief_comparison_summary(&meta, &prev, &curr).expect("summary");
+        let cap_row = summary
+            .row(RebriefDeltaFieldKey::CapBreach)
+            .expect("cap_breach row");
+        assert!(cap_row.changed);
+        assert_eq!(cap_row.delta_badge.as_deref(), Some("−8.0 pts"));
     }
 }

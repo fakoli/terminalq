@@ -58,7 +58,7 @@ pub fn default_reply_policy_for_profile(
                     true,
                     true,
                 )
-                .unwrap_or_else(|_| RoomReplyPolicy::explicit_only(true, true))
+                .expect("coordinator_opt_in with Some(atlas) is always valid")
             } else {
                 RoomReplyPolicy::explicit_only(true, true)
             }
@@ -318,7 +318,7 @@ impl RoomReplyPolicyRecord {
         };
         let coordinator = match self.coordinator_principal_id.as_deref() {
             Some(raw) => {
-                if raw.trim().is_empty() || !is_contract_identifier(raw) {
+                if !is_contract_identifier(raw) {
                     return Err(validation_error(
                         "reply_policy.coordinator_principal_id",
                         "invalid_identifier",
@@ -652,15 +652,6 @@ impl RoomLifecycleStore {
         let reply_policy = command.reply_policy.clone().unwrap_or_else(|| {
             default_reply_policy_for_profile(command.profile, &command.initial_bot_principal_ids)
         });
-        if reply_policy.mode() == RoomReplyPolicyMode::CoordinatorOptIn
-            && reply_policy.coordinator_principal_id().is_none()
-        {
-            return Err(validation_error(
-                "reply_policy.coordinator_principal_id",
-                "required",
-                "Coordinator principal is required when reply policy mode is coordinator_opt_in.",
-            ));
-        }
         if let Some(coordinator_id) = reply_policy.coordinator_principal_id() {
             if !seen_bots.contains(coordinator_id.as_str()) {
                 return Err(validation_error(
@@ -1157,15 +1148,6 @@ impl RoomLifecycleStore {
         let mut policy_changed = false;
 
         if let Some(next_reply_policy) = command.reply_policy.clone() {
-            if next_reply_policy.mode() == RoomReplyPolicyMode::CoordinatorOptIn
-                && next_reply_policy.coordinator_principal_id().is_none()
-            {
-                return Err(validation_error(
-                    "reply_policy.coordinator_principal_id",
-                    "required",
-                    "Coordinator principal is required when reply policy mode is coordinator_opt_in.",
-                ));
-            }
             if let Some(coord_id) = next_reply_policy.coordinator_principal_id() {
                 ensure_active_bot_member(&mut tx, &command.room_id, coord_id).await?;
             }

@@ -14,6 +14,7 @@ use crate::idempotency::{NewIdempotencyRecord, RequestFingerprint, insert_record
 use crate::membership::{BoundedPrincipalSummary, ParentMessageSummaryRecord};
 use crate::room_lifecycle::{RoomConflictCode, RoomValidationError, is_contract_identifier};
 use chrono::DateTime;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool, Transaction};
@@ -521,19 +522,19 @@ pub fn compute_rebrief_comparison_summary_record(
             RebriefDeltaFieldKey::Stance,
             &previous.stance_label,
             &current.stance_label,
-            Some("stance shifted".to_owned()),
+            "stance shifted".to_owned(),
         ),
         build_store_delta_row(
             RebriefDeltaFieldKey::Move,
             &previous.move_summary,
             &current.move_summary,
-            Some("sizing updated".to_owned()),
+            "sizing updated".to_owned(),
         ),
         build_store_delta_row(
             RebriefDeltaFieldKey::Window,
             &previous.window_label,
             &current.window_label,
-            Some("timing shifted".to_owned()),
+            "timing shifted".to_owned(),
         ),
         build_store_delta_row(
             RebriefDeltaFieldKey::CapBreach,
@@ -545,7 +546,7 @@ pub fn compute_rebrief_comparison_summary_record(
             RebriefDeltaFieldKey::Dissent,
             &previous.dissent_summary,
             &current.dissent_summary,
-            Some("dissent updated".to_owned()),
+            "dissent updated".to_owned(),
         ),
     ];
 
@@ -1852,22 +1853,20 @@ impl MessageStore {
             RoomAction::InitiateTurn,
         )?;
 
-        let existing_briefings = load_briefing_versions_tx(&mut tx, &command.room_id).await?;
-        if existing_briefings
-            .iter()
-            .any(|existing| existing.artifact_id == command.artifact_id)
-        {
-            return Err(validation_error(
-                "artifact_id",
-                "duplicate_artifact",
-                "Existing briefing artifacts are immutable and cannot be overwritten.",
-            ));
-        }
+        let mut existing_briefings: Vec<StoredRoomResourceEnvelope<BriefingVersionRecord>> =
+            load_room_resources_by_kind(
+                &mut tx,
+                &command.room_id,
+                REBRIEF_BRIEFING_RESOURCE_KIND,
+                "corrupt briefing version record",
+            )
+            .await?;
+        sort_briefing_envelopes(&mut existing_briefings);
 
         let prior = existing_briefings.last().cloned();
         let next_version = prior
             .as_ref()
-            .map(|prev| prev.version.saturating_add(1))
+            .map(|prev| prev.record.version.saturating_add(1))
             .unwrap_or(1);
 
         let briefing = BriefingVersionRecord {
@@ -1875,43 +1874,32 @@ impl MessageStore {
             room_id: command.room_id.as_str().to_owned(),
             version: next_version,
             mandate_artifact_id: command.mandate_artifact_id.clone(),
-            supersedes_briefing_artifact_id: prior.as_ref().map(|prev| prev.artifact_id.clone()),
-            mandate_summary: bound_delta_chars(
-                command.mandate_summary.trim(),
-                MAX_REBRIEF_DELTA_VALUE_CHARS,
-            ),
+            supersedes_briefing_artifact_id: prior
+                .as_ref()
+                .map(|prev| prev.record.artifact_id.clone()),
+            mandate_summary: command.mandate_summary.trim().to_owned(),
             risk_band: command.risk_band.clone(),
-            stance_label: bound_delta_chars(
-                command.stance_label.trim(),
-                MAX_REBRIEF_DELTA_VALUE_CHARS,
-            ),
-            move_summary: bound_delta_chars(
-                command.move_summary.trim(),
-                MAX_REBRIEF_DELTA_VALUE_CHARS,
-            ),
-            window_label: bound_delta_chars(
-                command.window_label.trim(),
-                MAX_REBRIEF_DELTA_VALUE_CHARS,
-            ),
-            cap_breach_summary: bound_delta_chars(
-                command.cap_breach_summary.trim(),
-                MAX_REBRIEF_DELTA_VALUE_CHARS,
-            ),
+            stance_label: command.stance_label.trim().to_owned(),
+            move_summary: command.move_summary.trim().to_owned(),
+            window_label: command.window_label.trim().to_owned(),
+            cap_breach_summary: command.cap_breach_summary.trim().to_owned(),
             cap_over_tenths_pct: command.cap_over_tenths_pct,
-            dissent_summary: bound_delta_chars(
-                command.dissent_summary.trim(),
-                MAX_REBRIEF_DELTA_VALUE_CHARS,
-            ),
+            dissent_summary: command.dissent_summary.trim().to_owned(),
             created_at: command.now.clone(),
         };
+
+        let published_seq = state.last_event_sequence;
 
         // Insert new briefing immutably without modifying or deleting v(N-1).
         insert_immutable_room_resource_state(
             &mut tx,
             &command.room_id,
             &briefing.artifact_id,
-            &StoredBriefingVersionEnvelope {
+            "artifact_id",
+            &StoredRoomResourceEnvelope {
                 kind: REBRIEF_BRIEFING_RESOURCE_KIND.to_owned(),
+                room_seq: published_seq,
+                min_source_room_seq: None,
                 record: briefing.clone(),
             },
             &command.now,
@@ -1920,14 +1908,20 @@ impl MessageStore {
 
         let comparison = match prior.as_ref() {
             Some(prev) => {
-                let summary =
-                    compute_rebrief_comparison_summary_record(prev, &briefing, &command.now)?;
+                let summary = compute_rebrief_comparison_summary_record(
+                    &prev.record,
+                    &briefing,
+                    &command.now,
+                )?;
                 insert_immutable_room_resource_state(
                     &mut tx,
                     &command.room_id,
                     &summary.comparison_id,
-                    &StoredRebriefComparisonEnvelope {
+                    "comparison_id",
+                    &StoredRoomResourceEnvelope {
                         kind: REBRIEF_COMPARISON_RESOURCE_KIND.to_owned(),
+                        room_seq: published_seq,
+                        min_source_room_seq: Some(prev.room_seq.min(published_seq)),
                         record: summary.clone(),
                     },
                     &command.now,
@@ -1946,7 +1940,7 @@ impl MessageStore {
     }
 
     /// Reads one immutable persisted briefing version (`v(N-1)` or `vN`) after
-    /// enforcing room read authorization.
+    /// enforcing room read authorization and the caller's history visibility boundary.
     pub async fn get_briefing_version(
         &self,
         room_id: &RoomId,
@@ -1963,16 +1957,25 @@ impl MessageStore {
             ));
         }
         let mut conn = self.pool.acquire().await?;
-        authorize_reader_for_room(&mut conn, room_id, actor_principal_id, now_epoch).await?;
-        let versions = load_briefing_versions_tx(&mut conn, room_id).await?;
+        let boundary =
+            authorize_reader_for_room(&mut conn, room_id, actor_principal_id, now_epoch).await?;
+        let versions: Vec<StoredRoomResourceEnvelope<BriefingVersionRecord>> =
+            load_room_resources_by_kind(
+                &mut conn,
+                room_id,
+                REBRIEF_BRIEFING_RESOURCE_KIND,
+                "corrupt briefing version record",
+            )
+            .await?;
         versions
             .into_iter()
-            .find(|record| record.artifact_id == artifact_id)
+            .find(|env| env.record.artifact_id == artifact_id && boundary.permits_seq(env.room_seq))
+            .map(|env| env.record)
             .ok_or(MessageStoreError::NotFound)
     }
 
-    /// Lists all immutable briefing versions persisted for a room in ascending
-    /// version order (`v1`, `v2`, ...).
+    /// Lists all immutable briefing versions persisted for a room visible within
+    /// the caller's history boundary in ascending version order (`v1`, `v2`, ...).
     pub async fn list_briefing_versions(
         &self,
         room_id: &RoomId,
@@ -1981,12 +1984,26 @@ impl MessageStore {
     ) -> Result<Vec<BriefingVersionRecord>, MessageStoreError> {
         let now_epoch = parse_utc_epoch_secs(now)?;
         let mut conn = self.pool.acquire().await?;
-        authorize_reader_for_room(&mut conn, room_id, actor_principal_id, now_epoch).await?;
-        load_briefing_versions_tx(&mut conn, room_id).await
+        let boundary =
+            authorize_reader_for_room(&mut conn, room_id, actor_principal_id, now_epoch).await?;
+        let mut versions: Vec<StoredRoomResourceEnvelope<BriefingVersionRecord>> =
+            load_room_resources_by_kind(
+                &mut conn,
+                room_id,
+                REBRIEF_BRIEFING_RESOURCE_KIND,
+                "corrupt briefing version record",
+            )
+            .await?;
+        sort_briefing_envelopes(&mut versions);
+        Ok(versions
+            .into_iter()
+            .filter(|env| boundary.permits_seq(env.room_seq))
+            .map(|env| env.record)
+            .collect())
     }
 
-    /// Lists all persisted [`RebriefComparisonSummaryRecord`] deltas for a room
-    /// in ascending `(previous_version, current_version)` order.
+    /// Lists all persisted [`RebriefComparisonSummaryRecord`] deltas visible within
+    /// the caller's history boundary in ascending `(previous_version, current_version)` order.
     pub async fn list_rebrief_comparisons(
         &self,
         room_id: &RoomId,
@@ -1995,13 +2012,33 @@ impl MessageStore {
     ) -> Result<Vec<RebriefComparisonSummaryRecord>, MessageStoreError> {
         let now_epoch = parse_utc_epoch_secs(now)?;
         let mut conn = self.pool.acquire().await?;
-        authorize_reader_for_room(&mut conn, room_id, actor_principal_id, now_epoch).await?;
-        load_rebrief_comparisons_tx(&mut conn, room_id).await
+        let boundary =
+            authorize_reader_for_room(&mut conn, room_id, actor_principal_id, now_epoch).await?;
+        let mut summaries: Vec<StoredRoomResourceEnvelope<RebriefComparisonSummaryRecord>> =
+            load_room_resources_by_kind(
+                &mut conn,
+                room_id,
+                REBRIEF_COMPARISON_RESOURCE_KIND,
+                "corrupt rebrief comparison record",
+            )
+            .await?;
+        sort_comparison_envelopes(&mut summaries);
+        Ok(summaries
+            .into_iter()
+            .filter(|env| {
+                boundary.permits_seq(env.room_seq)
+                    && env
+                        .min_source_room_seq
+                        .is_none_or(|min_seq| boundary.permits_seq(min_seq))
+            })
+            .map(|env| env.record)
+            .collect())
     }
 
     /// Persists an externally computed [`RebriefComparisonSummaryRecord`]
     /// (for example from `terminalq-finance` inside `terminalq-api` `T906`)
-    /// after validating all contract bounds and room write authorization.
+    /// after validating all contract bounds, referenced briefing artifacts, and
+    /// room write authorization.
     pub async fn persist_rebrief_comparison(
         &self,
         room_id: &RoomId,
@@ -2023,12 +2060,47 @@ impl MessageStore {
             RoomAction::InitiateTurn,
         )?;
 
+        let existing_briefings: Vec<StoredRoomResourceEnvelope<BriefingVersionRecord>> =
+            load_room_resources_by_kind(
+                &mut tx,
+                room_id,
+                REBRIEF_BRIEFING_RESOURCE_KIND,
+                "corrupt briefing version record",
+            )
+            .await?;
+        let prev_env = existing_briefings
+            .iter()
+            .find(|env| env.record.artifact_id == summary.previous_briefing_artifact_id)
+            .ok_or_else(|| {
+                validation_error(
+                    "previous_briefing_artifact_id",
+                    "unknown_briefing_artifact",
+                    "Referenced previous briefing artifact does not exist in this room.",
+                )
+            })?;
+        let curr_env = existing_briefings
+            .iter()
+            .find(|env| env.record.artifact_id == summary.current_briefing_artifact_id)
+            .ok_or_else(|| {
+                validation_error(
+                    "current_briefing_artifact_id",
+                    "unknown_briefing_artifact",
+                    "Referenced current briefing artifact does not exist in this room.",
+                )
+            })?;
+
+        let room_seq = state.last_event_sequence.max(curr_env.room_seq);
+        let min_source_room_seq = prev_env.room_seq.min(curr_env.room_seq);
+
         insert_immutable_room_resource_state(
             &mut tx,
             room_id,
             &summary.comparison_id,
-            &StoredRebriefComparisonEnvelope {
+            "comparison_id",
+            &StoredRoomResourceEnvelope {
                 kind: REBRIEF_COMPARISON_RESOURCE_KIND.to_owned(),
+                room_seq,
+                min_source_room_seq: Some(min_source_room_seq),
                 record: summary.clone(),
             },
             now,
@@ -2041,15 +2113,13 @@ impl MessageStore {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredBriefingVersionEnvelope {
+struct StoredRoomResourceEnvelope<T> {
     kind: String,
-    record: BriefingVersionRecord,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredRebriefComparisonEnvelope {
-    kind: String,
-    record: RebriefComparisonSummaryRecord,
+    #[serde(default)]
+    room_seq: u64,
+    #[serde(default)]
+    min_source_room_seq: Option<u64>,
+    record: T,
 }
 
 async fn authorize_reader_for_room(
@@ -2057,7 +2127,7 @@ async fn authorize_reader_for_room(
     room_id: &RoomId,
     actor_principal_id: &PrincipalId,
     now_epoch: u64,
-) -> Result<(), MessageStoreError> {
+) -> Result<HistoryBoundary, MessageStoreError> {
     let state = load_room_state_tx(conn, room_id).await?;
     let effective_status = effective_room_status(&state, now_epoch)?;
     let roster = load_domain_roster_tx(conn, room_id).await?;
@@ -2072,26 +2142,32 @@ async fn authorize_reader_for_room(
                 MessageStoreError::RoomExpired
             }
             _ => MessageStoreError::Forbidden,
-        })
+        })?;
+    Ok(caller.history_boundary().clone())
 }
 
 async fn insert_immutable_room_resource_state<T: Serialize>(
     tx: &mut Transaction<'_, sqlx::Sqlite>,
     room_id: &RoomId,
     resource_id: &str,
+    field_name: &'static str,
     envelope: &T,
     now: &str,
 ) -> Result<(), MessageStoreError> {
     let already_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM resource_states WHERE resource_id = ? AND room_id = ?)",
+        "SELECT EXISTS( \
+             SELECT 1 FROM resources WHERE id = ? \
+             UNION ALL \
+             SELECT 1 FROM resource_states WHERE resource_id = ? \
+         )",
     )
     .bind(resource_id)
-    .bind(room_id.as_str())
+    .bind(resource_id)
     .fetch_one(&mut **tx)
     .await?;
     if already_exists {
         return Err(validation_error(
-            "artifact_id",
+            field_name,
             "duplicate_artifact",
             "Immutable artifact already exists and cannot be overwritten.",
         ));
@@ -2113,67 +2189,51 @@ async fn insert_immutable_room_resource_state<T: Serialize>(
     Ok(())
 }
 
-async fn load_briefing_versions_tx(
+async fn load_room_resources_by_kind<T: DeserializeOwned>(
     conn: &mut SqliteConnection,
     room_id: &RoomId,
-) -> Result<Vec<BriefingVersionRecord>, MessageStoreError> {
+    expected_kind: &str,
+    corrupt_msg: &'static str,
+) -> Result<Vec<StoredRoomResourceEnvelope<T>>, MessageStoreError> {
     let rows: Vec<String> =
         sqlx::query_scalar("SELECT state_json FROM resource_states WHERE room_id = ?")
             .bind(room_id.as_str())
             .fetch_all(conn)
             .await?;
-    let mut versions = Vec::new();
+    let mut items = Vec::new();
     for raw in rows {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
             continue;
         };
-        if value.get("kind").and_then(serde_json::Value::as_str)
-            != Some(REBRIEF_BRIEFING_RESOURCE_KIND)
-        {
+        if value.get("kind").and_then(serde_json::Value::as_str) != Some(expected_kind) {
             continue;
         }
-        let envelope: StoredBriefingVersionEnvelope = serde_json::from_value(value)
-            .map_err(|_| MessageStoreError::CorruptData("corrupt briefing version record"))?;
-        versions.push(envelope.record);
+        let envelope: StoredRoomResourceEnvelope<T> = serde_json::from_value(value)
+            .map_err(|_| MessageStoreError::CorruptData(corrupt_msg))?;
+        items.push(envelope);
     }
-    versions.sort_by(|a, b| {
-        a.version
-            .cmp(&b.version)
-            .then_with(|| a.artifact_id.cmp(&b.artifact_id))
-    });
-    Ok(versions)
+    Ok(items)
 }
 
-async fn load_rebrief_comparisons_tx(
-    conn: &mut SqliteConnection,
-    room_id: &RoomId,
-) -> Result<Vec<RebriefComparisonSummaryRecord>, MessageStoreError> {
-    let rows: Vec<String> =
-        sqlx::query_scalar("SELECT state_json FROM resource_states WHERE room_id = ?")
-            .bind(room_id.as_str())
-            .fetch_all(conn)
-            .await?;
-    let mut summaries = Vec::new();
-    for raw in rows {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            continue;
-        };
-        if value.get("kind").and_then(serde_json::Value::as_str)
-            != Some(REBRIEF_COMPARISON_RESOURCE_KIND)
-        {
-            continue;
-        }
-        let envelope: StoredRebriefComparisonEnvelope = serde_json::from_value(value)
-            .map_err(|_| MessageStoreError::CorruptData("corrupt rebrief comparison record"))?;
-        summaries.push(envelope.record);
-    }
-    summaries.sort_by(|a, b| {
-        a.previous_version
-            .cmp(&b.previous_version)
-            .then_with(|| a.current_version.cmp(&b.current_version))
-            .then_with(|| a.comparison_id.cmp(&b.comparison_id))
+fn sort_briefing_envelopes(items: &mut [StoredRoomResourceEnvelope<BriefingVersionRecord>]) {
+    items.sort_by(|a, b| {
+        a.record
+            .version
+            .cmp(&b.record.version)
+            .then_with(|| a.record.artifact_id.cmp(&b.record.artifact_id))
     });
-    Ok(summaries)
+}
+
+fn sort_comparison_envelopes(
+    items: &mut [StoredRoomResourceEnvelope<RebriefComparisonSummaryRecord>],
+) {
+    items.sort_by(|a, b| {
+        a.record
+            .previous_version
+            .cmp(&b.record.previous_version)
+            .then_with(|| a.record.current_version.cmp(&b.record.current_version))
+            .then_with(|| a.record.comparison_id.cmp(&b.record.comparison_id))
+    });
 }
 
 fn validate_rebrief_comparison_summary_record(
@@ -2187,16 +2247,25 @@ fn validate_rebrief_comparison_summary_record(
             "Re-brief comparison summary room_id must match the target room.",
         ));
     }
-    if !is_contract_identifier(&summary.comparison_id)
-        || !is_contract_identifier(&summary.previous_briefing_artifact_id)
-        || !is_contract_identifier(&summary.current_briefing_artifact_id)
-        || !is_contract_identifier(&summary.mandate_artifact_id)
-    {
-        return Err(validation_error(
-            "comparison_id",
-            "invalid_identifier",
-            "Comparison and artifact identifiers must match the contract identifier pattern.",
-        ));
+    for (field, value) in [
+        ("comparison_id", summary.comparison_id.as_str()),
+        (
+            "previous_briefing_artifact_id",
+            summary.previous_briefing_artifact_id.as_str(),
+        ),
+        (
+            "current_briefing_artifact_id",
+            summary.current_briefing_artifact_id.as_str(),
+        ),
+        ("mandate_artifact_id", summary.mandate_artifact_id.as_str()),
+    ] {
+        if !is_contract_identifier(value) {
+            return Err(validation_error(
+                field,
+                "invalid_identifier",
+                "Identifier must match the contract identifier pattern.",
+            ));
+        }
     }
     if summary.previous_briefing_artifact_id == summary.current_briefing_artifact_id {
         return Err(validation_error(
@@ -2223,7 +2292,15 @@ fn validate_rebrief_comparison_summary_record(
         ));
     }
     parse_utc_epoch_secs(&summary.created_at)?;
+    let mut seen_keys = BTreeSet::new();
     for row in &summary.rows {
+        if !seen_keys.insert(row.field_key.as_str()) {
+            return Err(validation_error(
+                "rows.field_key",
+                "duplicate_field_key",
+                "Re-brief comparison rows must not contain duplicate field_key entries.",
+            ));
+        }
         let label_len = row.field_label.chars().count();
         if label_len == 0 || label_len > MAX_REBRIEF_DELTA_LABEL_CHARS {
             return Err(validation_error(
@@ -2239,6 +2316,20 @@ fn validate_rebrief_comparison_summary_record(
                 "rows.value",
                 "invalid_length",
                 "Delta row values must be at most 400 characters.",
+            ));
+        }
+        if !row.changed && row.previous_value != row.current_value {
+            return Err(validation_error(
+                "rows.changed",
+                "inconsistent_change_flag",
+                "Delta row with differing previous_value and current_value must mark changed as true.",
+            ));
+        }
+        if !row.changed && row.delta_badge.is_some() {
+            return Err(validation_error(
+                "rows.delta_badge",
+                "badge_requires_change",
+                "Unchanged delta rows must not carry a delta_badge.",
             ));
         }
         if let Some(badge) = row.delta_badge.as_deref() {
@@ -2258,13 +2349,18 @@ fn build_store_delta_row(
     field_key: RebriefDeltaFieldKey,
     previous_raw: &str,
     current_raw: &str,
-    changed_badge: Option<String>,
+    changed_badge: String,
 ) -> RebriefDeltaRowRecord {
-    let previous_value = bound_delta_chars(previous_raw.trim(), MAX_REBRIEF_DELTA_VALUE_CHARS);
-    let current_value = bound_delta_chars(current_raw.trim(), MAX_REBRIEF_DELTA_VALUE_CHARS);
-    let changed = previous_value != current_value;
+    let prev_trimmed = previous_raw.trim();
+    let curr_trimmed = current_raw.trim();
+    let changed = prev_trimmed != curr_trimmed;
+    let previous_value = bound_delta_chars(prev_trimmed, MAX_REBRIEF_DELTA_VALUE_CHARS);
+    let current_value = bound_delta_chars(curr_trimmed, MAX_REBRIEF_DELTA_VALUE_CHARS);
     let delta_badge = if changed {
-        changed_badge.map(|badge| bound_delta_chars(badge.trim(), MAX_REBRIEF_DELTA_BADGE_CHARS))
+        Some(bound_delta_chars(
+            changed_badge.trim(),
+            MAX_REBRIEF_DELTA_BADGE_CHARS,
+        ))
     } else {
         None
     };
@@ -2278,7 +2374,7 @@ fn build_store_delta_row(
     }
 }
 
-fn store_mandate_delta_badge(prev_band: Option<&str>, curr_band: Option<&str>) -> Option<String> {
+fn store_mandate_delta_badge(prev_band: Option<&str>, curr_band: Option<&str>) -> String {
     let cap_rank = |band: &str| match band {
         "conservative" => Some(10_u8),
         "balanced" => Some(15_u8),
@@ -2286,27 +2382,26 @@ fn store_mandate_delta_badge(prev_band: Option<&str>, curr_band: Option<&str>) -
         _ => None,
     };
     match (prev_band.and_then(cap_rank), curr_band.and_then(cap_rank)) {
-        (Some(prev_cap), Some(curr_cap)) if curr_cap < prev_cap => Some("tighter cap".to_owned()),
-        (Some(prev_cap), Some(curr_cap)) if curr_cap > prev_cap => Some("wider cap".to_owned()),
-        _ => Some("mandate updated".to_owned()),
+        (Some(prev_cap), Some(curr_cap)) if curr_cap < prev_cap => "tighter cap".to_owned(),
+        (Some(prev_cap), Some(curr_cap)) if curr_cap > prev_cap => "wider cap".to_owned(),
+        _ => "mandate updated".to_owned(),
     }
 }
 
-fn store_cap_breach_delta_badge(prev: Option<i64>, curr: Option<i64>) -> Option<String> {
+fn store_cap_breach_delta_badge(prev: Option<i64>, curr: Option<i64>) -> String {
     match (prev, curr) {
         (Some(p), Some(c)) if c != p => {
             let delta = c.saturating_sub(p);
             let abs = delta.unsigned_abs();
             let whole = abs / 10;
             let tenths = abs % 10;
-            let formatted = if delta >= 0 {
+            if delta >= 0 {
                 format!("+{whole}.{tenths} pts")
             } else {
                 format!("{MINUS_SIGN}{whole}.{tenths} pts")
-            };
-            Some(formatted)
+            }
         }
-        _ => Some("cap status shifted".to_owned()),
+        _ => "cap status shifted".to_owned(),
     }
 }
 

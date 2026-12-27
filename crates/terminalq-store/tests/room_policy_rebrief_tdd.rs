@@ -17,8 +17,9 @@ use terminalq_store::membership::{
     AcceptInvitationCommand, CreateInvitationCommand, MembershipStore,
 };
 use terminalq_store::messages::{
-    MessageStore, MessageStoreError, PreviewMessageCommand, PublishBriefingVersionCommand,
-    RebriefDeltaFieldKey, compute_rebrief_comparison_summary_record,
+    BriefingVersionRecord, MessageStore, MessageStoreError, PreviewMessageCommand,
+    PublishBriefingVersionCommand, RebriefComparisonSummaryRecord, RebriefDeltaFieldKey,
+    RebriefDeltaRowRecord, compute_rebrief_comparison_summary_record,
 };
 use terminalq_store::room_lifecycle::{
     CreateRoomCommand, DEFAULT_NIGHT_WIRE_COORDINATOR_PRINCIPAL_ID, RoomLifecycleError,
@@ -839,4 +840,491 @@ async fn rebrief_comparison_summary_computes_row_aligned_deltas_and_preserves_pr
     ));
 
     reopened.pool.close().await;
+}
+
+#[tokio::test]
+async fn comparison_id_parity_cross_room_collision_long_diff_history_boundary_and_persist_validation()
+ {
+    let dir = TestDir::new("rebrief-hardening");
+    let fx = open_seeded_fixture(&dir.db_path()).await;
+    let now = "2026-12-22T22:00:00Z";
+
+    // 1. Cross-crate SHA-256 `comparison_id` parity with `terminalq-finance::scenarios`.
+    let golden_v1 = BriefingVersionRecord {
+        artifact_id: "brief_nw_0001".to_owned(),
+        room_id: "room_night_wire".to_owned(),
+        version: 1,
+        mandate_artifact_id: "mandate_nw_0001".to_owned(),
+        supersedes_briefing_artifact_id: None,
+        mandate_summary: "Balanced · 15% cap · 10Y · US+DM".to_owned(),
+        risk_band: Some("balanced".to_owned()),
+        stance_label: "HOLD & TRIM".to_owned(),
+        move_summary: "trim ≈ $17,200".to_owned(),
+        window_label: "into strength, before 06 Jan".to_owned(),
+        cap_breach_summary: "AAPL 22.1% — 7.1 pts over 15% cap".to_owned(),
+        cap_over_tenths_pct: Some(71),
+        dissent_summary: "VIGIL dissents — trim now.".to_owned(),
+        created_at: "2026-12-22T22:15:00Z".to_owned(),
+    };
+    let mut golden_v2 = golden_v1.clone();
+    golden_v2.artifact_id = "brief_nw_0002".to_owned();
+    golden_v2.version = 2;
+    golden_v2.mandate_artifact_id = "mandate_nw_0002".to_owned();
+    golden_v2.supersedes_briefing_artifact_id = Some("brief_nw_0001".to_owned());
+    golden_v2.mandate_summary = "Conservative · 10% cap · 10Y · US+DM".to_owned();
+    golden_v2.risk_band = Some("conservative".to_owned());
+    let golden_cmp =
+        compute_rebrief_comparison_summary_record(&golden_v1, &golden_v2, "2026-12-22T22:45:00Z")
+            .expect("golden comparison");
+    assert_eq!(golden_cmp.comparison_id, "cmp_v1_v2_9eba841f8e831b3a");
+
+    // 2. Create two rooms to test cross-room duplicate `artifact_id` rejection (F-002).
+    let room_a = fx
+        .lifecycle
+        .create_room(CreateRoomCommand {
+            actor_principal_id: pid("prn_owner_human"),
+            title: "Room Alpha".to_owned(),
+            purpose: None,
+            profile: RoomProfile::NightWire,
+            room_kind: RoomKind::Persistent,
+            preset_id: None,
+            initial_bot_principal_ids: night_wire_roster(),
+            reply_policy: None,
+            execution_limits: None,
+            ttl_hours: None,
+            acknowledge_temporary_exceptions: false,
+            idempotency_key: idem("idem_room_alpha_0001"),
+            now: now.to_owned(),
+        })
+        .await
+        .expect("create room A");
+    let room_b = fx
+        .lifecycle
+        .create_room(CreateRoomCommand {
+            actor_principal_id: pid("prn_owner_human"),
+            title: "Room Beta".to_owned(),
+            purpose: None,
+            profile: RoomProfile::NightWire,
+            room_kind: RoomKind::Persistent,
+            preset_id: None,
+            initial_bot_principal_ids: night_wire_roster(),
+            reply_policy: None,
+            execution_limits: None,
+            ttl_hours: None,
+            acknowledge_temporary_exceptions: false,
+            idempotency_key: idem("idem_room_beta_0001"),
+            now: now.to_owned(),
+        })
+        .await
+        .expect("create room B");
+    let room_a_id = RoomId::parse(&room_a.room.room_id).expect("room A id");
+    let room_b_id = RoomId::parse(&room_b.room.room_id).expect("room B id");
+
+    // 3. Publish >400-char v1 & v2 differing only past char 399 (F-004).
+    let shared_prefix = "p".repeat(399);
+    let long_dissent_v1 = format!("{shared_prefix}TAIL-ONE-V1-DIFF");
+    let long_dissent_v2 = format!("{shared_prefix}TAIL-TWO-V2-DIFF");
+
+    let v1 = fx
+        .messages
+        .publish_briefing_version(PublishBriefingVersionCommand {
+            room_id: room_a_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            artifact_id: "brief_shared_0001".to_owned(),
+            mandate_artifact_id: "mandate_a_0001".to_owned(),
+            mandate_summary: "Balanced · 15% cap · 10Y · US+DM".to_owned(),
+            risk_band: Some("balanced".to_owned()),
+            stance_label: "HOLD & TRIM".to_owned(),
+            move_summary: "trim ≈ $17,200".to_owned(),
+            window_label: "before 06 Jan".to_owned(),
+            cap_breach_summary: "AAPL 22.1% — 7.1 pts over 15% cap".to_owned(),
+            cap_over_tenths_pct: Some(71),
+            dissent_summary: long_dissent_v1.clone(),
+            now: "2026-12-22T22:01:00Z".to_owned(),
+        })
+        .await
+        .expect("publish v1 in room A");
+    assert_eq!(v1.briefing.dissent_summary, long_dissent_v1);
+
+    // Cross-room reuse of `brief_shared_0001` in Room B fails closed with Validation("artifact_id").
+    let cross_room_err = fx
+        .messages
+        .publish_briefing_version(PublishBriefingVersionCommand {
+            room_id: room_b_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            artifact_id: "brief_shared_0001".to_owned(),
+            mandate_artifact_id: "mandate_b_0001".to_owned(),
+            mandate_summary: "Balanced · 15% cap · 10Y · US+DM".to_owned(),
+            risk_band: Some("balanced".to_owned()),
+            stance_label: "HOLD & TRIM".to_owned(),
+            move_summary: "trim ≈ $17,200".to_owned(),
+            window_label: "before 06 Jan".to_owned(),
+            cap_breach_summary: "AAPL 22.1% — 7.1 pts over 15% cap".to_owned(),
+            cap_over_tenths_pct: Some(71),
+            dissent_summary: "VIGIL dissents.".to_owned(),
+            now: "2026-12-22T22:02:00Z".to_owned(),
+        })
+        .await
+        .expect_err("cross-room duplicate artifact_id must fail with Validation");
+    match cross_room_err {
+        MessageStoreError::Validation(errs) => {
+            assert_eq!(errs[0].field, "artifact_id");
+            assert_eq!(errs[0].code, "duplicate_artifact");
+        }
+        other => panic!("expected Validation(duplicate_artifact), got {other:?}"),
+    }
+
+    // Publish v2 in Room A differing ONLY beyond char 399 of `dissent_summary`.
+    let v2 = fx
+        .messages
+        .publish_briefing_version(PublishBriefingVersionCommand {
+            room_id: room_a_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            artifact_id: "brief_a_0002".to_owned(),
+            mandate_artifact_id: "mandate_a_0002".to_owned(),
+            mandate_summary: "Balanced · 15% cap · 10Y · US+DM".to_owned(),
+            risk_band: Some("balanced".to_owned()),
+            stance_label: "HOLD & TRIM".to_owned(),
+            move_summary: "trim ≈ $17,200".to_owned(),
+            window_label: "before 06 Jan".to_owned(),
+            cap_breach_summary: "AAPL 22.1% — 7.1 pts over 15% cap".to_owned(),
+            cap_over_tenths_pct: Some(71),
+            dissent_summary: long_dissent_v2.clone(),
+            now: "2026-12-22T22:03:00Z".to_owned(),
+        })
+        .await
+        .expect("publish v2 in room A");
+    assert_eq!(v2.briefing.dissent_summary, long_dissent_v2);
+    let cmp_long = v2.comparison.as_ref().expect("v1->v2 comparison");
+    let dissent_row = cmp_long
+        .row(RebriefDeltaFieldKey::Dissent)
+        .expect("dissent row");
+    assert!(
+        dissent_row.changed,
+        "values differing past char 399 must still be marked changed"
+    );
+    assert_eq!(dissent_row.delta_badge.as_deref(), Some("dissent updated"));
+    assert_eq!(dissent_row.previous_value.chars().count(), 400);
+    assert_eq!(dissent_row.current_value.chars().count(), 400);
+
+    // 4. `future_only` invitee cannot read pre-join briefings or comparisons,
+    //    sees post-join briefings, never sees comparisons referencing a pre-join briefing,
+    //    and DOES see comparisons where both briefings are post-join (F-006).
+    let inv = fx
+        .membership
+        .create_invitation(CreateInvitationCommand {
+            room_id: room_a_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            invitee_principal_id: pid("prn_member_human"),
+            invitee_kind: PrincipalKind::Human,
+            room_role: RoomMembershipRole::Member,
+            history_mode: HistoryBoundaryMode::FutureOnly,
+            history_visible_from_seq: None,
+            history_visible_through_seq: None,
+            expires_in_hours: Some(24),
+            confirm_bot_disclosure: None,
+            expected_roster_revision: None,
+            idempotency_key: idem("idem_inv_future_member_01"),
+            now: "2026-12-22T22:04:00Z".to_owned(),
+        })
+        .await
+        .expect("create future_only invitation");
+    let inv_id = InvitationId::parse(&inv.invitation_id).expect("inv id");
+    fx.membership
+        .accept_invitation(AcceptInvitationCommand {
+            invitation_id: inv_id,
+            actor_principal_id: pid("prn_member_human"),
+            confirm_role_and_boundary: true,
+            invitation_code: Some(inv.invitation_code),
+            idempotency_key: idem("idem_acc_future_member_01"),
+            now: "2026-12-22T22:05:00Z".to_owned(),
+        })
+        .await
+        .expect("accept future_only invitation");
+
+    assert!(matches!(
+        fx.messages
+            .get_briefing_version(
+                &room_a_id,
+                &pid("prn_member_human"),
+                "brief_shared_0001",
+                "2026-12-22T22:06:00Z",
+            )
+            .await,
+        Err(MessageStoreError::NotFound)
+    ));
+    assert!(
+        fx.messages
+            .list_briefing_versions(&room_a_id, &pid("prn_member_human"), "2026-12-22T22:06:00Z")
+            .await
+            .expect("list pre-join briefings")
+            .is_empty()
+    );
+    assert!(
+        fx.messages
+            .list_rebrief_comparisons(&room_a_id, &pid("prn_member_human"), "2026-12-22T22:06:00Z")
+            .await
+            .expect("list pre-join comparisons")
+            .is_empty()
+    );
+
+    // Publish post-join v3 -> member sees v3, does NOT see cmp(v2->v3) since v2 was pre-join.
+    let v3 = fx
+        .messages
+        .publish_briefing_version(PublishBriefingVersionCommand {
+            room_id: room_a_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            artifact_id: "brief_a_0003".to_owned(),
+            mandate_artifact_id: "mandate_a_0003".to_owned(),
+            mandate_summary: "Conservative · 10% cap · 10Y · US+DM".to_owned(),
+            risk_band: Some("conservative".to_owned()),
+            stance_label: "CAP NOW".to_owned(),
+            move_summary: "trim ≈ $29,350".to_owned(),
+            window_label: "before 06 Jan print".to_owned(),
+            cap_breach_summary: "AAPL 22.1% — 12.1 pts over 10% cap".to_owned(),
+            cap_over_tenths_pct: Some(121),
+            dissent_summary: "VIGIL dissents — trim immediately.".to_owned(),
+            now: "2026-12-22T22:07:00Z".to_owned(),
+        })
+        .await
+        .expect("publish post-join v3");
+    let member_v3 = fx
+        .messages
+        .get_briefing_version(
+            &room_a_id,
+            &pid("prn_member_human"),
+            "brief_a_0003",
+            "2026-12-22T22:08:00Z",
+        )
+        .await
+        .expect("member reads post-join v3");
+    assert_eq!(member_v3, v3.briefing);
+    assert!(
+        fx.messages
+            .list_rebrief_comparisons(&room_a_id, &pid("prn_member_human"), "2026-12-22T22:08:00Z")
+            .await
+            .expect("comparisons with pre-join source hidden")
+            .is_empty()
+    );
+
+    // Publish post-join v4 -> member sees [v3, v4] and [cmp(v3->v4)].
+    let v4 = fx
+        .messages
+        .publish_briefing_version(PublishBriefingVersionCommand {
+            room_id: room_a_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            artifact_id: "brief_a_0004".to_owned(),
+            mandate_artifact_id: "mandate_a_0004".to_owned(),
+            mandate_summary: "Active · 22% cap · 10Y · US+DM".to_owned(),
+            risk_band: Some("active".to_owned()),
+            stance_label: "HOLD THROUGH".to_owned(),
+            move_summary: "within tolerance".to_owned(),
+            window_label: "re-check 07 Jan".to_owned(),
+            cap_breach_summary: "AAPL 22.1% — 0.1 pts over 22% cap".to_owned(),
+            cap_over_tenths_pct: Some(1),
+            dissent_summary: "VIGIL dissents — keep watch.".to_owned(),
+            now: "2026-12-22T22:09:00Z".to_owned(),
+        })
+        .await
+        .expect("publish post-join v4");
+    let member_briefings = fx
+        .messages
+        .list_briefing_versions(&room_a_id, &pid("prn_member_human"), "2026-12-22T22:10:00Z")
+        .await
+        .expect("member lists post-join briefings");
+    assert_eq!(
+        member_briefings,
+        vec![v3.briefing.clone(), v4.briefing.clone()]
+    );
+    let member_cmps = fx
+        .messages
+        .list_rebrief_comparisons(&room_a_id, &pid("prn_member_human"), "2026-12-22T22:10:00Z")
+        .await
+        .expect("member lists post-join comparisons");
+    assert_eq!(
+        member_cmps,
+        vec![v4.comparison.clone().expect("v3->v4 comparison")]
+    );
+
+    // 5. `persist_rebrief_comparison` rejects invalid per-field IDs, duplicate field_keys,
+    //    inconsistent changed/delta_badge, unknown briefing refs, and duplicate comparison_id (F-007 & F-002).
+    let valid_external = RebriefComparisonSummaryRecord {
+        comparison_id: "cmp_external_v3_v4".to_owned(),
+        room_id: room_a_id.as_str().to_owned(),
+        previous_briefing_artifact_id: "brief_a_0003".to_owned(),
+        current_briefing_artifact_id: "brief_a_0004".to_owned(),
+        previous_version: 3,
+        current_version: 4,
+        mandate_artifact_id: "mandate_a_0004".to_owned(),
+        rows: vec![RebriefDeltaRowRecord {
+            field_key: RebriefDeltaFieldKey::Mandate,
+            field_label: "Mandate".to_owned(),
+            previous_value: "Conservative · 10% cap · 10Y · US+DM".to_owned(),
+            current_value: "Active · 22% cap · 10Y · US+DM".to_owned(),
+            changed: true,
+            delta_badge: Some("wider cap".to_owned()),
+        }],
+        created_at: "2026-12-22T22:11:00Z".to_owned(),
+    };
+
+    // Per-field invalid identifier errors report exact field names.
+    let mut bad_prev_id = valid_external.clone();
+    bad_prev_id.previous_briefing_artifact_id = "BAD!".to_owned();
+    let err = fx
+        .messages
+        .persist_rebrief_comparison(
+            &room_a_id,
+            &pid("prn_owner_human"),
+            &bad_prev_id,
+            "2026-12-22T22:11:00Z",
+        )
+        .await
+        .expect_err("invalid previous_briefing_artifact_id must fail");
+    match err {
+        MessageStoreError::Validation(errs) => {
+            assert_eq!(errs[0].field, "previous_briefing_artifact_id");
+            assert_eq!(errs[0].code, "invalid_identifier");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let mut bad_mandate_id = valid_external.clone();
+    bad_mandate_id.mandate_artifact_id = "BAD!".to_owned();
+    let err = fx
+        .messages
+        .persist_rebrief_comparison(
+            &room_a_id,
+            &pid("prn_owner_human"),
+            &bad_mandate_id,
+            "2026-12-22T22:11:00Z",
+        )
+        .await
+        .expect_err("invalid mandate_artifact_id must fail");
+    match err {
+        MessageStoreError::Validation(errs) => {
+            assert_eq!(errs[0].field, "mandate_artifact_id");
+            assert_eq!(errs[0].code, "invalid_identifier");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // Duplicate field_key fails closed.
+    let mut dup_key = valid_external.clone();
+    dup_key.rows.push(dup_key.rows[0].clone());
+    let err = fx
+        .messages
+        .persist_rebrief_comparison(
+            &room_a_id,
+            &pid("prn_owner_human"),
+            &dup_key,
+            "2026-12-22T22:11:00Z",
+        )
+        .await
+        .expect_err("duplicate field_key must fail");
+    match err {
+        MessageStoreError::Validation(errs) => {
+            assert_eq!(errs[0].field, "rows.field_key");
+            assert_eq!(errs[0].code, "duplicate_field_key");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // `!changed` with differing values fails closed.
+    let mut inconsistent_flag = valid_external.clone();
+    inconsistent_flag.rows[0].changed = false;
+    inconsistent_flag.rows[0].delta_badge = None;
+    let err = fx
+        .messages
+        .persist_rebrief_comparison(
+            &room_a_id,
+            &pid("prn_owner_human"),
+            &inconsistent_flag,
+            "2026-12-22T22:11:00Z",
+        )
+        .await
+        .expect_err("inconsistent changed flag must fail");
+    match err {
+        MessageStoreError::Validation(errs) => {
+            assert_eq!(errs[0].field, "rows.changed");
+            assert_eq!(errs[0].code, "inconsistent_change_flag");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // `!changed` with non-null delta_badge fails closed.
+    let mut badge_without_change = valid_external.clone();
+    badge_without_change.rows[0].current_value =
+        badge_without_change.rows[0].previous_value.clone();
+    badge_without_change.rows[0].changed = false;
+    let err = fx
+        .messages
+        .persist_rebrief_comparison(
+            &room_a_id,
+            &pid("prn_owner_human"),
+            &badge_without_change,
+            "2026-12-22T22:11:00Z",
+        )
+        .await
+        .expect_err("unchanged row with badge must fail");
+    match err {
+        MessageStoreError::Validation(errs) => {
+            assert_eq!(errs[0].field, "rows.delta_badge");
+            assert_eq!(errs[0].code, "badge_requires_change");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // Referencing a non-existent briefing artifact in the room fails closed.
+    let mut missing_ref = valid_external.clone();
+    missing_ref.current_briefing_artifact_id = "brief_nonexistent_9999".to_owned();
+    let err = fx
+        .messages
+        .persist_rebrief_comparison(
+            &room_a_id,
+            &pid("prn_owner_human"),
+            &missing_ref,
+            "2026-12-22T22:11:00Z",
+        )
+        .await
+        .expect_err("unknown briefing artifact ref must fail");
+    match err {
+        MessageStoreError::Validation(errs) => {
+            assert_eq!(errs[0].field, "current_briefing_artifact_id");
+            assert_eq!(errs[0].code, "unknown_briefing_artifact");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // Valid external comparison persists once, then duplicate `comparison_id` fails closed with field `comparison_id`.
+    let persisted = fx
+        .messages
+        .persist_rebrief_comparison(
+            &room_a_id,
+            &pid("prn_owner_human"),
+            &valid_external,
+            "2026-12-22T22:11:00Z",
+        )
+        .await
+        .expect("valid external comparison persists");
+    assert_eq!(persisted, valid_external);
+
+    let dup_cmp_err = fx
+        .messages
+        .persist_rebrief_comparison(
+            &room_a_id,
+            &pid("prn_owner_human"),
+            &valid_external,
+            "2026-12-22T22:12:00Z",
+        )
+        .await
+        .expect_err("duplicate comparison_id must fail");
+    match dup_cmp_err {
+        MessageStoreError::Validation(errs) => {
+            assert_eq!(errs[0].field, "comparison_id");
+            assert_eq!(errs[0].code, "duplicate_artifact");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    fx.pool.close().await;
 }
