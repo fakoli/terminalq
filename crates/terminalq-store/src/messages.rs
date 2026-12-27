@@ -44,6 +44,19 @@ pub const DEFAULT_MESSAGE_LIST_LIMIT: u32 = 50;
 /// Maximum page size for `GET /api/v1/rooms/{room_id}/messages`.
 pub const MAX_MESSAGE_LIST_LIMIT: u32 = 200;
 
+/// Maximum character length for `RebriefDeltaRow.field_label` (`contracts/openapi.yaml`).
+pub const MAX_REBRIEF_DELTA_LABEL_CHARS: usize = 64;
+
+/// Maximum character length for `RebriefDeltaRow.previous_value` and `current_value`.
+pub const MAX_REBRIEF_DELTA_VALUE_CHARS: usize = 400;
+
+/// Maximum character length for `RebriefDeltaRow.delta_badge`.
+pub const MAX_REBRIEF_DELTA_BADGE_CHARS: usize = 32;
+
+const REBRIEF_BRIEFING_RESOURCE_KIND: &str = "rebrief_briefing_version";
+const REBRIEF_COMPARISON_RESOURCE_KIND: &str = "rebrief_comparison_summary";
+const MINUS_SIGN: char = '−';
+
 const MAX_PARENT_EXCERPT_CHARS: usize = 240;
 const DEFAULT_BOT_OPERATOR_NAME: &str = "TerminalQ Local Runtime";
 const DEFAULT_BOT_PROCESSING_DESTINATION: &str = "local-loopback-synthetic";
@@ -302,6 +315,251 @@ pub struct RoomMessageListRecord {
     pub next_cursor: Option<String>,
     pub total_visible: u64,
     pub watermark: WatermarkRecord,
+}
+
+/// Closed `RebriefDeltaRow.field_key` vocabulary matching `contracts/openapi.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RebriefDeltaFieldKey {
+    Mandate,
+    Stance,
+    Move,
+    Window,
+    CapBreach,
+    Dissent,
+}
+
+impl RebriefDeltaFieldKey {
+    /// Canonical row order rendered in inline re-brief comparison tables.
+    pub const ALL: [Self; 6] = [
+        Self::Mandate,
+        Self::Stance,
+        Self::Move,
+        Self::Window,
+        Self::CapBreach,
+        Self::Dissent,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mandate => "mandate",
+            Self::Stance => "stance",
+            Self::Move => "move",
+            Self::Window => "window",
+            Self::CapBreach => "cap_breach",
+            Self::Dissent => "dissent",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mandate => "Mandate",
+            Self::Stance => "Stance",
+            Self::Move => "Move",
+            Self::Window => "Window",
+            Self::CapBreach => "Cap breach",
+            Self::Dissent => "Dissent",
+        }
+    }
+}
+
+/// Wire-compatible delta row matching `components.schemas.RebriefDeltaRow`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RebriefDeltaRowRecord {
+    pub field_key: RebriefDeltaFieldKey,
+    pub field_label: String,
+    pub previous_value: String,
+    pub current_value: String,
+    pub changed: bool,
+    pub delta_badge: Option<String>,
+}
+
+/// Wire-compatible re-brief comparison summary matching
+/// `components.schemas.RebriefComparisonSummary` in `contracts/openapi.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RebriefComparisonSummaryRecord {
+    pub comparison_id: String,
+    pub room_id: String,
+    pub previous_briefing_artifact_id: String,
+    pub current_briefing_artifact_id: String,
+    pub previous_version: u64,
+    pub current_version: u64,
+    pub mandate_artifact_id: String,
+    pub rows: Vec<RebriefDeltaRowRecord>,
+    pub created_at: String,
+}
+
+impl RebriefComparisonSummaryRecord {
+    /// Looks up one delta row by its closed `field_key`.
+    pub fn row(&self, field_key: RebriefDeltaFieldKey) -> Option<&RebriefDeltaRowRecord> {
+        self.rows.iter().find(|row| row.field_key == field_key)
+    }
+
+    /// Returns all `field_key` entries whose value changed between `v(N-1)` and `vN`.
+    pub fn changed_field_keys(&self) -> Vec<RebriefDeltaFieldKey> {
+        self.rows
+            .iter()
+            .filter(|row| row.changed)
+            .map(|row| row.field_key)
+            .collect()
+    }
+
+    /// True when at least one row changed between `v(N-1)` and `vN`.
+    pub fn has_changes(&self) -> bool {
+        self.rows.iter().any(|row| row.changed)
+    }
+}
+
+/// Immutable briefing version persisted per version (`v1`, `v2`, ...) so prior
+/// briefing artifacts are never overwritten or deleted when publishing `vN`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BriefingVersionRecord {
+    pub artifact_id: String,
+    pub room_id: String,
+    pub version: u64,
+    pub mandate_artifact_id: String,
+    pub supersedes_briefing_artifact_id: Option<String>,
+    pub mandate_summary: String,
+    pub risk_band: Option<String>,
+    pub stance_label: String,
+    pub move_summary: String,
+    pub window_label: String,
+    pub cap_breach_summary: String,
+    pub cap_over_tenths_pct: Option<i64>,
+    pub dissent_summary: String,
+    pub created_at: String,
+}
+
+/// Command to durably publish a new immutable briefing version (`vN`) while
+/// preserving `v(N-1)` and computing the row-aligned `RebriefComparisonSummaryRecord`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishBriefingVersionCommand {
+    pub room_id: RoomId,
+    pub actor_principal_id: PrincipalId,
+    pub artifact_id: String,
+    pub mandate_artifact_id: String,
+    pub mandate_summary: String,
+    pub risk_band: Option<String>,
+    pub stance_label: String,
+    pub move_summary: String,
+    pub window_label: String,
+    pub cap_breach_summary: String,
+    pub cap_over_tenths_pct: Option<i64>,
+    pub dissent_summary: String,
+    pub now: String,
+}
+
+/// Outcome of publishing a versioned briefing artifact in [`MessageStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishBriefingVersionResult {
+    pub briefing: BriefingVersionRecord,
+    pub comparison: Option<RebriefComparisonSummaryRecord>,
+}
+
+/// Computes a deterministic, row-aligned [`RebriefComparisonSummaryRecord`]
+/// (`v(N-1) -> vN`) matching `contracts/openapi.yaml` without mutating either
+/// briefing record.
+pub fn compute_rebrief_comparison_summary_record(
+    previous: &BriefingVersionRecord,
+    current: &BriefingVersionRecord,
+    created_at: &str,
+) -> Result<RebriefComparisonSummaryRecord, MessageStoreError> {
+    parse_utc_epoch_secs(created_at)?;
+    if previous.room_id != current.room_id {
+        return Err(validation_error(
+            "room_id",
+            "cross_room_comparison",
+            "Re-brief comparison requires both briefings to belong to the same room.",
+        ));
+    }
+    if !is_contract_identifier(&current.room_id)
+        || !is_contract_identifier(&previous.artifact_id)
+        || !is_contract_identifier(&current.artifact_id)
+        || !is_contract_identifier(&current.mandate_artifact_id)
+    {
+        return Err(validation_error(
+            "artifact_id",
+            "invalid_identifier",
+            "Briefing and mandate identifiers must match the contract identifier pattern.",
+        ));
+    }
+    if previous.artifact_id == current.artifact_id {
+        return Err(validation_error(
+            "current_briefing_artifact_id",
+            "duplicate_artifact",
+            "Current briefing artifact identifier must differ from the previous briefing.",
+        ));
+    }
+    if previous.version < 1 || current.version < 2 || current.version <= previous.version {
+        return Err(validation_error(
+            "current_version",
+            "invalid_version_order",
+            "Re-brief comparison requires previous_version >= 1 and current_version >= 2 > previous_version.",
+        ));
+    }
+
+    let comparison_id = derive_rebrief_comparison_id(
+        &current.room_id,
+        &previous.artifact_id,
+        &current.artifact_id,
+        &current.mandate_artifact_id,
+        previous.version,
+        current.version,
+    );
+
+    let rows = vec![
+        build_store_delta_row(
+            RebriefDeltaFieldKey::Mandate,
+            &previous.mandate_summary,
+            &current.mandate_summary,
+            store_mandate_delta_badge(previous.risk_band.as_deref(), current.risk_band.as_deref()),
+        ),
+        build_store_delta_row(
+            RebriefDeltaFieldKey::Stance,
+            &previous.stance_label,
+            &current.stance_label,
+            Some("stance shifted".to_owned()),
+        ),
+        build_store_delta_row(
+            RebriefDeltaFieldKey::Move,
+            &previous.move_summary,
+            &current.move_summary,
+            Some("sizing updated".to_owned()),
+        ),
+        build_store_delta_row(
+            RebriefDeltaFieldKey::Window,
+            &previous.window_label,
+            &current.window_label,
+            Some("timing shifted".to_owned()),
+        ),
+        build_store_delta_row(
+            RebriefDeltaFieldKey::CapBreach,
+            &previous.cap_breach_summary,
+            &current.cap_breach_summary,
+            store_cap_breach_delta_badge(previous.cap_over_tenths_pct, current.cap_over_tenths_pct),
+        ),
+        build_store_delta_row(
+            RebriefDeltaFieldKey::Dissent,
+            &previous.dissent_summary,
+            &current.dissent_summary,
+            Some("dissent updated".to_owned()),
+        ),
+    ];
+
+    Ok(RebriefComparisonSummaryRecord {
+        comparison_id,
+        room_id: current.room_id.clone(),
+        previous_briefing_artifact_id: previous.artifact_id.clone(),
+        current_briefing_artifact_id: current.artifact_id.clone(),
+        previous_version: previous.version,
+        current_version: current.version,
+        mandate_artifact_id: current.mandate_artifact_id.clone(),
+        rows,
+        created_at: created_at.to_owned(),
+    })
 }
 
 // ============================================================================
@@ -1559,6 +1817,533 @@ impl MessageStore {
             .ok_or(MessageStoreError::NotFound)?;
         project_parent_summary(&parent, caller.history_boundary())
     }
+
+    /// Atomically publishes a new immutable briefing version (`vN`), preserving
+    /// every prior briefing artifact (`v(N-1)`) verbatim and persisting a
+    /// server-computed [`RebriefComparisonSummaryRecord`] whenever `v(N-1)` exists.
+    pub async fn publish_briefing_version(
+        &self,
+        command: PublishBriefingVersionCommand,
+    ) -> Result<PublishBriefingVersionResult, MessageStoreError> {
+        let now_epoch = parse_utc_epoch_secs(&command.now)?;
+        if !is_contract_identifier(&command.artifact_id) {
+            return Err(validation_error(
+                "artifact_id",
+                "invalid_identifier",
+                "Briefing artifact identifier must match the contract identifier pattern.",
+            ));
+        }
+        if !is_contract_identifier(&command.mandate_artifact_id) {
+            return Err(validation_error(
+                "mandate_artifact_id",
+                "invalid_identifier",
+                "Mandate artifact identifier must match the contract identifier pattern.",
+            ));
+        }
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let state = load_room_state_tx(&mut tx, &command.room_id).await?;
+        let effective_status = effective_room_status(&state, now_epoch)?;
+        let roster = load_domain_roster_tx(&mut tx, &command.room_id).await?;
+        authorize_sender_for_write(
+            &roster,
+            &command.actor_principal_id,
+            effective_status,
+            RoomAction::InitiateTurn,
+        )?;
+
+        let existing_briefings = load_briefing_versions_tx(&mut tx, &command.room_id).await?;
+        if existing_briefings
+            .iter()
+            .any(|existing| existing.artifact_id == command.artifact_id)
+        {
+            return Err(validation_error(
+                "artifact_id",
+                "duplicate_artifact",
+                "Existing briefing artifacts are immutable and cannot be overwritten.",
+            ));
+        }
+
+        let prior = existing_briefings.last().cloned();
+        let next_version = prior
+            .as_ref()
+            .map(|prev| prev.version.saturating_add(1))
+            .unwrap_or(1);
+
+        let briefing = BriefingVersionRecord {
+            artifact_id: command.artifact_id.clone(),
+            room_id: command.room_id.as_str().to_owned(),
+            version: next_version,
+            mandate_artifact_id: command.mandate_artifact_id.clone(),
+            supersedes_briefing_artifact_id: prior.as_ref().map(|prev| prev.artifact_id.clone()),
+            mandate_summary: bound_delta_chars(
+                command.mandate_summary.trim(),
+                MAX_REBRIEF_DELTA_VALUE_CHARS,
+            ),
+            risk_band: command.risk_band.clone(),
+            stance_label: bound_delta_chars(
+                command.stance_label.trim(),
+                MAX_REBRIEF_DELTA_VALUE_CHARS,
+            ),
+            move_summary: bound_delta_chars(
+                command.move_summary.trim(),
+                MAX_REBRIEF_DELTA_VALUE_CHARS,
+            ),
+            window_label: bound_delta_chars(
+                command.window_label.trim(),
+                MAX_REBRIEF_DELTA_VALUE_CHARS,
+            ),
+            cap_breach_summary: bound_delta_chars(
+                command.cap_breach_summary.trim(),
+                MAX_REBRIEF_DELTA_VALUE_CHARS,
+            ),
+            cap_over_tenths_pct: command.cap_over_tenths_pct,
+            dissent_summary: bound_delta_chars(
+                command.dissent_summary.trim(),
+                MAX_REBRIEF_DELTA_VALUE_CHARS,
+            ),
+            created_at: command.now.clone(),
+        };
+
+        // Insert new briefing immutably without modifying or deleting v(N-1).
+        insert_immutable_room_resource_state(
+            &mut tx,
+            &command.room_id,
+            &briefing.artifact_id,
+            &StoredBriefingVersionEnvelope {
+                kind: REBRIEF_BRIEFING_RESOURCE_KIND.to_owned(),
+                record: briefing.clone(),
+            },
+            &command.now,
+        )
+        .await?;
+
+        let comparison = match prior.as_ref() {
+            Some(prev) => {
+                let summary =
+                    compute_rebrief_comparison_summary_record(prev, &briefing, &command.now)?;
+                insert_immutable_room_resource_state(
+                    &mut tx,
+                    &command.room_id,
+                    &summary.comparison_id,
+                    &StoredRebriefComparisonEnvelope {
+                        kind: REBRIEF_COMPARISON_RESOURCE_KIND.to_owned(),
+                        record: summary.clone(),
+                    },
+                    &command.now,
+                )
+                .await?;
+                Some(summary)
+            }
+            None => None,
+        };
+
+        tx.commit().await?;
+        Ok(PublishBriefingVersionResult {
+            briefing,
+            comparison,
+        })
+    }
+
+    /// Reads one immutable persisted briefing version (`v(N-1)` or `vN`) after
+    /// enforcing room read authorization.
+    pub async fn get_briefing_version(
+        &self,
+        room_id: &RoomId,
+        actor_principal_id: &PrincipalId,
+        artifact_id: &str,
+        now: &str,
+    ) -> Result<BriefingVersionRecord, MessageStoreError> {
+        let now_epoch = parse_utc_epoch_secs(now)?;
+        if !is_contract_identifier(artifact_id) {
+            return Err(validation_error(
+                "artifact_id",
+                "invalid_identifier",
+                "Briefing artifact identifier must match the contract identifier pattern.",
+            ));
+        }
+        let mut conn = self.pool.acquire().await?;
+        authorize_reader_for_room(&mut conn, room_id, actor_principal_id, now_epoch).await?;
+        let versions = load_briefing_versions_tx(&mut conn, room_id).await?;
+        versions
+            .into_iter()
+            .find(|record| record.artifact_id == artifact_id)
+            .ok_or(MessageStoreError::NotFound)
+    }
+
+    /// Lists all immutable briefing versions persisted for a room in ascending
+    /// version order (`v1`, `v2`, ...).
+    pub async fn list_briefing_versions(
+        &self,
+        room_id: &RoomId,
+        actor_principal_id: &PrincipalId,
+        now: &str,
+    ) -> Result<Vec<BriefingVersionRecord>, MessageStoreError> {
+        let now_epoch = parse_utc_epoch_secs(now)?;
+        let mut conn = self.pool.acquire().await?;
+        authorize_reader_for_room(&mut conn, room_id, actor_principal_id, now_epoch).await?;
+        load_briefing_versions_tx(&mut conn, room_id).await
+    }
+
+    /// Lists all persisted [`RebriefComparisonSummaryRecord`] deltas for a room
+    /// in ascending `(previous_version, current_version)` order.
+    pub async fn list_rebrief_comparisons(
+        &self,
+        room_id: &RoomId,
+        actor_principal_id: &PrincipalId,
+        now: &str,
+    ) -> Result<Vec<RebriefComparisonSummaryRecord>, MessageStoreError> {
+        let now_epoch = parse_utc_epoch_secs(now)?;
+        let mut conn = self.pool.acquire().await?;
+        authorize_reader_for_room(&mut conn, room_id, actor_principal_id, now_epoch).await?;
+        load_rebrief_comparisons_tx(&mut conn, room_id).await
+    }
+
+    /// Persists an externally computed [`RebriefComparisonSummaryRecord`]
+    /// (for example from `terminalq-finance` inside `terminalq-api` `T906`)
+    /// after validating all contract bounds and room write authorization.
+    pub async fn persist_rebrief_comparison(
+        &self,
+        room_id: &RoomId,
+        actor_principal_id: &PrincipalId,
+        summary: &RebriefComparisonSummaryRecord,
+        now: &str,
+    ) -> Result<RebriefComparisonSummaryRecord, MessageStoreError> {
+        let now_epoch = parse_utc_epoch_secs(now)?;
+        validate_rebrief_comparison_summary_record(room_id, summary)?;
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let state = load_room_state_tx(&mut tx, room_id).await?;
+        let effective_status = effective_room_status(&state, now_epoch)?;
+        let roster = load_domain_roster_tx(&mut tx, room_id).await?;
+        authorize_sender_for_write(
+            &roster,
+            actor_principal_id,
+            effective_status,
+            RoomAction::InitiateTurn,
+        )?;
+
+        insert_immutable_room_resource_state(
+            &mut tx,
+            room_id,
+            &summary.comparison_id,
+            &StoredRebriefComparisonEnvelope {
+                kind: REBRIEF_COMPARISON_RESOURCE_KIND.to_owned(),
+                record: summary.clone(),
+            },
+            now,
+        )
+        .await?;
+
+        tx.commit().await?;
+        Ok(summary.clone())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredBriefingVersionEnvelope {
+    kind: String,
+    record: BriefingVersionRecord,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredRebriefComparisonEnvelope {
+    kind: String,
+    record: RebriefComparisonSummaryRecord,
+}
+
+async fn authorize_reader_for_room(
+    conn: &mut SqliteConnection,
+    room_id: &RoomId,
+    actor_principal_id: &PrincipalId,
+    now_epoch: u64,
+) -> Result<(), MessageStoreError> {
+    let state = load_room_state_tx(conn, room_id).await?;
+    let effective_status = effective_room_status(&state, now_epoch)?;
+    let roster = load_domain_roster_tx(conn, room_id).await?;
+    let caller = roster
+        .iter()
+        .find(|m| m.principal_id() == actor_principal_id)
+        .ok_or(MessageStoreError::Forbidden)?;
+    caller
+        .authorize(RoomAction::ReadPermittedContent, effective_status)
+        .map_err(|err| match err {
+            terminalq_domain::membership::MembershipError::RoomExpired => {
+                MessageStoreError::RoomExpired
+            }
+            _ => MessageStoreError::Forbidden,
+        })
+}
+
+async fn insert_immutable_room_resource_state<T: Serialize>(
+    tx: &mut Transaction<'_, sqlx::Sqlite>,
+    room_id: &RoomId,
+    resource_id: &str,
+    envelope: &T,
+    now: &str,
+) -> Result<(), MessageStoreError> {
+    let already_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM resource_states WHERE resource_id = ? AND room_id = ?)",
+    )
+    .bind(resource_id)
+    .bind(room_id.as_str())
+    .fetch_one(&mut **tx)
+    .await?;
+    if already_exists {
+        return Err(validation_error(
+            "artifact_id",
+            "duplicate_artifact",
+            "Immutable artifact already exists and cannot be overwritten.",
+        ));
+    }
+
+    ensure_room_scoped_resource(tx, room_id, resource_id, now).await?;
+    let state_json = serde_json::to_string(envelope)
+        .map_err(|_| MessageStoreError::CorruptData("failed to serialize rebrief resource"))?;
+    sqlx::query(
+        "INSERT INTO resource_states (resource_id, room_id, revision, state_json, updated_at) \
+         VALUES (?, ?, 1, ?, ?)",
+    )
+    .bind(resource_id)
+    .bind(room_id.as_str())
+    .bind(state_json)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn load_briefing_versions_tx(
+    conn: &mut SqliteConnection,
+    room_id: &RoomId,
+) -> Result<Vec<BriefingVersionRecord>, MessageStoreError> {
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT state_json FROM resource_states WHERE room_id = ?")
+            .bind(room_id.as_str())
+            .fetch_all(conn)
+            .await?;
+    let mut versions = Vec::new();
+    for raw in rows {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if value.get("kind").and_then(serde_json::Value::as_str)
+            != Some(REBRIEF_BRIEFING_RESOURCE_KIND)
+        {
+            continue;
+        }
+        let envelope: StoredBriefingVersionEnvelope = serde_json::from_value(value)
+            .map_err(|_| MessageStoreError::CorruptData("corrupt briefing version record"))?;
+        versions.push(envelope.record);
+    }
+    versions.sort_by(|a, b| {
+        a.version
+            .cmp(&b.version)
+            .then_with(|| a.artifact_id.cmp(&b.artifact_id))
+    });
+    Ok(versions)
+}
+
+async fn load_rebrief_comparisons_tx(
+    conn: &mut SqliteConnection,
+    room_id: &RoomId,
+) -> Result<Vec<RebriefComparisonSummaryRecord>, MessageStoreError> {
+    let rows: Vec<String> =
+        sqlx::query_scalar("SELECT state_json FROM resource_states WHERE room_id = ?")
+            .bind(room_id.as_str())
+            .fetch_all(conn)
+            .await?;
+    let mut summaries = Vec::new();
+    for raw in rows {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if value.get("kind").and_then(serde_json::Value::as_str)
+            != Some(REBRIEF_COMPARISON_RESOURCE_KIND)
+        {
+            continue;
+        }
+        let envelope: StoredRebriefComparisonEnvelope = serde_json::from_value(value)
+            .map_err(|_| MessageStoreError::CorruptData("corrupt rebrief comparison record"))?;
+        summaries.push(envelope.record);
+    }
+    summaries.sort_by(|a, b| {
+        a.previous_version
+            .cmp(&b.previous_version)
+            .then_with(|| a.current_version.cmp(&b.current_version))
+            .then_with(|| a.comparison_id.cmp(&b.comparison_id))
+    });
+    Ok(summaries)
+}
+
+fn validate_rebrief_comparison_summary_record(
+    room_id: &RoomId,
+    summary: &RebriefComparisonSummaryRecord,
+) -> Result<(), MessageStoreError> {
+    if summary.room_id != room_id.as_str() {
+        return Err(validation_error(
+            "room_id",
+            "room_mismatch",
+            "Re-brief comparison summary room_id must match the target room.",
+        ));
+    }
+    if !is_contract_identifier(&summary.comparison_id)
+        || !is_contract_identifier(&summary.previous_briefing_artifact_id)
+        || !is_contract_identifier(&summary.current_briefing_artifact_id)
+        || !is_contract_identifier(&summary.mandate_artifact_id)
+    {
+        return Err(validation_error(
+            "comparison_id",
+            "invalid_identifier",
+            "Comparison and artifact identifiers must match the contract identifier pattern.",
+        ));
+    }
+    if summary.previous_briefing_artifact_id == summary.current_briefing_artifact_id {
+        return Err(validation_error(
+            "current_briefing_artifact_id",
+            "duplicate_artifact",
+            "Current briefing artifact identifier must differ from the previous briefing.",
+        ));
+    }
+    if summary.previous_version < 1
+        || summary.current_version < 2
+        || summary.current_version <= summary.previous_version
+    {
+        return Err(validation_error(
+            "current_version",
+            "invalid_version_order",
+            "Re-brief comparison requires previous_version >= 1 and current_version >= 2 > previous_version.",
+        ));
+    }
+    if summary.rows.is_empty() || summary.rows.len() > 12 {
+        return Err(validation_error(
+            "rows",
+            "invalid_length",
+            "Re-brief comparison must contain between 1 and 12 delta rows.",
+        ));
+    }
+    parse_utc_epoch_secs(&summary.created_at)?;
+    for row in &summary.rows {
+        let label_len = row.field_label.chars().count();
+        if label_len == 0 || label_len > MAX_REBRIEF_DELTA_LABEL_CHARS {
+            return Err(validation_error(
+                "rows.field_label",
+                "invalid_length",
+                "Delta row label must be between 1 and 64 characters.",
+            ));
+        }
+        if row.previous_value.chars().count() > MAX_REBRIEF_DELTA_VALUE_CHARS
+            || row.current_value.chars().count() > MAX_REBRIEF_DELTA_VALUE_CHARS
+        {
+            return Err(validation_error(
+                "rows.value",
+                "invalid_length",
+                "Delta row values must be at most 400 characters.",
+            ));
+        }
+        if let Some(badge) = row.delta_badge.as_deref() {
+            if badge.chars().count() > MAX_REBRIEF_DELTA_BADGE_CHARS {
+                return Err(validation_error(
+                    "rows.delta_badge",
+                    "invalid_length",
+                    "Delta row badge must be at most 32 characters.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_store_delta_row(
+    field_key: RebriefDeltaFieldKey,
+    previous_raw: &str,
+    current_raw: &str,
+    changed_badge: Option<String>,
+) -> RebriefDeltaRowRecord {
+    let previous_value = bound_delta_chars(previous_raw.trim(), MAX_REBRIEF_DELTA_VALUE_CHARS);
+    let current_value = bound_delta_chars(current_raw.trim(), MAX_REBRIEF_DELTA_VALUE_CHARS);
+    let changed = previous_value != current_value;
+    let delta_badge = if changed {
+        changed_badge.map(|badge| bound_delta_chars(badge.trim(), MAX_REBRIEF_DELTA_BADGE_CHARS))
+    } else {
+        None
+    };
+    RebriefDeltaRowRecord {
+        field_key,
+        field_label: field_key.label().to_owned(),
+        previous_value,
+        current_value,
+        changed,
+        delta_badge,
+    }
+}
+
+fn store_mandate_delta_badge(prev_band: Option<&str>, curr_band: Option<&str>) -> Option<String> {
+    let cap_rank = |band: &str| match band {
+        "conservative" => Some(10_u8),
+        "balanced" => Some(15_u8),
+        "active" => Some(22_u8),
+        _ => None,
+    };
+    match (prev_band.and_then(cap_rank), curr_band.and_then(cap_rank)) {
+        (Some(prev_cap), Some(curr_cap)) if curr_cap < prev_cap => Some("tighter cap".to_owned()),
+        (Some(prev_cap), Some(curr_cap)) if curr_cap > prev_cap => Some("wider cap".to_owned()),
+        _ => Some("mandate updated".to_owned()),
+    }
+}
+
+fn store_cap_breach_delta_badge(prev: Option<i64>, curr: Option<i64>) -> Option<String> {
+    match (prev, curr) {
+        (Some(p), Some(c)) if c != p => {
+            let delta = c.saturating_sub(p);
+            let abs = delta.unsigned_abs();
+            let whole = abs / 10;
+            let tenths = abs % 10;
+            let formatted = if delta >= 0 {
+                format!("+{whole}.{tenths} pts")
+            } else {
+                format!("{MINUS_SIGN}{whole}.{tenths} pts")
+            };
+            Some(formatted)
+        }
+        _ => Some("cap status shifted".to_owned()),
+    }
+}
+
+fn bound_delta_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_owned();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut truncated: String = value.chars().take(max_chars.saturating_sub(1)).collect();
+    truncated.push('…');
+    truncated
+}
+
+fn derive_rebrief_comparison_id(
+    room_id: &str,
+    previous_briefing_artifact_id: &str,
+    current_briefing_artifact_id: &str,
+    mandate_artifact_id: &str,
+    previous_version: u64,
+    current_version: u64,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"terminalq:rebrief_comparison:v1\0");
+    hasher.update(room_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(previous_briefing_artifact_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(current_briefing_artifact_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(mandate_artifact_id.as_bytes());
+    let digest = hasher.finalize();
+    format!(
+        "cmp_v{previous_version}_v{current_version}_{}",
+        encode_hex(&digest[..8])
+    )
 }
 
 // ============================================================================

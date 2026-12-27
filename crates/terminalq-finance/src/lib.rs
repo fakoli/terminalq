@@ -123,10 +123,13 @@ pub use preset::{
     validate_activity_len,
 };
 pub use scenarios::{
-    DispatchStance, DissentLabel, EvidenceSourceKind, LinkedDissent, ParticipantActivity,
-    PromptResolution, ResolvedDispatch, ResolvedLede, ResolvedScenario, ScenarioId, ScopeFallback,
-    SourceRef, VerdictStrip, build_scope_fallback, match_synthetic_prompt, resolve_all_nine_cells,
-    resolve_prompt, resolve_scenario,
+    DispatchStance, DissentLabel, EvidenceSourceKind, LinkedDissent, MAX_REBRIEF_DELTA_BADGE_CHARS,
+    MAX_REBRIEF_DELTA_LABEL_CHARS, MAX_REBRIEF_DELTA_VALUE_CHARS, ParticipantActivity,
+    PromptResolution, RebriefBriefingFields, RebriefComparisonMetadata, RebriefComparisonSummary,
+    RebriefDeltaFieldKey, RebriefDeltaRow, ResolvedDispatch, ResolvedLede, ResolvedScenario,
+    ScenarioId, ScopeFallback, SourceRef, VerdictStrip, build_scope_fallback,
+    compute_rebrief_comparison_summary, compute_scenario_rebrief_comparison,
+    match_synthetic_prompt, resolve_all_nine_cells, resolve_prompt, resolve_scenario,
 };
 pub use valuation::{
     AssetClass, HoldingInput, ValuedHolding, ValuedPortfolio, demo_holdings, format_approx_usd_50,

@@ -21,7 +21,8 @@ use crate::preset::{
     night_wire_specialist_remits, night_wire_starters, validate_activity_len,
 };
 use crate::valuation::{
-    ValuedPortfolio, format_tenths_pct, format_unsigned_pts, format_usd_cents, value_demo_book,
+    ValuedPortfolio, format_signed_pts, format_tenths_pct, format_unsigned_pts, format_usd_cents,
+    value_demo_book,
 };
 use crate::{FinanceError, MINUS_SIGN};
 
@@ -984,4 +985,556 @@ fn render_template(template: &str, vars: &BTreeMap<&str, String>) -> Result<Stri
         });
     }
     Ok(rendered)
+}
+
+// ============================================================================
+// Row-aligned mandate re-brief comparison (`RebriefComparisonSummary`, R006)
+// ============================================================================
+
+/// Maximum character length for `RebriefDeltaRow.field_label` (`contracts/openapi.yaml`).
+pub const MAX_REBRIEF_DELTA_LABEL_CHARS: usize = 64;
+
+/// Maximum character length for `RebriefDeltaRow.previous_value` and `current_value`.
+pub const MAX_REBRIEF_DELTA_VALUE_CHARS: usize = 400;
+
+/// Maximum character length for `RebriefDeltaRow.delta_badge`.
+pub const MAX_REBRIEF_DELTA_BADGE_CHARS: usize = 32;
+
+const MAX_CONTRACT_IDENTIFIER_BYTES: usize = 128;
+
+/// Closed `RebriefDeltaRow.field_key` vocabulary from `contracts/openapi.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RebriefDeltaFieldKey {
+    Mandate,
+    Stance,
+    Move,
+    Window,
+    CapBreach,
+    Dissent,
+}
+
+impl RebriefDeltaFieldKey {
+    /// Canonical row order rendered in inline re-brief comparison tables.
+    pub const ALL: [Self; 6] = [
+        Self::Mandate,
+        Self::Stance,
+        Self::Move,
+        Self::Window,
+        Self::CapBreach,
+        Self::Dissent,
+    ];
+
+    /// Wire string matching `components.schemas.RebriefDeltaRow.properties.field_key`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mandate => "mandate",
+            Self::Stance => "stance",
+            Self::Move => "move",
+            Self::Window => "window",
+            Self::CapBreach => "cap_breach",
+            Self::Dissent => "dissent",
+        }
+    }
+
+    /// Human-readable row label bounded well within `MAX_REBRIEF_DELTA_LABEL_CHARS`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Mandate => "Mandate",
+            Self::Stance => "Stance",
+            Self::Move => "Move",
+            Self::Window => "Window",
+            Self::CapBreach => "Cap breach",
+            Self::Dissent => "Dissent",
+        }
+    }
+}
+
+/// One row in a side-by-side mandate re-brief comparison table matching
+/// `components.schemas.RebriefDeltaRow` in `contracts/openapi.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RebriefDeltaRow {
+    pub field_key: RebriefDeltaFieldKey,
+    pub field_label: String,
+    pub previous_value: String,
+    pub current_value: String,
+    pub changed: bool,
+    pub delta_badge: Option<String>,
+}
+
+/// Server-computed non-destructive `v(N-1) -> vN` mandate re-brief delta matching
+/// `components.schemas.RebriefComparisonSummary` in `contracts/openapi.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RebriefComparisonSummary {
+    pub comparison_id: String,
+    pub room_id: String,
+    pub previous_briefing_artifact_id: String,
+    pub current_briefing_artifact_id: String,
+    pub previous_version: u64,
+    pub current_version: u64,
+    pub mandate_artifact_id: String,
+    pub rows: Vec<RebriefDeltaRow>,
+    pub created_at: String,
+}
+
+impl RebriefComparisonSummary {
+    /// Looks up a delta row by its closed `field_key`.
+    pub fn row(&self, field_key: RebriefDeltaFieldKey) -> Option<&RebriefDeltaRow> {
+        self.rows.iter().find(|row| row.field_key == field_key)
+    }
+
+    /// Returns all `field_key` entries whose value changed between `v(N-1)` and `vN`.
+    pub fn changed_field_keys(&self) -> Vec<RebriefDeltaFieldKey> {
+        self.rows
+            .iter()
+            .filter(|row| row.changed)
+            .map(|row| row.field_key)
+            .collect()
+    }
+
+    /// True when at least one row changed between `v(N-1)` and `vN`.
+    pub fn has_changes(&self) -> bool {
+        self.rows.iter().any(|row| row.changed)
+    }
+}
+
+/// Normalized per-briefing fields compared across `v(N-1) -> vN` re-briefings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebriefBriefingFields {
+    pub mandate_summary: String,
+    pub risk_band: Option<RiskBand>,
+    pub stance_label: String,
+    pub move_summary: String,
+    pub window_label: String,
+    pub cap_breach_summary: String,
+    pub cap_over_tenths_pct: Option<i64>,
+    pub dissent_summary: String,
+}
+
+impl RebriefBriefingFields {
+    /// Extracts normalized comparison fields from a deterministic [`ResolvedScenario`].
+    pub fn from_resolved_scenario(scenario: &ResolvedScenario) -> Self {
+        let cap_breach_summary = scenario
+            .cap_evaluation
+            .book_cap_status
+            .as_ref()
+            .map(|status| status.text.clone())
+            .unwrap_or_else(|| "Within cap".to_string());
+        let cap_over_tenths_pct = scenario
+            .cap_evaluation
+            .primary_breach
+            .as_ref()
+            .map(|breach| breach.over_tenths_pct);
+        Self {
+            mandate_summary: scenario.mandate_summary.clone(),
+            risk_band: Some(scenario.mandate.risk_band),
+            stance_label: scenario.lede.verdict.stance_label.clone(),
+            move_summary: scenario.lede.verdict.move_summary.clone(),
+            window_label: scenario.lede.verdict.window_label.clone(),
+            cap_breach_summary,
+            cap_over_tenths_pct,
+            dissent_summary: scenario.lede.dissent.summary_line.clone(),
+        }
+    }
+}
+
+/// Identifying metadata for computing a [`RebriefComparisonSummary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RebriefComparisonMetadata<'a> {
+    pub comparison_id: Option<&'a str>,
+    pub room_id: &'a str,
+    pub previous_briefing_artifact_id: &'a str,
+    pub current_briefing_artifact_id: &'a str,
+    pub previous_version: u64,
+    pub current_version: u64,
+    pub mandate_artifact_id: &'a str,
+    pub created_at: &'a str,
+}
+
+/// Computes a deterministic, row-aligned [`RebriefComparisonSummary`] (`v(N-1) -> vN`)
+/// conforming to `contracts/openapi.yaml` without mutating either input briefing.
+pub fn compute_rebrief_comparison_summary(
+    meta: &RebriefComparisonMetadata<'_>,
+    previous: &RebriefBriefingFields,
+    current: &RebriefBriefingFields,
+) -> Result<RebriefComparisonSummary, FinanceError> {
+    validate_contract_identifier("room_id", meta.room_id)?;
+    validate_contract_identifier(
+        "previous_briefing_artifact_id",
+        meta.previous_briefing_artifact_id,
+    )?;
+    validate_contract_identifier(
+        "current_briefing_artifact_id",
+        meta.current_briefing_artifact_id,
+    )?;
+    validate_contract_identifier("mandate_artifact_id", meta.mandate_artifact_id)?;
+    if meta.previous_briefing_artifact_id == meta.current_briefing_artifact_id {
+        return Err(FinanceError::FixtureIntegrity {
+            detail: "previous_briefing_artifact_id and current_briefing_artifact_id must differ"
+                .to_string(),
+        });
+    }
+    if meta.previous_version < 1 {
+        return Err(FinanceError::FixtureIntegrity {
+            detail: "previous_version must be at least 1".to_string(),
+        });
+    }
+    if meta.current_version < 2 || meta.current_version <= meta.previous_version {
+        return Err(FinanceError::FixtureIntegrity {
+            detail: format!(
+                "current_version ({}) must be >= 2 and greater than previous_version ({})",
+                meta.current_version, meta.previous_version
+            ),
+        });
+    }
+    if !is_utc_timestamp(meta.created_at) {
+        return Err(FinanceError::FixtureIntegrity {
+            detail: "created_at must be a canonical UTC RFC 3339 timestamp ending in Z".to_string(),
+        });
+    }
+
+    let comparison_id = match meta.comparison_id {
+        Some(explicit) => {
+            validate_contract_identifier("comparison_id", explicit)?;
+            explicit.to_string()
+        }
+        None => derive_comparison_id(
+            meta.room_id,
+            meta.previous_briefing_artifact_id,
+            meta.current_briefing_artifact_id,
+            meta.mandate_artifact_id,
+            meta.previous_version,
+            meta.current_version,
+        ),
+    };
+
+    let rows = vec![
+        build_delta_row(
+            RebriefDeltaFieldKey::Mandate,
+            &previous.mandate_summary,
+            &current.mandate_summary,
+            mandate_delta_badge(previous.risk_band, current.risk_band),
+        ),
+        build_delta_row(
+            RebriefDeltaFieldKey::Stance,
+            &previous.stance_label,
+            &current.stance_label,
+            Some("stance shifted".to_string()),
+        ),
+        build_delta_row(
+            RebriefDeltaFieldKey::Move,
+            &previous.move_summary,
+            &current.move_summary,
+            Some("sizing updated".to_string()),
+        ),
+        build_delta_row(
+            RebriefDeltaFieldKey::Window,
+            &previous.window_label,
+            &current.window_label,
+            Some("timing shifted".to_string()),
+        ),
+        build_delta_row(
+            RebriefDeltaFieldKey::CapBreach,
+            &previous.cap_breach_summary,
+            &current.cap_breach_summary,
+            cap_breach_delta_badge(previous.cap_over_tenths_pct, current.cap_over_tenths_pct),
+        ),
+        build_delta_row(
+            RebriefDeltaFieldKey::Dissent,
+            &previous.dissent_summary,
+            &current.dissent_summary,
+            Some("dissent updated".to_string()),
+        ),
+    ];
+
+    Ok(RebriefComparisonSummary {
+        comparison_id,
+        room_id: meta.room_id.to_string(),
+        previous_briefing_artifact_id: meta.previous_briefing_artifact_id.to_string(),
+        current_briefing_artifact_id: meta.current_briefing_artifact_id.to_string(),
+        previous_version: meta.previous_version,
+        current_version: meta.current_version,
+        mandate_artifact_id: meta.mandate_artifact_id.to_string(),
+        rows,
+        created_at: meta.created_at.to_string(),
+    })
+}
+
+/// Computes a deterministic [`RebriefComparisonSummary`] directly from two resolved
+/// Night Wire scenarios (`v(N-1)` and `vN`).
+pub fn compute_scenario_rebrief_comparison(
+    meta: &RebriefComparisonMetadata<'_>,
+    previous: &ResolvedScenario,
+    current: &ResolvedScenario,
+) -> Result<RebriefComparisonSummary, FinanceError> {
+    let prev_fields = RebriefBriefingFields::from_resolved_scenario(previous);
+    let curr_fields = RebriefBriefingFields::from_resolved_scenario(current);
+    compute_rebrief_comparison_summary(meta, &prev_fields, &curr_fields)
+}
+
+fn build_delta_row(
+    field_key: RebriefDeltaFieldKey,
+    previous_raw: &str,
+    current_raw: &str,
+    changed_badge: Option<String>,
+) -> RebriefDeltaRow {
+    let previous_value = bound_chars(previous_raw.trim(), MAX_REBRIEF_DELTA_VALUE_CHARS);
+    let current_value = bound_chars(current_raw.trim(), MAX_REBRIEF_DELTA_VALUE_CHARS);
+    let changed = previous_value != current_value;
+    let delta_badge = if changed {
+        changed_badge.map(|badge| bound_chars(badge.trim(), MAX_REBRIEF_DELTA_BADGE_CHARS))
+    } else {
+        None
+    };
+    RebriefDeltaRow {
+        field_key,
+        field_label: field_key.label().to_string(),
+        previous_value,
+        current_value,
+        changed,
+        delta_badge,
+    }
+}
+
+fn mandate_delta_badge(prev: Option<RiskBand>, curr: Option<RiskBand>) -> Option<String> {
+    match (prev, curr) {
+        (Some(p), Some(c)) if c.cap_pct() < p.cap_pct() => Some("tighter cap".to_string()),
+        (Some(p), Some(c)) if c.cap_pct() > p.cap_pct() => Some("wider cap".to_string()),
+        _ => Some("mandate updated".to_string()),
+    }
+}
+
+fn cap_breach_delta_badge(prev: Option<i64>, curr: Option<i64>) -> Option<String> {
+    match (prev, curr) {
+        (Some(p), Some(c)) if c != p => Some(format_signed_pts(c.saturating_sub(p))),
+        _ => Some("cap status shifted".to_string()),
+    }
+}
+
+fn bound_chars(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut truncated: String = value.chars().take(max_chars.saturating_sub(1)).collect();
+    truncated.push('…');
+    truncated
+}
+
+fn validate_contract_identifier(field: &'static str, value: &str) -> Result<(), FinanceError> {
+    if value.is_empty() {
+        return Err(FinanceError::EmptyField { field });
+    }
+    if value.len() > MAX_CONTRACT_IDENTIFIER_BYTES {
+        return Err(FinanceError::FixtureIntegrity {
+            detail: format!("{field} exceeds maximum identifier length"),
+        });
+    }
+    let Some((prefix, suffix)) = value.split_once('_') else {
+        return Err(FinanceError::FixtureIntegrity {
+            detail: format!("{field} must match contract identifier pattern"),
+        });
+    };
+    let valid_prefix = prefix
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase())
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let valid_suffix = suffix
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && suffix.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        });
+    if !valid_prefix || !valid_suffix {
+        return Err(FinanceError::FixtureIntegrity {
+            detail: format!("{field} must match contract identifier pattern"),
+        });
+    }
+    Ok(())
+}
+
+fn is_utc_timestamp(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 20
+        && bytes.get(4) == Some(&b'-')
+        && bytes.get(7) == Some(&b'-')
+        && bytes.get(10) == Some(&b'T')
+        && bytes.get(13) == Some(&b':')
+        && bytes.get(16) == Some(&b':')
+        && bytes.last() == Some(&b'Z')
+}
+
+fn derive_comparison_id(
+    room_id: &str,
+    previous_briefing_artifact_id: &str,
+    current_briefing_artifact_id: &str,
+    mandate_artifact_id: &str,
+    previous_version: u64,
+    current_version: u64,
+) -> String {
+    // Deterministic FNV-1a 64-bit hash keeps `terminalq-finance` dependency-free
+    // while producing unique, contract-identifier-safe `cmp_*` IDs.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [
+        "terminalq:rebrief_comparison:v1",
+        room_id,
+        previous_briefing_artifact_id,
+        current_briefing_artifact_id,
+        mandate_artifact_id,
+    ] {
+        for byte in part.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("cmp_v{previous_version}_v{current_version}_{hash:016x}")
+}
+
+#[cfg(test)]
+mod rebrief_comparison_tests {
+    use super::*;
+
+    #[test]
+    fn risk_band_change_computes_row_aligned_rebrief_comparison_summary() {
+        let v1 = resolve_scenario(
+            ScenarioId::AaplEarnings,
+            MandateConfig::new(RiskBand::Balanced, Horizon::TenYear, Coverage::UsDm),
+        )
+        .expect("resolve balanced v1");
+        let v2 = resolve_scenario(
+            ScenarioId::AaplEarnings,
+            MandateConfig::new(RiskBand::Conservative, Horizon::TenYear, Coverage::UsDm),
+        )
+        .expect("resolve conservative v2");
+
+        let meta = RebriefComparisonMetadata {
+            comparison_id: None,
+            room_id: "room_night_wire",
+            previous_briefing_artifact_id: "brief_nw_0001",
+            current_briefing_artifact_id: "brief_nw_0002",
+            previous_version: 1,
+            current_version: 2,
+            mandate_artifact_id: "mandate_nw_0002",
+            created_at: "2026-12-22T22:45:00Z",
+        };
+        let summary =
+            compute_scenario_rebrief_comparison(&meta, &v1, &v2).expect("compute comparison");
+
+        assert!(summary.comparison_id.starts_with("cmp_v1_v2_"));
+        assert_eq!(summary.room_id, "room_night_wire");
+        assert_eq!(summary.previous_briefing_artifact_id, "brief_nw_0001");
+        assert_eq!(summary.current_briefing_artifact_id, "brief_nw_0002");
+        assert_eq!(summary.previous_version, 1);
+        assert_eq!(summary.current_version, 2);
+        assert_eq!(summary.mandate_artifact_id, "mandate_nw_0002");
+        assert_eq!(summary.rows.len(), 6);
+        assert!(summary.has_changes());
+
+        let mandate_row = summary
+            .row(RebriefDeltaFieldKey::Mandate)
+            .expect("mandate row");
+        assert!(mandate_row.changed);
+        assert_eq!(mandate_row.previous_value, v1.mandate_summary);
+        assert_eq!(mandate_row.current_value, v2.mandate_summary);
+        assert_eq!(mandate_row.delta_badge.as_deref(), Some("tighter cap"));
+
+        let stance_row = summary
+            .row(RebriefDeltaFieldKey::Stance)
+            .expect("stance row");
+        assert!(stance_row.changed);
+        assert_eq!(stance_row.previous_value, v1.lede.verdict.stance_label);
+        assert_eq!(stance_row.current_value, v2.lede.verdict.stance_label);
+
+        let cap_row = summary
+            .row(RebriefDeltaFieldKey::CapBreach)
+            .expect("cap_breach row");
+        assert!(cap_row.changed);
+        assert_eq!(cap_row.delta_badge.as_deref(), Some("+5.0 pts"));
+
+        // Verify deterministic repeat and exact OpenAPI JSON keys.
+        let summary_repeat =
+            compute_scenario_rebrief_comparison(&meta, &v1, &v2).expect("repeat comparison");
+        assert_eq!(summary, summary_repeat);
+        let serialized = serde_json::to_value(&summary).expect("serialize summary");
+        assert_eq!(serialized["rows"][0]["field_key"], "mandate");
+        assert_eq!(serialized["rows"][4]["field_key"], "cap_breach");
+    }
+
+    #[test]
+    fn horizon_only_change_marks_only_changed_rows_and_preserves_unchanged_badges_null() {
+        let v1 = resolve_scenario(
+            ScenarioId::AaplEarnings,
+            MandateConfig::new(RiskBand::Balanced, Horizon::TenYear, Coverage::UsDm),
+        )
+        .expect("resolve 10y");
+        let v2 = resolve_scenario(
+            ScenarioId::AaplEarnings,
+            MandateConfig::new(RiskBand::Balanced, Horizon::FiveYear, Coverage::UsDm),
+        )
+        .expect("resolve 5y");
+
+        let meta = RebriefComparisonMetadata {
+            comparison_id: Some("cmp_nw_horizon_v1_v2"),
+            room_id: "room_night_wire",
+            previous_briefing_artifact_id: "brief_nw_0001",
+            current_briefing_artifact_id: "brief_nw_0002",
+            previous_version: 1,
+            current_version: 2,
+            mandate_artifact_id: "mandate_nw_0002",
+            created_at: "2026-12-22T22:46:00Z",
+        };
+        let summary = compute_scenario_rebrief_comparison(&meta, &v1, &v2).expect("comparison");
+        assert_eq!(summary.comparison_id, "cmp_nw_horizon_v1_v2");
+
+        let mandate_row = summary
+            .row(RebriefDeltaFieldKey::Mandate)
+            .expect("mandate row");
+        assert!(mandate_row.changed);
+        assert_eq!(mandate_row.delta_badge.as_deref(), Some("mandate updated"));
+
+        let stance_row = summary
+            .row(RebriefDeltaFieldKey::Stance)
+            .expect("stance row");
+        assert!(!stance_row.changed);
+        assert_eq!(stance_row.delta_badge, None);
+    }
+
+    #[test]
+    fn invalid_versions_or_duplicate_briefing_ids_fail_closed() {
+        let v1 = resolve_scenario(ScenarioId::AaplEarnings, MandateConfig::default())
+            .expect("resolve v1");
+        let bad_version = RebriefComparisonMetadata {
+            comparison_id: None,
+            room_id: "room_night_wire",
+            previous_briefing_artifact_id: "brief_nw_0001",
+            current_briefing_artifact_id: "brief_nw_0002",
+            previous_version: 2,
+            current_version: 2,
+            mandate_artifact_id: "mandate_nw_0002",
+            created_at: "2026-12-22T22:46:00Z",
+        };
+        assert!(compute_scenario_rebrief_comparison(&bad_version, &v1, &v1).is_err());
+
+        let same_artifact = RebriefComparisonMetadata {
+            comparison_id: None,
+            room_id: "room_night_wire",
+            previous_briefing_artifact_id: "brief_nw_0001",
+            current_briefing_artifact_id: "brief_nw_0001",
+            previous_version: 1,
+            current_version: 2,
+            mandate_artifact_id: "mandate_nw_0002",
+            created_at: "2026-12-22T22:46:00Z",
+        };
+        assert!(compute_scenario_rebrief_comparison(&same_artifact, &v1, &v1).is_err());
+    }
 }
