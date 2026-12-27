@@ -191,7 +191,14 @@ mod tests {
     fn cargo_metadata() -> serde_json::Value {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let output = Command::new("cargo")
-            .args(["metadata", "--format-version", "1", "--locked", "--offline"])
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--no-deps",
+                "--locked",
+                "--offline",
+            ])
             .current_dir(manifest_dir)
             .output()
             .expect("cargo metadata must be runnable from the workspace");
