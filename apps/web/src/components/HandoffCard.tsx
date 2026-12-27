@@ -29,6 +29,7 @@ export interface HandoffCardData {
 export interface HandoffCardProps {
   readonly handoff: HandoffCardData;
   readonly participantsById?: Readonly<Record<string, HandoffPrincipalSummary>>;
+  readonly maxHandoffHops?: number | null;
   readonly idPrefix?: string;
   readonly onSelectMessage?: (contributionId: string) => void;
   readonly onSelectResult?: (contributionId: string) => void;
@@ -38,7 +39,8 @@ const CARD_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-card-bg)",
   color: "var(--nw-bone)",
   border: "1px solid var(--nw-hairline)",
-  borderLeft: "3px solid var(--nw-amber)",
+  borderLeft: "3px solid var(--nw-system-blue)",
+  borderRadius: "var(--nw-radius)",
   padding: "var(--nw-space-md)",
   display: "flex",
   flexDirection: "column",
@@ -154,9 +156,21 @@ function resolvePrincipalLabel(
   return found.handle ? `${found.display_name} (${found.handle})` : found.display_name;
 }
 
+function resolvePrincipalShortName(
+  principalId: string,
+  participantsById?: Readonly<Record<string, HandoffPrincipalSummary>>,
+): string {
+  const found =
+    participantsById && Object.hasOwn(participantsById, principalId)
+      ? participantsById[principalId]
+      : undefined;
+  return found ? found.display_name : principalId;
+}
+
 export function HandoffCard({
   handoff,
   participantsById,
+  maxHandoffHops = null,
   idPrefix,
   onSelectMessage,
   onSelectResult,
@@ -165,7 +179,13 @@ export function HandoffCard({
   const headingId = `${idPrefix ? `${idPrefix}-` : ""}handoff-heading-${handoff.handoff_id}`;
   const requesterLabel = resolvePrincipalLabel(handoff.requester_principal_id, participantsById);
   const targetLabel = resolvePrincipalLabel(handoff.target_principal_id, participantsById);
+  const requesterShort = resolvePrincipalShortName(handoff.requester_principal_id, participantsById);
+  const targetShort = resolvePrincipalShortName(handoff.target_principal_id, participantsById);
   const statusWords = formatHandoffStatus(handoff.status);
+  const depthLabel =
+    typeof maxHandoffHops === "number" && maxHandoffHops > 0
+      ? `HANDOFF · DEPTH ${handoff.hop_depth}/${maxHandoffHops}`
+      : `Handoff · Hop ${handoff.hop_depth}`;
 
   return (
     <article
@@ -182,14 +202,27 @@ export function HandoffCard({
             margin: 0,
             fontFamily: "var(--nw-font-mono)",
             fontSize: "var(--nw-size-data)",
-            color: "var(--nw-amber)",
+            color: isRejected ? "var(--nw-dissent-red)" : "var(--nw-system-blue)",
             letterSpacing: "0.06em",
             textTransform: "uppercase",
           }}
         >
-          Handoff · Hop {handoff.hop_depth}
+          {depthLabel}
         </h4>
         <span style={statusBadgeStyle(handoff.status)}>{statusWords}</span>
+      </div>
+
+      <div
+        style={{
+          fontFamily: "var(--nw-font-ui)",
+          fontSize: "var(--nw-size-compact)",
+          fontWeight: 600,
+          color: "var(--nw-bone)",
+          overflowWrap: "anywhere",
+        }}
+        data-handoff-route="true"
+      >
+        {requesterShort} → {targetShort}
       </div>
 
       <p
