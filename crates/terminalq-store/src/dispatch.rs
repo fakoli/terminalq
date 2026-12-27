@@ -265,6 +265,7 @@ fn now_utc_rfc3339() -> String {
 pub struct DispatchFaultInjector {
     remaining_reads: Arc<AtomicUsize>,
     remaining_polls: Arc<AtomicUsize>,
+    remaining_sequence_mismatches: Arc<AtomicUsize>,
 }
 
 impl DispatchFaultInjector {
@@ -286,6 +287,18 @@ impl DispatchFaultInjector {
         self.remaining_polls.load(Ordering::Acquire)
     }
 
+    /// Forces the next `count` dispatched events to enter the
+    /// `event.room_sequence() != cursor + 1` sequence-mismatch failure branch
+    /// (`F004`, `D002`).
+    pub fn fail_next_sequence_mismatches(&self, count: usize) {
+        self.remaining_sequence_mismatches
+            .store(count, Ordering::Release);
+    }
+
+    pub fn remaining_sequence_mismatches(&self) -> usize {
+        self.remaining_sequence_mismatches.load(Ordering::Acquire)
+    }
+
     fn consume_read_failure(&self) -> bool {
         self.remaining_reads
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
@@ -296,6 +309,14 @@ impl DispatchFaultInjector {
 
     fn consume_poll_failure(&self) -> bool {
         self.remaining_polls
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+    }
+
+    fn consume_sequence_mismatch_failure(&self) -> bool {
+        self.remaining_sequence_mismatches
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
                 remaining.checked_sub(1)
             })
@@ -599,8 +620,16 @@ async fn dispatch_pending(
                 },
             };
             for event in events {
-                if event.room_sequence() != cursor + 1 {
-                    let _ = publisher.reset_room(&room_id, ReplayReset::SequenceGap);
+                if event.room_sequence() != cursor + 1 || faults.consume_sequence_mismatch_failure()
+                {
+                    let reason = if publisher.reset_room(&room_id, ReplayReset::SequenceGap)
+                        == DispatchPublishResult::Retry
+                    {
+                        "publisher_retry"
+                    } else {
+                        "sequence_mismatch"
+                    };
+                    outcome.record_failure(reason, Some(room_id));
                     continue 'rooms;
                 }
                 if publisher.publish_committed(event) == DispatchPublishResult::Retry {

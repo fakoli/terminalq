@@ -1012,7 +1012,15 @@ fn router_with_optional_services(
     }
     let live_night_wire = match config.mode {
         crate::config::Mode::Live => {
-            Some(LiveNightWireService::from_portfolio(live_portfolio.clone()))
+            let mut nw = LiveNightWireService::from_portfolio(live_portfolio.clone());
+            if let Some(ref prefs) = preferences {
+                nw = nw.with_durable_store(
+                    prefs.pool().clone(),
+                    event_dispatcher.clone(),
+                    sse.clone(),
+                );
+            }
+            Some(nw)
         }
         crate::config::Mode::Synthetic => None,
     };

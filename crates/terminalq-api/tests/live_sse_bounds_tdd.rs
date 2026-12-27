@@ -8,7 +8,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use axum::routing::post;
+use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -480,6 +480,14 @@ struct MockLocalAnvil {
 
 impl MockLocalAnvil {
     async fn start() -> Self {
+        Self::start_with_quote_citation(true).await
+    }
+
+    async fn start_portfolio_only() -> Self {
+        Self::start_with_quote_citation(false).await
+    }
+
+    async fn start_with_quote_citation(use_quote_citation: bool) -> Self {
         let calls = Arc::new(AtomicUsize::new(0));
         let portfolio_evidence_id = Arc::new(std::sync::RwLock::new(
             "ev_portfolio_placeholder".to_owned(),
@@ -487,7 +495,32 @@ impl MockLocalAnvil {
         let state_calls = Arc::clone(&calls);
         let state_ev = Arc::clone(&portfolio_evidence_id);
 
-        let app = Router::new().route(
+        let app = Router::new()
+            .route(
+                "/v1/quote",
+                get(|axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                    let symbol = params
+                        .get("symbol")
+                        .cloned()
+                        .unwrap_or_else(|| "AAPL".to_owned());
+                    let now_iso = DateTime::<Utc>::from(std::time::SystemTime::now())
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    axum::Json(json!({
+                        "symbol": symbol,
+                        "currency": "USD",
+                        "price": 200.0,
+                        "previous_close": 197.5,
+                        "day_open": 198.0,
+                        "day_high": 201.0,
+                        "day_low": 197.0,
+                        "volume": 42_000_000,
+                        "exchange": "NASDAQ",
+                        "market_state": "REGULAR",
+                        "observation_time": now_iso
+                    }))
+                }),
+            )
+            .route(
             "/v1/chat/completions",
             post(move |axum::Json(req): axum::Json<Value>| {
                 let calls = Arc::clone(&state_calls);
@@ -507,16 +540,40 @@ impl MockLocalAnvil {
                         .map(|g| g.clone())
                         .unwrap_or_else(|_| "ev_portfolio_placeholder".to_owned());
 
+                    let extracted_public_ev = user_msg
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .find(|tok| {
+                            tok.starts_with("ev_")
+                                && !tok.starts_with("ev_portfolio_")
+                                && tok.len() > 6
+                        })
+                        .map(ToOwned::to_owned);
+
+                    let public_citations = if use_quote_citation {
+                        vec!["ev_quote_aapl_001".to_owned()]
+                    } else {
+                        extracted_public_ev.clone().into_iter().collect()
+                    };
+                    let private_citations = if use_quote_citation {
+                        vec![portfolio_ev.clone(), "ev_quote_aapl_001".to_owned()]
+                    } else {
+                        let mut cits = vec![portfolio_ev.clone()];
+                        if let Some(ref pub_ev) = extracted_public_ev {
+                            cits.push(pub_ev.clone());
+                        }
+                        cits
+                    };
+
                     let content_json = if agent == "MARA" {
                         json!({
-                            "summary": "Live macro backdrop stays supportive while AAPL trades at $200.00.",
-                            "observations": ["AAPL market quote is $200.00 versus previous close $197.50."],
+                            "summary": "Live macro backdrop stays supportive while equities trade at $200.00.",
+                            "observations": ["Live market quote is $200.00 versus previous close $197.50."],
                             "interpretations": [
                                 "TITLE: Macro Rate Backdrop",
                                 "STANCE: supports",
                                 "DISSENT: false"
                             ],
-                            "citations": ["ev_quote_aapl_001"]
+                            "citations": public_citations
                         })
                     } else if agent == "VIGIL" {
                         json!({
@@ -527,7 +584,7 @@ impl MockLocalAnvil {
                                 "STANCE: challenges",
                                 "DISSENT: true"
                             ],
-                            "citations": [portfolio_ev, "ev_quote_aapl_001"]
+                            "citations": private_citations
                         })
                     } else if agent == "QUILL" {
                         json!({
@@ -538,22 +595,22 @@ impl MockLocalAnvil {
                                 "STANCE: neutral",
                                 "DISSENT: false"
                             ],
-                            "citations": ["ev_quote_aapl_001"]
+                            "citations": public_citations
                         })
                     } else if agent == "LEDGER" {
                         json!({
-                            "summary": "Zero cross-provider conflicts detected on live AAPL quote.",
+                            "summary": "Zero cross-provider conflicts detected on live $200.00 quote.",
                             "observations": ["Verified read-only quote at $200.00."],
                             "interpretations": [
                                 "TITLE: Conflict Ledger Review",
                                 "STANCE: neutral",
                                 "DISSENT: false"
                             ],
-                            "citations": ["ev_quote_aapl_001"]
+                            "citations": public_citations
                         })
                     } else {
                         json!({
-                            "summary": "AAPL at 22.0% ($200.00) breaches the 15% cap while quotes stay fresh.",
+                            "summary": "AAPL at 22.0% breaches the 15% cap on the $100,000.00 live book.",
                             "observations": ["VIGIL flags AAPL concentration at 22.0% of $100,000.00."],
                             "interpretations": [
                                 "HEADLINE: Live Desk Concentration Summary",
@@ -562,7 +619,7 @@ impl MockLocalAnvil {
                                 "CONFIDENCE: Grounded · live",
                                 "DISSENT: VIGIL flags single-name concentration."
                             ],
-                            "citations": [portfolio_ev, "ev_quote_aapl_001"]
+                            "citations": private_citations
                         })
                     };
                     let content = serde_json::to_string(&content_json).expect("draft json");
@@ -671,18 +728,48 @@ async fn live_mode_mounts_durable_room_and_privacy_sse_with_replay_and_isolation
     let member_cookie = bootstrap_cookie(&app_member, SECRET_MEMBER).await;
     let outsider_cookie = bootstrap_cookie(&app_outsider, SECRET_OUTSIDER).await;
 
-    // 1. Auth & isolation gates in Mode::Live:
+    // 1. Auth & isolation gates in Mode::Live (including F002 malformed cursor precedence):
     //    - Unauthenticated -> 401
-    //    - Non-member outsider -> 403
-    //    - Synthetic room_night_wire -> 404 (zero synthetic fallback!)
+    //    - Non-member outsider (even with malformed Last-Event-ID) -> 403 (NOT 400!)
+    //    - Nonexistent room / synthetic room_night_wire (even with malformed Last-Event-ID) -> 404 (NOT 400!)
+    //    - Authorized room with malformed Last-Event-ID -> 400
     let unauth = HttpSseReader::open_raw(&app_owner, room_id, None, None).await;
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
     let forbidden =
         HttpSseReader::open_raw(&app_outsider, room_id, Some(&outsider_cookie), None).await;
     assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
-    let no_synth =
-        HttpSseReader::open_raw(&app_owner, "room_night_wire", Some(&owner_cookie), None).await;
-    assert_eq!(no_synth.status(), StatusCode::NOT_FOUND);
+    let forbidden_bad_cursor = HttpSseReader::open_raw(
+        &app_outsider,
+        room_id,
+        Some(&outsider_cookie),
+        Some("not-a-number"),
+    )
+    .await;
+    assert_eq!(
+        forbidden_bad_cursor.status(),
+        StatusCode::FORBIDDEN,
+        "malformed Last-Event-ID must not bypass 403 authorization on durable room"
+    );
+    let no_synth = HttpSseReader::open_raw(
+        &app_owner,
+        "room_night_wire",
+        Some(&owner_cookie),
+        Some("not-a-number"),
+    )
+    .await;
+    assert_eq!(
+        no_synth.status(),
+        StatusCode::NOT_FOUND,
+        "malformed Last-Event-ID must not bypass 404 existence check on nonexistent room"
+    );
+    let bad_cursor_auth = HttpSseReader::open_raw(
+        &app_owner,
+        room_id,
+        Some(&owner_cookie),
+        Some("not-a-number"),
+    )
+    .await;
+    assert_eq!(bad_cursor_auth.status(), StatusCode::BAD_REQUEST);
 
     // 2. Open simultaneous owner + colleague durable SSE streams on `room_live_shared`.
     let mut owner_stream = HttpSseReader::open(&app_owner, room_id, &owner_cookie, None).await;
@@ -913,14 +1000,233 @@ async fn live_mode_mounts_durable_room_and_privacy_sse_with_replay_and_isolation
         &app_member,
         LIVE_PORTFOLIO_ROOM_ID,
         Some(&member_cookie),
-        Some("0"),
+        Some("not-a-number"),
     )
     .await;
     assert_eq!(
         member_portfolio_sse.status(),
         StatusCode::FORBIDDEN,
-        "non-owner must be forbidden from room_live_portfolio SSE"
+        "non-owner must receive 403 (not 400) on room_live_portfolio SSE even with malformed Last-Event-ID"
     );
+    let owner_portfolio_bad_cursor = HttpSseReader::open_raw(
+        &app_owner,
+        LIVE_PORTFOLIO_ROOM_ID,
+        Some(&owner_cookie),
+        Some("not-a-number"),
+    )
+    .await;
+    assert_eq!(
+        owner_portfolio_bad_cursor.status(),
+        StatusCode::BAD_REQUEST,
+        "authorized owner with malformed Last-Event-ID on room_live_portfolio must receive 400"
+    );
+
+    services.shutdown().await;
+}
+
+// ============================================================================
+// Test 1b (F001): Store-backed live room unifies Night Wire SSE & snapshot watermark
+// ============================================================================
+
+#[tokio::test]
+async fn live_mode_store_backed_room_unifies_night_wire_sse_and_snapshot_watermark() {
+    let home = ScratchHome::new("live-unified-seq");
+    let config = home.live_config();
+    let anvil = MockLocalAnvil::start_portfolio_only().await;
+    // Configure a read-only loopback market-quotes source in live/config.toml so
+    // the full production `OptInLiveObservationSourceAdapter` fetches grounded
+    // public quote observations alongside private local portfolio evidence.
+    std::fs::write(
+        config.live_root.join("config.toml"),
+        format!(
+            "[live.providers.market_quotes]\nenabled = true\nbase_url = \"{}\"\n",
+            anvil.endpoint
+        ),
+    )
+    .expect("write live config.toml");
+    let live_deps = LiveDependencies {
+        opt_in: true,
+        endpoint: Some(anvil.endpoint.clone()),
+    };
+
+    let prepared = initialize_services(&config)
+        .await
+        .expect("initialize live services");
+    let pool = prepared.mutations().pool().clone();
+    let room_id = "room_live_unified";
+    seed_live_principals_and_shared_room(&pool, room_id).await;
+
+    let services = prepared
+        .with_live_dependencies(&live_deps)
+        .start_dispatcher();
+    let auth_owner =
+        AuthState::from_bootstrap_secret_for_principal(SECRET_OWNER, Mode::Live, owner_principal());
+    let auth_member = AuthState::from_bootstrap_secret_for_principal(
+        SECRET_MEMBER,
+        Mode::Live,
+        member_principal(),
+    );
+    let app_owner = router_with_auth_and_services(
+        config.clone(),
+        live_deps.clone(),
+        auth_owner,
+        services.clone(),
+    );
+    let app_member = router_with_auth_and_services(
+        config.clone(),
+        live_deps.clone(),
+        auth_member,
+        services.clone(),
+    );
+    let owner_cookie = bootstrap_cookie(&app_owner, SECRET_OWNER).await;
+    let member_cookie = bootstrap_cookie(&app_member, SECRET_MEMBER).await;
+
+    // 1. Import live portfolio via full server router.
+    let (status, _, imported) = send_json(
+        &app_owner,
+        Method::POST,
+        PORTFOLIO_IMPORTS_PATH,
+        Some(&owner_cookie),
+        Some(sample_csv_import_request("unified-f001-pimp:0001")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "import failed: {imported}");
+    let sha = imported["content_sha256"].as_str().expect("sha");
+    anvil.set_portfolio_evidence_id(format!("ev_portfolio_{}", &sha[..12]));
+
+    // 2. Open live SSE streams on the store-backed room BEFORE submitting.
+    let mut owner_stream = HttpSseReader::open(&app_owner, room_id, &owner_cookie, None).await;
+    let mut member_stream = HttpSseReader::open(&app_member, room_id, &member_cookie, None).await;
+
+    // 3. Submit a live Night Wire prompt on the store-backed room through `router_with_auth_and_services`.
+    let (status, _, sub_res) = send_json(
+        &app_owner,
+        Method::POST,
+        &format!("/api/v1/rooms/{room_id}/submissions"),
+        Some(&owner_cookie),
+        Some(json!({
+            "prompt": "Review AAPL concentration on our unified store-backed live room.",
+            "idempotency_key": "unified-f001-sub:0001"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "live submission failed: {sub_res}");
+    assert_eq!(sub_res["revision"], 1);
+
+    // 4. Owner MUST receive live Night Wire SSE frames (`submission.filing`, `contribution.created`,
+    //    `artifact.published`) from the unified `durable_events` stream in strictly ascending order!
+    let mut owner_frames = Vec::new();
+    for _ in 0..7 {
+        let frame = owner_stream
+            .next_non_heartbeat(Duration::from_secs(3))
+            .await
+            .expect("owner receives unified live Night Wire SSE frame");
+        assert_ne!(frame.event, "reset");
+        owner_frames.push(frame);
+    }
+    let owner_event_types: Vec<&str> = owner_frames.iter().map(|f| f.event.as_str()).collect();
+    assert!(
+        owner_event_types.contains(&"submission.filing"),
+        "missing submission.filing: {owner_event_types:?}"
+    );
+    assert!(
+        owner_event_types.contains(&"contribution.created"),
+        "missing contribution.created: {owner_event_types:?}"
+    );
+    assert!(
+        owner_event_types.contains(&"artifact.published"),
+        "missing artifact.published: {owner_event_types:?}"
+    );
+    for pair in owner_frames.windows(2) {
+        assert!(pair[0].id.unwrap_or(0) < pair[1].id.unwrap_or(0));
+    }
+    let last_nw_seq = owner_frames.last().and_then(|f| f.id).expect("last seq");
+
+    // Non-owner colleague receives ONLY room-visible events (`submission.filing` + public
+    // MARA/QUILL/LEDGER dispatches) and ZERO OwnerOnly private portfolio events (VIGIL,
+    // ATLAS synthesis, or private briefing `artifact.published`)!
+    let mut member_frames = Vec::new();
+    for _ in 0..4 {
+        let frame = member_stream
+            .next_non_heartbeat(Duration::from_secs(3))
+            .await
+            .expect("colleague receives room-visible live Night Wire frame");
+        assert_ne!(frame.event, "reset");
+        assert_ne!(
+            frame.event, "artifact.published",
+            "OwnerOnly briefing artifact must never leak to non-owner colleague"
+        );
+        let serialized = frame.data.to_string();
+        assert!(
+            !serialized.contains("22.0%") && !serialized.contains("100,000"),
+            "OwnerOnly private portfolio figures must never leak to colleague: {serialized}"
+        );
+        member_frames.push(frame);
+    }
+    assert_eq!(member_frames[0].event, "submission.filing");
+    assert!(
+        member_stream
+            .next_non_heartbeat(Duration::from_millis(200))
+            .await
+            .is_none(),
+        "non-owner colleague must not receive OwnerOnly VIGIL/ATLAS/briefing frames"
+    );
+
+    // 5. `GET /snapshot` MUST report `watermark.event_seq == last_nw_seq` from the EXACT SAME
+    //    authoritative `durable_events` sequence space!
+    let (status, _, snap) = send_json(
+        &app_owner,
+        Method::GET,
+        &format!("/api/v1/rooms/{room_id}/snapshot"),
+        Some(&owner_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        snap["watermark"]["event_seq"].as_i64(),
+        Some(last_nw_seq),
+        "snapshot watermark.event_seq must match durable SSE sequence space"
+    );
+
+    // 6. Resuming `GET /events` with `Last-Event-ID = snapshot.watermark.event_seq` MUST NOT emit
+    //    `reset(sequence_gap)` and MUST deliver subsequent durable events cleanly!
+    let mut resumed_owner = HttpSseReader::open(
+        &app_owner,
+        room_id,
+        &owner_cookie,
+        Some(&last_nw_seq.to_string()),
+    )
+    .await;
+    assert!(
+        resumed_owner
+            .next_non_heartbeat(Duration::from_millis(150))
+            .await
+            .is_none(),
+        "resuming at snapshot.watermark.event_seq must emit zero spurious reset(sequence_gap) frames"
+    );
+
+    let (status, _, _) = send_json(
+        &app_owner,
+        Method::POST,
+        "/api/v1/memories",
+        Some(&owner_cookie),
+        Some(json!({
+            "subject": "Post-submission live note",
+            "content": "CONFIDENTIAL_FOLLOWUP",
+            "scope": "room_shared",
+            "room_id": room_id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let next_frame = resumed_owner
+        .next_non_heartbeat(Duration::from_secs(3))
+        .await
+        .expect("resumed stream receives next durable event seamlessly");
+    assert_eq!(next_frame.event, "memory.updated");
+    assert_eq!(next_frame.id, Some(last_nw_seq + 1));
 
     services.shutdown().await;
 }
@@ -1195,6 +1501,81 @@ async fn live_night_wire_bounds_rooms_locks_idempotency_and_rehydrates_from_sqli
         bounds.max_disclosure_ids_per_room
     );
 
+    // Verify `set_disclosure_id` persists to SQLite and survives LRU eviction (`F003`).
+    live_nw
+        .set_disclosure_id(
+            "room_cap_1",
+            LOCAL_OWNER_PRINCIPAL_ID,
+            Some("dsc_survive_evict_01".to_owned()),
+        )
+        .await;
+    // Evict `room_cap_1` by hydrating `room_cap_2` and `room_cap_3` (cap == 2).
+    let (status, _, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/rooms/room_cap_2/snapshot",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/rooms/room_cap_3/snapshot",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !live_nw.is_room_cached("room_cap_1").await,
+        "room_cap_1 must be LRU-evicted before testing disclosure persistence"
+    );
+    assert_eq!(
+        live_nw
+            .disclosure_id("room_cap_1", LOCAL_OWNER_PRINCIPAL_ID)
+            .await,
+        Some("dsc_survive_evict_01".to_owned()),
+        "disclosure_id must survive LRU room eviction via SQLite persistence"
+    );
+
+    // Also verify `set_disclosure_id` works cleanly when targeting an already-evicted room (`room_cap_2`).
+    let (status, _, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/rooms/room_cap_4/snapshot",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!live_nw.is_room_cached("room_cap_2").await);
+    live_nw
+        .set_disclosure_id(
+            "room_cap_2",
+            LOCAL_OWNER_PRINCIPAL_ID,
+            Some("dsc_evicted_write_02".to_owned()),
+        )
+        .await;
+    assert_eq!(
+        live_nw
+            .disclosure_id("room_cap_2", LOCAL_OWNER_PRINCIPAL_ID)
+            .await,
+        Some("dsc_evicted_write_02".to_owned()),
+        "set_disclosure_id on an evicted room must hydrate, update, and persist"
+    );
+    // Re-hydrate `room_cap_1` so the subsequent idempotency-replay assertion exercises it cleanly.
+    let (status, _, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/v1/rooms/room_cap_1/snapshot",
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
     // Most recent submission idempotency key (`cap-sub-r1:0004`) MUST still replay
     // cleanly with zero extra Anvil calls, proving FIFO/LRU kept recent entries!
     let calls_before_replay = anvil.calls();
@@ -1340,13 +1721,15 @@ async fn sse_service_overflow_and_watermark_maps_enforce_hard_bounds() {
         );
     }
 
-    // 2. Verify per-key `pending_overflow_per_key_cap` when 4 concurrent lagging subscribers
-    //    on the same `(room, principal)` key overflow simultaneously.
+    // 2. Verify per-key `pending_overflow_per_key_cap` when 7 concurrent lagging subscribers
+    //    on the same `(room, principal)` key overflow simultaneously (`F005`):
+    //    With key_cap = 3 (2 retained prior rooms @ 1 entry each + room_ovf_perkey capped at 2),
+    //    total entries MUST be exactly 4 (disabling per_key_cap would yield 9 and fail!).
     let same_key_room_str = "room_ovf_perkey";
     let same_key_room = RoomId::parse(same_key_room_str).expect("room id");
     seed_live_principals_and_shared_room(&pool, same_key_room_str).await;
     let mut concurrent_streams = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..7 {
         concurrent_streams.push(
             sse.subscribe(&owner_pid, &same_key_room, Some("0"))
                 .await
@@ -1358,9 +1741,14 @@ async fn sse_service_overflow_and_watermark_maps_enforce_hard_bounds() {
         let _ = sse.publish_committed(evt);
     }
     let stats = sse.map_stats();
-    assert!(
-        stats.pending_overflow_keys <= bounds.pending_overflow_key_cap,
-        "pending_overflow_keys exceeded cap: {stats:?}"
+    assert_eq!(
+        stats.pending_overflow_keys, bounds.pending_overflow_key_cap,
+        "pending_overflow_keys must stay capped at {}",
+        bounds.pending_overflow_key_cap
+    );
+    assert_eq!(
+        stats.pending_overflow_entries, 4,
+        "room_ovf_perkey must trim 7 overflows down to per_key_cap=2 (plus 2 prior keys = 4 total), got {stats:?}"
     );
     assert!(
         stats.pending_overflow_entries
@@ -1586,6 +1974,49 @@ async fn event_dispatcher_backoff_curve_degraded_dead_letter_and_recovery_d002()
         assert!(
             tokio::time::Instant::now() < poll_recovery_deadline,
             "poll faults must recover cleanly: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Part D (`F004`): Persistent `sequence_mismatch` triggers D002 exponential backoff,
+    // degraded + dead-letter telemetry at threshold 10, and clean post-recovery reset!
+    faults.fail_next_sequence_mismatches(10);
+    let _ = commit_single_event(&mutations, &pool, &room_id, &owner_pid, 3).await;
+    let mismatch_degraded_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = dispatcher.telemetry();
+        if snap.degraded_transitions >= 3 {
+            assert!(snap.degraded);
+            assert_eq!(snap.last_failure_reason, Some("sequence_mismatch"));
+            assert_eq!(snap.current_backoff_ms, 8);
+            assert!(snap.dead_letter_batches >= 3);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < mismatch_degraded_deadline,
+            "persistent sequence_mismatch must trigger D002 degraded transition: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let mismatch_recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = dispatcher.telemetry();
+        let cursor: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(last_dispatched_sequence, 0) FROM event_dispatch_cursors WHERE room_id = ?",
+        )
+        .bind(room_id_str)
+        .fetch_optional(&pool)
+        .await
+        .expect("query dispatch cursor")
+        .unwrap_or(0);
+        if !snap.degraded && snap.recovery_count >= 3 && cursor == 3 {
+            assert_eq!(snap.consecutive_failures, 0);
+            assert_eq!(snap.current_backoff_ms, 0);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < mismatch_recovery_deadline,
+            "dispatcher must recover cleanly after sequence_mismatch clears: {snap:?}, cursor={cursor}"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
