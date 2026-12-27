@@ -1512,3 +1512,167 @@ async fn worker_panic_drains_siblings_cleans_sqlite_state_and_unblocks_next_fifo
         .expect("load turn2");
     assert_eq!(turn2.status, RoomTurnStatus::Complete.as_str());
 }
+
+// ============================================================================
+// Test 8: Timeout actively signals cancellation tokens, stops detached workers,
+//         and fences late writes via execution_generation (TQ-129)
+// ============================================================================
+
+struct DetachedTimeoutWorkerExecutor {
+    harness_cancelled: Arc<std::sync::atomic::AtomicBool>,
+    worker_cancelled: Arc<std::sync::atomic::AtomicBool>,
+    detached_stopped: Arc<Notify>,
+    captured_run: Arc<Mutex<Option<(RoomId, String, u64)>>>,
+}
+
+impl ScheduledBotExecutor for DetachedTimeoutWorkerExecutor {
+    fn execute(
+        &self,
+        ctx: IsolatedRunContext,
+        lifecycle: RunLifecycleHandle,
+    ) -> BoxedExecutionFuture {
+        let harness_cancelled = Arc::clone(&self.harness_cancelled);
+        let worker_cancelled = Arc::clone(&self.worker_cancelled);
+        let detached_stopped = Arc::clone(&self.detached_stopped);
+        let captured_run = Arc::clone(&self.captured_run);
+        Box::pin(async move {
+            *captured_run.lock().unwrap() = Some((
+                ctx.room_id.clone(),
+                ctx.run_id.clone(),
+                ctx.execution_generation,
+            ));
+            let mut cancel_token = lifecycle.cancel_token();
+            let worker_token = lifecycle.worker_cancel_token();
+            tokio::spawn(async move {
+                let _reason = cancel_token.cancelled().await;
+                harness_cancelled.store(true, Ordering::SeqCst);
+                if worker_token.is_cancelled() {
+                    worker_cancelled.store(true, Ordering::SeqCst);
+                }
+                detached_stopped.notify_one();
+            });
+            // Intentionally never resolve on our own so the wall timeout fires.
+            std::future::pending::<BotExecutionOutcome>().await
+        })
+    }
+}
+
+#[tokio::test]
+async fn timeout_actively_cancels_detached_worker_and_fences_stale_writes_by_generation() {
+    let fixture = open_fixture("timeout_active_cancel").await;
+    let clock = Arc::new(ManualSchedulerClock::from_rfc3339("2026-01-15T12:00:00Z").unwrap());
+    let room_id = create_room(
+        &fixture,
+        "Active Cancel Timeout Desk",
+        &["prn_quill_bot"],
+        RoomKind::Persistent,
+        None,
+        "idem_active_cancel_room",
+        &clock.now_rfc3339(),
+    )
+    .await;
+
+    let msg = post_msg(
+        &fixture,
+        &room_id,
+        "Run with detached worker that must cancel on timeout.",
+        &["prn_quill_bot"],
+        "idem_active_cancel_msg",
+        &clock.now_rfc3339(),
+    )
+    .await;
+    let turn_id = msg.turn.as_ref().unwrap().turn_id.clone();
+
+    let harness_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let detached_stopped = Arc::new(Notify::new());
+    let captured_run = Arc::new(Mutex::new(None));
+
+    let scheduler = TurnScheduler::new(
+        fixture.turns.clone(),
+        RevocationBus::new(),
+        Arc::new(DetachedTimeoutWorkerExecutor {
+            harness_cancelled: Arc::clone(&harness_cancelled),
+            worker_cancelled: Arc::clone(&worker_cancelled),
+            detached_stopped: Arc::clone(&detached_stopped),
+            captured_run: Arc::clone(&captured_run),
+        }),
+    )
+    .with_clock(clock.clone())
+    .with_config(SchedulerConfig {
+        wall_timeout_override: Some(Duration::from_millis(50)),
+        coordinator_synthesis_policy: CoordinatorSynthesisPolicy::OnlyWhenCoordinatorPlanned,
+    });
+
+    let settled = scheduler
+        .drive_turn(&room_id, &turn_id)
+        .await
+        .expect("drive active cancel timeout turn");
+
+    // Detached worker must observe active cancellation promptly (never left orphaned).
+    tokio::time::timeout(Duration::from_secs(2), detached_stopped.notified())
+        .await
+        .expect("detached worker must be actively cancelled on timeout");
+    assert!(
+        harness_cancelled.load(Ordering::SeqCst),
+        "harness cancel token must fire on timeout"
+    );
+    assert!(
+        worker_cancelled.load(Ordering::SeqCst),
+        "isolated worker cancel token must fire on timeout"
+    );
+
+    assert_eq!(settled.status, RoomTurnStatus::Failed.as_str());
+    assert_eq!(settled.runs.len(), 1);
+    assert_eq!(settled.runs[0].status, RoomBotRunStatus::TimedOut.as_str());
+    assert_eq!(
+        settled.runs[0].execution_generation, 2,
+        "timeout must advance execution_generation to fence stale late writes"
+    );
+
+    // Late write attempting to publish with the pre-timeout generation (1) must fail closed.
+    let (captured_room, captured_run_id, stale_gen) = captured_run
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("captured run metadata");
+    assert_eq!(stale_gen, 1);
+    let late_write = fixture
+        .turns
+        .complete_run_and_publish(terminalq_store::turns::CompleteRunAndPublishCommand {
+            room_id: captured_room,
+            run_id: captured_run_id,
+            expected_execution_generation: stale_gen,
+            kind: BotContributionKind::Dispatch,
+            title: "Stale Late Reply".to_owned(),
+            summary: "Should be fenced".to_owned(),
+            body: "Late output from timed-out worker must never publish.".to_owned(),
+            stance: None,
+            dissent: false,
+            evidence_ids: Vec::new(),
+            linked_contribution_ids: Vec::new(),
+            latency_ms: Some(100),
+            latency_display: None,
+            query: None,
+            tool_calls_used: 0,
+            tokens_used: 10,
+            elapsed_ms: 100,
+            requires_private_disclosure: false,
+            disclosure: None,
+            now: clock.now_rfc3339(),
+        })
+        .await;
+    assert!(
+        matches!(
+            late_write,
+            Err(
+                terminalq_store::turns::TurnStoreError::StaleExecutionGeneration {
+                    expected: 1,
+                    actual: 2,
+                    ..
+                }
+            )
+        ),
+        "late write with stale generation must be fenced: {late_write:?}"
+    );
+}

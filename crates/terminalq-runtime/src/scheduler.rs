@@ -8,10 +8,12 @@
 
 use crate::context::{RoomArtifactInput, RoomMessageInput};
 use crate::execution::RunExecutionResult;
+use crate::harness::{HarnessCancelHandle, HarnessCancelToken, cancel_pair};
 use crate::revocation_bus::{
     DisclosureAudienceScope, ReauthorizationDenied, RevocationBus, RevocationReason,
     WorkAuthorization,
 };
+use crate::tools::WorkerCancellationToken;
 use chrono::{DateTime, SecondsFormat, Utc};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -492,7 +494,9 @@ impl BotRunAuthorityResolver for DefaultBotRunAuthorityResolver {}
 
 /// Lifecycle control handle passed to an executing [`ScheduledBotExecutor`],
 /// enabling durable `running <-> awaiting_approval` transitions while keeping
-/// the per-bot room active slot occupied (R010, R013).
+/// the per-bot room active slot occupied (R010, R013) and exposing active
+/// cancellation handles for timeout and external-cancellation propagation
+/// (`TQ-129`).
 #[derive(Clone)]
 pub struct RunLifecycleHandle {
     store: TurnStore,
@@ -500,6 +504,9 @@ pub struct RunLifecycleHandle {
     room_id: RoomId,
     run_id: String,
     execution_generation: u64,
+    cancel_handle: HarnessCancelHandle,
+    cancel_token: HarnessCancelToken,
+    worker_cancel: WorkerCancellationToken,
 }
 
 impl RunLifecycleHandle {
@@ -513,6 +520,40 @@ impl RunLifecycleHandle {
 
     pub const fn execution_generation(&self) -> u64 {
         self.execution_generation
+    }
+
+    /// Returns the cancellation handle signalled by the scheduler on timeout,
+    /// shutdown, or external cancellation.
+    pub fn cancel_handle(&self) -> &HarnessCancelHandle {
+        &self.cancel_handle
+    }
+
+    /// Returns a cloneable adapter-side cancellation token signalled when this
+    /// run times out or is cancelled.
+    pub fn cancel_token(&self) -> HarnessCancelToken {
+        self.cancel_token.clone()
+    }
+
+    /// Returns the isolated worker cancellation token bound to this run.
+    pub fn worker_cancel_token(&self) -> WorkerCancellationToken {
+        self.worker_cancel.clone()
+    }
+
+    /// Returns `true` if timeout, shutdown, or external cancellation has fired.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_token.is_cancelled() || self.worker_cancel.is_cancelled()
+    }
+
+    /// Signals cancellation on both the harness handle and isolated worker token.
+    pub fn cancel(&self, reason: impl Into<String>) -> bool {
+        self.worker_cancel.cancel();
+        self.cancel_handle.cancel(reason)
+    }
+
+    /// Resolves once cancellation or timeout has been signalled for this run.
+    pub async fn cancelled(&self) -> String {
+        let mut token = self.cancel_token.clone();
+        token.cancelled().await
     }
 
     /// Transitions the active run `running -> awaiting_approval` while keeping
@@ -568,6 +609,13 @@ pub struct SchedulerDrainReport {
 // TurnScheduler
 // ============================================================================
 
+#[derive(Clone)]
+struct ActiveRunCancelEntry {
+    turn_id: String,
+    cancel_handle: HarnessCancelHandle,
+    worker_cancel: WorkerCancellationToken,
+}
+
 /// Multi-room, per-bot-serialized `Turn` and `BotRun` scheduler backed by
 /// [`TurnStore`] and [`RevocationBus`].
 #[derive(Clone)]
@@ -582,6 +630,9 @@ pub struct TurnScheduler {
     /// backing SQLite's `room_bot_runs_one_active_per_bot_room_idx` so duplicate
     /// spawns for the same bot in one room are never launched concurrently.
     active_slots: Arc<Mutex<BTreeSet<(String, String)>>>,
+    /// Active per-run cancellation handles so timeouts, API cancellations, and
+    /// server shutdown actively stop in-flight harness/worker tasks.
+    active_cancels: Arc<Mutex<BTreeMap<String, ActiveRunCancelEntry>>>,
     /// Wakeup signal allowing callers to notify an active drain loop when new
     /// turns or approvals arrive.
     wakeup: Arc<Notify>,
@@ -601,6 +652,7 @@ impl TurnScheduler {
             clock: Arc::new(SystemSchedulerClock),
             config: SchedulerConfig::default(),
             active_slots: Arc::new(Mutex::new(BTreeSet::new())),
+            active_cancels: Arc::new(Mutex::new(BTreeMap::new())),
             wakeup: Arc::new(Notify::new()),
         }
     }
@@ -636,6 +688,76 @@ impl TurnScheduler {
     /// messages or turns dispatch immediately for idle bots and other rooms.
     pub fn notify_work(&self) {
         self.wakeup.notify_one();
+    }
+
+    /// Returns a shared wakeup handle that wakes both idle scheduler loops and
+    /// active `drive_all`/`drive_room` drains when new work is committed.
+    pub fn wakeup_handle(&self) -> Arc<Notify> {
+        Arc::clone(&self.wakeup)
+    }
+
+    /// Actively signals cancellation for an in-flight `run_id`, returning
+    /// `true` if a live run handle was registered and signalled.
+    pub fn cancel_run(&self, run_id: &str, reason: impl Into<String>) -> bool {
+        let entry = self
+            .active_cancels
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(run_id).cloned());
+        if let Some(active) = entry {
+            active.worker_cancel.cancel();
+            active.cancel_handle.cancel(reason);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Actively signals cancellation for all in-flight runs belonging to
+    /// `turn_id`, returning the signalled `run_id`s.
+    pub fn cancel_turn(&self, turn_id: &str, reason: impl Into<String>) -> Vec<String> {
+        let reason_str = reason.into();
+        let matched: Vec<(String, ActiveRunCancelEntry)> = self
+            .active_cancels
+            .lock()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|(_, entry)| entry.turn_id == turn_id)
+                    .map(|(run_id, entry)| (run_id.clone(), entry.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut signalled = Vec::with_capacity(matched.len());
+        for (run_id, entry) in matched {
+            entry.worker_cancel.cancel();
+            entry.cancel_handle.cancel(reason_str.clone());
+            signalled.push(run_id);
+        }
+        signalled
+    }
+
+    /// Actively signals cancellation for every currently active run in this
+    /// scheduler (used on server shutdown), returning the signalled `run_id`s.
+    pub fn cancel_all_active(&self, reason: impl Into<String>) -> Vec<String> {
+        let reason_str = reason.into();
+        let entries: Vec<(String, ActiveRunCancelEntry)> = self
+            .active_cancels
+            .lock()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .map(|(run_id, entry)| (run_id.clone(), entry.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut signalled = Vec::with_capacity(entries.len());
+        for (run_id, entry) in entries {
+            entry.worker_cancel.cancel();
+            entry.cancel_handle.cancel(reason_str.clone());
+            signalled.push(run_id);
+        }
+        signalled
     }
 
     /// Drives all queued and active turns across all rooms concurrently until
@@ -1133,44 +1255,87 @@ impl TurnScheduler {
             isolated_bot_private_note,
         };
 
+        let (cancel_handle, cancel_token) = cancel_pair();
+        let worker_cancel = WorkerCancellationToken::new();
+        if let Ok(mut guard) = self.active_cancels.lock() {
+            guard.insert(
+                run_id.clone(),
+                ActiveRunCancelEntry {
+                    turn_id: turn_id.clone(),
+                    cancel_handle: cancel_handle.clone(),
+                    worker_cancel: worker_cancel.clone(),
+                },
+            );
+        }
+        let mut cancel_guard = ActiveCancelGuard {
+            cancels: Arc::clone(&self.active_cancels),
+            run_id: run_id.clone(),
+            cancel_handle: cancel_handle.clone(),
+            worker_cancel: worker_cancel.clone(),
+            completed: false,
+        };
+
         let lifecycle = RunLifecycleHandle {
             store: self.store.clone(),
             clock: Arc::clone(&self.clock),
             room_id: room_id.clone(),
             run_id: run_id.clone(),
             execution_generation: started.run.execution_generation,
+            cancel_handle: cancel_handle.clone(),
+            cancel_token: cancel_token.clone(),
+            worker_cancel: worker_cancel.clone(),
         };
 
         // 4. Execute under bounded wall-clock timeout (turn's `run_timeout_seconds`,
-        //    60s default per D007, or explicit test override).
+        //    60s default per D007, or explicit test override), actively cancelling
+        //    the in-flight harness/worker tokens on timeout or external cancellation.
         let effective_timeout = self
             .config
             .wall_timeout_override
             .unwrap_or_else(|| Duration::from_secs(run_timeout_seconds));
         let wall_start = Instant::now();
         let mut wall_timeout_fired = false;
-        let outcome = match tokio::time::timeout(
-            effective_timeout,
-            self.executor.execute(run_ctx, lifecycle),
-        )
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                wall_timeout_fired = true;
-                let detail = match self.config.wall_timeout_override {
-                    Some(override_dur) => format!(
-                        "bot run exceeded {}ms execution timeout",
-                        override_dur.as_millis()
-                    ),
-                    None => format!(
-                        "bot run exceeded {}s execution timeout",
-                        run_timeout_seconds
-                    ),
-                };
-                BotExecutionOutcome::TimedOut { detail }
+        let outcome = {
+            let mut exec_fut = self.executor.execute(run_ctx, lifecycle);
+            let mut external_cancel = cancel_token.clone();
+            tokio::select! {
+                biased;
+                outcome = &mut exec_fut => outcome,
+                _ = tokio::time::sleep(effective_timeout) => {
+                    wall_timeout_fired = true;
+                    let detail = match self.config.wall_timeout_override {
+                        Some(override_dur) => format!(
+                            "bot run exceeded {}ms execution timeout",
+                            override_dur.as_millis()
+                        ),
+                        None => format!(
+                            "bot run exceeded {}s execution timeout",
+                            run_timeout_seconds
+                        ),
+                    };
+                    // Synchronously cancel any linked harness handles and isolated
+                    // workers BEFORE dropping `exec_fut`, then allow a brief bounded
+                    // drain window so cooperative executors release leases cleanly.
+                    cancel_handle.cancel(detail.clone());
+                    worker_cancel.cancel();
+                    let _ = tokio::time::timeout(Duration::from_millis(150), &mut exec_fut).await;
+                    BotExecutionOutcome::TimedOut { detail }
+                }
+                reason = external_cancel.cancelled() => {
+                    worker_cancel.cancel();
+                    // Allow cooperative executors a brief bounded window to release
+                    // resources cleanly before dropping the future.
+                    match tokio::time::timeout(Duration::from_millis(250), &mut exec_fut).await {
+                        Ok(BotExecutionOutcome::Cancelled { detail }) => {
+                            BotExecutionOutcome::Cancelled { detail }
+                        }
+                        Ok(_) | Err(_) => BotExecutionOutcome::Cancelled { detail: reason },
+                    }
+                }
             }
         };
+        cancel_guard.completed = true;
+        drop(cancel_guard);
 
         let wall_elapsed_ms = u64::try_from(wall_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let finish_now_dt = self.clock.now_utc();
@@ -1179,19 +1344,48 @@ impl TurnScheduler {
 
         match outcome {
             BotExecutionOutcome::Publish(mut draft) => {
+                // 5a-0. Never publish a contribution if cancellation fired
+                //       concurrently before commit.
+                if cancel_handle.is_cancelled() || worker_cancel.is_cancelled() {
+                    let detail = cancel_handle
+                        .reason()
+                        .unwrap_or_else(|| "run cancelled before publication".to_owned());
+                    self.terminate_active_run_safely(
+                        &room_id,
+                        &run_id,
+                        started.run.execution_generation,
+                        RoomBotRunStatus::Cancelled,
+                        MissingContributionReason::Cancelled,
+                        detail,
+                        draft.tool_calls_used,
+                        draft.tokens_used,
+                        logical_elapsed_ms,
+                    )
+                    .await?;
+                    return Ok(RunTaskSummary {
+                        room_id,
+                        turn_id,
+                        run_id,
+                        executed: true,
+                    });
+                }
+
                 // 5a. Enforce logical timeout against recorded `run_timeout_seconds`
                 //     so manual/deterministic clocks enforce the exact D007 60s bound.
                 if is_run_timed_out(&start_now, &finish_now, run_timeout_seconds)? {
+                    let detail = format!(
+                        "bot run exceeded {}s execution timeout",
+                        run_timeout_seconds
+                    );
+                    cancel_handle.cancel(detail.clone());
+                    worker_cancel.cancel();
                     self.terminate_active_run_safely(
                         &room_id,
                         &run_id,
                         started.run.execution_generation,
                         RoomBotRunStatus::TimedOut,
                         MissingContributionReason::TimedOut,
-                        format!(
-                            "bot run exceeded {}s execution timeout",
-                            run_timeout_seconds
-                        ),
+                        detail,
                         draft.tool_calls_used,
                         draft.tokens_used,
                         logical_elapsed_ms.max(run_timeout_seconds.saturating_mul(1_000)),
@@ -1630,6 +1824,26 @@ impl Drop for SlotGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.slots.lock() {
             guard.remove(&self.key);
+        }
+    }
+}
+
+struct ActiveCancelGuard {
+    cancels: Arc<Mutex<BTreeMap<String, ActiveRunCancelEntry>>>,
+    run_id: String,
+    cancel_handle: HarnessCancelHandle,
+    worker_cancel: WorkerCancellationToken,
+    completed: bool,
+}
+
+impl Drop for ActiveCancelGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.worker_cancel.cancel();
+            self.cancel_handle.cancel("scheduler_task_dropped");
+        }
+        if let Ok(mut guard) = self.cancels.lock() {
+            guard.remove(&self.run_id);
         }
     }
 }

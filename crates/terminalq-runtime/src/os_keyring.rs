@@ -8,14 +8,29 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use terminalq_domain::identity::PrincipalId;
 
 use crate::credential_broker::{BrokerError, SecretValue, VaultRef, zeroize_bytes};
+
+/// Default bounded timeout enforced on native OS keychain CLI subprocesses so a
+/// hung keychain prompt or wedged D-Bus Secret Service daemon fails closed
+/// instead of deadlocking `CredentialBroker`.
+pub const DEFAULT_KEYCHAIN_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum stdout/stderr bytes buffered from a native OS keychain CLI child.
+pub const MAX_KEYCHAIN_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// Grace window for stdio reader/writer threads after the child exits normally.
+const KEYCHAIN_POST_EXIT_PIPE_GRACE: Duration = Duration::from_millis(200);
+
+/// Short bounded wait for stdio threads to observe EOF after forced kill.
+const KEYCHAIN_POST_KILL_PIPE_GRACE: Duration = Duration::from_millis(100);
 
 /// Keychain service identifier scoping all live TerminalQ credential entries.
 pub const KEYCHAIN_SERVICE_NAME: &str = "terminalq.credential-broker";
@@ -102,6 +117,7 @@ pub enum StoreUnavailableReason {
     PermissionDenied,
     SessionBusUnavailable,
     CommandFailed { exit_code: Option<i32> },
+    CommandTimedOut,
     IoError,
     InvalidOutput,
     UnsupportedPlatform,
@@ -116,6 +132,7 @@ impl StoreUnavailableReason {
             Self::PermissionDenied => "permission_denied",
             Self::SessionBusUnavailable => "session_bus_unavailable",
             Self::CommandFailed { .. } => "command_failed",
+            Self::CommandTimedOut => "command_timed_out",
             Self::IoError => "io_error",
             Self::InvalidOutput => "invalid_output",
             Self::UnsupportedPlatform => "unsupported_platform",
@@ -144,6 +161,7 @@ impl fmt::Display for StoreUnavailableReason {
                 Some(code) => write!(f, "OS credential store CLI exited with status {code}"),
                 None => f.write_str("OS credential store CLI terminated by signal"),
             },
+            Self::CommandTimedOut => f.write_str("OS credential store CLI timed out"),
             Self::IoError => f.write_str("OS credential store CLI I/O failure"),
             Self::InvalidOutput => f.write_str("OS credential store returned invalid output"),
             Self::UnsupportedPlatform => {
@@ -221,6 +239,8 @@ impl Drop for KeychainCommandOutput {
 pub enum CommandSpawnError {
     NotFound,
     PermissionDenied,
+    TimedOut,
+    OutputTruncated,
     Io,
 }
 
@@ -230,11 +250,65 @@ pub trait KeychainCommandRunner: Send + Sync {
 }
 
 /// Production runner that spawns native OS keychain CLIs with a strict
-/// allowlisted environment and stdin piping.
+/// allowlisted environment, stdin piping, and the default bounded timeout
+/// ([`DEFAULT_KEYCHAIN_COMMAND_TIMEOUT`]).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProcessKeychainRunner;
 
+impl ProcessKeychainRunner {
+    /// Creates a bounded process runner using an explicit per-command deadline.
+    pub const fn with_timeout(timeout: Duration) -> BoundedProcessKeychainRunner {
+        BoundedProcessKeychainRunner::new(timeout)
+    }
+}
+
 impl KeychainCommandRunner for ProcessKeychainRunner {
+    fn run(&self, spec: &KeychainCommandSpec) -> Result<KeychainCommandOutput, CommandSpawnError> {
+        BoundedProcessKeychainRunner::default().run(spec)
+    }
+}
+
+/// Process runner that enforces an explicit bounded wall-clock timeout on
+/// native OS keychain CLI subprocesses, killing the process group and zeroing
+/// captured buffers if the deadline expires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundedProcessKeychainRunner {
+    timeout: Duration,
+}
+
+impl BoundedProcessKeychainRunner {
+    pub const fn new(timeout: Duration) -> Self {
+        Self { timeout }
+    }
+
+    pub const fn timeout(self) -> Duration {
+        self.timeout
+    }
+}
+
+impl Default for BoundedProcessKeychainRunner {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_KEYCHAIN_COMMAND_TIMEOUT,
+        }
+    }
+}
+
+struct ZeroizingBuffer(Vec<u8>);
+
+impl Drop for ZeroizingBuffer {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
+struct PipeReadOutcome {
+    buf: ZeroizingBuffer,
+    truncated: bool,
+    io_error: bool,
+}
+
+impl KeychainCommandRunner for BoundedProcessKeychainRunner {
     fn run(&self, spec: &KeychainCommandSpec) -> Result<KeychainCommandOutput, CommandSpawnError> {
         let mut command = Command::new(&spec.program);
         command
@@ -249,45 +323,274 @@ impl KeychainCommandRunner for ProcessKeychainRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = command.spawn().map_err(map_spawn_io_error)?;
+        // Isolate the child into its own process group on Unix so forced
+        // timeout termination reaps both the CLI and any descendants holding
+        // inherited pipe descriptors.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            command.process_group(0);
+        }
 
-        let (write_res, output_res) = if let Some(payload) = spec.stdin_payload.as_deref() {
-            let stdin_handle = child.stdin.take();
-            std::thread::scope(|scope| {
-                let writer = scope.spawn(move || -> io::Result<()> {
-                    if let Some(mut stdin) = stdin_handle {
-                        if let Err(err) = stdin.write_all(payload) {
-                            if err.kind() != io::ErrorKind::BrokenPipe {
-                                return Err(err);
-                            }
+        let mut child = command.spawn().map_err(map_spawn_io_error)?;
+        let child_pid = child.id();
+        let stdin_handle = child.stdin.take();
+        let stdout_handle = child.stdout.take();
+        let stderr_handle = child.stderr.take();
+
+        let effective_timeout = if self.timeout.is_zero() {
+            Duration::from_millis(1)
+        } else {
+            self.timeout
+        };
+        let deadline = Instant::now() + effective_timeout;
+
+        let (stdin_tx, stdin_rx) = mpsc::channel::<io::Result<()>>();
+        let (stdout_tx, stdout_rx) = mpsc::channel::<PipeReadOutcome>();
+        let (stderr_tx, stderr_rx) = mpsc::channel::<PipeReadOutcome>();
+
+        let stdin_join = if let Some(payload) = spec.stdin_payload.as_deref() {
+            let owned_payload = ZeroizingBuffer(payload.to_vec());
+            Some(std::thread::spawn(move || {
+                let mut result = Ok(());
+                if let Some(mut stdin) = stdin_handle {
+                    if let Err(err) = stdin.write_all(&owned_payload.0) {
+                        if err.kind() != io::ErrorKind::BrokenPipe {
+                            result = Err(err);
                         }
                     }
-                    Ok(())
-                });
-                let output_res = child.wait_with_output();
-                let write_res = writer
-                    .join()
-                    .unwrap_or_else(|_| Err(io::Error::other("stdin writer thread panicked")));
-                (write_res, output_res)
-            })
+                    let _ = stdin.flush();
+                }
+                drop(owned_payload);
+                let _ = stdin_tx.send(result);
+            }))
         } else {
-            (Ok(()), child.wait_with_output())
+            drop(stdin_handle);
+            let _ = stdin_tx.send(Ok(()));
+            None
         };
 
-        // Wrap captured output in KeychainCommandOutput before checking write_res so
-        // stdout/stderr are always zeroed on Drop even when returning a stdin error.
-        let wrapped_output = output_res.map(|output| KeychainCommandOutput {
-            exit_code: output.status.code(),
-            stdout: output.stdout,
-            stderr: output.stderr,
+        let stdout_join = std::thread::spawn(move || {
+            let outcome = read_bounded_pipe(stdout_handle, MAX_KEYCHAIN_OUTPUT_BYTES);
+            let _ = stdout_tx.send(outcome);
         });
+
+        let stderr_join = std::thread::spawn(move || {
+            let outcome = read_bounded_pipe(stderr_handle, MAX_KEYCHAIN_OUTPUT_BYTES);
+            let _ = stderr_tx.send(outcome);
+        });
+
+        let mut exit_code = None;
+        let mut timed_out = false;
+        let mut wait_error: Option<io::Error> = None;
+
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_code = status.code();
+                    break;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    wait_error = Some(err);
+                    terminate_keychain_child(child_pid, &mut child);
+                    break;
+                }
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                timed_out = true;
+                terminate_keychain_child(child_pid, &mut child);
+                break;
+            }
+
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+
+        // Wait for stdio completion strictly within a bounded window so an
+        // orphaned descendant outside the child's process group holding pipe
+        // write descriptors open can never hang the caller indefinitely.
+        let pipe_grace = if timed_out || wait_error.is_some() {
+            KEYCHAIN_POST_KILL_PIPE_GRACE
+        } else {
+            KEYCHAIN_POST_EXIT_PIPE_GRACE
+        };
+        let pipe_deadline = Instant::now() + pipe_grace;
+
+        let mut stdout_outcome = recv_until(&stdout_rx, pipe_deadline);
+        let mut stderr_outcome = recv_until(&stderr_rx, pipe_deadline);
+        let mut stdin_outcome = recv_until(&stdin_rx, pipe_deadline);
+
+        if stdout_outcome.is_none() || stderr_outcome.is_none() || stdin_outcome.is_none() {
+            // An orphaned descendant still holds inherited pipe descriptors;
+            // signal the process group again and give one short final drain.
+            let _ = kill_keychain_process_group(child_pid);
+            let final_deadline = Instant::now() + Duration::from_millis(50);
+            if stdout_outcome.is_none() {
+                stdout_outcome = recv_until(&stdout_rx, final_deadline);
+            }
+            if stderr_outcome.is_none() {
+                stderr_outcome = recv_until(&stderr_rx, final_deadline);
+            }
+            if stdin_outcome.is_none() {
+                stdin_outcome = recv_until(&stdin_rx, final_deadline);
+            }
+        }
+
+        // Only join threads that have already completed their send so an
+        // external descendant keeping a pipe open never deadlocks `run`.
+        // Any still-blocked reader thread owns a `ZeroizingBuffer` that zeroes
+        // captured bytes automatically when EOF eventually arrives.
+        if stdout_outcome.is_some() {
+            let _ = stdout_join.join();
+        }
+        if stderr_outcome.is_some() {
+            let _ = stderr_join.join();
+        }
+        if stdin_outcome.is_some() {
+            if let Some(handle) = stdin_join {
+                let _ = handle.join();
+            }
+        }
+
+        if timed_out {
+            drop(stdout_outcome);
+            drop(stderr_outcome);
+            return Err(CommandSpawnError::TimedOut);
+        }
+        if let Some(err) = wait_error {
+            drop(stdout_outcome);
+            drop(stderr_outcome);
+            return Err(map_spawn_io_error(err));
+        }
+
+        // If any pipe thread failed to drain within the bounded grace window,
+        // fail closed as TimedOut without returning partial secret bytes.
+        let (Some(mut stdout_res), Some(mut stderr_res), Some(write_res)) =
+            (stdout_outcome, stderr_outcome, stdin_outcome)
+        else {
+            return Err(CommandSpawnError::TimedOut);
+        };
+
+        // Fail closed on truncated output or pipe I/O errors so truncated
+        // stdout can never be accepted as a valid secret value.
+        if stdout_res.truncated || stderr_res.truncated {
+            drop(stdout_res);
+            drop(stderr_res);
+            return Err(CommandSpawnError::OutputTruncated);
+        }
+        if stdout_res.io_error || stderr_res.io_error {
+            drop(stdout_res);
+            drop(stderr_res);
+            return Err(CommandSpawnError::Io);
+        }
+
+        let wrapped_output = KeychainCommandOutput {
+            exit_code,
+            stdout: std::mem::take(&mut stdout_res.buf.0),
+            stderr: std::mem::take(&mut stderr_res.buf.0),
+        };
+        drop(stdout_res);
+        drop(stderr_res);
 
         if let Err(err) = write_res {
             drop(wrapped_output);
             return Err(map_spawn_io_error(err));
         }
 
-        wrapped_output.map_err(map_spawn_io_error)
+        Ok(wrapped_output)
+    }
+}
+
+fn recv_until<T>(rx: &mpsc::Receiver<T>, deadline: Instant) -> Option<T> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        rx.try_recv().ok()
+    } else {
+        rx.recv_timeout(remaining).ok()
+    }
+}
+
+fn read_bounded_pipe<R: Read>(mut reader: Option<R>, max_bytes: usize) -> PipeReadOutcome {
+    let mut out = ZeroizingBuffer(Vec::new());
+    let Some(mut pipe) = reader.take() else {
+        return PipeReadOutcome {
+            buf: out,
+            truncated: false,
+            io_error: false,
+        };
+    };
+    let mut chunk = ZeroizingBuffer(vec![0u8; 4_096]);
+    let mut truncated = false;
+    let mut io_error = false;
+    loop {
+        match pipe.read(&mut chunk.0) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(out.0.len());
+                if n > remaining {
+                    truncated = true;
+                    chunk.0[..n].fill(0);
+                    zeroize_bytes(&mut out.0);
+                    out.0.clear();
+                    break;
+                }
+                out.0.extend_from_slice(&chunk.0[..n]);
+                chunk.0[..n].fill(0);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                io_error = true;
+                zeroize_bytes(&mut out.0);
+                out.0.clear();
+                break;
+            }
+        }
+    }
+    drop(chunk);
+    PipeReadOutcome {
+        buf: out,
+        truncated,
+        io_error,
+    }
+}
+
+fn terminate_keychain_child(child_pid: u32, child: &mut std::process::Child) {
+    let _ = kill_keychain_process_group(child_pid);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn kill_keychain_process_group(child_pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        if child_pid == 0 {
+            return false;
+        }
+        let pgid_arg = format!("-{child_pid}");
+        for kill_bin in ["/bin/kill", "/usr/bin/kill", "kill"] {
+            match Command::new(kill_bin)
+                .args(["-KILL", &pgid_arg])
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+            {
+                Ok(status) if status.success() => return true,
+                Ok(_) => return false,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = child_pid;
+        false
     }
 }
 
@@ -623,6 +926,8 @@ impl OsKeyringClient {
             let reason = match err {
                 CommandSpawnError::NotFound => StoreUnavailableReason::CliMissing,
                 CommandSpawnError::PermissionDenied => StoreUnavailableReason::PermissionDenied,
+                CommandSpawnError::TimedOut => StoreUnavailableReason::CommandTimedOut,
+                CommandSpawnError::OutputTruncated => StoreUnavailableReason::InvalidOutput,
                 CommandSpawnError::Io => StoreUnavailableReason::IoError,
             };
             BrokerError::store_unavailable(self.backend, reason)

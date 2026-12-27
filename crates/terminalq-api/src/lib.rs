@@ -26,6 +26,7 @@ pub mod rooms_turns;
 pub mod routes;
 pub mod runtime_approval_routes;
 pub mod runtime_routes;
+pub mod runtime_wiring;
 pub mod server;
 pub mod services_disclosure_routes;
 pub mod sse;

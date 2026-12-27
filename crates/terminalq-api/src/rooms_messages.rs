@@ -44,6 +44,7 @@ use terminalq_store::messages::{
     MessageStoreError, PreviewMessageCommand, is_valid_mention_handle,
 };
 use terminalq_store::room_lifecycle::{RoomConflictCode, is_contract_identifier};
+use tokio::sync::Notify;
 
 const ROOM_MESSAGES_PREVIEW_PATH: &str = "/api/v1/rooms/{room_id}/messages/preview";
 const ROOM_MESSAGES_PATH: &str = "/api/v1/rooms/{room_id}/messages";
@@ -68,6 +69,7 @@ const INVALID_DISPLAY_FILTER_MARKER: &str =
 pub struct RoomsMessagesState {
     auth_states: Vec<AuthState>,
     store: MessageStore,
+    scheduler_wakeup: Option<Arc<Notify>>,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
 }
 
@@ -76,7 +78,20 @@ impl RoomsMessagesState {
         Self {
             auth_states: vec![auth],
             store,
+            scheduler_wakeup: None,
             clock: Arc::new(|| DateTime::<Utc>::from(std::time::SystemTime::now())),
+        }
+    }
+
+    /// Attaches a scheduler wakeup signal notified whenever a new turn is queued.
+    pub fn with_scheduler_wakeup(mut self, wakeup: Arc<Notify>) -> Self {
+        self.scheduler_wakeup = Some(wakeup);
+        self
+    }
+
+    fn wake_scheduler(&self) {
+        if let Some(wakeup) = self.scheduler_wakeup.as_ref() {
+            wakeup.notify_one();
         }
     }
 
@@ -351,7 +366,12 @@ async fn create_message(
         })
         .await
     {
-        Ok(created) => routes::json_response(StatusCode::CREATED, created),
+        Ok(created) => {
+            if created.turn.is_some() && !created.idempotent_replay {
+                state.wake_scheduler();
+            }
+            routes::json_response(StatusCode::CREATED, created)
+        }
         Err(error) => message_error_response(&instance, error, true),
     }
 }

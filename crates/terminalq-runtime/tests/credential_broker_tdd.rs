@@ -1050,3 +1050,201 @@ fn process_keychain_runner_handles_stdin_null_broken_pipe_missing_binary_and_env
         "ambient parent env vars must be cleared"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn hung_os_keyring_command_times_out_promptly_and_unblocks_concurrent_revoke_binding() {
+    use std::time::{Duration, Instant};
+
+    // 1. Direct bounded runner times out promptly on a hung process (plus child
+    //    holding stdout open) and returns CommandSpawnError::TimedOut.
+    let bounded_runner = ProcessKeychainRunner::with_timeout(Duration::from_millis(120));
+    let hung_spec = KeychainCommandSpec {
+        program: "/bin/sh".to_string(),
+        args: vec![
+            "-c".to_string(),
+            "printf partial-secret; sleep 30".to_string(),
+        ],
+        env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+        stdin_payload: Some(CANARY_SECRET.as_bytes().to_vec()),
+    };
+    let start = Instant::now();
+    let res = bounded_runner.run(&hung_spec);
+    let elapsed = start.elapsed();
+    assert_eq!(res, Err(CommandSpawnError::TimedOut));
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "hung keychain command must time out promptly, elapsed={elapsed:?}"
+    );
+
+    // 2. Through CredentialBroker: a hung lookup fails closed with
+    //    StoreUnavailableReason::CommandTimedOut, releases op_gate, and unblocks
+    //    a concurrent revoke_binding call without deadlocking.
+    struct HangingLookupRunner {
+        inner: terminalq_runtime::os_keyring::BoundedProcessKeychainRunner,
+        lookup_started: Arc<std::sync::Barrier>,
+    }
+
+    impl KeychainCommandRunner for HangingLookupRunner {
+        fn run(
+            &self,
+            spec: &KeychainCommandSpec,
+        ) -> Result<KeychainCommandOutput, CommandSpawnError> {
+            if spec.args.first().map(String::as_str) == Some("lookup") {
+                self.lookup_started.wait();
+                let hung_spec = KeychainCommandSpec {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), "sleep 30".to_string()],
+                    env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+                    stdin_payload: None,
+                };
+                return self.inner.run(&hung_spec);
+            }
+            Ok(KeychainCommandOutput {
+                exit_code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let runner = Arc::new(HangingLookupRunner {
+        inner: ProcessKeychainRunner::with_timeout(Duration::from_millis(120)),
+        lookup_started: Arc::clone(&barrier),
+    });
+    let client = OsKeyringClient::with_runner(KeychainBackendKind::LinuxSecretTool, runner);
+    let broker = Arc::new(CredentialBroker::live_with_client(client));
+
+    let owner = principal("prn_alice");
+    let vref = vault_ref("vlt_hung_test_01");
+    broker
+        .register_binding("sb_hung_01", &owner, &vref)
+        .expect("register binding");
+    broker
+        .store(&owner, &vref, &SecretValue::new(CANARY_SECRET).unwrap())
+        .expect("store binding secret");
+
+    let broker_for_lookup = Arc::clone(&broker);
+    let owner_for_lookup = owner.clone();
+    let vref_for_lookup = vref.clone();
+    let lookup_thread =
+        std::thread::spawn(move || broker_for_lookup.resolve(&owner_for_lookup, &vref_for_lookup));
+
+    // Wait until resolve is holding op_gate inside the hung subprocess.
+    barrier.wait();
+    let revoke_start = Instant::now();
+    let revoke_receipt = broker
+        .revoke_binding(&owner, "sb_hung_01")
+        .expect("revoke_binding must unblock once hung lookup times out");
+    let revoke_elapsed = revoke_start.elapsed();
+    assert_eq!(revoke_receipt.operation, BrokerOperation::Revoke);
+    assert_eq!(revoke_receipt.outcome, BrokerOutcome::Succeeded);
+    assert!(
+        revoke_elapsed < Duration::from_secs(2),
+        "revoke_binding must not deadlock behind hung keychain lookup, elapsed={revoke_elapsed:?}"
+    );
+
+    let lookup_err = lookup_thread
+        .join()
+        .expect("lookup thread joined")
+        .expect_err("hung lookup must fail closed");
+    assert!(
+        matches!(
+            lookup_err,
+            BrokerError::StoreUnavailable {
+                backend: KeychainBackendKind::LinuxSecretTool,
+                reason: StoreUnavailableReason::CommandTimedOut,
+                ..
+            }
+        ),
+        "expected StoreUnavailable(CommandTimedOut), got {lookup_err:?}"
+    );
+    assert!(
+        !lookup_err.to_string().contains(CANARY_SECRET),
+        "timeout error must never leak secret material"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn orphaned_descendant_holding_pipe_and_oversized_stdout_fail_closed() {
+    use std::time::{Duration, Instant};
+    use terminalq_runtime::os_keyring::MAX_KEYCHAIN_OUTPUT_BYTES;
+
+    // 1. F6: Child exits (or times out) while a detached background descendant
+    //    outside its process group holds stdout open past the grace window ->
+    //    runner returns CommandSpawnError::TimedOut promptly instead of hanging
+    //    forever in `.join()`.
+    let bounded_runner = ProcessKeychainRunner::with_timeout(Duration::from_millis(120));
+    let detached_pipe_spec = KeychainCommandSpec {
+        program: "/bin/sh".to_string(),
+        args: vec![
+            "-c".to_string(),
+            // Prefer `setsid` when available so the sleeper lives in its own
+            // session/process group, falling back to a background subshell.
+            "(command -v setsid >/dev/null 2>&1 && setsid /bin/sh -c 'sleep 2' &) || (sleep 2 &); exit 0"
+                .to_string(),
+        ],
+        env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+        stdin_payload: None,
+    };
+    let start = Instant::now();
+    let detached_res = bounded_runner.run(&detached_pipe_spec);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "runner must not block waiting on orphaned descendant holding pipe open, elapsed={elapsed:?}"
+    );
+    // When setsid detached the sleeper outside the process group, pipe drain
+    // times out fail-closed; when setsid is unavailable, kill_process_group
+    // reaps it promptly. Either way it never hangs!
+    if let Err(err) = detached_res {
+        assert_eq!(err, CommandSpawnError::TimedOut);
+    }
+
+    // 2. F10: Oversized keychain stdout (> MAX_KEYCHAIN_OUTPUT_BYTES) must fail
+    //    closed with OutputTruncated -> StoreUnavailableReason::InvalidOutput
+    //    instead of returning a silently truncated secret value!
+    let oversized_runner = ProcessKeychainRunner::with_timeout(Duration::from_secs(5));
+    let oversized_bytes = MAX_KEYCHAIN_OUTPUT_BYTES + 8_192;
+    let oversized_spec = KeychainCommandSpec {
+        program: "/bin/sh".to_string(),
+        args: vec![
+            "-c".to_string(),
+            format!("head -c {oversized_bytes} /dev/zero | tr '\\0' 'A'"),
+        ],
+        env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+        stdin_payload: None,
+    };
+    let trunc_err = oversized_runner
+        .run(&oversized_spec)
+        .expect_err("oversized keychain stdout must fail closed");
+    assert_eq!(trunc_err, CommandSpawnError::OutputTruncated);
+
+    // Verify OsKeyringClient maps OutputTruncated -> StoreUnavailableReason::InvalidOutput.
+    struct TruncatingRunner;
+    impl KeychainCommandRunner for TruncatingRunner {
+        fn run(
+            &self,
+            _spec: &KeychainCommandSpec,
+        ) -> Result<KeychainCommandOutput, CommandSpawnError> {
+            Err(CommandSpawnError::OutputTruncated)
+        }
+    }
+    let client = OsKeyringClient::with_runner(
+        KeychainBackendKind::LinuxSecretTool,
+        Arc::new(TruncatingRunner),
+    );
+    let resolve_err = client
+        .resolve(&principal("prn_alice"), &vault_ref("vlt_oversized_01"))
+        .expect_err("truncated lookup must fail closed");
+    assert!(matches!(
+        resolve_err,
+        BrokerError::StoreUnavailable {
+            backend: KeychainBackendKind::LinuxSecretTool,
+            reason: StoreUnavailableReason::InvalidOutput,
+            ..
+        }
+    ));
+}
