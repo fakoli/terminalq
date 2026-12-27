@@ -15,8 +15,8 @@ use std::collections::BTreeSet;
 
 use sqlx::SqlitePool;
 use terminalq_domain::bot::{
-    BotCapability, BotId, BotOutputType, DEFAULT_LOCAL_ENDPOINT_ID, HarnessId, ModelSelection,
-    ToolId,
+    BotCapability, BotId, BotOutputType, BotVersion, DEFAULT_LOCAL_ENDPOINT_ID, HarnessId,
+    ModelSelection, ToolId,
 };
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{IdempotencyKey, Revision};
@@ -28,8 +28,8 @@ use terminalq_runtime::tools::readonly::{
 };
 use terminalq_store::room_lifecycle::{CreateRoomCommand, RoomLifecycleStore, RoomProfile};
 use terminalq_store::runtime_bots::{
-    ProcessingDestinationRecord, ProcessingPolicyRecord, RegisterBotCommand, RuntimeBotStore,
-    RuntimeBotStoreError, UpsertBotRoomGrantCommand,
+    ProcessingDestinationRecord, ProcessingPolicyRecord, PublishBotVersionCommand,
+    RegisterBotCommand, RuntimeBotStore, RuntimeBotStoreError, UpsertBotRoomGrantCommand,
 };
 use crate::auth::{LOCAL_OWNER_DISPLAY_NAME, LOCAL_OWNER_PRINCIPAL_ID};
 
@@ -203,7 +203,55 @@ pub async fn ensure_live_starter_workspace(
         {
             Ok(_) => bots_seeded += 1,
             Err(RuntimeBotStoreError::Conflict { .. }) => {
-                // Already registered; preserve any user edits.
+                // Already registered: preserve user edits, but if an untouched v1 starter
+                // bot is still pinned to the `"local-configured"` placeholder and a concrete
+                // live model_id is now configured, publish immutable v2 with the live model_id.
+                if model_selection.model_id() != "local-configured" {
+                    let existing_bot_id =
+                        BotId::parse(spec.bot_id).map_err(|err| err.to_string())?;
+                    if let Ok(detail) = bot_store.get_bot_detail(&existing_bot_id, None).await {
+                        let is_untouched_placeholder = detail.bot.current_version == 1
+                            && detail
+                                .versions
+                                .iter()
+                                .find(|v| v.version == 1)
+                                .is_some_and(|v| {
+                                    v.model_selection.model_id == "local-configured"
+                                });
+                        if is_untouched_placeholder {
+                            let expected_version = BotVersion::new(detail.bot.current_version)
+                                .map_err(|err| err.to_string())?;
+                            let expected_revision = Revision::new(detail.bot.revision)
+                                .map_err(|err| err.to_string())?;
+                            bot_store
+                                .publish_bot_version(PublishBotVersionCommand {
+                                    bot_id: existing_bot_id,
+                                    operator_principal_id: owner_id.clone(),
+                                    expected_version,
+                                    expected_revision,
+                                    target_version: None,
+                                    display_name: spec.display_name.to_owned(),
+                                    role: spec.role.to_owned(),
+                                    instructions: spec.instructions.to_owned(),
+                                    instructions_summary: spec.instructions_summary.to_owned(),
+                                    harness_id: harness_id.clone(),
+                                    model_selection: model_selection.clone(),
+                                    declared_capabilities: starter_capabilities(),
+                                    required_tools: starter_tools(),
+                                    supported_output_types: starter_output_types(),
+                                    processing_policy: policy.clone(),
+                                    occurred_at: now_utc.to_owned(),
+                                })
+                                .await
+                                .map_err(|err| {
+                                    format!(
+                                        "failed to publish live model_id for starter bot {}: {err}",
+                                        spec.bot_id
+                                    )
+                                })?;
+                        }
+                    }
+                }
             }
             Err(err) => {
                 return Err(format!(
@@ -356,6 +404,63 @@ mod tests {
         .expect("second seed");
         assert_eq!(second.bots_seeded, 0);
         assert!(second.default_room_id.is_none());
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn upgrades_placeholder_model_id_once_live_model_is_configured() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "tq_live_seed_upgrade_{}_{nonce}.sqlite3",
+            std::process::id()
+        ));
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&db)
+            .create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .expect("open pool");
+        terminalq_store::migrations::migrate(&pool)
+            .await
+            .expect("migrate test store");
+
+        // Initial seed without live opt-in uses the "local-configured" placeholder.
+        let initial = ensure_live_starter_workspace(&pool, None, "2026-12-27T00:00:00Z")
+            .await
+            .expect("placeholder seed");
+        assert_eq!(initial.bots_seeded, 6);
+
+        // Subsequent start with a real configured model_id upgrades untouched v1 starter bots.
+        let upgraded = ensure_live_starter_workspace(
+            &pool,
+            Some("real-local-model"),
+            "2026-12-27T00:02:00Z",
+        )
+        .await
+        .expect("upgrade seed");
+        assert_eq!(upgraded.bots_seeded, 0);
+        assert!(upgraded.default_room_id.is_none());
+
+        let bot_store = RuntimeBotStore::new(pool.clone());
+        let assistant_id = BotId::parse(GENERAL_ASSISTANT_BOT_ID).expect("valid bot id");
+        let detail = bot_store
+            .get_bot_detail(&assistant_id, None)
+            .await
+            .expect("bot detail");
+        assert_eq!(detail.bot.current_version, 2);
+        let active_ver = detail
+            .versions
+            .iter()
+            .find(|v| v.version == detail.bot.current_version)
+            .expect("active v2 version");
+        assert_eq!(active_ver.model_selection.model_id, "real-local-model");
 
         pool.close().await;
         let _ = std::fs::remove_file(&db);

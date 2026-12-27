@@ -573,15 +573,19 @@ async fn accept_invitation(
             if result.member.kind == "bot"
                 && actor_for_grant.as_str() != result.member.principal_id
             {
-                ensure_operator_accepted_bot_room_grant(
+                if ensure_operator_accepted_bot_room_grant(
                     state.store.pool(),
                     &result.room_id,
                     &result.member.principal_id,
+                    &result.member.room_role,
                     &actor_for_grant,
-                    result.roster_revision,
                     &now_for_grant,
                 )
-                .await;
+                .await
+                .is_err()
+                {
+                    return ProblemDetails::internal(&instance).into_response();
+                }
             }
             routes::json_response(StatusCode::OK, result)
         }
@@ -593,13 +597,24 @@ async fn ensure_operator_accepted_bot_room_grant(
     pool: &sqlx::SqlitePool,
     room_id_raw: &str,
     bot_principal_id_raw: &str,
+    member_room_role: &str,
     operator_principal_id: &PrincipalId,
-    policy_revision: u64,
     updated_at: &str,
-) {
-    let Ok(room_id) = RoomId::parse(room_id_raw) else {
-        return;
-    };
+) -> Result<(), String> {
+    let room_id = RoomId::parse(room_id_raw).map_err(|_| "Invalid room identifier.".to_owned())?;
+
+    // Only the room owner may mint automatic room execution grants when admitting
+    // an operator-owned bot; non-owner operators still require explicit owner grants.
+    let room_owner: Option<String> =
+        sqlx::query_scalar("SELECT owner_principal_id FROM rooms WHERE id = ?")
+            .bind(room_id.as_str())
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| "Failed to verify room ownership for bot room grant.".to_owned())?;
+    if room_owner.as_deref() != Some(operator_principal_id.as_str()) {
+        return Ok(());
+    }
+
     let bot_id_raw: Option<String> = sqlx::query_scalar(
         "SELECT bot_id FROM bots WHERE principal_id = ? AND operator_principal_id = ? AND status = 'active'",
     )
@@ -607,29 +622,36 @@ async fn ensure_operator_accepted_bot_room_grant(
     .bind(operator_principal_id.as_str())
     .fetch_optional(pool)
     .await
-    .ok()
-    .flatten();
+    .map_err(|_| "Failed to look up bot registration for room grant.".to_owned())?;
     let Some(bot_id_raw) = bot_id_raw else {
-        return;
+        return Ok(());
     };
-    let Ok(bot_id) = terminalq_domain::bot::BotId::parse(bot_id_raw) else {
-        return;
-    };
+    let bot_id = terminalq_domain::bot::BotId::parse(bot_id_raw)
+        .map_err(|_| "Corrupt bot identifier.".to_owned())?;
     let bot_store = terminalq_store::runtime_bots::RuntimeBotStore::new(pool.clone());
-    if matches!(bot_store.get_room_grant(&room_id, &bot_id).await, Ok(Some(_))) {
-        return;
+    if bot_store
+        .get_room_grant(&room_id, &bot_id)
+        .await
+        .map_err(|_| "Failed to read existing bot room grant.".to_owned())?
+        .is_some()
+    {
+        return Ok(());
     }
-    let Ok(detail) = bot_store.get_bot_detail(&bot_id, None).await else {
-        return;
-    };
+    let detail = bot_store
+        .get_bot_detail(&bot_id, None)
+        .await
+        .map_err(|_| "Failed to load bot definition for room grant.".to_owned())?;
     let Some(ver) = detail
         .versions
         .iter()
         .find(|v| v.version == detail.bot.current_version)
         .or_else(|| detail.versions.last())
     else {
-        return;
+        return Err("Bot definition has no active version for room grant.".to_owned());
     };
+
+    // Enforce room_role bounds: viewer bots are strictly read-only (never publish/handoff).
+    let is_viewer = member_room_role == "viewer";
     let allowed_capabilities = ver
         .declared_capabilities
         .iter()
@@ -641,8 +663,10 @@ async fn ensure_operator_accepted_bot_room_grant(
             "deterministic_calculation" => {
                 Some(terminalq_domain::bot::BotCapability::DeterministicCalculation)
             }
-            "delegate_handoff" => Some(terminalq_domain::bot::BotCapability::DelegateHandoff),
-            "publish_contribution" => {
+            "delegate_handoff" if !is_viewer => {
+                Some(terminalq_domain::bot::BotCapability::DelegateHandoff)
+            }
+            "publish_contribution" if !is_viewer => {
                 Some(terminalq_domain::bot::BotCapability::PublishContribution)
             }
             _ => None,
@@ -651,26 +675,68 @@ async fn ensure_operator_accepted_bot_room_grant(
     let allowed_tool_ids = ver
         .required_tools
         .iter()
+        .filter(|raw| {
+            !is_viewer
+                || matches!(
+                    raw.as_str(),
+                    "document_retrieve" | "portfolio_inspect" | "deterministic_calculate"
+                )
+        })
         .filter_map(|raw| terminalq_domain::bot::ToolId::parse(raw).ok())
         .collect();
-    let Ok(rev) = terminalq_domain::ids::Revision::new(policy_revision.max(1)) else {
-        return;
+
+    // Source policy_revision from room_settings.policy_revision (not roster_revision).
+    let policy_rev_raw: Option<i64> =
+        sqlx::query_scalar("SELECT policy_revision FROM room_settings WHERE room_id = ?")
+            .bind(room_id.as_str())
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| "Failed to read room policy revision.".to_owned())?;
+    let policy_rev_u64 = policy_rev_raw
+        .and_then(|v| u64::try_from(v).ok())
+        .filter(|&v| v >= 1)
+        .unwrap_or(1);
+    let policy_revision = terminalq_domain::ids::Revision::new(policy_rev_u64)
+        .map_err(|_| "Invalid room policy revision.".to_owned())?;
+
+    // Restrict automatic room grants strictly to local-only processing (never auto-approve
+    // external destinations or paid API opt-in).
+    let local_endpoint_id = ver
+        .processing_policy
+        .default_destination
+        .endpoint_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or(terminalq_domain::bot::DEFAULT_LOCAL_ENDPOINT_ID)
+        .to_owned();
+    let local_only_room_policy = terminalq_store::runtime_bots::ProcessingPolicyRecord {
+        default_destination: terminalq_store::runtime_bots::ProcessingDestinationRecord::local(
+            local_endpoint_id.clone(),
+        ),
+        allowed_local_endpoints: vec![local_endpoint_id],
+        selected_external_destinations: Vec::new(),
+        paid_api_opt_in: false,
+        paid_api_disabled_in_v1: true,
+        spending_policy: None,
     };
-    let _ = bot_store
+
+    bot_store
         .upsert_room_grant(terminalq_store::runtime_bots::UpsertBotRoomGrantCommand {
             room_id,
             bot_id,
             granted_by_principal_id: operator_principal_id.clone(),
-            policy_revision: rev,
+            policy_revision,
             expected_policy_revision: None,
             allowed_capabilities,
             allowed_tool_ids,
-            room_processing_policy: ver.processing_policy.clone(),
+            room_processing_policy: local_only_room_policy,
             personal_resource_access_granted: false,
             private_publish_permission_granted: false,
             updated_at: updated_at.to_owned(),
         })
-        .await;
+        .await
+        .map(|_| ())
+        .map_err(|_| "Failed to persist room execution grant for admitted bot.".to_owned())
 }
 
 // ============================================================================

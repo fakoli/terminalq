@@ -1661,7 +1661,18 @@ impl MembershipStore {
 
         let is_bound_invitee = actor_principal_id.as_str() == row.invitee_principal_id;
         let is_room_owner = actor_principal_id.as_str() == state.owner_principal_id;
-        if !is_bound_invitee && !is_room_owner {
+        let is_bot_operator = if !is_bound_invitee && row.invitee_kind == "bot" {
+            let operator_id: Option<String> = sqlx::query_scalar(
+                "SELECT operator_principal_id FROM bots WHERE principal_id = ? AND status = 'active'",
+            )
+            .bind(&row.invitee_principal_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            operator_id.as_deref() == Some(actor_principal_id.as_str())
+        } else {
+            false
+        };
+        if !is_bound_invitee && !is_room_owner && !is_bot_operator {
             return Err(MembershipStoreError::Forbidden);
         }
 
@@ -1695,7 +1706,7 @@ impl MembershipStore {
                 false,
                 Some("Shared human rooms are disabled by launch policy.".to_owned()),
             )
-        } else if !is_bound_invitee {
+        } else if !is_bound_invitee && !is_bot_operator {
             (
                 false,
                 Some("Only the bound invitee principal may accept this invitation.".to_owned()),
