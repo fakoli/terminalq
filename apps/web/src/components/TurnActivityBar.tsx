@@ -1,10 +1,35 @@
-import type { CSSProperties } from "react";
+import { useId, useState } from "react";
+import type { CSSProperties, ReactNode } from "react";
 
 import {
   HandoffCard,
   type HandoffCardData,
   type HandoffPrincipalSummary,
 } from "./HandoffCard";
+
+export interface ThreadParticipantMark {
+  readonly principal_id: string;
+  readonly callsign: string;
+  readonly mark: string;
+  readonly dissent: boolean;
+}
+
+export interface CollapsedThreadSummary {
+  readonly turn_id: string;
+  readonly trigger_contribution_id: string;
+  readonly synthesis_contribution_id?: string | null;
+  readonly briefing_artifact_id?: string | null;
+  readonly participant_marks: readonly ThreadParticipantMark[];
+  readonly reply_count: number;
+  readonly handoff_count: number;
+  readonly dissent_count: number;
+  readonly wall_time_ms?: number | null;
+  readonly convened_display?: string | null;
+  readonly summary_label: string;
+  readonly status: TurnActivityStatus;
+  readonly default_collapsed: boolean;
+  readonly dispatch_contribution_ids: readonly string[];
+}
 
 export type TurnActivityStatus =
   | "queued"
@@ -94,9 +119,15 @@ export interface TurnActivityData {
   readonly handoffs: readonly HandoffCardData[];
   readonly missing_contributions: readonly TurnMissingContribution[];
   readonly budget_usage: TurnActivityBudgetUsage;
+  readonly coordinator_synthesis_contribution_id?: string | null;
   readonly created_at: string;
   readonly updated_at: string;
   readonly settled_at?: string | null;
+  /** Parallel wall-clock duration in milliseconds provided by the server (never summed client-side). */
+  readonly wall_time_ms?: number | null;
+  /** Server-formatted convening summary label rendered verbatim on the collapsed thread bar. */
+  readonly convened_display?: string | null;
+  readonly thread_summary?: CollapsedThreadSummary;
 }
 
 export interface TurnActivityBarProps {
@@ -110,18 +141,113 @@ export interface TurnActivityBarProps {
   readonly participantsById?: Readonly<Record<string, HandoffPrincipalSummary>>;
   readonly onSelectMessage?: (contributionId: string) => void;
   readonly onSelectResult?: (contributionId: string) => void;
+  /** Render behind a Slack-style collapsed summary bar (defaults to true when turn.thread_summary is present). */
+  readonly collapsible?: boolean;
+  /** Controlled expanded state for preserving manual expand toggles across SSE/turn updates (D001). */
+  readonly expanded?: boolean;
+  readonly onToggleExpand?: (turnId: string) => void;
+  /** Tucked specialist dispatch contributions and interleaved handoffs rendered inside the expanded amber rail. */
+  readonly threadContent?: ReactNode;
+  readonly threadReplyCount?: number;
+  readonly threadDissentCount?: number;
 }
 
 const CONTAINER_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-panel-bg)",
   color: "var(--nw-bone)",
   border: "1px solid var(--nw-hairline)",
+  borderRadius: "var(--nw-radius)",
   padding: "var(--nw-space-md)",
   display: "flex",
   flexDirection: "column",
   gap: "var(--nw-space-sm)",
   fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-compact)",
+};
+
+const COLLAPSED_WRAP_STYLE: CSSProperties = {
+  display: "flex",
+  flexDirection: "column",
+  gap: "8px",
+  color: "var(--nw-bone)",
+  fontFamily: "var(--nw-font-ui)",
+  fontSize: "var(--nw-size-compact)",
+  minWidth: 0,
+};
+
+const THREAD_BAR_ROW_STYLE: CSSProperties = {
+  display: "flex",
+  alignItems: "stretch",
+  gap: "6px",
+  minWidth: 0,
+};
+
+const THREAD_BAR_BUTTON_STYLE: CSSProperties = {
+  flex: "1 1 auto",
+  minWidth: 0,
+  minHeight: "36px",
+  padding: "7px 10px",
+  backgroundColor: "var(--nw-panel-bg)",
+  color: "var(--nw-bone)",
+  border: "1px solid var(--nw-hairline)",
+  borderRadius: "var(--nw-radius)",
+  display: "flex",
+  flexWrap: "wrap",
+  alignItems: "center",
+  justifyContent: "space-between",
+  gap: "8px",
+  textAlign: "left",
+  cursor: "pointer",
+  fontFamily: "var(--nw-font-ui)",
+  fontSize: "var(--nw-size-note)",
+};
+
+const THREAD_BAR_LEFT_STYLE: CSSProperties = {
+  display: "flex",
+  flexWrap: "wrap",
+  alignItems: "center",
+  gap: "8px",
+  minWidth: 0,
+};
+
+const SIGIL_STACK_STYLE: CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  gap: "3px",
+  flexShrink: 0,
+};
+
+const SIGIL_MARK_STYLE: CSSProperties = {
+  width: "20px",
+  height: "20px",
+  display: "inline-flex",
+  alignItems: "center",
+  justifyContent: "center",
+  backgroundColor: "var(--nw-mark-bg)",
+  color: "var(--nw-bone-2)",
+  border: "1px solid var(--nw-hairline)",
+  borderRadius: "var(--nw-radius)",
+  fontFamily: "var(--nw-font-mono)",
+  fontSize: "var(--nw-size-label)",
+  fontWeight: 600,
+  lineHeight: 1,
+};
+
+const SIGIL_MARK_DISSENT_STYLE: CSSProperties = {
+  ...SIGIL_MARK_STYLE,
+  color: "var(--nw-dissent-red)",
+  border: "1px solid var(--nw-dissent-border)",
+  backgroundColor: "var(--nw-dissent-tint)",
+};
+
+const THREAD_PANEL_STYLE: CSSProperties = {
+  marginLeft: "10px",
+  paddingLeft: "14px",
+  borderLeft: "2px solid var(--nw-amber)",
+  display: "flex",
+  flexDirection: "column",
+  gap: "var(--nw-space-sm)",
+  minWidth: 0,
 };
 
 const HEADER_STYLE: CSSProperties = {
@@ -152,13 +278,16 @@ const RUN_ROW_STYLE: CSSProperties = {
   padding: "6px 8px",
   backgroundColor: "var(--nw-card-bg)",
   border: "1px solid var(--nw-hairline)",
+  borderRadius: "var(--nw-radius)",
 };
 
 const STOP_BRANCH_BUTTON_STYLE: CSSProperties = {
   backgroundColor: "transparent",
   color: "var(--nw-amber)",
   border: "1px solid var(--nw-hairline-amber)",
+  borderRadius: "var(--nw-radius)",
   padding: "3px 8px",
+  minHeight: "28px",
   fontFamily: "var(--nw-font-mono)",
   fontSize: "var(--nw-size-label)",
   textTransform: "uppercase",
@@ -170,17 +299,21 @@ const CANCEL_TURN_BUTTON_STYLE: CSSProperties = {
   backgroundColor: "transparent",
   color: "var(--nw-dissent-red)",
   border: "1px solid var(--nw-dissent-red)",
-  padding: "3px 10px",
+  borderRadius: "var(--nw-radius)",
+  padding: "4px 10px",
+  minHeight: "36px",
   fontFamily: "var(--nw-font-mono)",
   fontSize: "var(--nw-size-label)",
   textTransform: "uppercase",
   letterSpacing: "0.06em",
   cursor: "pointer",
+  flexShrink: 0,
 };
 
 const MISSING_BOX_STYLE: CSSProperties = {
   border: "1px solid var(--nw-hairline-amber)",
   backgroundColor: "var(--nw-dissent-tint)",
+  borderRadius: "var(--nw-radius)",
   padding: "var(--nw-space-sm)",
   display: "flex",
   flexDirection: "column",
@@ -282,7 +415,152 @@ function isRunActive(run: TurnBotRun): boolean {
   return ACTIVE_RUN_STATUSES.has(run.status);
 }
 
-export function TurnActivityBar({
+/**
+ * Formats a single server-provided parallel wall-clock duration in ms cleanly.
+ * Never sums individual bot run latencies.
+ */
+function formatWallTimeMs(wallTimeMs: number | null | undefined): string | null {
+  if (typeof wallTimeMs !== "number" || !Number.isFinite(wallTimeMs) || wallTimeMs < 0) {
+    return null;
+  }
+  if (wallTimeMs < 100) {
+    return `${Math.round(wallTimeMs)}ms`;
+  }
+  return `${(wallTimeMs / 1000).toFixed(1)}s`;
+}
+
+function resolveConvenedLabel(
+  turn: TurnActivityData,
+  summary: CollapsedThreadSummary | undefined,
+): string | null {
+  if (summary?.convened_display && summary.convened_display.trim().length > 0) {
+    return summary.convened_display.trim();
+  }
+  if (turn.convened_display && turn.convened_display.trim().length > 0) {
+    return turn.convened_display.trim();
+  }
+  const formatted = formatWallTimeMs(summary?.wall_time_ms ?? turn.wall_time_ms);
+  return formatted ? `Convened in ${formatted}` : null;
+}
+
+function resolveParticipantMarks(
+  turn: TurnActivityData,
+  summary: CollapsedThreadSummary | undefined,
+  participantsById?: Readonly<Record<string, HandoffPrincipalSummary>>,
+): readonly ThreadParticipantMark[] {
+  if (summary && summary.participant_marks.length > 0) {
+    return summary.participant_marks;
+  }
+  const seen = new Set<string>();
+  const marks: ThreadParticipantMark[] = [];
+  for (const run of turn.runs) {
+    if (seen.has(run.bot_principal_id)) {
+      continue;
+    }
+    seen.add(run.bot_principal_id);
+    const label = run.bot_display_name.trim() || run.bot_principal_id;
+    marks.push({
+      principal_id: run.bot_principal_id,
+      callsign: label,
+      mark: label.slice(0, 1).toUpperCase(),
+      dissent: false,
+    });
+  }
+  if (marks.length === 0) {
+    for (const principalId of turn.planned_bot_principal_ids) {
+      if (seen.has(principalId)) {
+        continue;
+      }
+      seen.add(principalId);
+      const participant =
+        participantsById && Object.hasOwn(participantsById, principalId)
+          ? participantsById[principalId]
+          : undefined;
+      const label = participant?.display_name?.trim() || principalId;
+      marks.push({
+        principal_id: principalId,
+        callsign: label,
+        mark: label.slice(0, 1).toUpperCase(),
+        dissent: false,
+      });
+    }
+  }
+  return marks;
+}
+
+function formatLiveThreadProgress(
+  turn: TurnActivityData,
+  participantsById?: Readonly<Record<string, HandoffPrincipalSummary>>,
+): string {
+  const total = Math.max(turn.runs.length, turn.planned_bot_principal_ids.length);
+  const completedCount = turn.runs.filter((run) => run.status === "completed").length;
+  const runningNames = turn.runs
+    .filter((run) => run.status === "running")
+    .map((run) => run.bot_display_name);
+  const awaitingNames = turn.runs
+    .filter((run) => run.status === "awaiting_approval")
+    .map((run) => run.bot_display_name);
+  const queuedNames = turn.runs
+    .filter((run) => run.status === "queued")
+    .map((run) => run.bot_display_name);
+
+  if (total === 0) {
+    return formatTurnStatus(turn.status);
+  }
+
+  const parts: string[] = [];
+  if (completedCount > 0) {
+    parts.push(`${completedCount}/${total} filed`);
+  }
+  if (runningNames.length > 0) {
+    parts.push(
+      completedCount > 0
+        ? `${runningNames.join(", ")} running`
+        : `${runningNames.length}/${total} running · ${runningNames.join(", ")}`,
+    );
+  }
+  if (awaitingNames.length > 0) {
+    parts.push(`${awaitingNames.join(", ")} awaiting approval`);
+  }
+  if (runningNames.length === 0 && awaitingNames.length === 0 && queuedNames.length > 0) {
+    parts.push(
+      completedCount > 0
+        ? `${queuedNames.join(", ")} queued`
+        : `${queuedNames.length}/${total} queued · ${queuedNames.join(", ")}`,
+    );
+  }
+  if (parts.length > 0) {
+    return parts.join(" · ");
+  }
+
+  const plannedNames = turn.planned_bot_principal_ids.map((id) => {
+    const found =
+      participantsById && Object.hasOwn(participantsById, id) ? participantsById[id] : undefined;
+    return found?.display_name ?? id;
+  });
+  return `${formatTurnStatus(turn.status)} · ${plannedNames.join(", ")}`;
+}
+
+function buildFallbackSettledLabel(
+  turn: TurnActivityData,
+  replyCount: number,
+): string {
+  const effectiveReplies = Math.max(replyCount, turn.budget_usage.bot_replies_used);
+  const replyText = `${effectiveReplies} specialist ${effectiveReplies === 1 ? "reply" : "replies"}`;
+  const handoffCount = turn.handoffs.length;
+  if (handoffCount > 0) {
+    return `${replyText} + ${handoffCount} ${handoffCount === 1 ? "handoff" : "handoffs"}`;
+  }
+  return replyText;
+}
+
+export interface TurnActivityBarViewProps extends TurnActivityBarProps {
+  readonly panelId: string;
+  readonly internalExpanded: boolean;
+  readonly onToggle: () => void;
+}
+
+export function TurnActivityBarView({
   turn,
   canCancel = true,
   cancellingTurnId = null,
@@ -293,11 +571,348 @@ export function TurnActivityBar({
   participantsById,
   onSelectMessage,
   onSelectResult,
-}: TurnActivityBarProps) {
+  collapsible,
+  expanded,
+  threadContent,
+  threadReplyCount = 0,
+  threadDissentCount = 0,
+  panelId,
+  internalExpanded,
+  onToggle,
+}: TurnActivityBarViewProps) {
+  const summary = turn.thread_summary;
+  const isCollapsible = collapsible ?? Boolean(summary);
+  const isExpanded = expanded !== undefined ? expanded : internalExpanded;
+
   const statusLabel = formatTurnStatus(turn.status);
   const statusColor = turnStatusColor(turn.status);
   const turnActive = isTurnActive(turn.status);
   const isCancellingTurn = cancellingTurnId === turn.turn_id;
+
+  const renderRunList = () =>
+    turn.runs.length > 0 ? (
+      <ul style={RUN_LIST_STYLE} aria-label="Turn bot branches">
+        {turn.runs.map((run) => {
+          const runActive = isRunActive(run);
+          const isStoppingRun = Boolean(cancellingRunIds?.has(run.run_id));
+          const runStatusLabel = formatRunStatus(run.status);
+
+          return (
+            <li
+              key={run.run_id}
+              style={RUN_ROW_STYLE}
+              data-run-id={run.run_id}
+              data-run-status={run.status}
+            >
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
+                <strong style={{ color: "var(--nw-bone)" }}>{run.bot_display_name}</strong>
+                <span
+                  style={{
+                    fontFamily: "var(--nw-font-mono)",
+                    fontSize: "var(--nw-size-label)",
+                    color:
+                      run.status === "completed"
+                        ? "var(--nw-positive-green)"
+                        : run.status === "failed" ||
+                            run.status === "timed_out" ||
+                            run.status === "rejected_stale_generation"
+                          ? "var(--nw-dissent-red)"
+                          : run.status === "cancelled"
+                            ? "var(--nw-dim)"
+                            : "var(--nw-amber)",
+                  }}
+                >
+                  {runStatusLabel}
+                </span>
+                {run.queue_position !== undefined &&
+                run.queue_position !== null &&
+                run.status === "queued" ? (
+                  <span
+                    style={{
+                      fontFamily: "var(--nw-font-mono)",
+                      fontSize: "var(--nw-size-label)",
+                      color: "var(--nw-dim)",
+                    }}
+                  >
+                    Queue #{run.queue_position}
+                  </span>
+                ) : null}
+                {run.hop_depth > 0 ? (
+                  <span
+                    style={{
+                      fontFamily: "var(--nw-font-mono)",
+                      fontSize: "var(--nw-size-label)",
+                      color: "var(--nw-micro)",
+                    }}
+                  >
+                    Handoff hop {run.hop_depth}
+                  </span>
+                ) : null}
+                {run.failure_reason ? (
+                  <span style={{ color: "var(--nw-dissent-ink)", fontSize: "var(--nw-size-note)" }}>
+                    — {run.failure_reason}
+                  </span>
+                ) : null}
+              </div>
+
+              {canCancel && runActive && onStopBranch ? (
+                <button
+                  type="button"
+                  style={STOP_BRANCH_BUTTON_STYLE}
+                  disabled={isStoppingRun || isCancellingTurn}
+                  aria-busy={isStoppingRun || undefined}
+                  aria-label={`Stop branch for ${run.bot_display_name}`}
+                  onClick={() => onStopBranch(run.run_id, turn.turn_id)}
+                >
+                  {isStoppingRun ? "Stopping…" : "Stop Branch"}
+                </button>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+    ) : null;
+
+  const renderMissingVoices = () =>
+    turn.missing_contributions.length > 0 ? (
+      <div
+        style={MISSING_BOX_STYLE}
+        role="status"
+        aria-label="Missing voices"
+        data-missing-voices="true"
+      >
+        <span
+          style={{
+            fontFamily: "var(--nw-font-mono)",
+            fontSize: "var(--nw-size-label)",
+            textTransform: "uppercase",
+            letterSpacing: "0.08em",
+            color: "var(--nw-amber)",
+          }}
+        >
+          Missing voices ({turn.missing_contributions.length})
+        </span>
+        <ul style={{ margin: 0, paddingLeft: "18px", fontSize: "var(--nw-size-note)" }}>
+          {turn.missing_contributions.map((missing) => (
+            <li key={`${missing.principal_id}-${missing.reason}`}>
+              <strong>{missing.display_name}</strong> ({formatMissingReason(missing.reason)}):{" "}
+              {missing.detail}
+            </li>
+          ))}
+        </ul>
+      </div>
+    ) : null;
+
+  const renderHandoffs = () =>
+    showHandoffs && turn.handoffs.length > 0 ? (
+      <div style={{ display: "flex", flexDirection: "column", gap: "var(--nw-space-sm)" }}>
+        {turn.handoffs.map((handoff) => (
+          <HandoffCard
+            key={handoff.handoff_id}
+            handoff={handoff}
+            maxHandoffHops={turn.budget_usage.max_handoff_hops}
+            idPrefix={`turn-${turn.turn_id}`}
+            participantsById={participantsById}
+            onSelectMessage={onSelectMessage}
+            onSelectResult={onSelectResult}
+          />
+        ))}
+      </div>
+    ) : null;
+
+  if (isCollapsible) {
+    const marks = resolveParticipantMarks(turn, summary, participantsById);
+    const liveProgress = turnActive ? formatLiveThreadProgress(turn, participantsById) : null;
+    const summaryLabel =
+      summary?.summary_label && summary.summary_label.trim().length > 0
+        ? summary.summary_label.trim()
+        : buildFallbackSettledLabel(turn, threadReplyCount);
+    const convenedLabel = !turnActive ? resolveConvenedLabel(turn, summary) : null;
+    const dissentCount = summary ? summary.dissent_count : threadDissentCount;
+    const showNonCompleteStatusBadge = !turnActive && turn.status !== "complete";
+    const showRunDetailsInsidePanel =
+      turnActive || turn.runs.some((run) => run.status !== "completed");
+
+    return (
+      <section
+        role="region"
+        aria-label={`Specialist thread ${turn.turn_id} (${statusLabel})`}
+        data-turn-id={turn.turn_id}
+        data-turn-status={turn.status}
+        data-collapsed-thread="true"
+        data-thread-expanded={isExpanded ? "true" : "false"}
+        style={COLLAPSED_WRAP_STYLE}
+      >
+        <div style={THREAD_BAR_ROW_STYLE}>
+          <button
+            type="button"
+            aria-expanded={isExpanded}
+            aria-controls={panelId}
+            data-testid={`thread-toggle-${turn.turn_id}`}
+            onClick={onToggle}
+            style={{
+              ...THREAD_BAR_BUTTON_STYLE,
+              borderColor: isExpanded ? "var(--nw-hairline-amber)" : "var(--nw-hairline)",
+            }}
+          >
+            <span style={THREAD_BAR_LEFT_STYLE}>
+              {marks.length > 0 ? (
+                <span style={SIGIL_STACK_STYLE} aria-hidden="true">
+                  {marks.map((mark) => (
+                    <span
+                      key={mark.principal_id}
+                      title={mark.callsign}
+                      data-participant-mark={mark.mark}
+                      data-mark-dissent={mark.dissent ? "true" : "false"}
+                      style={mark.dissent ? SIGIL_MARK_DISSENT_STYLE : SIGIL_MARK_STYLE}
+                    >
+                      {mark.mark}
+                    </span>
+                  ))}
+                </span>
+              ) : null}
+
+              {turnActive ? (
+                <>
+                  <span
+                    aria-live="polite"
+                    data-thread-live-progress="true"
+                    style={{
+                      fontFamily: "var(--nw-font-mono)",
+                      fontSize: "var(--nw-size-note)",
+                      color: "var(--nw-bone)",
+                      fontWeight: 500,
+                    }}
+                  >
+                    {liveProgress}
+                  </span>
+                  <span
+                    data-turn-status-label={turn.status}
+                    style={{
+                      fontFamily: "var(--nw-font-mono)",
+                      fontSize: "var(--nw-size-label)",
+                      letterSpacing: "0.06em",
+                      textTransform: "uppercase",
+                      color: statusColor,
+                      border: `1px solid ${statusColor}`,
+                      padding: "1px 6px",
+                    }}
+                  >
+                    {statusLabel}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span
+                    data-thread-summary-label="true"
+                    style={{
+                      fontFamily: "var(--nw-font-ui)",
+                      fontSize: "var(--nw-size-compact)",
+                      fontWeight: 600,
+                      color: "var(--nw-bone)",
+                    }}
+                  >
+                    {summaryLabel}
+                  </span>
+
+                  {convenedLabel ? (
+                    <span
+                      data-thread-wall-time="true"
+                      style={{
+                        fontFamily: "var(--nw-font-mono)",
+                        fontSize: "var(--nw-size-label)",
+                        color: "var(--nw-dim)",
+                      }}
+                    >
+                      · {convenedLabel}
+                    </span>
+                  ) : null}
+
+                  {dissentCount > 0 ? (
+                    <span
+                      data-thread-dissent-badge="true"
+                      style={{
+                        fontFamily: "var(--nw-font-mono)",
+                        fontSize: "var(--nw-size-label)",
+                        letterSpacing: "0.06em",
+                        textTransform: "uppercase",
+                        color: "var(--nw-dissent-red)",
+                        border: "1px solid var(--nw-dissent-flag-border)",
+                        backgroundColor: "var(--nw-dissent-tint)",
+                        padding: "1px 6px",
+                        fontWeight: 600,
+                      }}
+                    >
+                      {dissentCount} DISSENT
+                    </span>
+                  ) : null}
+
+                  {showNonCompleteStatusBadge ? (
+                    <span
+                      data-turn-status-label={turn.status}
+                      style={{
+                        fontFamily: "var(--nw-font-mono)",
+                        fontSize: "var(--nw-size-label)",
+                        letterSpacing: "0.06em",
+                        textTransform: "uppercase",
+                        color: statusColor,
+                        border: `1px solid ${statusColor}`,
+                        padding: "1px 6px",
+                      }}
+                    >
+                      {statusLabel}
+                    </span>
+                  ) : null}
+                </>
+              )}
+            </span>
+
+            <span
+              data-thread-toggle-cta="true"
+              style={{
+                fontFamily: "var(--nw-font-mono)",
+                fontSize: "var(--nw-size-label)",
+                letterSpacing: "0.08em",
+                textTransform: "uppercase",
+                color: "var(--nw-amber)",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {isExpanded ? "HIDE THREAD ▾" : "VIEW THREAD ▸"}
+            </span>
+          </button>
+
+          {canCancel && turnActive && onCancelTurn ? (
+            <button
+              type="button"
+              style={CANCEL_TURN_BUTTON_STYLE}
+              disabled={isCancellingTurn}
+              aria-busy={isCancellingTurn || undefined}
+              aria-label={`Cancel turn ${turn.turn_id}`}
+              onClick={() => onCancelTurn(turn.turn_id)}
+            >
+              {isCancellingTurn ? "Cancelling…" : "Cancel Turn"}
+            </button>
+          ) : null}
+        </div>
+
+        {isExpanded ? (
+          <div
+            id={panelId}
+            role="region"
+            aria-label="Specialist thread replies"
+            data-testid={`thread-panel-${turn.turn_id}`}
+            style={THREAD_PANEL_STYLE}
+          >
+            {showRunDetailsInsidePanel ? renderRunList() : null}
+            {renderMissingVoices()}
+            {threadContent}
+            {renderHandoffs()}
+          </div>
+        ) : null}
+      </section>
+    );
+  }
 
   return (
     <section
@@ -351,132 +966,32 @@ export function TurnActivityBar({
         ) : null}
       </div>
 
-      {turn.runs.length > 0 ? (
-        <ul style={RUN_LIST_STYLE} aria-label="Turn bot branches">
-          {turn.runs.map((run) => {
-            const runActive = isRunActive(run);
-            const isStoppingRun = Boolean(cancellingRunIds?.has(run.run_id));
-            const runStatusLabel = formatRunStatus(run.status);
-
-            return (
-              <li
-                key={run.run_id}
-                style={RUN_ROW_STYLE}
-                data-run-id={run.run_id}
-                data-run-status={run.status}
-              >
-                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
-                  <strong style={{ color: "var(--nw-bone)" }}>{run.bot_display_name}</strong>
-                  <span
-                    style={{
-                      fontFamily: "var(--nw-font-mono)",
-                      fontSize: "var(--nw-size-label)",
-                      color:
-                        run.status === "completed"
-                          ? "var(--nw-positive-green)"
-                          : run.status === "failed" ||
-                              run.status === "timed_out" ||
-                              run.status === "rejected_stale_generation"
-                            ? "var(--nw-dissent-red)"
-                            : run.status === "cancelled"
-                              ? "var(--nw-dim)"
-                              : "var(--nw-amber)",
-                    }}
-                  >
-                    {runStatusLabel}
-                  </span>
-                  {run.queue_position !== undefined &&
-                  run.queue_position !== null &&
-                  run.status === "queued" ? (
-                    <span
-                      style={{
-                        fontFamily: "var(--nw-font-mono)",
-                        fontSize: "var(--nw-size-label)",
-                        color: "var(--nw-dim)",
-                      }}
-                    >
-                      Queue #{run.queue_position}
-                    </span>
-                  ) : null}
-                  {run.hop_depth > 0 ? (
-                    <span
-                      style={{
-                        fontFamily: "var(--nw-font-mono)",
-                        fontSize: "var(--nw-size-label)",
-                        color: "var(--nw-micro)",
-                      }}
-                    >
-                      Handoff hop {run.hop_depth}
-                    </span>
-                  ) : null}
-                  {run.failure_reason ? (
-                    <span style={{ color: "var(--nw-dissent-ink)", fontSize: "var(--nw-size-note)" }}>
-                      — {run.failure_reason}
-                    </span>
-                  ) : null}
-                </div>
-
-                {canCancel && runActive && onStopBranch ? (
-                  <button
-                    type="button"
-                    style={STOP_BRANCH_BUTTON_STYLE}
-                    disabled={isStoppingRun || isCancellingTurn}
-                    aria-busy={isStoppingRun || undefined}
-                    aria-label={`Stop branch for ${run.bot_display_name}`}
-                    onClick={() => onStopBranch(run.run_id, turn.turn_id)}
-                  >
-                    {isStoppingRun ? "Stopping…" : "Stop Branch"}
-                  </button>
-                ) : null}
-              </li>
-            );
-          })}
-        </ul>
-      ) : null}
-
-      {turn.missing_contributions.length > 0 ? (
-        <div
-          style={MISSING_BOX_STYLE}
-          role="status"
-          aria-label="Missing voices"
-          data-missing-voices="true"
-        >
-          <span
-            style={{
-              fontFamily: "var(--nw-font-mono)",
-              fontSize: "var(--nw-size-label)",
-              textTransform: "uppercase",
-              letterSpacing: "0.08em",
-              color: "var(--nw-amber)",
-            }}
-          >
-            Missing voices ({turn.missing_contributions.length})
-          </span>
-          <ul style={{ margin: 0, paddingLeft: "18px", fontSize: "var(--nw-size-note)" }}>
-            {turn.missing_contributions.map((missing) => (
-              <li key={`${missing.principal_id}-${missing.reason}`}>
-                <strong>{missing.display_name}</strong> ({formatMissingReason(missing.reason)}):{" "}
-                {missing.detail}
-              </li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
-
-      {showHandoffs && turn.handoffs.length > 0 ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: "var(--nw-space-sm)" }}>
-          {turn.handoffs.map((handoff) => (
-            <HandoffCard
-              key={handoff.handoff_id}
-              handoff={handoff}
-              idPrefix={`turn-${turn.turn_id}`}
-              participantsById={participantsById}
-              onSelectMessage={onSelectMessage}
-              onSelectResult={onSelectResult}
-            />
-          ))}
-        </div>
-      ) : null}
+      {renderRunList()}
+      {renderMissingVoices()}
+      {renderHandoffs()}
     </section>
+  );
+}
+
+export function TurnActivityBar(props: TurnActivityBarProps) {
+  const panelId = useId();
+  // D001: collapsed by default both during and after execution; manual toggles persist across updates.
+  const [internalExpanded, setInternalExpanded] = useState(false);
+
+  const handleToggle = () => {
+    if (props.onToggleExpand) {
+      props.onToggleExpand(props.turn.turn_id);
+      return;
+    }
+    setInternalExpanded((prev) => !prev);
+  };
+
+  return (
+    <TurnActivityBarView
+      {...props}
+      panelId={panelId}
+      internalExpanded={internalExpanded}
+      onToggle={handleToggle}
+    />
   );
 }
