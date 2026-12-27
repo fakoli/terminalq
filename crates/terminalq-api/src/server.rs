@@ -52,7 +52,7 @@ use terminalq_store::STORE_SCHEMA_VERSION;
 use terminalq_store::deletion_journal::{PrivacyJournal, default_journal_path_for_store};
 use terminalq_store::disclosures::DisclosureStore;
 use terminalq_store::dispatch::{
-    DEFAULT_DISPATCH_RETRY_INTERVAL, EventDispatchHandle, EventDispatcher,
+    DEFAULT_DISPATCH_RETRY_INTERVAL, EventDispatchHandle, EventDispatcher, EventDispatcherTelemetry,
 };
 use terminalq_store::events::EventStore;
 use terminalq_store::membership::MembershipStore;
@@ -478,6 +478,18 @@ impl ServerServices {
     /// any tick has completed.
     pub fn last_maintenance_report(&self) -> Option<MaintenanceTickReport> {
         self.runtime_supervisor.last_maintenance_report()
+    }
+
+    /// Returns a sanitized telemetry snapshot from the server's durable
+    /// [`EventDispatcher`] (`D002`).
+    pub fn dispatcher_telemetry(&self) -> EventDispatcherTelemetry {
+        self.dispatcher.telemetry()
+    }
+
+    /// Returns `true` when the server's durable [`EventDispatcher`] is in the
+    /// degraded state after repeated consecutive outbox failures (`D002`).
+    pub fn is_dispatcher_degraded(&self) -> bool {
+        self.dispatcher.is_degraded()
     }
 
     /// Returns `true` once all supervised background runtime and maintenance
@@ -994,10 +1006,21 @@ fn router_with_optional_services(
         }
         crate::config::Mode::Live => None,
     };
-    let live_portfolio = LivePortfolioService::from_config(&config, live.clone());
+    let mut live_portfolio = LivePortfolioService::from_config(&config, live.clone());
+    if let Some(ref bus) = revocation_bus {
+        live_portfolio = live_portfolio.with_revocation_bus(Arc::clone(bus));
+    }
     let live_night_wire = match config.mode {
         crate::config::Mode::Live => {
-            Some(LiveNightWireService::from_portfolio(live_portfolio.clone()))
+            let mut nw = LiveNightWireService::from_portfolio(live_portfolio.clone());
+            if let Some(ref prefs) = preferences {
+                nw = nw.with_durable_store(
+                    prefs.pool().clone(),
+                    event_dispatcher.clone(),
+                    sse.clone(),
+                );
+            }
+            Some(nw)
         }
         crate::config::Mode::Synthetic => None,
     };
@@ -1291,7 +1314,21 @@ fn router_with_components(
     }
 
     if let Some(live_nw) = live_night_wire {
-        app = app.merge(crate::live_night_wire::router(auth, live_nw));
+        if let Some(sse) = sse {
+            let sse_portfolio = live_nw.portfolio().clone();
+            app = app
+                .merge(crate::live_night_wire::router_without_events(
+                    auth.clone(),
+                    live_nw,
+                ))
+                .merge(crate::sse::router_with_live_portfolio(
+                    auth,
+                    sse,
+                    sse_portfolio,
+                ));
+        } else {
+            app = app.merge(crate::live_night_wire::router(auth, live_nw));
+        }
     } else {
         app = app.merge(crate::submission::router(
             auth.clone(),

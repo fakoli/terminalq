@@ -36,6 +36,7 @@ use crate::night_wire_mandate::{
 };
 use crate::policy_guard::apply_no_store_headers;
 use crate::routes;
+use crate::sse::LIVE_OWNER_ONLY_EVENT_ID_PREFIX;
 use crate::submission::{SubmissionRequest, safe_room_instance};
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -50,7 +51,7 @@ use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -83,6 +84,7 @@ use terminalq_runtime::night_wire_mandate::{
     MandateConflictCode, MandateTarget, ProvenanceLedgerEntry,
 };
 use terminalq_runtime::revocation_bus::DisclosureAudienceScope;
+use terminalq_store::dispatch::EventDispatchHandle;
 use tokio::sync::Mutex;
 
 const MAX_LIVE_ROOM_JSON_BODY_BYTES: usize = 64 * 1024;
@@ -91,6 +93,47 @@ const FALLBACK_SUBMISSION_INSTANCE: &str = "/api/v1/rooms/_/submissions";
 const FALLBACK_MANDATE_INSTANCE: &str = "/api/v1/rooms/_/mandate";
 const FALLBACK_SNAPSHOT_INSTANCE: &str = "/api/v1/rooms/_/snapshot";
 const LIVE_EVENTS_INSTANCE: &str = "/api/v1/rooms/events";
+
+/// Default hard upper bound on live rooms retained in [`LiveNightWireService`]'s
+/// in-memory LRU cache (`TQ-116`). Evicted rooms rehydrate transparently from
+/// SQLite `live_night_wire_rooms` on next access.
+pub const DEFAULT_MAX_CACHED_LIVE_ROOMS: usize = 256;
+/// Default hard upper bound on idle per-room mutation locks retained in memory
+/// (`TQ-116`).
+pub const DEFAULT_MAX_ROOM_MUTATION_LOCKS: usize = 256;
+/// Default hard upper bound on idempotency records retained per room in
+/// `submission_idempotency` and `mandate_idempotency` (`TQ-116`).
+pub const DEFAULT_MAX_IDEMPOTENCY_ENTRIES_PER_ROOM: usize = 512;
+/// Default hard upper bound on per-room `disclosure_ids` mappings (`TQ-116`).
+pub const DEFAULT_MAX_DISCLOSURE_IDS_PER_ROOM: usize = 256;
+
+/// Deterministic capacity caps for [`LiveNightWireService`] in-memory and
+/// per-room caches (`TQ-116`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveNightWireBounds {
+    pub max_cached_rooms: usize,
+    pub max_room_mutation_locks: usize,
+    pub max_idempotency_entries_per_room: usize,
+    pub max_disclosure_ids_per_room: usize,
+}
+
+impl Default for LiveNightWireBounds {
+    fn default() -> Self {
+        Self {
+            max_cached_rooms: DEFAULT_MAX_CACHED_LIVE_ROOMS,
+            max_room_mutation_locks: DEFAULT_MAX_ROOM_MUTATION_LOCKS,
+            max_idempotency_entries_per_room: DEFAULT_MAX_IDEMPOTENCY_ENTRIES_PER_ROOM,
+            max_disclosure_ids_per_room: DEFAULT_MAX_DISCLOSURE_IDS_PER_ROOM,
+        }
+    }
+}
+
+/// Live cache occupancy snapshot for [`LiveNightWireService`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveNightWireCacheStats {
+    pub cached_rooms: usize,
+    pub room_mutation_locks: usize,
+}
 
 /// Boxed async future returned by [`LiveObservationSource::load_observations_for_book`].
 pub type ObservationFuture<'a> = Pin<Box<dyn Future<Output = LiveObservationBatch> + Send + 'a>>;
@@ -304,8 +347,14 @@ struct LiveRoomState {
     briefing_history: LiveBriefingHistory,
     policy_version: u64,
     submission_idempotency: HashMap<String, (String, SubmissionResult)>,
+    #[serde(default)]
+    submission_idempotency_order: VecDeque<String>,
     mandate_idempotency: HashMap<String, (String, MandateUpdateResult)>,
+    #[serde(default)]
+    mandate_idempotency_order: VecDeque<String>,
     disclosure_ids: HashMap<String, String>,
+    #[serde(default)]
+    disclosure_ids_order: VecDeque<String>,
 }
 
 impl LiveRoomState {
@@ -339,14 +388,200 @@ impl LiveRoomState {
             briefing_history: LiveBriefingHistory::new(room_id),
             policy_version: 1,
             submission_idempotency: HashMap::new(),
+            submission_idempotency_order: VecDeque::new(),
             mandate_idempotency: HashMap::new(),
+            mandate_idempotency_order: VecDeque::new(),
             disclosure_ids: HashMap::new(),
+            disclosure_ids_order: VecDeque::new(),
+        }
+    }
+
+    fn record_submission_idempotency(
+        &mut self,
+        key: String,
+        fingerprint: String,
+        result: SubmissionResult,
+        cap: usize,
+    ) {
+        insert_bounded_fifo(
+            &mut self.submission_idempotency,
+            &mut self.submission_idempotency_order,
+            key,
+            (fingerprint, result),
+            cap,
+        );
+    }
+
+    fn record_mandate_idempotency(
+        &mut self,
+        key: String,
+        fingerprint: String,
+        result: MandateUpdateResult,
+        cap: usize,
+    ) {
+        insert_bounded_fifo(
+            &mut self.mandate_idempotency,
+            &mut self.mandate_idempotency_order,
+            key,
+            (fingerprint, result),
+            cap,
+        );
+    }
+
+    fn set_disclosure_id_bounded(
+        &mut self,
+        owner_principal_id: String,
+        disclosure_id: Option<String>,
+        cap: usize,
+    ) {
+        match disclosure_id {
+            Some(id) => {
+                insert_bounded_fifo(
+                    &mut self.disclosure_ids,
+                    &mut self.disclosure_ids_order,
+                    owner_principal_id,
+                    id,
+                    cap,
+                );
+            }
+            None => {
+                self.disclosure_ids.remove(&owner_principal_id);
+                self.disclosure_ids_order
+                    .retain(|existing| existing != &owner_principal_id);
+            }
+        }
+    }
+}
+
+fn insert_bounded_fifo<V>(
+    map: &mut HashMap<String, V>,
+    order: &mut VecDeque<String>,
+    key: String,
+    value: V,
+    cap: usize,
+) {
+    let effective_cap = cap.max(1);
+    // Reconcile legacy persisted state whose FIFO order deque was absent.
+    if order.is_empty() && !map.is_empty() {
+        let mut keys: Vec<String> = map.keys().cloned().collect();
+        keys.sort();
+        for existing in keys {
+            order.push_back(existing);
+        }
+    }
+    order.retain(|existing| existing != &key);
+    order.push_back(key.clone());
+    map.insert(key.clone(), value);
+    while map.len() > effective_cap {
+        let evict_pos = order.iter().position(|candidate| candidate != &key);
+        if let Some(pos) = evict_pos {
+            if let Some(evicted_key) = order.remove(pos) {
+                map.remove(&evicted_key);
+                continue;
+            }
+        }
+        let fallback_key = map
+            .keys()
+            .filter(|candidate| *candidate != &key)
+            .min()
+            .cloned();
+        if let Some(evicted_key) = fallback_key {
+            map.remove(&evicted_key);
+            order.retain(|existing| existing != &evicted_key);
+        } else {
+            break;
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct LiveRoomCache {
+    entries: HashMap<String, LiveRoomState>,
+    lru_order: VecDeque<String>,
+}
+
+impl LiveRoomCache {
+    fn touch(&mut self, room_id: &str) {
+        self.lru_order.retain(|existing| existing != room_id);
+        self.lru_order.push_back(room_id.to_owned());
+    }
+
+    fn get_cloned(&mut self, room_id: &str) -> Option<LiveRoomState> {
+        let cloned = self.entries.get(room_id).cloned()?;
+        self.touch(room_id);
+        Some(cloned)
+    }
+
+    fn insert_bounded(&mut self, room_id: String, state: LiveRoomState, cap: usize) {
+        insert_bounded_fifo(&mut self.entries, &mut self.lru_order, room_id, state, cap);
+    }
+
+    fn trim_to_cap(&mut self, cap: usize) {
+        let effective_cap = cap.max(1);
+        while self.entries.len() > effective_cap {
+            if let Some(evicted_id) = self.lru_order.pop_front() {
+                self.entries.remove(&evicted_id);
+            } else if let Some(evicted_id) = self.entries.keys().min().cloned() {
+                self.entries.remove(&evicted_id);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct LiveRoomLockTable {
+    locks: HashMap<String, Arc<Mutex<()>>>,
+    lru_order: VecDeque<String>,
+}
+
+impl LiveRoomLockTable {
+    fn touch(&mut self, room_id: &str) {
+        self.lru_order.retain(|existing| existing != room_id);
+        self.lru_order.push_back(room_id.to_owned());
+    }
+
+    fn get_or_insert(&mut self, room_id: &str, cap: usize) -> Arc<Mutex<()>> {
+        let effective_cap = cap.max(1);
+        if let Some(existing) = self.locks.get(room_id).cloned() {
+            self.touch(room_id);
+            return existing;
+        }
+        self.prune_idle(effective_cap.saturating_sub(1));
+        let lock = Arc::new(Mutex::new(()));
+        self.locks.insert(room_id.to_owned(), Arc::clone(&lock));
+        self.touch(room_id);
+        lock
+    }
+
+    fn prune_idle(&mut self, target_max: usize) {
+        while self.locks.len() > target_max {
+            let idle_pos = self.lru_order.iter().position(|candidate| {
+                self.locks
+                    .get(candidate)
+                    .is_some_and(|lock| Arc::strong_count(lock) == 1)
+            });
+            if let Some(pos) = idle_pos {
+                if let Some(evicted_id) = self.lru_order.remove(pos) {
+                    self.locks.remove(&evicted_id);
+                    continue;
+                }
+            }
+            break;
         }
     }
 }
 
 fn idempotency_map_key(actor_id: &str, idempotency_key: &str) -> String {
     format!("{actor_id}\x1f{idempotency_key}")
+}
+
+#[derive(Clone)]
+struct DurableStoreBridge {
+    pool: sqlx::SqlitePool,
+    dispatcher: Option<EventDispatchHandle>,
+    sse: Option<crate::sse::SseService>,
 }
 
 /// Service orchestrating live-mode Night Wire submissions, versioned mandate
@@ -357,8 +592,10 @@ pub struct LiveNightWireService {
     orchestrator: Option<Arc<LiveNightWireOrchestrator>>,
     observations: Arc<dyn LiveObservationSource>,
     options: LiveNightWireOptions,
-    rooms: Arc<Mutex<HashMap<String, LiveRoomState>>>,
-    room_mutation_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    bounds: LiveNightWireBounds,
+    rooms: Arc<Mutex<LiveRoomCache>>,
+    room_mutation_locks: Arc<Mutex<LiveRoomLockTable>>,
+    durable_store: Option<DurableStoreBridge>,
 }
 
 impl fmt::Debug for LiveNightWireService {
@@ -409,9 +646,83 @@ impl LiveNightWireService {
             orchestrator,
             observations,
             options,
-            rooms: Arc::new(Mutex::new(HashMap::new())),
-            room_mutation_locks: Arc::new(Mutex::new(HashMap::new())),
+            bounds: LiveNightWireBounds::default(),
+            rooms: Arc::new(Mutex::new(LiveRoomCache::default())),
+            room_mutation_locks: Arc::new(Mutex::new(LiveRoomLockTable::default())),
+            durable_store: None,
         }
+    }
+
+    /// Attaches the authoritative `live/store.sqlite3` durable store, event
+    /// dispatcher, and SSE service so store-backed rooms commit live Night Wire
+    /// events and compute `snapshot.watermark.event_seq` in the single
+    /// authoritative `durable_events` sequence space (`F001`).
+    pub fn with_durable_store(
+        mut self,
+        pool: sqlx::SqlitePool,
+        dispatcher: Option<EventDispatchHandle>,
+        sse: Option<crate::sse::SseService>,
+    ) -> Self {
+        self.durable_store = Some(DurableStoreBridge {
+            pool,
+            dispatcher,
+            sse,
+        });
+        self
+    }
+
+    /// Overrides the deterministic capacity bounds on cached live rooms,
+    /// per-room mutation locks, and per-room idempotency/disclosure maps
+    /// (`TQ-116`).
+    pub fn with_bounds(mut self, bounds: LiveNightWireBounds) -> Self {
+        assert!(
+            bounds.max_cached_rooms > 0
+                && bounds.max_room_mutation_locks > 0
+                && bounds.max_idempotency_entries_per_room > 0
+                && bounds.max_disclosure_ids_per_room > 0,
+            "LiveNightWireBounds caps must be positive"
+        );
+        self.bounds = bounds;
+        if let Ok(mut rooms) = self.rooms.try_lock() {
+            rooms.trim_to_cap(bounds.max_cached_rooms);
+        }
+        if let Ok(mut locks) = self.room_mutation_locks.try_lock() {
+            locks.prune_idle(bounds.max_room_mutation_locks);
+        }
+        self
+    }
+
+    pub const fn bounds(&self) -> LiveNightWireBounds {
+        self.bounds
+    }
+
+    /// Returns current in-memory room cache and mutation-lock table occupancy.
+    pub async fn cache_stats(&self) -> LiveNightWireCacheStats {
+        let cached_rooms = self.rooms.lock().await.entries.len();
+        let room_mutation_locks = self.room_mutation_locks.lock().await.locks.len();
+        LiveNightWireCacheStats {
+            cached_rooms,
+            room_mutation_locks,
+        }
+    }
+
+    /// Returns whether `room_id` is currently resident in the bounded in-memory
+    /// room cache without disturbing LRU order or triggering SQLite hydration.
+    pub async fn is_room_cached(&self, room_id: &str) -> bool {
+        self.rooms.lock().await.entries.contains_key(room_id)
+    }
+
+    /// Returns `(submission_idempotency_len, mandate_idempotency_len, disclosure_ids_len)`
+    /// for a currently cached room without mutating LRU order.
+    pub async fn cached_room_map_counts(&self, room_id: &str) -> Option<(usize, usize, usize)> {
+        let rooms = self.rooms.lock().await;
+        rooms.entries.get(room_id).map(|room| {
+            (
+                room.submission_idempotency.len(),
+                room.mandate_idempotency.len(),
+                room.disclosure_ids.len(),
+            )
+        })
     }
 
     pub fn portfolio(&self) -> &LivePortfolioService {
@@ -424,11 +735,7 @@ impl LiveNightWireService {
 
     async fn room_mutation_lock(&self, room_id: &str) -> Arc<Mutex<()>> {
         let mut locks = self.room_mutation_locks.lock().await;
-        Arc::clone(
-            locks
-                .entry(room_id.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
+        locks.get_or_insert(room_id, self.bounds.max_room_mutation_locks)
     }
 
     /// Registers an authorized live room and its authoritative owner after
@@ -443,46 +750,77 @@ impl LiveNightWireService {
             .now()
             .to_rfc3339_opts(SecondsFormat::Secs, true);
         let mut rooms = self.rooms.lock().await;
-        rooms.entry(room_id.to_owned()).or_insert_with(|| {
+        if rooms.entries.contains_key(room_id) {
+            rooms.touch(room_id);
+            return;
+        }
+        rooms.insert_bounded(
+            room_id.to_owned(),
             LiveRoomState::new(
                 &parsed,
                 title.to_owned(),
                 owner_principal_id.to_owned(),
                 created_at,
-            )
-        });
+            ),
+            self.bounds.max_cached_rooms,
+        );
     }
 
     /// Attaches an invocation-bound `disclosure_id` for `(room_id, owner_principal_id)`
     /// to be verified by the orchestrator's [`DisclosureBarrier`] during convening.
+    ///
+    /// Hydrates evicted rooms from SQLite and persists the updated `LiveRoomState`
+    /// so disclosure bindings survive LRU room eviction and restarts (`F003`).
     pub async fn set_disclosure_id(
         &self,
         room_id: &str,
         owner_principal_id: &str,
         disclosure_id: Option<String>,
     ) {
-        let mut rooms = self.rooms.lock().await;
-        if let Some(room) = rooms.get_mut(room_id) {
-            match disclosure_id {
-                Some(id) => {
-                    room.disclosure_ids
-                        .insert(owner_principal_id.to_owned(), id);
-                }
-                None => {
-                    room.disclosure_ids.remove(owner_principal_id);
-                }
+        let Ok(parsed) = RoomId::parse(room_id) else {
+            return;
+        };
+        let room_lock = self.room_mutation_lock(room_id).await;
+        let _room_guard = room_lock.lock().await;
+        let Ok(mut room) = load_or_init_live_room(self, &parsed).await else {
+            return;
+        };
+        room.set_disclosure_id_bounded(
+            owner_principal_id.to_owned(),
+            disclosure_id,
+            self.bounds.max_disclosure_ids_per_room,
+        );
+        if self.portfolio.mode() == Mode::Live {
+            let updated_at = self
+                .portfolio
+                .now()
+                .to_rfc3339_opts(SecondsFormat::Secs, true);
+            if persist_live_room_state_only(self, &room, &updated_at)
+                .await
+                .is_err()
+            {
+                return;
             }
         }
+        let mut rooms = self.rooms.lock().await;
+        rooms.insert_bounded(room_id.to_owned(), room, self.bounds.max_cached_rooms);
+    }
+
+    /// Reads the active `disclosure_id` bound for `(room_id, owner_principal_id)`,
+    /// hydrating from SQLite if the room was evicted from the in-memory cache.
+    pub async fn disclosure_id(&self, room_id: &str, owner_principal_id: &str) -> Option<String> {
+        let parsed = RoomId::parse(room_id).ok()?;
+        let room = load_or_init_live_room(self, &parsed).await.ok()?;
+        room.disclosure_ids.get(owner_principal_id).cloned()
     }
 
     /// Returns the recorded versioned briefing count for `room_id`.
     pub async fn briefing_history_len(&self, room_id: &str) -> usize {
-        if let Ok(parsed) = RoomId::parse(room_id) {
-            let _ = load_or_init_live_room(self, &parsed).await;
-        }
-        let rooms = self.rooms.lock().await;
-        rooms
-            .get(room_id)
+        let Ok(parsed) = RoomId::parse(room_id) else {
+            return 0;
+        };
+        load_or_init_live_room(self, &parsed)
+            .await
             .map_or(0, |room| room.briefing_history.all_versions().len())
     }
 }
@@ -550,34 +888,65 @@ async fn load_or_init_live_room(
 ) -> Result<LiveRoomState, RoomLoadError> {
     let key = room_id.as_str();
     {
-        let rooms = service.rooms.lock().await;
-        if let Some(existing) = rooms.get(key) {
-            return Ok(existing.clone());
+        let mut rooms = service.rooms.lock().await;
+        if let Some(existing) = rooms.get_cloned(key) {
+            return Ok(existing);
         }
     }
 
-    // Hydrate persisted state from isolated live sidecar SQLite; fail closed if the
-    // sidecar DB cannot be opened so transient failures never poison service.rooms
-    // with a fresh revision-0 room (F-05, F-17).
+    // Hydrate persisted state from the room's authoritative SQLite store:
+    // - Store-backed rooms (`durable_store` attached and room exists in
+    //   `live/store.sqlite3` `rooms`): read from `live/store.sqlite3` `resource_states`.
+    // - Sidecar-only rooms: read from isolated live sidecar `live_night_wire_rooms`.
+    // Fail closed on any storage error so transient failures never poison
+    // `service.rooms` with a fresh revision-0 room (`F011`, `F-05`, `F-17`).
     if service.portfolio.mode() == Mode::Live {
-        let pool = service
-            .portfolio
-            .sidecar_pool()
+        let use_durable_store = match service.durable_store.as_ref() {
+            Some(bridge) => is_store_backed_room(&bridge.pool, key)
+                .await
+                .map_err(|_| RoomLoadError::Unavailable)?,
+            None => false,
+        };
+        let persisted: Option<String> = if use_durable_store {
+            let bridge = service
+                .durable_store
+                .as_ref()
+                .expect("durable_store checked above");
+            let state_res_id = live_room_state_resource_id(key);
+            sqlx::query_scalar(
+                "SELECT state_json FROM resource_states WHERE resource_id = ? AND room_id = ?",
+            )
+            .bind(&state_res_id)
+            .bind(key)
+            .fetch_optional(&bridge.pool)
             .await
-            .map_err(|_| RoomLoadError::Unavailable)?;
-        let persisted: Option<String> =
+            .map_err(|_| RoomLoadError::Unavailable)?
+        } else {
+            let pool = service
+                .portfolio
+                .sidecar_pool()
+                .await
+                .map_err(|_| RoomLoadError::Unavailable)?;
             sqlx::query_scalar("SELECT state_json FROM live_night_wire_rooms WHERE room_id = ?")
                 .bind(key)
                 .fetch_optional(&pool)
                 .await
-                .map_err(|_| RoomLoadError::Unavailable)?;
+                .map_err(|_| RoomLoadError::Unavailable)?
+        };
 
         if let Some(json_text) = persisted {
             let state: LiveRoomState =
                 serde_json::from_str(&json_text).map_err(|_| RoomLoadError::Unavailable)?;
             let mut rooms = service.rooms.lock().await;
-            let entry = rooms.entry(key.to_owned()).or_insert_with(|| state.clone());
-            return Ok(entry.clone());
+            if let Some(existing) = rooms.get_cloned(key) {
+                return Ok(existing);
+            }
+            rooms.insert_bounded(
+                key.to_owned(),
+                state.clone(),
+                service.bounds.max_cached_rooms,
+            );
+            return Ok(state);
         }
     }
 
@@ -601,13 +970,248 @@ async fn load_or_init_live_room(
     let fresh = LiveRoomState::new(room_id, title, owner_principal_id, created_at);
 
     let mut rooms = service.rooms.lock().await;
-    let entry = rooms.entry(key.to_owned()).or_insert(fresh);
-    Ok(entry.clone())
+    if let Some(existing) = rooms.get_cloned(key) {
+        return Ok(existing);
+    }
+    rooms.insert_bounded(
+        key.to_owned(),
+        fresh.clone(),
+        service.bounds.max_cached_rooms,
+    );
+    Ok(fresh)
+}
+
+async fn is_store_backed_room(pool: &sqlx::SqlitePool, room_id: &str) -> Result<bool, sqlx::Error> {
+    let exists: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM rooms WHERE id = ?)")
+        .bind(room_id)
+        .fetch_one(pool)
+        .await?;
+    Ok(exists != 0)
+}
+
+async fn latest_durable_store_sequence(
+    pool: &sqlx::SqlitePool,
+    room_id: &str,
+) -> Result<i64, sqlx::Error> {
+    let seq: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(\
+            (SELECT MAX(room_sequence) FROM durable_events WHERE room_id = ?), \
+            (SELECT last_event_sequence FROM room_mutation_heads WHERE room_id = ?), \
+            0\
+         )",
+    )
+    .bind(room_id)
+    .bind(room_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(seq)
+}
+
+fn live_room_state_resource_id(room_id: &str) -> String {
+    format!("nwr_live_{}", live_room_event_tag(room_id))
+}
+
+async fn upsert_live_room_state_in_durable_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    room: &LiveRoomState,
+    state_json: &str,
+    updated_at: &str,
+) -> Result<(), sqlx::Error> {
+    let state_res_id = live_room_state_resource_id(&room.room_id);
+    let rev_i64 = i64::try_from(room.revision.max(1)).unwrap_or(i64::MAX);
+    sqlx::query(
+        "INSERT OR IGNORE INTO resources (id, owner_principal_id, room_id, created_at) \
+         VALUES (?, NULL, ?, ?)",
+    )
+    .bind(&state_res_id)
+    .bind(&room.room_id)
+    .bind(updated_at)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO resource_states (resource_id, room_id, revision, state_json, updated_at) \
+         VALUES (?, ?, ?, ?, ?) \
+         ON CONFLICT(resource_id) DO UPDATE SET \
+             revision = excluded.revision, \
+             state_json = excluded.state_json, \
+             updated_at = excluded.updated_at",
+    )
+    .bind(&state_res_id)
+    .bind(&room.room_id)
+    .bind(rev_i64)
+    .bind(state_json)
+    .bind(updated_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn persist_live_room_state_only(
+    service: &LiveNightWireService,
+    room: &LiveRoomState,
+    updated_at: &str,
+) -> Result<(), ()> {
+    let state_json = serde_json::to_string(room).map_err(|_| ())?;
+    let use_durable_store = match service.durable_store.as_ref() {
+        Some(bridge) => is_store_backed_room(&bridge.pool, &room.room_id)
+            .await
+            .map_err(|_| ())?,
+        None => false,
+    };
+    if use_durable_store {
+        let bridge = service
+            .durable_store
+            .as_ref()
+            .expect("durable_store checked above");
+        let mut tx = bridge
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|_| ())?;
+        upsert_live_room_state_in_durable_tx(&mut tx, room, &state_json, updated_at)
+            .await
+            .map_err(|_| ())?;
+        tx.commit().await.map_err(|_| ())?;
+        return Ok(());
+    }
+    let pool = service.portfolio.sidecar_pool().await.map_err(|_| ())?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(|_| ())?;
+    sqlx::query(
+        "INSERT INTO live_night_wire_rooms (room_id, state_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(room_id) DO UPDATE SET
+             state_json = excluded.state_json,
+             updated_at = excluded.updated_at",
+    )
+    .bind(&room.room_id)
+    .bind(&state_json)
+    .bind(updated_at)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| ())?;
+    tx.commit().await.map_err(|_| ())?;
+    Ok(())
+}
+
+async fn commit_room_and_events_in_durable_store(
+    bridge: &DurableStoreBridge,
+    room: &LiveRoomState,
+    state_json: &str,
+    actor_id: &str,
+    events: &[PendingLiveEvent],
+    updated_at: &str,
+) -> Result<(), ()> {
+    // Register owner-only event scopes in-memory before commit (and every
+    // OwnerOnly live event also carries the self-describing `evt_live_own_`
+    // prefix so restarts and LRU evictions remain fail-closed without sidecar
+    // writes, `F009`, `F011`).
+    if let Some(ref sse) = bridge.sse {
+        for evt in events {
+            if let Some(ref owner_id) = evt.owner_only_principal_id {
+                sse.record_owner_only_event_scope(&evt.event_id, owner_id);
+            }
+        }
+    }
+
+    let mut tx = bridge
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| ())?;
+
+    // Persist LiveRoomState (`resource_states`) AND `durable_events` +
+    // `room_mutation_heads` in ONE atomic `BEGIN IMMEDIATE` transaction on
+    // `live/store.sqlite3` so a failure can never half-commit or wedge the room
+    // (`F011`).
+    upsert_live_room_state_in_durable_tx(&mut tx, room, state_json, updated_at)
+        .await
+        .map_err(|_| ())?;
+
+    if !events.is_empty() {
+        sqlx::query(
+            "INSERT INTO room_mutation_heads (room_id, revision, last_event_sequence) \
+             SELECT id, 0, 0 FROM rooms WHERE id = ? \
+             ON CONFLICT(room_id) DO NOTHING",
+        )
+        .bind(&room.room_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ())?;
+
+        let current_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(\
+                (SELECT MAX(room_sequence) FROM durable_events WHERE room_id = ?), \
+                (SELECT last_event_sequence FROM room_mutation_heads WHERE room_id = ?), \
+                0\
+             )",
+        )
+        .bind(&room.room_id)
+        .bind(&room.room_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| ())?;
+
+        let mut sequence = current_seq;
+        for evt in events {
+            sequence = sequence.checked_add(1).ok_or(())?;
+            let payload_json = serde_json::to_string(&evt.payload).map_err(|_| ())?;
+            let entity_rev = i64::try_from(evt.entity_revision.max(1)).unwrap_or(i64::MAX);
+            sqlx::query(
+                "INSERT OR IGNORE INTO resources (id, owner_principal_id, room_id, created_at) \
+                 VALUES (?, NULL, ?, ?)",
+            )
+            .bind(&evt.entity_id)
+            .bind(&room.room_id)
+            .bind(&evt.occurred_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ())?;
+            sqlx::query(
+                "INSERT INTO durable_events ( \
+                     event_id, room_id, room_sequence, event_type, entity_id, entity_revision, \
+                     cause_kind, actor_principal_id, occurred_at, payload_json \
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&evt.event_id)
+            .bind(&room.room_id)
+            .bind(sequence)
+            .bind(&evt.event_type)
+            .bind(&evt.entity_id)
+            .bind(entity_rev)
+            .bind(&evt.cause_kind)
+            .bind(actor_id)
+            .bind(&evt.occurred_at)
+            .bind(&payload_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ())?;
+        }
+
+        sqlx::query(
+            "UPDATE room_mutation_heads \
+             SET last_event_sequence = ? \
+             WHERE room_id = ?",
+        )
+        .bind(sequence)
+        .bind(&room.room_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ())?;
+    }
+
+    tx.commit().await.map_err(|_| ())?;
+    Ok(())
 }
 
 /// Atomically persists the updated [`LiveRoomState`] AND appends every pending
-/// durable SSE event in ONE `BEGIN IMMEDIATE` SQLite transaction, publishing
-/// to live SSE subscribers strictly after `tx.commit()` succeeds (F-04, F-05).
+/// durable SSE event in ONE single-database `BEGIN IMMEDIATE` transaction:
+/// - For store-backed rooms (present in `live/store.sqlite3`'s `rooms` table
+///   when `durable_store` is attached): `resource_states` (`LiveRoomState`),
+///   `durable_events`, and `room_mutation_heads` commit atomically inside ONE
+///   `live/store.sqlite3` transaction with zero cross-DB split (`F001`, `F011`).
+/// - For sidecar-only rooms (or when no `durable_store` bridge is attached):
+///   `live_night_wire_rooms` and `live_durable_events` commit atomically inside
+///   ONE sidecar SQLite transaction and broadcast via `LiveEventLog` (`F-04`, `F-05`).
 async fn commit_room_and_events_atomically(
     service: &LiveNightWireService,
     room: &LiveRoomState,
@@ -615,11 +1219,49 @@ async fn commit_room_and_events_atomically(
     events: Vec<PendingLiveEvent>,
     updated_at: &str,
 ) -> Result<(), ()> {
-    let pool = service.portfolio.sidecar_pool().await.map_err(|_| ())?;
-    let event_log = service.portfolio.event_log().await.map_err(|_| ())?;
+    let use_durable_store = match service.durable_store.as_ref() {
+        Some(bridge) => is_store_backed_room(&bridge.pool, &room.room_id)
+            .await
+            .map_err(|_| ())?,
+        None => false,
+    };
+
     let state_json = serde_json::to_string(room).map_err(|_| ())?;
 
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(|_| ())?;
+    if use_durable_store {
+        let bridge = service
+            .durable_store
+            .as_ref()
+            .expect("durable_store checked above");
+        commit_room_and_events_in_durable_store(
+            bridge,
+            room,
+            &state_json,
+            actor_id,
+            &events,
+            updated_at,
+        )
+        .await?;
+        {
+            let mut rooms = service.rooms.lock().await;
+            rooms.insert_bounded(
+                room.room_id.clone(),
+                room.clone(),
+                service.bounds.max_cached_rooms,
+            );
+        }
+        if let Some(ref dispatcher) = bridge.dispatcher {
+            dispatcher.wake();
+        }
+        return Ok(());
+    }
+
+    let sidecar_pool = service.portfolio.sidecar_pool().await.map_err(|_| ())?;
+    let event_log = service.portfolio.event_log().await.map_err(|_| ())?;
+    let mut tx = sidecar_pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| ())?;
     sqlx::query(
         "INSERT INTO live_night_wire_rooms (room_id, state_json, updated_at)
          VALUES (?, ?, ?)
@@ -657,10 +1299,14 @@ async fn commit_room_and_events_atomically(
 
     tx.commit().await.map_err(|_| ())?;
 
-    // Update in-memory mirror and broadcast SSE frames strictly after durable commit.
+    // Update bounded in-memory LRU cache and broadcast SSE frames strictly after durable commit.
     {
         let mut rooms = service.rooms.lock().await;
-        rooms.insert(room.room_id.clone(), room.clone());
+        rooms.insert_bounded(
+            room.room_id.clone(),
+            room.clone(),
+            service.bounds.max_cached_rooms,
+        );
     }
     event_log.publish_committed_batch(&staged);
     Ok(())
@@ -676,8 +1322,10 @@ struct LiveNightWireRouteState {
     service: LiveNightWireService,
 }
 
-/// Builds the live-mode Night Wire room router over identical `/api/v1` paths.
-pub fn router(auth: AuthState, service: LiveNightWireService) -> Router {
+/// Builds the live-mode Night Wire REST room router WITHOUT mounting
+/// `/api/v1/rooms/{room_id}/events` so durable [`crate::sse`] can own the
+/// canonical SSE route without collision (`TQ-114`).
+pub fn router_without_events(auth: AuthState, service: LiveNightWireService) -> Router {
     Router::new()
         .route("/api/v1/rooms/{room_id}/submissions", post(live_submit))
         .route(
@@ -685,8 +1333,17 @@ pub fn router(auth: AuthState, service: LiveNightWireService) -> Router {
             patch(live_update_mandate),
         )
         .route("/api/v1/rooms/{room_id}/snapshot", get(live_room_snapshot))
-        .route("/api/v1/rooms/{room_id}/events", get(live_room_events))
         .with_state(LiveNightWireRouteState { auth, service })
+}
+
+/// Builds the live-mode Night Wire room router over identical `/api/v1` paths,
+/// including sidecar SSE when no durable `SseService` is mounted.
+pub fn router(auth: AuthState, service: LiveNightWireService) -> Router {
+    router_without_events(auth.clone(), service.clone()).merge(
+        Router::new()
+            .route("/api/v1/rooms/{room_id}/events", get(live_room_events))
+            .with_state(LiveNightWireRouteState { auth, service }),
+    )
 }
 
 async fn live_submit(
@@ -891,6 +1548,7 @@ async fn live_submit(
     // Apply onto staged room clone; fail closed on any finance calculation error (F-09).
     let (submission_result, emitted_events) = match apply_live_convening_to_room(
         &mut room,
+        &state.service.options.default_room_id,
         &bundle,
         &portfolio_evidence_id,
         &observations,
@@ -901,8 +1559,12 @@ async fn live_submit(
         Ok(out) => out,
         Err(_) => return unavailable_no_store(instance),
     };
-    room.submission_idempotency
-        .insert(idem_key, (fingerprint, submission_result.clone()));
+    room.record_submission_idempotency(
+        idem_key,
+        fingerprint,
+        submission_result.clone(),
+        state.service.bounds.max_idempotency_entries_per_room,
+    );
 
     // Atomically commit room state + durable SSE events before returning HTTP 200 (F-04, F-05).
     if commit_room_and_events_atomically(
@@ -1122,8 +1784,12 @@ async fn live_update_mandate(
             };
             if let Some(ref idem_key_raw) = request.idempotency_key {
                 let key = idempotency_map_key(actor_id, idem_key_raw);
-                room.mandate_idempotency
-                    .insert(key, (fingerprint, result.clone()));
+                room.record_mandate_idempotency(
+                    key,
+                    fingerprint,
+                    result.clone(),
+                    state.service.bounds.max_idempotency_entries_per_room,
+                );
                 if commit_room_and_events_atomically(
                     &state.service,
                     &room,
@@ -1231,6 +1897,7 @@ async fn live_update_mandate(
     let next_mandate_version = room.mandate_version.saturating_add(1);
     let Ok(mandate_artifact) = build_live_mandate_artifact(
         &room.room_id,
+        &state.service.options.default_room_id,
         next_mandate_version,
         new_mandate,
         &bundle,
@@ -1259,6 +1926,7 @@ async fn live_update_mandate(
 
     let (sub_res, mut events) = match apply_live_convening_to_room(
         &mut room,
+        &state.service.options.default_room_id,
         &bundle,
         &portfolio_evidence_id,
         &observations,
@@ -1273,9 +1941,10 @@ async fn live_update_mandate(
 
     let room_tag = live_room_event_tag(&room.room_id);
     let mandate_event = PendingLiveEvent {
-        event_id: format!(
-            "evt_live_{room_tag}_mandate_{:04}_{:04}",
-            room.revision, room.mandate_version
+        event_id: live_event_id(
+            mandate_owner_scope.is_some(),
+            &room_tag,
+            format!("mandate_{:04}_{:04}", room.revision, room.mandate_version),
         ),
         event_type: "mandate.updated".to_owned(),
         entity_id: mandate_artifact.artifact_id.clone(),
@@ -1309,8 +1978,12 @@ async fn live_update_mandate(
 
     if let Some(ref idem_key_raw) = request.idempotency_key {
         let key = idempotency_map_key(actor_id, idem_key_raw);
-        room.mandate_idempotency
-            .insert(key, (fingerprint, update_result.clone()));
+        room.record_mandate_idempotency(
+            key,
+            fingerprint,
+            update_result.clone(),
+            state.service.bounds.max_idempotency_entries_per_room,
+        );
     }
 
     // Atomically commit room state + durable SSE events before returning HTTP 200 (F-04, F-05).
@@ -1409,14 +2082,37 @@ async fn live_room_snapshot(
         Err(RoomLoadError::Unavailable) => return unavailable_no_store(instance),
     };
 
-    // Fail closed with 503 if durable event log cannot be opened or queried (F-08).
-    let event_log = match state.service.portfolio.event_log().await {
-        Ok(log) => log,
-        Err(_) => return unavailable_no_store(instance),
-    };
-    let event_seq = match event_log.latest_sequence(&room_id_str).await {
-        Ok(seq) => seq,
-        Err(_) => return unavailable_no_store(instance),
+    // Read `watermark.event_seq` from the room's single authoritative event space
+    // (`live/store.sqlite3` for store-backed rooms, sidecar `LiveEventLog` for
+    // sidecar-only rooms); fail closed with 503 if unavailable (`F001`, `F-08`).
+    let event_seq = match state.service.durable_store.as_ref() {
+        Some(bridge) => match is_store_backed_room(&bridge.pool, &room_id_str).await {
+            Ok(true) => match latest_durable_store_sequence(&bridge.pool, &room_id_str).await {
+                Ok(seq) => seq,
+                Err(_) => return unavailable_no_store(instance),
+            },
+            Ok(false) => {
+                let event_log = match state.service.portfolio.event_log().await {
+                    Ok(log) => log,
+                    Err(_) => return unavailable_no_store(instance),
+                };
+                match event_log.latest_sequence(&room_id_str).await {
+                    Ok(seq) => seq,
+                    Err(_) => return unavailable_no_store(instance),
+                }
+            }
+            Err(_) => return unavailable_no_store(instance),
+        },
+        None => {
+            let event_log = match state.service.portfolio.event_log().await {
+                Ok(log) => log,
+                Err(_) => return unavailable_no_store(instance),
+            };
+            match event_log.latest_sequence(&room_id_str).await {
+                Ok(seq) => seq,
+                Err(_) => return unavailable_no_store(instance),
+            }
+        }
     };
 
     let now_rfc3339 = state
@@ -1707,8 +2403,18 @@ struct PendingLiveEvent {
     owner_only_principal_id: Option<String>,
 }
 
+fn live_entity_scope_segment(room_id: &str, default_room_id: &str) -> String {
+    if room_id == default_room_id {
+        String::new()
+    } else {
+        format!("{}_", live_room_event_tag(room_id))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_live_convening_to_room(
     room: &mut LiveRoomState,
+    default_room_id: &str,
     bundle: &StoredLivePortfolioBundle,
     portfolio_evidence_id: &str,
     observations: &LiveObservationBatch,
@@ -1721,8 +2427,9 @@ fn apply_live_convening_to_room(
 
     let next_rev = room.revision.saturating_add(1);
     let next_briefing_version = room.briefing_version.saturating_add(1);
+    let scope_seg = live_entity_scope_segment(&room.room_id, default_room_id);
 
-    let book_id = format!("book_live_{next_briefing_version:04}");
+    let book_id = format!("book_live_{scope_seg}{next_briefing_version:04}");
     let book_artifact = build_live_book_artifact(
         &book_id,
         &room.room_id,
@@ -1737,6 +2444,7 @@ fn apply_live_convening_to_room(
         let next_mv = room.mandate_version.saturating_add(1);
         let mandate = build_live_mandate_artifact(
             &room.room_id,
+            default_room_id,
             next_mv,
             result.mandate,
             bundle,
@@ -1798,8 +2506,8 @@ fn apply_live_convening_to_room(
         }
     }
 
-    let submission_id = format!("sub_live_{rev:04}");
-    let request_id = format!("req_live_{rev:04}");
+    let submission_id = format!("sub_live_{scope_seg}{rev:04}");
+    let request_id = format!("req_live_{scope_seg}{rev:04}");
     let mut events = Vec::new();
 
     // 1. Filing progress
@@ -1862,7 +2570,7 @@ fn apply_live_convening_to_room(
 
     for (idx, draft) in result.dispatches.iter().enumerate() {
         base_order += 1;
-        let ctb_id = format!("ctb_live_{rev:04}_{}", idx + 1);
+        let ctb_id = format!("ctb_live_{scope_seg}{rev:04}_{}", idx + 1);
         let author = agent_attribution(draft.agent);
         let stance = dispatch_stance_str(draft.stance).to_owned();
         let item_owner_scope = (owner_only_private && draft.contains_private_portfolio)
@@ -1914,7 +2622,11 @@ fn apply_live_convening_to_room(
         });
 
         events.push(PendingLiveEvent {
-            event_id: format!("evt_live_{room_tag}_ctb_{rev:04}_{}", idx + 1),
+            event_id: live_event_id(
+                item_owner_scope.is_some(),
+                &room_tag,
+                format!("ctb_{rev:04}_{}", idx + 1),
+            ),
             event_type: "contribution.created".to_owned(),
             entity_id: ctb_id.clone(),
             entity_revision: 1,
@@ -1937,7 +2649,7 @@ fn apply_live_convening_to_room(
 
     // 3. ATLAS synthesis contribution
     base_order += 1;
-    let atlas_ctb_id = format!("ctb_live_{rev:04}_atlas");
+    let atlas_ctb_id = format!("ctb_live_{scope_seg}{rev:04}_atlas");
     let atlas_author = agent_attribution(NightWireAgent::Atlas);
     contribution_ids.push(atlas_ctb_id.clone());
     room.contributions.push(ScopedItem {
@@ -1968,7 +2680,11 @@ fn apply_live_convening_to_room(
         owner_only_principal_id: briefing_owner_scope.clone(),
     });
     events.push(PendingLiveEvent {
-        event_id: format!("evt_live_{room_tag}_ctb_{rev:04}_atlas"),
+        event_id: live_event_id(
+            briefing_owner_scope.is_some(),
+            &room_tag,
+            format!("ctb_{rev:04}_atlas"),
+        ),
         event_type: "contribution.created".to_owned(),
         entity_id: atlas_ctb_id.clone(),
         entity_revision: 1,
@@ -1989,9 +2705,9 @@ fn apply_live_convening_to_room(
     });
 
     // 4. Versioned BriefingArtifact + VerdictArtifact + Live BookArtifact + Conflict-first LedgerArtifact
-    let briefing_id = format!("brief_live_{:04}", room.briefing_version);
-    let verdict_id = format!("verdict_live_{:04}", room.briefing_version);
-    let ledger_id = format!("ledger_live_{:04}", room.briefing_version);
+    let briefing_id = format!("brief_live_{scope_seg}{:04}", room.briefing_version);
+    let verdict_id = format!("verdict_live_{scope_seg}{:04}", room.briefing_version);
+    let ledger_id = format!("ledger_live_{scope_seg}{:04}", room.briefing_version);
 
     let briefing = BriefingArtifact {
         artifact_id: briefing_id.clone(),
@@ -2086,7 +2802,11 @@ fn apply_live_convening_to_room(
     }
 
     events.push(PendingLiveEvent {
-        event_id: format!("evt_live_{room_tag}_brief_{:04}", room.briefing_version),
+        event_id: live_event_id(
+            briefing_owner_scope.is_some(),
+            &room_tag,
+            format!("brief_{:04}", room.briefing_version),
+        ),
         event_type: "artifact.published".to_owned(),
         entity_id: briefing_id.clone(),
         entity_revision: room.briefing_version,
@@ -2132,6 +2852,7 @@ fn target_drift_status_label(actual_tenths: i64, target_pct: u8) -> &'static str
 
 fn build_live_mandate_artifact(
     room_id: &str,
+    default_room_id: &str,
     version: u64,
     mandate: MandateConfig,
     bundle: &StoredLivePortfolioBundle,
@@ -2207,8 +2928,9 @@ fn build_live_mandate_artifact(
         },
     ];
 
+    let scope_seg = live_entity_scope_segment(room_id, default_room_id);
     Ok(MandateArtifact {
-        artifact_id: format!("mandate_live_{version:04}"),
+        artifact_id: format!("mandate_live_{scope_seg}{version:04}"),
         room_id: room_id.to_owned(),
         kind: "mandate".to_owned(),
         revision: version,
@@ -2659,6 +3381,14 @@ fn unavailable_no_store(instance: &str) -> Response {
     let mut resp = ProblemDetails::unavailable(instance).into_response();
     apply_no_store_headers(&mut resp);
     resp
+}
+
+fn live_event_id(owner_only: bool, room_tag: &str, suffix: String) -> String {
+    if owner_only {
+        format!("{LIVE_OWNER_ONLY_EVENT_ID_PREFIX}{room_tag}_{suffix}")
+    } else {
+        format!("evt_live_{room_tag}_{suffix}")
+    }
 }
 
 fn live_room_event_tag(room_id: &str) -> String {

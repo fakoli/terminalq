@@ -1,6 +1,8 @@
 //! Ordered room-scoped SSE replay and framing.
 
 use crate::auth::AuthState;
+use crate::config::Mode;
+use crate::live_portfolio::LivePortfolioService;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::PathRejection;
@@ -14,11 +16,13 @@ use futures_util::stream;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::room::RoomId;
+use terminalq_live::portfolio_store::LIVE_PORTFOLIO_ROOM_ID;
 use terminalq_store::disclosures::{
     DisclosureStore, PRIVACY_DURABLE_EVENT_TYPES, PrivacyDurableEvent,
 };
@@ -40,6 +44,21 @@ pub const DEFAULT_REPLAY_EVENT_CAP: usize = 10_000;
 pub const DEFAULT_REPLAY_BYTE_CAP: usize = 8 * 1024 * 1024;
 /// Default number of simultaneous room-event subscribers.
 pub const DEFAULT_SUBSCRIBER_CAP: usize = 1_024;
+/// Maximum number of distinct `(room_id, principal_id)` keys retained in
+/// `pending_overflow` before deterministic LRU eviction (`TQ-116`).
+pub const DEFAULT_PENDING_OVERFLOW_KEY_CAP: usize = 4_096;
+/// Maximum number of pending overflow generations tracked per
+/// `(room_id, principal_id)` key (`TQ-116`).
+pub const DEFAULT_PENDING_OVERFLOW_PER_KEY_CAP: usize = 64;
+/// Maximum number of in-memory authorization-change or room-revocation
+/// watermarks retained before deterministic LRU eviction (`TQ-116`).
+pub const DEFAULT_WATERMARK_CAP: usize = 4_096;
+/// Maximum number of owner-only live Night Wire event scopes retained in memory
+/// (authoritative persistence lives in the live sidecar SQLite table).
+pub const DEFAULT_OWNER_SCOPE_CAP: usize = 8_192;
+/// Self-describing event-ID prefix for `OwnerOnly` live Night Wire events so
+/// LRU eviction from `owner_only_event_scopes` can never fail open (`F009`).
+pub const LIVE_OWNER_ONLY_EVENT_ID_PREFIX: &str = "evt_live_own_";
 
 /// Resource limits for replay and active delivery registrations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +76,37 @@ impl Default for SseLimits {
             subscriber_cap: DEFAULT_SUBSCRIBER_CAP,
         }
     }
+}
+
+/// Hard upper bounds on internal [`SseService`] overflow and watermark maps
+/// (`TQ-116`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SseMapBounds {
+    pub pending_overflow_key_cap: usize,
+    pub pending_overflow_per_key_cap: usize,
+    pub auth_change_watermark_cap: usize,
+    pub room_revocation_watermark_cap: usize,
+}
+
+impl Default for SseMapBounds {
+    fn default() -> Self {
+        Self {
+            pending_overflow_key_cap: DEFAULT_PENDING_OVERFLOW_KEY_CAP,
+            pending_overflow_per_key_cap: DEFAULT_PENDING_OVERFLOW_PER_KEY_CAP,
+            auth_change_watermark_cap: DEFAULT_WATERMARK_CAP,
+            room_revocation_watermark_cap: DEFAULT_WATERMARK_CAP,
+        }
+    }
+}
+
+/// Live occupancy snapshot of [`SseService`]'s bounded hub maps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SseMapStats {
+    pub active_subscribers: usize,
+    pub pending_overflow_keys: usize,
+    pub pending_overflow_entries: usize,
+    pub auth_change_watermarks: usize,
+    pub room_revocation_watermarks: usize,
 }
 
 /// UTC source injected into delivery for deterministic heartbeat tests.
@@ -196,6 +246,7 @@ impl std::error::Error for SubscribeError {
 struct SseRouteState {
     auth_states: Vec<AuthState>,
     service: SseService,
+    live_portfolio: Option<LivePortfolioService>,
 }
 
 const ROOM_EVENTS_PROBLEM_INSTANCE: &str = "/api/v1/rooms/events";
@@ -213,6 +264,26 @@ pub fn router_with_auth_states(auth_states: Vec<AuthState>, service: SseService)
         .with_state(SseRouteState {
             auth_states,
             service,
+            live_portfolio: None,
+        })
+}
+
+/// Builds the authenticated `Mode::Live` room-event endpoint backed primarily by
+/// durable [`SseService`] (room & privacy events from `live/store.sqlite3`) with
+/// clean routing to [`LivePortfolioService`]'s sidecar event log for
+/// `room_live_portfolio` (`portfolio.imported`) and sidecar-only live Night Wire
+/// rooms (`TQ-114`).
+pub fn router_with_live_portfolio(
+    auth: AuthState,
+    service: SseService,
+    live_portfolio: LivePortfolioService,
+) -> Router {
+    Router::new()
+        .route("/api/v1/rooms/{room_id}/events", get(room_events))
+        .with_state(SseRouteState {
+            auth_states: vec![auth],
+            service,
+            live_portfolio: Some(live_portfolio),
         })
 }
 
@@ -297,6 +368,82 @@ async fn room_events(
         },
         None => None,
     };
+
+    // In `Mode::Live`, `room_live_portfolio` streams owner-only metadata
+    // (`portfolio.imported`) from the isolated live sidecar event log.
+    if room_id.as_str() == LIVE_PORTFOLIO_ROOM_ID {
+        if let Some(ref live_portfolio) = state.live_portfolio {
+            if live_portfolio.mode() == Mode::Live {
+                return subscribe_live_sidecar_events(
+                    live_portfolio,
+                    session.principal.kind,
+                    &principal_id,
+                    &room_id,
+                    last_event_id,
+                )
+                .await;
+            }
+        }
+    }
+
+    // Authorize room existence & caller membership FIRST before touching the
+    // sidecar DB or mutating global `owner_only_event_scopes` (`F012`).
+    match state.service.authorize_room(&principal_id, &room_id).await {
+        Ok(()) => {
+            if let Some(ref live_portfolio) = state.live_portfolio {
+                if live_portfolio.mode() == Mode::Live
+                    && hydrate_live_owner_event_scopes(live_portfolio, &state.service, &room_id)
+                        .await
+                        .is_err()
+                {
+                    return crate::routes::problem(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "https://terminalq.local/problems/unavailable",
+                        "Service unavailable",
+                        "The store is temporarily unavailable.",
+                        "store_unavailable",
+                        ROOM_EVENTS_PROBLEM_INSTANCE,
+                    );
+                }
+            }
+        }
+        Err(EventStoreError::Unauthorized) => {
+            return crate::routes::forbidden("forbidden", ROOM_EVENTS_PROBLEM_INSTANCE);
+        }
+        Err(EventStoreError::RoomNotFound) => {
+            if let Some(ref live_portfolio) = state.live_portfolio {
+                if live_portfolio.mode() == Mode::Live {
+                    return subscribe_live_sidecar_events(
+                        live_portfolio,
+                        session.principal.kind,
+                        &principal_id,
+                        &room_id,
+                        last_event_id,
+                    )
+                    .await;
+                }
+            }
+            return crate::routes::problem(
+                StatusCode::NOT_FOUND,
+                "https://terminalq.local/problems/not-found",
+                "Not found",
+                "The requested resource is not available.",
+                "room_not_found",
+                ROOM_EVENTS_PROBLEM_INSTANCE,
+            );
+        }
+        Err(_) => {
+            return crate::routes::problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "https://terminalq.local/problems/unavailable",
+                "Service unavailable",
+                "The store is temporarily unavailable.",
+                "store_unavailable",
+                ROOM_EVENTS_PROBLEM_INSTANCE,
+            );
+        }
+    }
+
     let stream = match state
         .service
         .subscribe(&principal_id, &room_id, last_event_id)
@@ -315,6 +462,18 @@ async fn room_events(
             return crate::routes::forbidden("forbidden", ROOM_EVENTS_PROBLEM_INSTANCE);
         }
         Err(SubscribeError::Store(EventStoreError::RoomNotFound)) => {
+            if let Some(ref live_portfolio) = state.live_portfolio {
+                if live_portfolio.mode() == Mode::Live {
+                    return subscribe_live_sidecar_events(
+                        live_portfolio,
+                        session.principal.kind,
+                        &principal_id,
+                        &room_id,
+                        last_event_id,
+                    )
+                    .await;
+                }
+            }
             return crate::routes::problem(
                 StatusCode::NOT_FOUND,
                 "https://terminalq.local/problems/not-found",
@@ -347,6 +506,123 @@ async fn room_events(
     };
 
     let frames = stream::unfold(stream, |mut stream| async move {
+        stream.next_frame().await.map(|frame| {
+            let bytes = Bytes::from(frame.encode());
+            (Ok::<Bytes, std::convert::Infallible>(bytes), stream)
+        })
+    });
+    let mut response = Response::new(Body::from_stream(frames));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn hydrate_live_owner_event_scopes(
+    live_portfolio: &LivePortfolioService,
+    service: &SseService,
+    room_id: &RoomId,
+) -> Result<(), ()> {
+    let pool = live_portfolio.sidecar_pool().await.map_err(|_| ())?;
+    let rows: Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT event_id, owner_principal_id FROM live_owner_only_event_scopes WHERE room_id = ?",
+    )
+    .bind(room_id.as_str())
+    .fetch_all(&pool)
+    .await;
+    match rows {
+        Ok(entries) => {
+            for (event_id, owner_id) in entries {
+                service.record_owner_only_event_scope(&event_id, &owner_id);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            // Legacy sidecar table (new store-backed OwnerOnly events use
+            // self-describing `evt_live_own_` prefixes); ignore only
+            // missing-table errors and fail closed on genuine storage
+            // corruption.
+            if err.to_string().contains("no such table") {
+                Ok(())
+            } else {
+                Err(())
+            }
+        }
+    }
+}
+
+async fn subscribe_live_sidecar_events(
+    live_portfolio: &LivePortfolioService,
+    principal_kind: &str,
+    principal_id: &PrincipalId,
+    room_id: &RoomId,
+    last_event_id: Option<&str>,
+) -> Response {
+    if principal_kind != "human" {
+        return crate::routes::forbidden("forbidden", ROOM_EVENTS_PROBLEM_INSTANCE);
+    }
+    match live_portfolio
+        .is_room_member(room_id.as_str(), principal_id.as_str())
+        .await
+    {
+        Some(true) => {}
+        Some(false) => {
+            return crate::routes::forbidden("forbidden", ROOM_EVENTS_PROBLEM_INSTANCE);
+        }
+        None => {
+            return crate::routes::problem(
+                StatusCode::NOT_FOUND,
+                "https://terminalq.local/problems/not-found",
+                "Not found",
+                "The requested resource is not available.",
+                "room_not_found",
+                ROOM_EVENTS_PROBLEM_INSTANCE,
+            );
+        }
+    }
+    let after_cursor = match last_event_id.map(parse_last_event_id).transpose() {
+        Ok(cursor) => cursor,
+        Err(_) => {
+            return crate::routes::validation(
+                ROOM_EVENTS_PROBLEM_INSTANCE,
+                "Last-Event-ID",
+                "invalid_format",
+                "Last-Event-ID must be one decimal value.",
+            );
+        }
+    };
+    let after_sequence = match after_cursor {
+        None => None,
+        Some(ReplayCursor::Sequence(seq)) => Some(seq),
+        Some(ReplayCursor::AheadOfStore) => Some(i64::MAX),
+    };
+    let Ok(event_log) = live_portfolio.event_log().await else {
+        return crate::routes::problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "https://terminalq.local/problems/unavailable",
+            "Service unavailable",
+            "The store is temporarily unavailable.",
+            "store_unavailable",
+            ROOM_EVENTS_PROBLEM_INSTANCE,
+        );
+    };
+    let Ok(event_stream) = event_log
+        .subscribe(principal_id, room_id, after_sequence)
+        .await
+    else {
+        return crate::routes::problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "https://terminalq.local/problems/unavailable",
+            "Service unavailable",
+            "The store is temporarily unavailable.",
+            "store_unavailable",
+            ROOM_EVENTS_PROBLEM_INSTANCE,
+        );
+    };
+    let frames = stream::unfold(event_stream, |mut stream| async move {
         stream.next_frame().await.map(|frame| {
             let bytes = Bytes::from(frame.encode());
             (Ok::<Bytes, std::convert::Infallible>(bytes), stream)
@@ -442,14 +718,41 @@ struct PendingOverflow {
     recovery_floor: i64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct HubInner {
     next_id: u64,
     next_overflow_generation: u64,
     subscribers: HashMap<u64, Subscriber>,
     pending_overflow: HashMap<SubscriptionKey, VecDeque<PendingOverflow>>,
+    pending_overflow_order: VecDeque<SubscriptionKey>,
     auth_change_watermarks: HashMap<SubscriptionKey, i64>,
+    auth_change_watermark_order: VecDeque<SubscriptionKey>,
     room_revocation_watermarks: HashMap<String, i64>,
+    room_revocation_watermark_order: VecDeque<String>,
+    owner_only_event_scopes: HashMap<String, String>,
+    owner_only_event_scopes_order: VecDeque<String>,
+    owner_scope_cap: usize,
+    map_bounds: SseMapBounds,
+}
+
+impl Default for HubInner {
+    fn default() -> Self {
+        Self {
+            next_id: 0,
+            next_overflow_generation: 0,
+            subscribers: HashMap::new(),
+            pending_overflow: HashMap::new(),
+            pending_overflow_order: VecDeque::new(),
+            auth_change_watermarks: HashMap::new(),
+            auth_change_watermark_order: VecDeque::new(),
+            room_revocation_watermarks: HashMap::new(),
+            room_revocation_watermark_order: VecDeque::new(),
+            owner_only_event_scopes: HashMap::new(),
+            owner_only_event_scopes_order: VecDeque::new(),
+            owner_scope_cap: DEFAULT_OWNER_SCOPE_CAP,
+            map_bounds: SseMapBounds::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -519,10 +822,106 @@ impl Drop for RegistrationGuard {
 
 impl EventHub {
     fn new(subscriber_cap: usize) -> Self {
+        Self::with_map_bounds(subscriber_cap, SseMapBounds::default())
+    }
+
+    fn with_map_bounds(subscriber_cap: usize, map_bounds: SseMapBounds) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(HubInner::default())),
+            inner: Arc::new(Mutex::new(HubInner {
+                map_bounds,
+                ..HubInner::default()
+            })),
             subscriber_cap,
         }
+    }
+
+    fn set_map_bounds(&self, bounds: SseMapBounds) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.map_bounds = bounds;
+            enforce_hub_map_bounds_locked(&mut inner);
+        }
+    }
+
+    fn map_stats(&self) -> SseMapStats {
+        let Ok(inner) = self.inner.lock() else {
+            return SseMapStats {
+                active_subscribers: 0,
+                pending_overflow_keys: 0,
+                pending_overflow_entries: 0,
+                auth_change_watermarks: 0,
+                room_revocation_watermarks: 0,
+            };
+        };
+        let pending_overflow_entries = inner.pending_overflow.values().map(VecDeque::len).sum();
+        SseMapStats {
+            active_subscribers: inner.subscribers.len(),
+            pending_overflow_keys: inner.pending_overflow.len(),
+            pending_overflow_entries,
+            auth_change_watermarks: inner.auth_change_watermarks.len(),
+            room_revocation_watermarks: inner.room_revocation_watermarks.len(),
+        }
+    }
+
+    fn record_owner_only_event_scope(&self, event_id: &str, owner_principal_id: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            let inner = &mut *guard;
+            let key = event_id.to_owned();
+            let cap = inner.owner_scope_cap.max(1);
+            inner
+                .owner_only_event_scopes
+                .insert(key.clone(), owner_principal_id.to_owned());
+            touch_order(&mut inner.owner_only_event_scopes_order, key.clone());
+            evict_lru_to_cap(
+                &mut inner.owner_only_event_scopes,
+                &mut inner.owner_only_event_scopes_order,
+                cap,
+                Some(&key),
+                |_| true,
+            );
+        }
+    }
+
+    fn set_owner_scope_cap(&self, cap: usize) {
+        if let Ok(mut guard) = self.inner.lock() {
+            let inner = &mut *guard;
+            let effective = cap.max(1);
+            inner.owner_scope_cap = effective;
+            evict_lru_to_cap(
+                &mut inner.owner_only_event_scopes,
+                &mut inner.owner_only_event_scopes_order,
+                effective,
+                None,
+                |_| true,
+            );
+        }
+    }
+
+    fn resolve_event_scope(
+        &self,
+        event_id: &str,
+        event_type: &str,
+        payload_json: &str,
+        actor_principal_id: Option<&PrincipalId>,
+    ) -> PrivacyDeliveryScope {
+        let Ok(inner) = self.inner.lock() else {
+            return match privacy_delivery_scope(event_type, payload_json) {
+                PrivacyDeliveryScope::OwnerOnly(_) => PrivacyDeliveryScope::OwnerOnly(None),
+                PrivacyDeliveryScope::RoomMembers => {
+                    if event_id.starts_with(LIVE_OWNER_ONLY_EVENT_ID_PREFIX) {
+                        PrivacyDeliveryScope::OwnerOnly(None)
+                    } else {
+                        PrivacyDeliveryScope::RoomMembers
+                    }
+                }
+            };
+        };
+        resolve_event_scope_locked(
+            &inner,
+            event_id,
+            event_type,
+            payload_json,
+            actor_principal_id,
+        )
     }
 
     fn register(
@@ -660,7 +1059,7 @@ impl EventHub {
                 false
             };
             if remove_key {
-                inner.pending_overflow.remove(key);
+                remove_pending_overflow_key_locked(&mut inner, key);
             }
         }
     }
@@ -684,11 +1083,7 @@ impl EventHub {
         };
         let room_str = room_id.as_str();
         let effective_seq = watermark_seq.max(1);
-        let room_wm = inner
-            .room_revocation_watermarks
-            .entry(room_str.to_owned())
-            .or_insert(0);
-        *room_wm = (*room_wm).max(effective_seq);
+        record_room_revocation_watermark_locked(&mut inner, room_str.to_owned(), effective_seq);
 
         let mut other_principals = Vec::new();
         let mut reset_count = 0;
@@ -708,7 +1103,7 @@ impl EventHub {
             }
         });
         for key in other_principals {
-            inner.pending_overflow.remove(&key);
+            remove_pending_overflow_key_locked(&mut inner, &key);
         }
         reset_count
     }
@@ -723,9 +1118,8 @@ impl EventHub {
             return 0;
         };
         let key = SubscriptionKey::new(room_id, principal_id);
-        let entry = inner.auth_change_watermarks.entry(key.clone()).or_insert(0);
-        *entry = (*entry).max(watermark_seq.max(1));
-        inner.pending_overflow.remove(&key);
+        record_auth_change_watermark_locked(&mut inner, key.clone(), watermark_seq.max(1));
+        remove_pending_overflow_key_locked(&mut inner, &key);
         let mut reset_count = 0;
         inner.subscribers.retain(|_, subscriber| {
             if subscriber.key == key {
@@ -746,7 +1140,7 @@ impl EventHub {
         let Ok(mut inner) = self.inner.lock() else {
             return 0;
         };
-        inner.pending_overflow.remove(key);
+        remove_pending_overflow_key_locked(&mut inner, key);
         let mut reset_count = 0;
         inner.subscribers.retain(|_, subscriber| {
             if subscriber.key == *key {
@@ -823,17 +1217,26 @@ impl EventHub {
             inner
                 .pending_overflow
                 .retain(|key, _| !(key.room_id == room_id && key.principal_id == removed_pid));
+            inner
+                .pending_overflow_order
+                .retain(|key| !(key.room_id == room_id && key.principal_id == removed_pid));
         }
 
-        let privacy_scope = privacy_delivery_scope(event.event_type(), event.payload_json());
+        let privacy_scope = resolve_event_scope_locked(
+            &inner,
+            event.event_id(),
+            event.event_type(),
+            event.payload_json(),
+            event.actor_principal_id(),
+        );
         let is_service_revoked = event.event_type() == "service.revoked";
         let recovery_floor = event.room_sequence();
         if is_service_revoked {
-            let room_wm = inner
-                .room_revocation_watermarks
-                .entry(room_id.to_owned())
-                .or_insert(0);
-            *room_wm = (*room_wm).max(recovery_floor);
+            record_room_revocation_watermark_locked(
+                &mut inner,
+                room_id.to_owned(),
+                recovery_floor.max(1),
+            );
         }
 
         let mut delivered = false;
@@ -932,15 +1335,11 @@ impl EventHub {
         });
         inner.next_overflow_generation = next_generation;
         for key in revoked_other_principals {
-            inner.pending_overflow.remove(&key);
+            remove_pending_overflow_key_locked(&mut inner, &key);
         }
         let had_overflow = !overflowed.is_empty();
         for (key, overflow) in overflowed {
-            inner
-                .pending_overflow
-                .entry(key)
-                .or_default()
-                .push_back(overflow);
+            record_pending_overflow_locked(&mut inner, key, overflow);
         }
         if had_overflow {
             PublishDisposition::QueueOverflow
@@ -971,13 +1370,15 @@ impl EventHub {
             return 0;
         };
         let room_id = event.room_id().as_str();
-        let privacy_scope = privacy_delivery_scope(event.event_type(), event.payload_json());
+        let privacy_scope = resolve_event_scope_locked(
+            &inner,
+            event.event_id(),
+            event.event_type(),
+            event.payload_json(),
+            event.actor_principal_id(),
+        );
         if effective_revocation {
-            let room_wm = inner
-                .room_revocation_watermarks
-                .entry(room_id.to_owned())
-                .or_insert(0);
-            *room_wm = (*room_wm).max(seq.max(1));
+            record_room_revocation_watermark_locked(&mut inner, room_id.to_owned(), seq.max(1));
         }
         let mut delivered_count = 0_usize;
         let mut overflowed = Vec::new();
@@ -1082,17 +1483,202 @@ impl EventHub {
         });
         inner.next_overflow_generation = next_generation;
         for key in revoked_other_principals {
-            inner.pending_overflow.remove(&key);
+            remove_pending_overflow_key_locked(&mut inner, &key);
         }
         for (key, overflow) in overflowed {
-            inner
-                .pending_overflow
-                .entry(key)
-                .or_default()
-                .push_back(overflow);
+            record_pending_overflow_locked(&mut inner, key, overflow);
         }
         delivered_count
     }
+}
+
+fn resolve_event_scope_locked(
+    inner: &HubInner,
+    event_id: &str,
+    event_type: &str,
+    payload_json: &str,
+    actor_principal_id: Option<&PrincipalId>,
+) -> PrivacyDeliveryScope {
+    match privacy_delivery_scope(event_type, payload_json) {
+        PrivacyDeliveryScope::OwnerOnly(owner) => PrivacyDeliveryScope::OwnerOnly(owner),
+        PrivacyDeliveryScope::RoomMembers => match inner.owner_only_event_scopes.get(event_id) {
+            Some(owner) => PrivacyDeliveryScope::OwnerOnly(Some(owner.clone())),
+            None if event_id.starts_with(LIVE_OWNER_ONLY_EVENT_ID_PREFIX) => {
+                // Self-describing fail-closed fallback: even if an `evt_live_own_*`
+                // scope entry was evicted from the bounded LRU cache, it remains
+                // strictly scoped to its durable `actor_principal_id` (or `None`
+                // matching zero principals if absent) and can never fail open (`F009`).
+                PrivacyDeliveryScope::OwnerOnly(
+                    actor_principal_id.map(|pid| pid.as_str().to_owned()),
+                )
+            }
+            None => PrivacyDeliveryScope::RoomMembers,
+        },
+    }
+}
+
+fn touch_order<K: PartialEq>(order: &mut VecDeque<K>, key: K) {
+    order.retain(|existing| existing != &key);
+    order.push_back(key);
+}
+
+fn trim_pending_overflow_queue(queue: &mut VecDeque<PendingOverflow>, per_key_cap: usize) {
+    let cap = per_key_cap.max(1);
+    while queue.len() > cap {
+        if let Some(evicted) = queue.pop_front() {
+            if let Some(front) = queue.front_mut() {
+                front.recovery_floor = front.recovery_floor.max(evicted.recovery_floor);
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn evict_lru_to_cap<K, V, F>(
+    map: &mut HashMap<K, V>,
+    order: &mut VecDeque<K>,
+    cap: usize,
+    pinned: Option<&K>,
+    is_idle: F,
+) where
+    K: Eq + Hash + Clone,
+    F: Fn(&K) -> bool,
+{
+    let effective_cap = cap.max(1);
+    while map.len() > effective_cap {
+        let idle_pos = order
+            .iter()
+            .position(|candidate| pinned != Some(candidate) && is_idle(candidate));
+        let evict_pos =
+            idle_pos.or_else(|| order.iter().position(|candidate| pinned != Some(candidate)));
+        if let Some(pos) = evict_pos {
+            if let Some(evicted_key) = order.remove(pos) {
+                map.remove(&evicted_key);
+                continue;
+            }
+        }
+        let fallback_key = map
+            .keys()
+            .find(|candidate| pinned != Some(*candidate))
+            .cloned();
+        if let Some(evicted_key) = fallback_key {
+            map.remove(&evicted_key);
+            order.retain(|existing| existing != &evicted_key);
+        } else {
+            break;
+        }
+    }
+}
+
+fn remove_pending_overflow_key_locked(inner: &mut HubInner, key: &SubscriptionKey) {
+    inner.pending_overflow.remove(key);
+    inner
+        .pending_overflow_order
+        .retain(|existing| existing != key);
+}
+
+fn record_pending_overflow_locked(
+    inner: &mut HubInner,
+    key: SubscriptionKey,
+    overflow: PendingOverflow,
+) {
+    let per_key_cap = inner.map_bounds.pending_overflow_per_key_cap.max(1);
+    let key_cap = inner.map_bounds.pending_overflow_key_cap.max(1);
+    {
+        let queue = inner.pending_overflow.entry(key.clone()).or_default();
+        queue.push_back(overflow);
+        trim_pending_overflow_queue(queue, per_key_cap);
+    }
+    touch_order(&mut inner.pending_overflow_order, key.clone());
+    evict_lru_to_cap(
+        &mut inner.pending_overflow,
+        &mut inner.pending_overflow_order,
+        key_cap,
+        Some(&key),
+        |_| true,
+    );
+}
+
+fn record_auth_change_watermark_locked(
+    inner: &mut HubInner,
+    key: SubscriptionKey,
+    watermark_seq: i64,
+) {
+    let cap = inner.map_bounds.auth_change_watermark_cap.max(1);
+    let entry = inner.auth_change_watermarks.entry(key.clone()).or_insert(0);
+    *entry = (*entry).max(watermark_seq.max(1));
+    touch_order(&mut inner.auth_change_watermark_order, key.clone());
+    let subscribers = &inner.subscribers;
+    evict_lru_to_cap(
+        &mut inner.auth_change_watermarks,
+        &mut inner.auth_change_watermark_order,
+        cap,
+        Some(&key),
+        |candidate| !subscribers.values().any(|sub| sub.key == *candidate),
+    );
+}
+
+fn record_room_revocation_watermark_locked(
+    inner: &mut HubInner,
+    room_id: String,
+    watermark_seq: i64,
+) {
+    let cap = inner.map_bounds.room_revocation_watermark_cap.max(1);
+    let entry = inner
+        .room_revocation_watermarks
+        .entry(room_id.clone())
+        .or_insert(0);
+    *entry = (*entry).max(watermark_seq.max(1));
+    touch_order(&mut inner.room_revocation_watermark_order, room_id.clone());
+    let subscribers = &inner.subscribers;
+    evict_lru_to_cap(
+        &mut inner.room_revocation_watermarks,
+        &mut inner.room_revocation_watermark_order,
+        cap,
+        Some(&room_id),
+        |candidate| {
+            !subscribers
+                .values()
+                .any(|sub| sub.key.room_id == *candidate)
+        },
+    );
+}
+
+fn enforce_hub_map_bounds_locked(inner: &mut HubInner) {
+    let per_key_cap = inner.map_bounds.pending_overflow_per_key_cap.max(1);
+    for queue in inner.pending_overflow.values_mut() {
+        trim_pending_overflow_queue(queue, per_key_cap);
+    }
+    let key_cap = inner.map_bounds.pending_overflow_key_cap.max(1);
+    evict_lru_to_cap(
+        &mut inner.pending_overflow,
+        &mut inner.pending_overflow_order,
+        key_cap,
+        None,
+        |_| true,
+    );
+    let auth_cap = inner.map_bounds.auth_change_watermark_cap.max(1);
+    let room_cap = inner.map_bounds.room_revocation_watermark_cap.max(1);
+    let subscribers = &inner.subscribers;
+    evict_lru_to_cap(
+        &mut inner.auth_change_watermarks,
+        &mut inner.auth_change_watermark_order,
+        auth_cap,
+        None,
+        |candidate| !subscribers.values().any(|sub| sub.key == *candidate),
+    );
+    evict_lru_to_cap(
+        &mut inner.room_revocation_watermarks,
+        &mut inner.room_revocation_watermark_order,
+        room_cap,
+        None,
+        |candidate| {
+            !subscribers
+                .values()
+                .any(|sub| sub.key.room_id == *candidate)
+        },
+    );
 }
 
 fn auth_change_watermark_locked(inner: &HubInner, key: &SubscriptionKey) -> Option<i64> {
@@ -1113,6 +1699,9 @@ fn authorization_changed_room_locked(inner: &mut HubInner, room_id: &str) -> usi
     inner
         .pending_overflow
         .retain(|key, _| key.room_id != room_id);
+    inner
+        .pending_overflow_order
+        .retain(|key| key.room_id != room_id);
     let mut reset_count = 0;
     inner.subscribers.retain(|_, subscriber| {
         if subscriber.key.room_id == room_id {
@@ -1142,7 +1731,7 @@ fn remove_pending_overflow(inner: &mut HubInner, key: &SubscriptionKey, generati
         false
     };
     if remove_key {
-        inner.pending_overflow.remove(key);
+        remove_pending_overflow_key_locked(inner, key);
     }
 }
 
@@ -1217,6 +1806,66 @@ impl SseService {
     pub fn with_disclosure_store(mut self, disclosure_store: DisclosureStore) -> Self {
         self.disclosure_store = Some(disclosure_store);
         self
+    }
+
+    /// Overrides the hard upper bounds on internal overflow and watermark maps
+    /// (`TQ-116`).
+    pub fn with_map_bounds(self, bounds: SseMapBounds) -> Self {
+        assert!(
+            bounds.pending_overflow_key_cap > 0
+                && bounds.pending_overflow_per_key_cap > 0
+                && bounds.auth_change_watermark_cap > 0
+                && bounds.room_revocation_watermark_cap > 0,
+            "SSE map bounds must be positive"
+        );
+        self.hub.set_map_bounds(bounds);
+        self
+    }
+
+    /// Returns a live occupancy snapshot of internal hub maps for diagnostics
+    /// and deterministic bound verification.
+    pub fn map_stats(&self) -> SseMapStats {
+        self.hub.map_stats()
+    }
+
+    /// Registers an owner-only visibility scope for a durable event ID committed
+    /// by live Night Wire into `durable_events` so non-owner subscribers skip it
+    /// without breaking sequence continuity (`F001`).
+    pub fn record_owner_only_event_scope(&self, event_id: &str, owner_principal_id: &str) {
+        self.hub
+            .record_owner_only_event_scope(event_id, owner_principal_id);
+    }
+
+    /// Overrides the in-memory LRU capacity of `owner_only_event_scopes` (used
+    /// by tests to verify fail-closed eviction behavior under `F009`).
+    pub fn with_owner_scope_cap(self, cap: usize) -> Self {
+        assert!(cap > 0, "owner scope cap must be positive");
+        self.hub.set_owner_scope_cap(cap);
+        self
+    }
+
+    /// Returns the current number of entries in `owner_only_event_scopes`
+    /// (used by tests verifying zero cache churn on unauthorized requests).
+    pub fn owner_scope_cache_len(&self) -> usize {
+        self.hub
+            .inner
+            .lock()
+            .map(|inner| inner.owner_only_event_scopes.len())
+            .unwrap_or(0)
+    }
+
+    /// Verifies room existence and caller membership in `EventStore` without
+    /// consuming subscriber capacity or touching sidecar state (`F012`).
+    async fn authorize_room(
+        &self,
+        principal_id: &PrincipalId,
+        room_id: &RoomId,
+    ) -> Result<(), EventStoreError> {
+        let now = self.clock.now();
+        self.store
+            .authorize_room_with_boundary_at(principal_id, room_id, now)
+            .await
+            .map(|_| ())
     }
 
     /// Publishes an authorized [`PrivacyDurableEvent`] to live subscribers
@@ -1840,9 +2489,12 @@ impl RoomEventStream {
         if !self.advance_sequence(sequence)? {
             return Ok(None);
         }
-        if let PrivacyDeliveryScope::OwnerOnly(owner_opt) =
-            privacy_delivery_scope(event.event_type(), event.payload_json())
-        {
+        if let PrivacyDeliveryScope::OwnerOnly(owner_opt) = self.hub.resolve_event_scope(
+            event.event_id(),
+            event.event_type(),
+            event.payload_json(),
+            event.actor_principal_id(),
+        ) {
             if owner_opt.as_deref() != Some(self.principal_id.as_str()) {
                 return Ok(None);
             }
