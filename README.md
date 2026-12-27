@@ -41,14 +41,10 @@ gate, provenance boundaries, and the current stop-point snapshot.
 
 ## PRDs (Anvil State)
 
-Ten Anvil State PRDs are authored, reviewed, owner-approved, and planned.
-Their Markdown sources live in `prds/`; managed revisions live in the Anvil
-State home workspace. PRDs `01`–`07` are complete (`106/106` active tasks done,
-`5` withdrawn). PRDs `08`–`10` are approved and wave-planned with `26` ready
-tasks and `0` open questions: `terminalq-08-spine-security-contracts` is
-unblocked, while `terminalq-09-runtime-live-wiring` and
-`terminalq-10-chat-room-ui-v2` are queued behind their declared PRD
-prerequisites.
+Ten Anvil State PRDs are authored, reviewed, owner-approved, planned, and
+complete. Their Markdown sources live in `prds/`; managed revisions live in the
+Anvil State home workspace. All 10 PRDs (`01`–`10`) are complete (**132/132**
+active tasks done, **0** open, **5** withdrawn after scope splits).
 
 | PRD ID | Title | Scope | Rev | Status | Total | Done | Open | Waves |
 | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
@@ -59,19 +55,19 @@ prerequisites.
 | `terminalq-05-qualification` | Deterministic Qualification, Contracts & Release | Contract-first workflow, synthetic real-path mode, scenario matrix, CI gates, live qualification separation | 11 | complete | 19 | 18 | 0 | 0 |
 | `terminalq-06-night-wire` | Night Wire Finance Room & Impeccable Visual Parity | Pure `terminalq-finance` valuation/cap/drift engine, 5-agent preset, versioned mandate re-briefing, pixel-faithful Night Wire UI | 3 | complete | 12 | 12 | 0 | 0 |
 | `terminalq-07-live-intelligence` | Live Local Intelligence, Portfolio Ingestion & Market Adapters | Isolated live CSV/JSON portfolio ingestion, read-only Market/FRED/SEC adapters, conflict ledger, local Anvil 5-agent live orchestration | 1 | complete | 10 | 10 | 0 | 0 |
-| `terminalq-08-spine-security-contracts` | Event Spine, Security & Contract Hardening | Privacy SSE isolation, deletion-safe replay, SQLite concurrency, MSRV 1.85, worker custody, health/diagnostics/mode, CI gates | 2 | approved + planned | 9 | 0 | 9 | 1 |
-| `terminalq-09-runtime-live-wiring` | Live Runtime Wiring & Chat-Room Orchestration | `tq start` runtime/lifecycle wiring, live SSE, FX-normalized portfolio unity, revocation/FRED fixes, collapsed threads, `APPROVE ONCE` resume | 3 | approved + planned | 9 | 0 | 9 | 3 |
-| `terminalq-10-chat-room-ui-v2` | Night Wire v2 Chat-Room UI & Visual Parity Gate | Visible privacy drawer, `rooms.css` consolidation, collapsed specialist threads, `@mention` preview, unmasked fold/PNG/axe E2E, `assets/web/` rebuild | 3 | approved + planned | 8 | 0 | 8 | 3 |
+| `terminalq-08-spine-security-contracts` | Event Spine, Security & Contract Hardening | Privacy SSE isolation, deletion-safe replay, SQLite concurrency, MSRV 1.85, worker custody, health/diagnostics/mode, CI gates | 2 | complete | 9 | 9 | 0 | 0 |
+| `terminalq-09-runtime-live-wiring` | Live Runtime Wiring & Chat-Room Orchestration | `tq start` runtime/lifecycle wiring, live SSE, FX-normalized portfolio unity, revocation/FRED fixes, collapsed threads, `APPROVE ONCE` resume | 3 | complete | 9 | 9 | 0 | 0 |
+| `terminalq-10-chat-room-ui-v2` | Night Wire v2 Chat-Room UI & Visual Parity Gate | Visible privacy drawer, `rooms.css` consolidation, collapsed specialist threads, `@mention` preview, unmasked fold/PNG/axe E2E, `assets/web/` rebuild | 3 | complete | 8 | 8 | 0 | 0 |
 
 **All open decisions are resolved** — no `## Open Questions` remain. Every PRD
 records its full decision log under `## Decisions`.
 
 ## Planned task queue (approved PRDs)
 
-**137 total tasks** across all 10 approved PRDs (**106 done**, **26 open**, and
-**5 withdrawn** after splitting into smaller scoped tasks). All tasks carry a
-priority score and coverage-marked verification commands; `anvil-rs list --waves`
-reports **0 size warnings** and **0 unschedulable tasks**.
+**137 total tasks** across all 10 approved PRDs (**132 done**, **0 open**, and
+**5 withdrawn** after splitting into smaller scoped tasks). All tasks carried a
+priority score and coverage-marked verification commands; `anvil-rs list --open`
+reports **0 open tasks** and **0 active claims**.
 
 Scoring rubric: **critical** = release-gating invariant, security, data-loss or
 contract gate; **high** = core user-visible path or integration; **medium** =
@@ -95,9 +91,9 @@ Priority split across all 137 tasks (**72 critical / 62 high / 3 medium**):
 - `terminalq-05-qualification`: 10 critical / 7 high / 2 medium (18 done, 0 open, 1 withdrawn)
 - `terminalq-06-night-wire`: 7 critical / 5 high (12 done, 0 open)
 - `terminalq-07-live-intelligence`: 5 critical / 5 high (10 done, 0 open)
-- `terminalq-08-spine-security-contracts`: 4 critical / 4 high / 1 medium (0 done, 9 ready; 1 wave)
-- `terminalq-09-runtime-live-wiring`: 4 critical / 5 high (0 done, 9 ready; 3 waves)
-- `terminalq-10-chat-room-ui-v2`: 3 critical / 5 high (0 done, 8 ready; 3 waves)
+- `terminalq-08-spine-security-contracts`: 4 critical / 4 high / 1 medium (9 done, 0 open)
+- `terminalq-09-runtime-live-wiring`: 4 critical / 5 high (9 done, 0 open)
+- `terminalq-10-chat-room-ui-v2`: 3 critical / 5 high (8 done, 0 open)
 
 ## Locked decisions (folded into PRDs)
 
