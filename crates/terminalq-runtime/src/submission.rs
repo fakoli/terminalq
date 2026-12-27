@@ -26,9 +26,11 @@ use crate::night_wire::{
 use crate::night_wire_desk::{
     DeskSubmissionCommand, DeskSubmissionRecord, NightWireDeskRuntime,
     build_enriched_desk_snapshot, extract_mentioned_principal_ids,
-    has_night_wire_desk_or_mandate_resources,
+    has_night_wire_desk_or_mandate_resources, load_visible_room_pins_for_snapshot,
 };
-use crate::night_wire_mandate::{MandateError, MandateUpdateCommand, MandateUpdateResult};
+use crate::night_wire_mandate::{
+    MandateError, MandateUpdateCommand, MandateUpdateResult, MandateUpdateWithComparison,
+};
 use crate::synthetic::SyntheticError;
 
 pub const NIGHT_WIRE_STARTER_PROMPT: &str =
@@ -469,6 +471,15 @@ impl NightWireSubmissionService {
         self.desk().update_mandate(command).await
     }
 
+    /// Applies a versioned mandate update and returns both the authoritative
+    /// `MandateUpdateResult` and any server-computed `RebriefComparisonSummary` (`v(N-1) -> vN`).
+    pub async fn update_mandate_with_comparison(
+        &self,
+        command: MandateUpdateCommand,
+    ) -> Result<MandateUpdateWithComparison, MandateError> {
+        self.desk().update_mandate_with_comparison(command).await
+    }
+
     /// Returns all committed Night Wire desk submission records (including
     /// recorded `addressed_principal_ids`) in revision order.
     pub async fn desk_submission_records(
@@ -703,7 +714,16 @@ impl NightWireSubmissionService {
             .await
             .map_err(map_mutation_error)?;
         if has_night_wire_desk_or_mandate_resources(stored.resources()) {
-            return build_enriched_desk_snapshot(&stored);
+            let now_utc = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let pins = load_visible_room_pins_for_snapshot(
+                &self.store,
+                &parsed_room,
+                &parsed_actor,
+                &now_utc,
+            )
+            .await?;
+            return build_enriched_desk_snapshot(&stored, pins);
         }
         let metadata = stored.metadata();
         let states = durable_states_from_resources(stored.resources())?;
@@ -871,6 +891,9 @@ impl NightWireSubmissionService {
             filing: latest_filing.map(|(_, filing, _)| filing),
             generated_at,
             starters: None,
+            thread_summaries: None,
+            pins: None,
+            rebrief_comparisons: None,
         })
     }
 

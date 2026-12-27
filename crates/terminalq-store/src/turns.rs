@@ -15,6 +15,7 @@ use crate::messages::{
     BotContributionKind, BotRunRecord, ContributionRecord, ContributionStance,
     HandoffSummaryRecord, MAX_MESSAGE_BODY_CHARS, MissingContributionRecord,
     PrincipalSummaryRecord, RoomTurnRecord, TurnBudgetUsageRecord, WatermarkRecord,
+    build_collapsed_thread_summary, compute_parallel_wall_time_ms, load_turn_convened_via_desk_tx,
 };
 use crate::room_lifecycle::{RoomConflictCode, RoomValidationError, is_contract_identifier};
 use chrono::DateTime;
@@ -1838,6 +1839,8 @@ impl TurnStore {
             handoff: handoff_summary,
             pinned_by_me: false,
             pinned_in_room: false,
+            in_collapsed_thread: None,
+            linked_briefing_artifact_id: None,
         };
 
         Ok(CompletedRunReceipt {
@@ -3339,6 +3342,72 @@ async fn load_turn_record_tx(
         });
     }
 
+    let budget_elapsed_ms = non_neg_u64(row.elapsed_ms, "negative elapsed_ms")?;
+    let wall_time_ms = compute_parallel_wall_time_ms(
+        &row.created_at,
+        row.settled_at.as_deref(),
+        &runs,
+        budget_elapsed_ms,
+    );
+    let convened_via_desk = load_turn_convened_via_desk_tx(conn, room_id, &row.turn_id).await?;
+    let is_collapsed_turn = convened_via_desk
+        || planned_bot_principal_ids.len() > 1
+        || runs.len() > 1
+        || !handoffs.is_empty();
+
+    let (convened_display, thread_summary) = if is_collapsed_turn {
+        let dispatch_rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT m.contribution_id, m.author_principal_id, m.stance, rs.state_json \
+             FROM room_messages m \
+             LEFT JOIN resource_states rs \
+               ON rs.room_id = m.room_id AND rs.resource_id = m.contribution_id \
+             WHERE m.room_id = ? AND m.turn_id = ? AND m.contribution_kind = 'dispatch' \
+             ORDER BY m.message_order ASC, m.contribution_id ASC",
+        )
+        .bind(room_id.as_str())
+        .bind(&row.turn_id)
+        .fetch_all(&mut *conn)
+        .await?;
+
+        let mut dispatch_ids = Vec::with_capacity(dispatch_rows.len());
+        let mut dissent_by_principal: BTreeMap<String, bool> = BTreeMap::new();
+        for (cid, author_pid, stance, state_json) in dispatch_rows {
+            let meta_dissent = state_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<StoredDispatchMetadata>(raw).ok())
+                .is_some_and(|meta| meta.dissent);
+            let is_dissent = stance.as_deref() == Some("challenges") || meta_dissent;
+            if is_dissent {
+                dissent_by_principal.insert(author_pid, true);
+            }
+            dispatch_ids.push(cid);
+        }
+        for r in &runs {
+            if let Some(cid) = r.contribution_id.as_ref() {
+                if row.coordinator_synthesis_contribution_id.as_deref() != Some(cid.as_str())
+                    && !dispatch_ids.contains(cid)
+                {
+                    dispatch_ids.push(cid.clone());
+                }
+            }
+        }
+        let summary = build_collapsed_thread_summary(
+            &row.turn_id,
+            &row.trigger_contribution_id,
+            row.coordinator_synthesis_contribution_id.clone(),
+            None,
+            &row.status,
+            &runs,
+            &handoffs,
+            &dissent_by_principal,
+            dispatch_ids,
+            wall_time_ms,
+        );
+        (summary.convened_display.clone(), Some(summary))
+    } else {
+        (None, None)
+    };
+
     Ok(RoomTurnRecord {
         turn_id: row.turn_id,
         room_id: row.room_id,
@@ -3367,7 +3436,7 @@ async fn load_turn_record_tx(
             max_tool_calls: non_neg_u32(row.max_tool_calls, "negative max_tool_calls")?,
             tokens_used: non_neg_u64(row.tokens_used, "negative tokens_used")?,
             token_budget: non_neg_u64(row.token_budget, "negative token_budget")?,
-            elapsed_ms: non_neg_u64(row.elapsed_ms, "negative elapsed_ms")?,
+            elapsed_ms: budget_elapsed_ms,
             run_timeout_seconds: non_neg_u64(
                 row.run_timeout_seconds,
                 "negative run_timeout_seconds",
@@ -3377,6 +3446,9 @@ async fn load_turn_record_tx(
         created_at: row.created_at,
         updated_at: row.updated_at,
         settled_at: row.settled_at,
+        wall_time_ms: Some(wall_time_ms),
+        convened_display,
+        thread_summary,
     })
 }
 
@@ -3586,6 +3658,8 @@ async fn project_message_row(
         handoff,
         pinned_by_me: false,
         pinned_in_room: false,
+        in_collapsed_thread: None,
+        linked_briefing_artifact_id: None,
     })
 }
 

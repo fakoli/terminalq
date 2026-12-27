@@ -447,7 +447,7 @@ async fn effective_mandate_patch_returns_result_streams_ordered_sse_and_preserve
     assert!(parsed.briefing_artifact_id.is_some());
     assert!(parsed.room_revision > rev_before);
 
-    // Top-level keys match golden contracts/examples/mandate-update.json.
+    // Top-level keys match golden contracts/examples/mandate-update.json plus additive `comparison`.
     let golden: Value = serde_json::from_str(MANDATE_EXAMPLE).expect("golden mandate JSON");
     let response_keys: BTreeSet<&str> = body
         .as_object()
@@ -455,13 +455,16 @@ async fn effective_mandate_patch_returns_result_streams_ordered_sse_and_preserve
         .keys()
         .map(String::as_str)
         .collect();
-    let golden_keys: BTreeSet<&str> = golden
+    let mut expected_keys: BTreeSet<&str> = golden
         .as_object()
         .expect("golden object")
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(response_keys, golden_keys);
+    expected_keys.insert("comparison");
+    assert_eq!(response_keys, expected_keys);
+    assert_eq!(body["comparison"]["previous_version"], 1);
+    assert_eq!(body["comparison"]["current_version"], 2);
 
     // Fetch updated snapshot and verify non-destructive history + updated cap status & verdict.
     let (snap_status, snap_after) = get_snapshot(&test.app, &test.cookie, SEED_ROOM_ID).await;

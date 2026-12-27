@@ -30,7 +30,8 @@ use terminalq_store::startup::SEED_ROOM_ID;
 use terminalq_store::tx::MutationError;
 
 pub use terminalq_runtime::night_wire_mandate::{
-    MandateArtifact, MandateConflictProblem, MandateUpdateResult, RebriefStatus,
+    MandateArtifact, MandateConflictProblem, MandateUpdateResult, MandateUpdateWithComparison,
+    RebriefStatus,
 };
 
 const FALLBACK_MANDATE_INSTANCE: &str = "/api/v1/rooms/_/mandate";
@@ -262,7 +263,7 @@ pub(crate) async fn handle_update_mandate(
         idempotency_key: request.idempotency_key,
     };
 
-    match service.update_mandate(command).await {
+    match service.update_mandate_with_comparison(command).await {
         Ok(result) => routes::json_response(StatusCode::OK, result),
         Err(error) => mandate_error_response(instance, error),
     }

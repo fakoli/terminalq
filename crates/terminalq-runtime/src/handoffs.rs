@@ -1214,6 +1214,9 @@ impl HandoffCoordinator {
             created_at: now.clone(),
             updated_at: now,
             settled_at: None,
+            wall_time_ms: Some(0),
+            convened_display: None,
+            thread_summary: None,
         };
 
         for run in &record.runs {

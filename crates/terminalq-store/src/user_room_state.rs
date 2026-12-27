@@ -132,6 +132,8 @@ pub struct AddressingSelectionRecord {
     pub mention_handles: Vec<String>,
     #[serde(default)]
     pub broadcast_confirmed: bool,
+    #[serde(default)]
+    pub desk_convened: bool,
 }
 
 impl AddressingSelectionRecord {
@@ -145,6 +147,7 @@ impl AddressingSelectionRecord {
                 .collect(),
             mention_handles: selection.mention_handles.clone(),
             broadcast_confirmed: selection.broadcast_confirmed,
+            desk_convened: selection.desk_convened,
         }
     }
 
@@ -212,6 +215,7 @@ impl AddressingSelectionRecord {
             selected_principal_ids,
             mention_handles: self.mention_handles.clone(),
             broadcast_confirmed: self.broadcast_confirmed,
+            desk_convened: self.desk_convened,
         })
     }
 }

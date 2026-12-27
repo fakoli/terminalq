@@ -166,6 +166,7 @@ async fn post_addressed_message(
                 selected_principal_ids: selected_bots.iter().map(|b| pid(b)).collect(),
                 mention_handles: Vec::new(),
                 broadcast_confirmed: false,
+                desk_convened: false,
             },
             starter_id: None,
             expected_roster_revision,

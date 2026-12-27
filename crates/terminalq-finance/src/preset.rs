@@ -215,6 +215,24 @@ impl RoomPresetParticipant {
     }
 }
 
+/// Starter chip action behavior (`contracts/openapi.yaml` `StarterPrompt.action_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StarterActionMode {
+    #[default]
+    Submit,
+    PopulateDraft,
+}
+
+impl StarterActionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Submit => "submit",
+            Self::PopulateDraft => "populate_draft",
+        }
+    }
+}
+
 /// Authoritative room starter prompt chip (`contracts/openapi.yaml` `StarterPrompt`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -222,6 +240,10 @@ pub struct ScenarioStarter {
     pub starter_id: String,
     pub label: String,
     pub prompt: String,
+    #[serde(default)]
+    pub action_mode: StarterActionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addressing_hint: Option<String>,
 }
 
 /// Structured specialist remit entry used in honest scope explanations.
@@ -293,23 +315,40 @@ pub fn night_wire_specialist_remits() -> Vec<SpecialistRemit> {
         .collect()
 }
 
-/// Returns the three authoritative Night Wire synthetic starter prompts.
+/// Returns the three authoritative Night Wire synthetic starter prompts for personal rooms.
 pub fn night_wire_starters() -> Vec<ScenarioStarter> {
+    night_wire_starters_for_room(false)
+}
+
+/// Returns the three authoritative Night Wire starter prompts with room-appropriate `action_mode`:
+/// personal rooms default to `submit`, while shared multi-human rooms default to `populate_draft`.
+pub fn night_wire_starters_for_room(is_shared_human_room: bool) -> Vec<ScenarioStarter> {
+    let action_mode = if is_shared_human_room {
+        StarterActionMode::PopulateDraft
+    } else {
+        StarterActionMode::Submit
+    };
     vec![
         ScenarioStarter {
             starter_id: "str_aapl_earnings".to_string(),
             label: "AAPL · earnings".to_string(),
             prompt: "How exposed am I to AAPL into the earnings print?".to_string(),
+            action_mode,
+            addressing_hint: None,
         },
         ScenarioStarter {
             starter_id: "str_portfolio_drift".to_string(),
             label: "Portfolio drift".to_string(),
             prompt: "Where has the book drifted from the mandate?".to_string(),
+            action_mode,
+            addressing_hint: None,
         },
         ScenarioStarter {
             starter_id: "str_nvda_print".to_string(),
             label: "NVDA · the print".to_string(),
             prompt: "How exposed am I to NVDA into the print?".to_string(),
+            action_mode,
+            addressing_hint: None,
         },
     ]
 }

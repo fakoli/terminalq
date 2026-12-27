@@ -23,10 +23,18 @@ use terminalq_domain::room::{ResourceId, RoomId};
 use terminalq_finance::{
     Coverage, DispatchStance, DissentLabel, EvidenceSourceKind, Horizon, MandateConfig,
     NightWireAgent, ParticipantActivity, ParticipantActivityStatus, ProvenanceStatus,
-    ResolvedScenario, RiskBand, ScenarioId, SourceRef, instantiate_night_wire_preset,
-    night_wire_starters, resolve_prompt, resolve_scenario,
+    RebriefComparisonMetadata, RebriefComparisonSummary, ResolvedScenario, RiskBand, ScenarioId,
+    SourceRef, compute_scenario_rebrief_comparison, instantiate_night_wire_preset,
+    night_wire_starters_for_room, resolve_prompt, resolve_scenario,
 };
 use terminalq_store::idempotency::RequestFingerprint;
+use terminalq_store::messages::{
+    CollapsedThreadSummaryRecord, ThreadParticipantMarkRecord, derive_participant_mark,
+    format_convened_display, format_thread_summary_label,
+};
+use terminalq_store::search_pins::{
+    ListPinsQuery, RoomPinRecord, SearchPinsError, SearchPinsStore, format_pin_summary_pill,
+};
 use terminalq_store::tx::{
     AtomicMutationStore, AuthorizedRoomSnapshot, CreateResourceMutation, MutationError, NewEvent,
     RoomResourceState, UpdateResourceMutation,
@@ -41,9 +49,9 @@ use crate::night_wire::{
 use crate::night_wire_mandate::{
     BookArtifact, FinanceRebriefGenerator, FixedMandateClock, GeneratedRebriefBundle,
     LedgerArtifact, MANDATE_UPDATE_OPERATION, MandateArtifact, MandateClock, MandateConflictCode,
-    MandateError, MandateUpdateCommand, MandateUpdateResult, NightWireMandateCoordinator,
-    ProvenanceLedgerEntry, RebriefContext, RebriefContribution, RebriefGenerator, RebriefStatus,
-    RebriefVerdictArtifact,
+    MandateError, MandateUpdateCommand, MandateUpdateResult, MandateUpdateWithComparison,
+    NightWireMandateCoordinator, ProvenanceLedgerEntry, RebriefContext, RebriefContribution,
+    RebriefGenerator, RebriefStatus, RebriefVerdictArtifact,
 };
 use crate::submission::SubmissionError;
 
@@ -309,7 +317,14 @@ impl NightWireDeskRuntime {
             .map_err(map_mutation_error)?;
         let parsed = parse_desk_resources(stored.resources())?;
         if parsed.has_current_desk_briefing() {
-            return build_enriched_desk_snapshot(&stored);
+            let pins = load_visible_room_pins_for_snapshot(
+                &self.store,
+                &parsed_room,
+                &parsed_actor,
+                &self.clock.now_utc(),
+            )
+            .await?;
+            return build_enriched_desk_snapshot(&stored, pins);
         }
 
         let open_key = deterministic_open_idempotency_key(&parsed_room)?;
@@ -335,7 +350,14 @@ impl NightWireDeskRuntime {
                     .map_err(map_mutation_error)?;
                 let refreshed_parsed = parse_desk_resources(refreshed.resources())?;
                 if refreshed_parsed.has_current_desk_briefing() {
-                    build_enriched_desk_snapshot(&refreshed)
+                    let pins = load_visible_room_pins_for_snapshot(
+                        &self.store,
+                        &parsed_room,
+                        &parsed_actor,
+                        &self.clock.now_utc(),
+                    )
+                    .await?;
+                    build_enriched_desk_snapshot(&refreshed, pins)
                 } else {
                     Err(SubmissionError::StaleRevision {
                         expected: stored.metadata().revision().get(),
@@ -587,13 +609,29 @@ impl NightWireDeskRuntime {
         &self,
         command: MandateUpdateCommand,
     ) -> Result<MandateUpdateResult, MandateError> {
+        self.update_mandate_with_comparison(command)
+            .await
+            .map(|response| response.result)
+    }
+
+    /// Processes a scenario-aware Night Wire mandate update and returns both the
+    /// authoritative [`MandateUpdateResult`] and any server-computed `v(N-1) -> vN`
+    /// [`RebriefComparisonSummary`] (`D-C1`).
+    pub async fn update_mandate_with_comparison(
+        &self,
+        command: MandateUpdateCommand,
+    ) -> Result<MandateUpdateWithComparison, MandateError> {
         let Some(validated) = parse_valid_mandate_command(&command) else {
             // Delegate invalid commands to NightWireMandateCoordinator so field-level
             // ValidationProblem diagnostics stay 100% single-sourced without touching SQLite.
-            return NightWireMandateCoordinator::new(self.store.clone())
+            let result = NightWireMandateCoordinator::new(self.store.clone())
                 .with_clock(Arc::clone(&self.clock))
                 .update_mandate(command)
-                .await;
+                .await?;
+            return Ok(MandateUpdateWithComparison {
+                result,
+                comparison: None,
+            });
         };
 
         let fingerprint = mandate_update_request_fingerprint(&validated)?;
@@ -682,13 +720,16 @@ impl NightWireDeskRuntime {
                         &occurred_at,
                     )?,
                 };
-                return Ok(MandateUpdateResult {
-                    mandate,
-                    room_revision: current_room_revision,
-                    changed: false,
-                    rebrief_status: RebriefStatus::Unchanged,
-                    superseded_artifact_id: None,
-                    briefing_artifact_id: None,
+                return Ok(MandateUpdateWithComparison {
+                    result: MandateUpdateResult {
+                        mandate,
+                        room_revision: current_room_revision,
+                        changed: false,
+                        rebrief_status: RebriefStatus::Unchanged,
+                        superseded_artifact_id: None,
+                        briefing_artifact_id: None,
+                    },
+                    comparison: None,
                 });
             }
 
@@ -725,6 +766,7 @@ impl NightWireDeskRuntime {
                 }
             };
 
+            let prior_briefing = parsed.current_briefing().cloned();
             let ctx = RebriefContext {
                 room_id: validated.room_id.as_str().to_string(),
                 mandate: target_config,
@@ -732,8 +774,8 @@ impl NightWireDeskRuntime {
                 briefing_version: next_briefing_version,
                 prior_mandate_id: active_mandate_entry
                     .map(|entry| entry.mandate.artifact_id.clone()),
-                prior_briefing_id: parsed
-                    .current_briefing()
+                prior_briefing_id: prior_briefing
+                    .as_ref()
                     .map(|brief| brief.artifact_id.clone()),
                 next_contribution_order,
                 occurred_at: occurred_at.clone(),
@@ -741,6 +783,33 @@ impl NightWireDeskRuntime {
             };
 
             let bundle = ScenarioMatrixRebriefGenerator::new(active_scenario).generate(&ctx)?;
+            let comparison = match prior_briefing.as_ref() {
+                Some(prev_brief)
+                    if prev_brief.version >= 1
+                        && bundle.briefing.version >= 2
+                        && bundle.briefing.version > prev_brief.version =>
+                {
+                    let prev_resolved = resolve_scenario(active_scenario, active_config)
+                        .map_err(|error| MandateError::CorruptState(error.to_string()))?;
+                    let curr_resolved = resolve_scenario(active_scenario, target_config)
+                        .map_err(|error| MandateError::CorruptState(error.to_string()))?;
+                    let meta = RebriefComparisonMetadata {
+                        comparison_id: None,
+                        room_id: &ctx.room_id,
+                        previous_briefing_artifact_id: &prev_brief.artifact_id,
+                        current_briefing_artifact_id: &bundle.briefing.artifact_id,
+                        previous_version: prev_brief.version,
+                        current_version: bundle.briefing.version,
+                        mandate_artifact_id: &bundle.mandate.artifact_id,
+                        created_at: &ctx.occurred_at,
+                    };
+                    Some(
+                        compute_scenario_rebrief_comparison(&meta, &prev_resolved, &curr_resolved)
+                            .map_err(|error| MandateError::CorruptState(error.to_string()))?,
+                    )
+                }
+                _ => None,
+            };
             let cas_revision = Revision::new(current_room_revision).map_err(|_| {
                 MandateError::CorruptState("room revision exceeds SQLite range".to_string())
             })?;
@@ -753,6 +822,7 @@ impl NightWireDeskRuntime {
                 &ctx,
                 &bundle,
                 &parsed,
+                comparison.clone(),
             )?;
 
             match self
@@ -772,13 +842,16 @@ impl NightWireDeskRuntime {
                             )
                             .await;
                     }
-                    return Ok(MandateUpdateResult {
-                        mandate: bundle.mandate,
-                        room_revision: final_revision.get(),
-                        changed: true,
-                        rebrief_status: RebriefStatus::Completed,
-                        superseded_artifact_id: ctx.prior_mandate_id,
-                        briefing_artifact_id: Some(bundle.briefing.artifact_id),
+                    return Ok(MandateUpdateWithComparison {
+                        result: MandateUpdateResult {
+                            mandate: bundle.mandate,
+                            room_revision: final_revision.get(),
+                            changed: true,
+                            rebrief_status: RebriefStatus::Completed,
+                            superseded_artifact_id: ctx.prior_mandate_id,
+                            briefing_artifact_id: Some(bundle.briefing.artifact_id),
+                        },
+                        comparison,
                     });
                 }
                 Err(MutationError::StaleRevision { expected, actual }) => {
@@ -835,7 +908,14 @@ impl NightWireDeskRuntime {
             .authorized_room_snapshot(&parsed_room, &parsed_actor)
             .await
             .map_err(map_mutation_error)?;
-        build_enriched_desk_snapshot(&stored)
+        let pins = load_visible_room_pins_for_snapshot(
+            &self.store,
+            &parsed_room,
+            &parsed_actor,
+            &self.clock.now_utc(),
+        )
+        .await?;
+        build_enriched_desk_snapshot(&stored, pins)
     }
 
     /// Reads the room's active persisted [`MandateConfig`] (defaulting to
@@ -950,7 +1030,7 @@ impl NightWireDeskRuntime {
         idempotency_key: &IdempotencyKey,
         fingerprint: &RequestFingerprint,
         occurred_at: &str,
-    ) -> Result<Option<MandateUpdateResult>, MandateError> {
+    ) -> Result<Option<MandateUpdateWithComparison>, MandateError> {
         let probe = CreateResourceMutation {
             actor_principal_id: actor_principal_id.clone(),
             operation: MANDATE_UPDATE_OPERATION.to_string(),
@@ -1005,7 +1085,7 @@ impl NightWireDeskRuntime {
         idempotency_key: &IdempotencyKey,
         fingerprint: &RequestFingerprint,
         occurred_at: &str,
-    ) -> Result<MandateUpdateResult, MandateError> {
+    ) -> Result<MandateUpdateWithComparison, MandateError> {
         self.preflight_mandate_replay(
             room_id,
             actor_principal_id,
@@ -1024,7 +1104,7 @@ impl NightWireDeskRuntime {
     async fn load_committed_mandate_result(
         &self,
         resource_id: &ResourceId,
-    ) -> Result<MandateUpdateResult, MandateError> {
+    ) -> Result<MandateUpdateWithComparison, MandateError> {
         let state = self
             .store
             .resource_state(resource_id)
@@ -1045,8 +1125,13 @@ impl NightWireDeskRuntime {
             })?;
         match durable {
             DurableDeskResource::Mandate {
-                committed_result, ..
-            } => Ok(*committed_result),
+                committed_result,
+                comparison,
+                ..
+            } => Ok(MandateUpdateWithComparison {
+                result: *committed_result,
+                comparison: comparison.map(|item| *item),
+            }),
             _ => Err(MandateError::CorruptState(format!(
                 "resource {} is not a Night Wire mandate record",
                 resource_id.as_str()
@@ -1109,11 +1194,47 @@ pub(crate) fn has_night_wire_desk_or_mandate_resources(resources: &[RoomResource
     })
 }
 
+/// Loads visible room and personal pins for snapshot enrichment, returning an
+/// empty list only for legacy schemas/rooms that lack pin metadata rows while
+/// propagating real storage, authorization, expiry, and corruption failures.
+pub(crate) async fn load_visible_room_pins_for_snapshot(
+    store: &AtomicMutationStore,
+    room_id: &RoomId,
+    actor_principal_id: &PrincipalId,
+    now: &str,
+) -> Result<Vec<RoomPinRecord>, SubmissionError> {
+    let pin_store = SearchPinsStore::new(store.pool().clone());
+    pin_store
+        .list_visible_pins_for_snapshot(ListPinsQuery {
+            room_id: room_id.clone(),
+            actor_principal_id: actor_principal_id.clone(),
+            now: now.to_owned(),
+        })
+        .await
+        .map_err(|error| match error {
+            SearchPinsError::Forbidden => SubmissionError::ActorNotRoomMember,
+            SearchPinsError::RoomNotFound => SubmissionError::RoomNotFound,
+            SearchPinsError::RoomExpired => SubmissionError::Script("room has expired".to_string()),
+            SearchPinsError::Validation(_) => SubmissionError::InvalidRequest,
+            SearchPinsError::Storage(sqlx_err) => {
+                SubmissionError::Persistence(MutationError::Storage(sqlx_err))
+            }
+            SearchPinsError::CorruptData(msg) => {
+                SubmissionError::Persistence(MutationError::CorruptData(msg))
+            }
+            SearchPinsError::Conflict { code } => {
+                SubmissionError::Script(format!("pin store conflict: {code:?}"))
+            }
+            SearchPinsError::NotFound => SubmissionError::SnapshotNotFound,
+        })
+}
+
 /// Assembles the contract-exact enriched Night Wire [`RoomSnapshot`] from one
 /// consistent [`AuthorizedRoomSnapshot`] read, preserving any earlier legacy
 /// room history alongside Night Wire desk and mandate state.
 pub(crate) fn build_enriched_desk_snapshot(
     stored: &AuthorizedRoomSnapshot,
+    persisted_pins: Vec<RoomPinRecord>,
 ) -> Result<RoomSnapshot, SubmissionError> {
     let metadata = stored.metadata();
     let parsed = parse_desk_resources(stored.resources())?;
@@ -1302,6 +1423,168 @@ pub(crate) fn build_enriched_desk_snapshot(
         }
     }
 
+    let mut rebrief_comparisons: Vec<RebriefComparisonSummary> = parsed
+        .mandates
+        .iter()
+        .filter_map(|entry| entry.comparison.clone())
+        .collect();
+    rebrief_comparisons.sort_by(|a, b| {
+        a.previous_version
+            .cmp(&b.previous_version)
+            .then_with(|| a.current_version.cmp(&b.current_version))
+            .then_with(|| a.comparison_id.cmp(&b.comparison_id))
+    });
+
+    // Build server-computed CollapsedThreadSummary entries for each Night Wire
+    // briefing bundle (parallel wall_time_ms = max specialist latency, never sum).
+    let contrib_by_id: BTreeMap<&str, &SnapshotContribution> = contributions
+        .iter()
+        .map(|c| (c.contribution_id.as_str(), c))
+        .collect();
+    let mut collapsed_dispatch_ids: BTreeSet<String> = BTreeSet::new();
+    let mut synthesis_briefing_links: BTreeMap<String, String> = BTreeMap::new();
+    let mut thread_summaries: Vec<CollapsedThreadSummaryRecord> = Vec::new();
+
+    for (briefing, _, _) in &parsed.briefings {
+        let mut dispatch_ids = Vec::new();
+        let mut synthesis_id: Option<String> = None;
+        let mut trigger_id: Option<String> = None;
+        let mut marks: Vec<ThreadParticipantMarkRecord> = Vec::new();
+        let mut mark_index_by_principal: BTreeMap<String, usize> = BTreeMap::new();
+        let mut max_parallel_latency_ms: u64 = 0;
+
+        for cid in &briefing.contribution_ids {
+            let Some(item) = contrib_by_id.get(cid.as_str()) else {
+                continue;
+            };
+            match item.kind.as_str() {
+                "message" => {
+                    if trigger_id.is_none() {
+                        trigger_id = Some(item.contribution_id.clone());
+                    }
+                }
+                "synthesis" => {
+                    synthesis_id = Some(item.contribution_id.clone());
+                    synthesis_briefing_links
+                        .insert(item.contribution_id.clone(), briefing.artifact_id.clone());
+                }
+                "dispatch" => {
+                    dispatch_ids.push(item.contribution_id.clone());
+                    collapsed_dispatch_ids.insert(item.contribution_id.clone());
+                    if let Some(ms) = item.latency_ms {
+                        max_parallel_latency_ms = max_parallel_latency_ms.max(ms);
+                    }
+                    let is_dissent =
+                        item.dissent == Some(true) || item.stance.as_deref() == Some("challenges");
+                    if let Some(&idx) = mark_index_by_principal.get(&item.author.principal_id) {
+                        if is_dissent {
+                            marks[idx].dissent = true;
+                        }
+                    } else {
+                        let mark = if let Some(bot) =
+                            preset_by_id.get(item.author.principal_id.as_str())
+                        {
+                            ThreadParticipantMarkRecord {
+                                principal_id: item.author.principal_id.clone(),
+                                callsign: bot.callsign.clone(),
+                                mark: bot.mark.clone(),
+                                dissent: is_dissent,
+                            }
+                        } else {
+                            derive_participant_mark(
+                                &item.author.principal_id,
+                                &item.author.display_name,
+                                is_dissent,
+                            )
+                        };
+                        mark_index_by_principal
+                            .insert(item.author.principal_id.clone(), marks.len());
+                        marks.push(mark);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if dispatch_ids.is_empty() {
+            continue;
+        }
+        let resolved_trigger = trigger_id
+            .or_else(|| dispatch_ids.first().cloned())
+            .unwrap_or_else(|| briefing.artifact_id.clone());
+        let reply_count = u32::try_from(dispatch_ids.len()).unwrap_or(u32::MAX);
+        let dissent_count =
+            u32::try_from(marks.iter().filter(|m| m.dissent).count()).unwrap_or(u32::MAX);
+        let turn_suffix = briefing
+            .artifact_id
+            .strip_prefix("brief_")
+            .unwrap_or(&briefing.artifact_id);
+        let turn_id = format!("trn_{turn_suffix}");
+        thread_summaries.push(CollapsedThreadSummaryRecord {
+            turn_id,
+            trigger_contribution_id: resolved_trigger,
+            synthesis_contribution_id: synthesis_id,
+            briefing_artifact_id: Some(briefing.artifact_id.clone()),
+            participant_marks: marks,
+            reply_count,
+            handoff_count: 0,
+            dissent_count,
+            wall_time_ms: Some(max_parallel_latency_ms),
+            convened_display: Some(format_convened_display(max_parallel_latency_ms)),
+            summary_label: format_thread_summary_label(reply_count, 0),
+            status: "complete".to_owned(),
+            default_collapsed: true,
+            dispatch_contribution_ids: dispatch_ids,
+        });
+    }
+
+    // Build snapshot pins: preserve persisted room/personal pins, or surface a
+    // default server-authored summary_pill for the active Night Wire briefing.
+    let mut pins = persisted_pins;
+    if pins.is_empty() {
+        if let Some(current_briefing) = parsed
+            .briefings
+            .iter()
+            .rev()
+            .find(|(b, _, _)| b.status == "current")
+            .map(|(b, _, _)| b)
+        {
+            let current_verdict = parsed
+                .verdicts
+                .iter()
+                .rev()
+                .find(|(v, _, _, _)| v.status == "current")
+                .map(|(v, _, _, _)| v);
+            let pill_body = current_verdict
+                .and_then(|v| v.stance_label.as_deref())
+                .map(|stance| format!("{stance} (v{})", current_briefing.version))
+                .unwrap_or_else(|| {
+                    format!("{} (v{})", current_briefing.title, current_briefing.version)
+                });
+            let pin_suffix = current_briefing
+                .artifact_id
+                .strip_prefix("brief_")
+                .unwrap_or(&current_briefing.artifact_id);
+            pins.push(RoomPinRecord {
+                pin_id: format!("pin_{pin_suffix}"),
+                room_id: metadata.room_id().to_string(),
+                scope: "room".to_owned(),
+                target_kind: "artifact".to_owned(),
+                target_id: current_briefing.artifact_id.clone(),
+                target_seq: u64::try_from(metadata.last_event_sequence().max(1)).unwrap_or(1),
+                revision: 1,
+                label: Some(current_briefing.title.clone()),
+                created_by_principal_id: metadata.owner_principal_id().to_string(),
+                created_at: current_briefing.created_at.clone(),
+                summary_pill: Some(format_pin_summary_pill(
+                    Some(&pill_body),
+                    "artifact",
+                    &current_briefing.artifact_id,
+                )),
+            });
+        }
+    }
+
     let mut artifacts = Vec::with_capacity(
         parsed.legacy_briefings.len()
             + parsed.legacy_verdicts.len()
@@ -1356,11 +1639,22 @@ pub(crate) fn build_enriched_desk_snapshot(
         .iter()
         .filter(|contribution| contribution.kind == "synthesis")
         .count();
-    let contribution_values = contributions
-        .iter()
-        .map(serde_json::to_value)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| SubmissionError::Script(error.to_string()))?;
+    let mut contribution_values = Vec::with_capacity(contributions.len());
+    for contribution in &contributions {
+        let mut value = serde_json::to_value(contribution)
+            .map_err(|error| SubmissionError::Script(error.to_string()))?;
+        if let Some(obj) = value.as_object_mut() {
+            if collapsed_dispatch_ids.contains(&contribution.contribution_id) {
+                obj.insert("in_collapsed_thread".to_owned(), json!(true));
+            } else if let Some(brief_id) =
+                synthesis_briefing_links.get(&contribution.contribution_id)
+            {
+                obj.insert("in_collapsed_thread".to_owned(), json!(false));
+                obj.insert("linked_briefing_artifact_id".to_owned(), json!(brief_id));
+            }
+        }
+        contribution_values.push(value);
+    }
 
     Ok(RoomSnapshot {
         room: RoomDescriptor {
@@ -1395,7 +1689,14 @@ pub(crate) fn build_enriched_desk_snapshot(
         evidence,
         filing: latest_filing.map(|(_, filing, _)| filing),
         generated_at: latest_timestamp,
-        starters: Some(night_wire_starters()),
+        starters: Some(night_wire_starters_for_room(human_participants > 1)),
+        thread_summaries: Some(thread_summaries),
+        pins: Some(pins),
+        rebrief_comparisons: if rebrief_comparisons.is_empty() {
+            None
+        } else {
+            Some(rebrief_comparisons)
+        },
     })
 }
 
@@ -1507,6 +1808,8 @@ enum DurableDeskResource {
         supersedes: Option<String>,
         mandate: Box<MandateArtifact>,
         committed_result: Box<MandateUpdateResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comparison: Option<Box<RebriefComparisonSummary>>,
     },
     #[serde(rename = "night_wire_book")]
     Book {
@@ -1553,6 +1856,7 @@ struct StoredMandateEntry {
     mandate: MandateArtifact,
     entity_revision: Revision,
     committed_result: Box<MandateUpdateResult>,
+    comparison: Option<RebriefComparisonSummary>,
 }
 
 struct StoredDeskSubmissionEntry {
@@ -1792,6 +2096,7 @@ fn parse_desk_resources(
                 supersedes,
                 mandate,
                 committed_result,
+                comparison,
             } => {
                 parsed.mandates.push(StoredMandateEntry {
                     version,
@@ -1799,6 +2104,7 @@ fn parse_desk_resources(
                     mandate: *mandate,
                     entity_revision: resource.revision(),
                     committed_result,
+                    comparison: comparison.map(|item| *item),
                 });
             }
             DurableDeskResource::Book {
@@ -2156,6 +2462,8 @@ fn build_filed_desk_batch(
         latency_display: None,
         dissent: Some(false),
         query: None,
+        in_collapsed_thread: Some(false),
+        linked_briefing_artifact_id: None,
     };
 
     let mut contributions = Vec::with_capacity(selected_dispatches.len() + 2);
@@ -2446,6 +2754,7 @@ fn build_filed_desk_batch(
             supersedes: None,
             mandate: Box::new(mandate.clone()),
             committed_result: Box::new(committed_mandate_result),
+            comparison: None,
         };
         let mandate_events = vec![
             NewEvent::new(
@@ -2608,6 +2917,7 @@ fn build_mandate_atomic_batch(
     ctx: &RebriefContext,
     bundle: &GeneratedRebriefBundle,
     parsed: &ParsedDeskResources,
+    comparison: Option<RebriefComparisonSummary>,
 ) -> Result<
     (
         CreateResourceMutation,
@@ -2671,6 +2981,7 @@ fn build_mandate_atomic_batch(
         supersedes: ctx.prior_mandate_id.clone(),
         mandate: Box::new(bundle.mandate.clone()),
         committed_result: Box::new(committed_result),
+        comparison: comparison.map(Box::new),
     };
     let lead_create = CreateResourceMutation {
         actor_principal_id: actor_principal_id.clone(),
@@ -2705,6 +3016,7 @@ fn build_mandate_atomic_batch(
             supersedes: prior_mandate.supersedes.clone(),
             mandate: Box::new(superseded),
             committed_result: prior_mandate.committed_result.clone(),
+            comparison: prior_mandate.comparison.clone().map(Box::new),
         };
         updates.push(
             build_superseded_update(
@@ -3219,6 +3531,8 @@ fn build_dispatch_contribution(
         latency_display: Some(dispatch.latency_display.clone()),
         dissent: Some(dispatch.dissent),
         query: dispatch.query.clone(),
+        in_collapsed_thread: Some(true),
+        linked_briefing_artifact_id: None,
     }
 }
 
@@ -3255,6 +3569,8 @@ fn build_synthesis_contribution(
         latency_display: Some(SYNTHESIS_LATENCY_DISPLAY.to_string()),
         dissent: Some(false),
         query: None,
+        in_collapsed_thread: Some(false),
+        linked_briefing_artifact_id: None,
     }
 }
 

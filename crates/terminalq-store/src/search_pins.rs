@@ -157,6 +157,41 @@ pub struct RoomPinRecord {
     pub label: Option<String>,
     pub created_by_principal_id: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_pill: Option<String>,
+}
+
+fn has_pinned_prefix(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.len() < 6 || !bytes[..6].eq_ignore_ascii_case(b"PINNED") {
+        return false;
+    }
+    match label[6..].chars().next() {
+        None => true,
+        Some(ch) => ch.is_whitespace() || matches!(ch, '·' | ':' | '-'),
+    }
+}
+
+/// Formats a concise server-authored channel header pill label for a pin
+/// matching `RoomPin.summary_pill` (`maxLength: 120`).
+pub fn format_pin_summary_pill(label: Option<&str>, target_kind: &str, target_id: &str) -> String {
+    let raw = match label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(lbl) => {
+            if has_pinned_prefix(lbl) {
+                lbl.to_owned()
+            } else {
+                format!("PINNED · {lbl}")
+            }
+        }
+        None => format!("PINNED · {target_kind} {target_id}"),
+    };
+    if raw.chars().count() <= 120 {
+        raw
+    } else {
+        let mut truncated: String = raw.chars().take(119).collect();
+        truncated.push('…');
+        truncated
+    }
 }
 
 /// Wire-compatible pin list matching `components.schemas.RoomPinList`.
@@ -640,6 +675,53 @@ impl SearchPinsStore {
         })
     }
 
+    /// Lists visible room and personal pins for snapshot enrichment, returning an
+    /// empty list only when the SQLite database predates the pins/room-settings
+    /// schema or the legacy seeded room has no `room_settings`/`room_member_details`
+    /// metadata rows yet. Real authorization, room-expiry, corruption, and SQLite
+    /// storage errors are propagated faithfully.
+    pub async fn list_visible_pins_for_snapshot(
+        &self,
+        query: ListPinsQuery,
+    ) -> Result<Vec<RoomPinRecord>, SearchPinsError> {
+        let mut conn = self.pool.acquire().await?;
+        let table_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_schema \
+             WHERE type = 'table' AND name IN ('room_pins', 'room_settings', 'room_member_details')",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if table_count < 3 {
+            return Ok(Vec::new());
+        }
+
+        let has_settings: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM room_settings WHERE room_id = ?)")
+                .bind(query.room_id.as_str())
+                .fetch_one(&mut *conn)
+                .await?;
+        if !has_settings {
+            return Ok(Vec::new());
+        }
+
+        let has_member_detail: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM room_member_details WHERE room_id = ? AND principal_id = ?)",
+        )
+        .bind(query.room_id.as_str())
+        .bind(query.actor_principal_id.as_str())
+        .fetch_one(&mut *conn)
+        .await?;
+        if !has_member_detail {
+            return Ok(Vec::new());
+        }
+        drop(conn);
+
+        let list = self.list_pins(query).await?;
+        let mut pins = list.room_pins;
+        pins.extend(list.personal_pins);
+        Ok(pins)
+    }
+
     /// Lists the caller's personal pins and shared room pins, omitting any
     /// pinned reference below the caller's `history_visible_from_seq`.
     pub async fn list_pins(
@@ -838,6 +920,11 @@ impl SearchPinsStore {
                 current_room_head_tx(&mut tx, &command.room_id).await?
             };
 
+            let summary_pill = Some(format_pin_summary_pill(
+                normalized_label.as_deref(),
+                &existing.target_kind,
+                &existing.target_id,
+            ));
             let updated = RoomPinRecord {
                 pin_id: existing.pin_id,
                 room_id: existing.room_id,
@@ -849,6 +936,7 @@ impl SearchPinsStore {
                 label: normalized_label,
                 created_by_principal_id: existing.created_by_principal_id,
                 created_at: existing.created_at,
+                summary_pill,
             };
             (updated, room_rev, seq)
         } else {
@@ -902,6 +990,11 @@ impl SearchPinsStore {
                 current_room_head_tx(&mut tx, &command.room_id).await?
             };
 
+            let summary_pill = Some(format_pin_summary_pill(
+                normalized_label.as_deref(),
+                command.target_kind.as_str(),
+                &command.target_id,
+            ));
             let created = RoomPinRecord {
                 pin_id,
                 room_id: command.room_id.as_str().to_owned(),
@@ -913,6 +1006,7 @@ impl SearchPinsStore {
                 label: normalized_label,
                 created_by_principal_id: command.actor_principal_id.as_str().to_owned(),
                 created_at: now_str.clone(),
+                summary_pill,
             };
             (created, room_rev, seq)
         };
@@ -1116,6 +1210,11 @@ struct PinRow {
 }
 
 fn pin_row_to_record(row: PinRow) -> Result<RoomPinRecord, SearchPinsError> {
+    let summary_pill = Some(format_pin_summary_pill(
+        row.label.as_deref(),
+        &row.target_kind,
+        &row.target_id,
+    ));
     Ok(RoomPinRecord {
         pin_id: row.pin_id,
         room_id: row.room_id,
@@ -1127,6 +1226,7 @@ fn pin_row_to_record(row: PinRow) -> Result<RoomPinRecord, SearchPinsError> {
         label: row.label,
         created_by_principal_id: row.created_by_principal_id,
         created_at: row.created_at,
+        summary_pill,
     })
 }
 
