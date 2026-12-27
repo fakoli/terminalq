@@ -25,6 +25,9 @@ use crate::runtime_approval_routes::RuntimeApprovalRoutesState;
 use crate::runtime_routes::{
     RuntimeCancellationHook, RuntimeCancellationRegistry, RuntimeRoutesState,
 };
+use crate::runtime_wiring::{
+    BackgroundRuntimeSupervisor, LifecycleMaintenanceConfig, run_startup_recovery,
+};
 use crate::services_disclosure_routes::ServicesDisclosureState;
 use axum::Extension;
 use axum::Router;
@@ -34,11 +37,13 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
 use axum::middleware;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::policy::PolicyMode;
 use terminalq_runtime::revocation_bus::RevocationBus;
+use terminalq_runtime::scheduler::{ScheduledBotExecutor, SchedulerConfig, TurnScheduler};
 use terminalq_runtime::submission::{
     NightWireSubmissionService, ProgressSchedule, SyntheticSubmissionStore,
 };
@@ -53,11 +58,13 @@ use terminalq_store::membership::MembershipStore;
 use terminalq_store::memory_store::MemoryStore;
 use terminalq_store::messages::MessageStore;
 use terminalq_store::room_lifecycle::RoomLifecycleStore;
+use terminalq_store::run_recovery::RestartRecoveryReport;
 use terminalq_store::search_pins::SearchPinsStore;
 use terminalq_store::service_bindings::ServiceBindingStore;
 use terminalq_store::tx::AtomicMutationStore;
 use terminalq_store::user_room_state::UserRoomStateStore;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 const WEB_INDEX_HTML: &str = include_str!("../assets/web/index.html");
 const WEB_APP_JAVASCRIPT: &str = include_str!("../assets/web/assets/app.js");
@@ -216,8 +223,8 @@ impl std::error::Error for ServerError {}
 /// Store-validated services that retain exclusive ownership without starting
 /// background dispatch. Production startup must bind its listener before
 /// consuming this value.
-#[derive(Debug)]
 pub struct PreparedServerServices {
+    mode: Mode,
     sse: crate::sse::SseService,
     pool: sqlx::SqlitePool,
     mutations: AtomicMutationStore,
@@ -226,6 +233,28 @@ pub struct PreparedServerServices {
     runtime_cancellation: RuntimeCancellationRegistry,
     revocation_bus: Arc<RevocationBus>,
     privacy_journal: Option<PrivacyJournal>,
+    recovery_report: Arc<RestartRecoveryReport>,
+    custom_executor: Option<Arc<dyn ScheduledBotExecutor>>,
+    scheduler_config: SchedulerConfig,
+    maintenance_config: LifecycleMaintenanceConfig,
+    auto_scheduler_enabled: bool,
+    local_anvil_endpoint_url: Option<String>,
+}
+
+impl std::fmt::Debug for PreparedServerServices {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedServerServices")
+            .field("mode", &self.mode)
+            .field("sse", &self.sse)
+            .field("mutations", &self.mutations)
+            .field("preferences", &self.preferences)
+            .field("ownership", &self.ownership)
+            .field("runtime_cancellation", &self.runtime_cancellation)
+            .field("has_privacy_journal", &self.privacy_journal.is_some())
+            .field("has_custom_executor", &self.custom_executor.is_some())
+            .field("auto_scheduler_enabled", &self.auto_scheduler_enabled)
+            .finish()
+    }
 }
 
 impl PreparedServerServices {
@@ -256,18 +285,78 @@ impl PreparedServerServices {
         self.privacy_journal.as_ref()
     }
 
+    /// Report captured from startup restart recovery (`RunRecoveryStore::recover_on_restart`).
+    pub fn recovery_report(&self) -> &RestartRecoveryReport {
+        self.recovery_report.as_ref()
+    }
+
+    /// Overrides the [`ScheduledBotExecutor`] wired into the server's
+    /// `TurnScheduler` (used by runtime wiring and timeout cancellation tests).
+    pub fn with_runtime_executor(mut self, executor: Arc<dyn ScheduledBotExecutor>) -> Self {
+        self.custom_executor = Some(executor);
+        self
+    }
+
+    /// Overrides [`SchedulerConfig`] (e.g. `wall_timeout_override`) for the
+    /// server's supervised `TurnScheduler`.
+    pub fn with_scheduler_config(mut self, config: SchedulerConfig) -> Self {
+        self.scheduler_config = config;
+        self
+    }
+
+    /// Overrides bounded background lifecycle maintenance cadence, batch caps,
+    /// and idempotency retention TTL.
+    pub fn with_maintenance_config(mut self, config: LifecycleMaintenanceConfig) -> Self {
+        self.maintenance_config = config;
+        self
+    }
+
+    /// Controls whether the background `TurnScheduler` worker loop starts
+    /// automatically. Production defaults to `true`; tests that drive
+    /// `TurnStore::start_run` manually may disable automatic draining.
+    pub const fn with_auto_scheduler_enabled(mut self, enabled: bool) -> Self {
+        self.auto_scheduler_enabled = enabled;
+        self
+    }
+
+    /// Configures an explicit loopback local Anvil endpoint URL for `Mode::Live`.
+    pub fn with_local_anvil_endpoint_url(mut self, url: impl Into<String>) -> Self {
+        self.local_anvil_endpoint_url = Some(url.into());
+        self
+    }
+
     /// Reusable runtime cancellation hook wired into `terminalq-02-rooms`'s
     /// `POST /api/v1/rooms/{room_id}/runs/{run_id}/cancel` route.
     pub fn runtime_cancellation_hook(&self) -> RuntimeCancellationHook {
         RuntimeCancellationHook::new(Some(self.pool.clone()), self.runtime_cancellation.clone())
     }
 
-    /// Starts the sole durable dispatcher after the listener is bound.
+    /// Starts the durable event dispatcher, supervised `TurnScheduler` runtime
+    /// worker, and bounded background lifecycle maintenance sweeps after the
+    /// listener is bound.
     pub fn start_dispatcher(self) -> ServerServices {
         let dispatcher = Arc::new(EventDispatcher::start(
             self.pool.clone(),
             Arc::new(self.sse.clone()),
             DEFAULT_DISPATCH_RETRY_INTERVAL,
+        ));
+        let policy_mode = match self.mode {
+            Mode::Synthetic => PolicyMode::Synthetic,
+            Mode::Live => PolicyMode::Live,
+        };
+        let runtime_supervisor = Arc::new(BackgroundRuntimeSupervisor::start(
+            self.pool.clone(),
+            self.mode,
+            policy_mode,
+            Arc::clone(&self.revocation_bus),
+            self.runtime_cancellation.clone(),
+            dispatcher.handle(),
+            self.privacy_journal.clone(),
+            self.custom_executor,
+            self.scheduler_config,
+            self.maintenance_config,
+            self.auto_scheduler_enabled,
+            self.local_anvil_endpoint_url,
         ));
         let mutations = AtomicMutationStore::with_dispatcher(self.pool, dispatcher.handle());
         ServerServices {
@@ -281,6 +370,8 @@ impl PreparedServerServices {
             promotion_privacy_hook: None,
             revocation_bus: self.revocation_bus,
             privacy_journal: self.privacy_journal,
+            recovery_report: self.recovery_report,
+            runtime_supervisor,
         }
     }
 }
@@ -298,6 +389,8 @@ pub struct ServerServices {
     promotion_privacy_hook: Option<Arc<dyn RoomPromotionPrivacyHook>>,
     revocation_bus: Arc<RevocationBus>,
     privacy_journal: Option<PrivacyJournal>,
+    recovery_report: Arc<RestartRecoveryReport>,
+    runtime_supervisor: Arc<BackgroundRuntimeSupervisor>,
 }
 
 impl std::fmt::Debug for ServerServices {
@@ -315,6 +408,7 @@ impl std::fmt::Debug for ServerServices {
                 &self.promotion_privacy_hook.is_some(),
             )
             .field("has_privacy_journal", &self.privacy_journal.is_some())
+            .field("runtime_supervisor", &self.runtime_supervisor)
             .finish()
     }
 }
@@ -342,6 +436,39 @@ impl ServerServices {
     /// Independent content-free deletion & revocation journal (`privacy-journal.sqlite3`).
     pub fn privacy_journal(&self) -> Option<&PrivacyJournal> {
         self.privacy_journal.as_ref()
+    }
+
+    /// Report captured from startup restart recovery (`RunRecoveryStore::recover_on_restart`).
+    pub fn recovery_report(&self) -> &RestartRecoveryReport {
+        self.recovery_report.as_ref()
+    }
+
+    /// Live `TurnScheduler` wired into this server instance.
+    pub fn scheduler(&self) -> &TurnScheduler {
+        self.runtime_supervisor.scheduler()
+    }
+
+    /// Wakes the background `TurnScheduler` worker immediately.
+    pub fn wake_scheduler(&self) {
+        self.runtime_supervisor.wake_scheduler();
+    }
+
+    /// Triggers an immediate bounded lifecycle maintenance sweep
+    /// (temporary-room expiry, `PurgeWorker`, and idempotency pruning).
+    pub fn trigger_maintenance_sweep(&self) {
+        self.runtime_supervisor.trigger_maintenance_sweep();
+    }
+
+    /// Returns `true` once all supervised background runtime and maintenance
+    /// tasks have exited cleanly.
+    pub fn background_workers_stopped(&self) -> bool {
+        self.runtime_supervisor.is_stopped()
+    }
+
+    /// Gracefully shuts down the supervised `TurnScheduler` and background
+    /// lifecycle maintenance workers, cancelling any active runs cleanly.
+    pub async fn shutdown(&self) {
+        self.runtime_supervisor.shutdown().await;
     }
 
     /// Reusable runtime cancellation hook wired into `terminalq-02-rooms`'s
@@ -471,6 +598,8 @@ pub async fn initialize_services_with_ownership_and_preferences(
                 })?;
         }
     }
+    let startup_recovered_at = current_utc_timestamp();
+    let recovery_report = Arc::new(run_startup_recovery(&pool, &startup_recovered_at).await?);
     let journal_path = default_journal_path_for_store(&config.store_path());
     let privacy_journal =
         PrivacyJournal::open(&journal_path)
@@ -485,6 +614,7 @@ pub async fn initialize_services_with_ownership_and_preferences(
     let sse = crate::sse::SseService::new(EventStore::new(pool.clone()))
         .with_disclosure_store(DisclosureStore::new(pool.clone(), policy_mode));
     Ok(PreparedServerServices {
+        mode: config.mode,
         sse,
         pool,
         mutations,
@@ -493,6 +623,12 @@ pub async fn initialize_services_with_ownership_and_preferences(
         runtime_cancellation: RuntimeCancellationRegistry::new(),
         revocation_bus: RevocationBus::new(),
         privacy_journal: Some(privacy_journal),
+        recovery_report,
+        custom_executor: None,
+        scheduler_config: SchedulerConfig::default(),
+        maintenance_config: LifecycleMaintenanceConfig::default(),
+        auto_scheduler_enabled: true,
+        local_anvil_endpoint_url: None,
     })
 }
 
@@ -638,6 +774,7 @@ pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthSta
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -658,6 +795,7 @@ pub fn router_with_auth_and_preferences(
         None,
         None,
         RuntimeCancellationRegistry::new(),
+        None,
         None,
         None,
         None,
@@ -687,6 +825,7 @@ pub fn router_with_auth_and_runtime(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -707,6 +846,7 @@ pub fn router_with_auth_and_sse(
         None,
         None,
         RuntimeCancellationRegistry::new(),
+        None,
         None,
         None,
         None,
@@ -737,11 +877,13 @@ pub fn router_with_auth_and_live(
         None,
         None,
         None,
+        None,
     )
 }
 
 /// Builds the production router and retains the publishing mutation store used
-/// by future mutation handlers alongside the shared SSE hub.
+/// by future mutation handlers alongside the shared SSE hub and supervised
+/// background runtime/maintenance workers.
 pub fn router_with_auth_and_services(
     config: AppConfig,
     live: LiveDependencies,
@@ -759,8 +901,11 @@ pub fn router_with_auth_and_services(
         promotion_privacy_hook,
         revocation_bus,
         privacy_journal,
+        recovery_report: _,
+        runtime_supervisor,
     } = services;
     let submission_dispatcher = dispatcher.handle();
+    let scheduler_wakeup = runtime_supervisor.scheduler_wakeup();
     router_with_optional_services(
         config,
         live,
@@ -774,10 +919,12 @@ pub fn router_with_auth_and_services(
         promotion_privacy_hook,
         Some(revocation_bus),
         privacy_journal,
+        Some(scheduler_wakeup),
     )
     .layer(Extension(mutations))
     .layer(Extension(dispatcher))
     .layer(Extension(ownership))
+    .layer(Extension(runtime_supervisor))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -794,6 +941,7 @@ fn router_with_optional_services(
     promotion_privacy_hook: Option<Arc<dyn RoomPromotionPrivacyHook>>,
     revocation_bus: Option<Arc<RevocationBus>>,
     privacy_journal: Option<PrivacyJournal>,
+    scheduler_wakeup: Option<Arc<Notify>>,
 ) -> Router {
     let event_dispatcher = submission_dispatcher.clone();
     let submission = match config.mode {
@@ -846,6 +994,7 @@ fn router_with_optional_services(
         promotion_privacy_hook,
         revocation_bus,
         privacy_journal,
+        scheduler_wakeup,
     )
 }
 
@@ -878,6 +1027,7 @@ fn router_with_components(
     promotion_privacy_hook: Option<Arc<dyn RoomPromotionPrivacyHook>>,
     revocation_bus: Option<Arc<RevocationBus>>,
     privacy_journal: Option<PrivacyJournal>,
+    scheduler_wakeup: Option<Arc<Notify>>,
 ) -> Router {
     let policy_mode = match config.mode {
         crate::config::Mode::Synthetic => PolicyMode::Synthetic,
@@ -1036,7 +1186,11 @@ fn router_with_components(
                 .with_promotion_privacy_hook(effective_promotion_hook);
         let membership_state =
             RoomsMembershipState::new(auth.clone(), MembershipStore::new(pool.clone()));
-        let messages_state = RoomsMessagesState::new(auth.clone(), MessageStore::new(pool.clone()));
+        let mut messages_state =
+            RoomsMessagesState::new(auth.clone(), MessageStore::new(pool.clone()));
+        if let Some(wakeup) = scheduler_wakeup.as_ref() {
+            messages_state = messages_state.with_scheduler_wakeup(Arc::clone(wakeup));
+        }
         let search_pins_state =
             RoomsSearchPinsState::new(auth.clone(), SearchPinsStore::new(pool.clone()));
         let rooms_state =
@@ -1045,6 +1199,9 @@ fn router_with_components(
             .with_runtime_cancellation_hook(runtime_cancel_hook.clone());
         if let Some(dispatcher) = event_dispatcher.as_ref() {
             turns_state = turns_state.with_dispatcher(dispatcher.clone());
+        }
+        if let Some(wakeup) = scheduler_wakeup.as_ref() {
+            turns_state = turns_state.with_scheduler_wakeup(Arc::clone(wakeup));
         }
 
         let memory_store = MemoryStore::new(pool, policy_mode);
@@ -1189,7 +1346,8 @@ pub async fn serve_on_with_auth(
     serve_on_with_auth_and_services(listener, config, live, auth, services).await
 }
 
-/// Serves with services that were fully initialized before startup readiness.
+/// Serves with services that were fully initialized before startup readiness
+/// and shuts down supervised background workers cleanly when the server exits.
 pub async fn serve_on_with_auth_and_services(
     listener: TcpListener,
     config: AppConfig,
@@ -1197,14 +1355,45 @@ pub async fn serve_on_with_auth_and_services(
     auth: AuthState,
     services: ServerServices,
 ) -> Result<(), ServerError> {
-    axum::serve(
+    let shutdown_services = services.clone();
+    let result = axum::serve(
         listener,
         router_with_auth_and_services(config, live, auth, services),
     )
     .await
     .map_err(|error| ServerError::Serve {
         message: error.to_string(),
-    })
+    });
+    shutdown_services.shutdown().await;
+    result
+}
+
+/// Serves with services and an explicit graceful-shutdown signal, ensuring the
+/// supervised `TurnScheduler` and lifecycle maintenance workers stop cleanly
+/// before returning.
+pub async fn serve_on_with_auth_and_services_graceful<F>(
+    listener: TcpListener,
+    config: AppConfig,
+    live: LiveDependencies,
+    auth: AuthState,
+    services: ServerServices,
+    shutdown_signal: F,
+) -> Result<(), ServerError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let shutdown_services = services.clone();
+    let result = axum::serve(
+        listener,
+        router_with_auth_and_services(config, live, auth, services),
+    )
+    .with_graceful_shutdown(shutdown_signal)
+    .await
+    .map_err(|error| ServerError::Serve {
+        message: error.to_string(),
+    });
+    shutdown_services.shutdown().await;
+    result
 }
 
 /// Serves authenticated REST routes and room-scoped SSE delivery.

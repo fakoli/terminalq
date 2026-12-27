@@ -1050,3 +1050,118 @@ fn process_keychain_runner_handles_stdin_null_broken_pipe_missing_binary_and_env
         "ambient parent env vars must be cleared"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn hung_os_keyring_command_times_out_promptly_and_unblocks_concurrent_revoke_binding() {
+    use std::time::{Duration, Instant};
+
+    // 1. Direct bounded runner times out promptly on a hung process (plus child
+    //    holding stdout open) and returns CommandSpawnError::TimedOut.
+    let bounded_runner = ProcessKeychainRunner::with_timeout(Duration::from_millis(120));
+    let hung_spec = KeychainCommandSpec {
+        program: "/bin/sh".to_string(),
+        args: vec![
+            "-c".to_string(),
+            "printf partial-secret; sleep 30".to_string(),
+        ],
+        env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+        stdin_payload: Some(CANARY_SECRET.as_bytes().to_vec()),
+    };
+    let start = Instant::now();
+    let res = bounded_runner.run(&hung_spec);
+    let elapsed = start.elapsed();
+    assert_eq!(res, Err(CommandSpawnError::TimedOut));
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "hung keychain command must time out promptly, elapsed={elapsed:?}"
+    );
+
+    // 2. Through CredentialBroker: a hung lookup fails closed with
+    //    StoreUnavailableReason::CommandTimedOut, releases op_gate, and unblocks
+    //    a concurrent revoke_binding call without deadlocking.
+    struct HangingLookupRunner {
+        inner: terminalq_runtime::os_keyring::BoundedProcessKeychainRunner,
+        lookup_started: Arc<std::sync::Barrier>,
+    }
+
+    impl KeychainCommandRunner for HangingLookupRunner {
+        fn run(
+            &self,
+            spec: &KeychainCommandSpec,
+        ) -> Result<KeychainCommandOutput, CommandSpawnError> {
+            if spec.args.first().map(String::as_str) == Some("lookup") {
+                self.lookup_started.wait();
+                let hung_spec = KeychainCommandSpec {
+                    program: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), "sleep 30".to_string()],
+                    env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+                    stdin_payload: None,
+                };
+                return self.inner.run(&hung_spec);
+            }
+            Ok(KeychainCommandOutput {
+                exit_code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let runner = Arc::new(HangingLookupRunner {
+        inner: ProcessKeychainRunner::with_timeout(Duration::from_millis(120)),
+        lookup_started: Arc::clone(&barrier),
+    });
+    let client = OsKeyringClient::with_runner(KeychainBackendKind::LinuxSecretTool, runner);
+    let broker = Arc::new(CredentialBroker::live_with_client(client));
+
+    let owner = principal("prn_alice");
+    let vref = vault_ref("vlt_hung_test_01");
+    broker
+        .register_binding("sb_hung_01", &owner, &vref)
+        .expect("register binding");
+    broker
+        .store(&owner, &vref, &SecretValue::new(CANARY_SECRET).unwrap())
+        .expect("store binding secret");
+
+    let broker_for_lookup = Arc::clone(&broker);
+    let owner_for_lookup = owner.clone();
+    let vref_for_lookup = vref.clone();
+    let lookup_thread =
+        std::thread::spawn(move || broker_for_lookup.resolve(&owner_for_lookup, &vref_for_lookup));
+
+    // Wait until resolve is holding op_gate inside the hung subprocess.
+    barrier.wait();
+    let revoke_start = Instant::now();
+    let revoke_receipt = broker
+        .revoke_binding(&owner, "sb_hung_01")
+        .expect("revoke_binding must unblock once hung lookup times out");
+    let revoke_elapsed = revoke_start.elapsed();
+    assert_eq!(revoke_receipt.operation, BrokerOperation::Revoke);
+    assert_eq!(revoke_receipt.outcome, BrokerOutcome::Succeeded);
+    assert!(
+        revoke_elapsed < Duration::from_secs(2),
+        "revoke_binding must not deadlock behind hung keychain lookup, elapsed={revoke_elapsed:?}"
+    );
+
+    let lookup_err = lookup_thread
+        .join()
+        .expect("lookup thread joined")
+        .expect_err("hung lookup must fail closed");
+    assert!(
+        matches!(
+            lookup_err,
+            BrokerError::StoreUnavailable {
+                backend: KeychainBackendKind::LinuxSecretTool,
+                reason: StoreUnavailableReason::CommandTimedOut,
+                ..
+            }
+        ),
+        "expected StoreUnavailable(CommandTimedOut), got {lookup_err:?}"
+    );
+    assert!(
+        !lookup_err.to_string().contains(CANARY_SECRET),
+        "timeout error must never leak secret material"
+    );
+}

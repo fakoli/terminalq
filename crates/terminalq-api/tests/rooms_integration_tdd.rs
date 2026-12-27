@@ -393,6 +393,7 @@ async fn server_mounts_all_six_room_routers_enforces_guards_handoffs_and_runtime
     });
 
     let services = prepared
+        .with_auto_scheduler_enabled(false)
         .start_dispatcher()
         .with_promotion_privacy_hook(promo_hook);
     let cancel_registry = services.runtime_cancellation_registry().clone();
@@ -1673,7 +1674,9 @@ async fn restart_idempotent_retry_and_replay_expired_converge_identically_withou
     let (room_id, roster_rev, policy_rev, m1_id, m1_turn_id, m1_run_id, m2_id, seq_after_m2) = {
         let (prepared, pool) = init_test_services(&config).await;
         seed_test_principals(&pool).await;
-        let services = prepared.start_dispatcher();
+        let services = prepared
+            .with_auto_scheduler_enabled(false)
+            .start_dispatcher();
         let auth = AuthState::from_bootstrap_secret(owner_secret_1, Mode::Synthetic);
         let app = router_with_auth_and_services(
             config.clone(),
@@ -1822,7 +1825,9 @@ async fn restart_idempotent_retry_and_replay_expired_converge_identically_withou
         .await
         .expect("prune expired replay history");
 
-    let services2 = prepared2.start_dispatcher();
+    let services2 = prepared2
+        .with_auto_scheduler_enabled(false)
+        .start_dispatcher();
     let auth2 = AuthState::from_bootstrap_secret(owner_secret_2, Mode::Synthetic);
     let app2 = router_with_auth_and_services(
         config.clone(),

@@ -66,6 +66,7 @@ use terminalq_store::turns::{
     ListTurnsQuery, MAX_TURN_LIST_LIMIT, RoomTurnStatus, TurnStore, TurnStoreError,
 };
 use terminalq_store::tx::AtomicMutationStore;
+use tokio::sync::Notify;
 
 const ROOM_TURNS_PATH: &str = "/api/v1/rooms/{room_id}/turns";
 const ROOM_TURN_ITEM_PATH: &str = "/api/v1/rooms/{room_id}/turns/{turn_id}";
@@ -119,6 +120,7 @@ pub struct RoomsTurnsState {
     custom_rebrief: bool,
     runtime_cancellation_hook: Option<RuntimeCancellationHook>,
     dispatcher: Option<EventDispatchHandle>,
+    scheduler_wakeup: Option<Arc<Notify>>,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
 }
 
@@ -149,7 +151,20 @@ impl RoomsTurnsState {
             custom_rebrief: false,
             runtime_cancellation_hook: None,
             dispatcher: None,
+            scheduler_wakeup: None,
             clock: Arc::new(|| DateTime::<Utc>::from(std::time::SystemTime::now())),
+        }
+    }
+
+    /// Attaches a scheduler wakeup handle notified after handoffs or cancellations.
+    pub fn with_scheduler_wakeup(mut self, wakeup: Arc<Notify>) -> Self {
+        self.scheduler_wakeup = Some(wakeup);
+        self
+    }
+
+    fn wake_scheduler(&self) {
+        if let Some(wakeup) = self.scheduler_wakeup.as_ref() {
+            wakeup.notify_one();
         }
     }
 
@@ -581,6 +596,7 @@ async fn cancel_turn(
                 &now,
             )
             .await;
+            state.wake_scheduler();
             state.wake_dispatcher();
             json_no_store(StatusCode::OK, result.turn)
         }
@@ -672,6 +688,7 @@ async fn cancel_run_branch(
                 &now,
             )
             .await;
+            state.wake_scheduler();
             state.wake_dispatcher();
             let room_revision = load_room_revision(&state.pool, &room_id)
                 .await
@@ -808,6 +825,7 @@ async fn create_handoff(
                 Err(_) => return ProblemDetails::unavailable(&instance).into_response(),
             };
             if did_persist {
+                state.wake_scheduler();
                 state.wake_dispatcher();
             }
             json_no_store(
@@ -986,6 +1004,7 @@ async fn rebrief_briefing(
                 Err(_) => return ProblemDetails::unavailable(&instance).into_response(),
             };
             if did_persist {
+                state.wake_scheduler();
                 state.wake_dispatcher();
             }
             json_no_store(
