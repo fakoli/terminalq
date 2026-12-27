@@ -1057,5 +1057,41 @@ describe("RebriefComparison & BriefingHistoryBar — row-aligned v1 -> v2 delta 
     expect(historyBar.textContent).toContain("RE-BRIEF · v1 PRESERVED");
     expect(historyBar.textContent).not.toContain("RE-BRIEF · v2 PRESERVED");
     expect(within(historyBar).getByRole("button", { name: "Δ diff v1 → v2" })).toBeTruthy();
+
+    // Viewing v1 with v1->v2 comparison resolves missing provenance from paired v2 (NOT v3)
+    const briefingsWithMissingEvidence: readonly WireBriefingArtifact[] = [
+      briefingsV1ToV3[0]!,
+      { ...briefingsV1ToV3[1]!, evidence_ids: ["evd_positions", "evd_missing_v2"] },
+      { ...briefingsV1ToV3[2]!, evidence_ids: ["evd_positions", "evd_missing_v3"] },
+    ];
+    rerender(
+      <BriefingHistoryBar
+        briefings={briefingsWithMissingEvidence}
+        selectedBriefingId="brief_nw_0001"
+        onSelectBriefing={onSelectBriefing}
+        verdicts={VERDICTS_V1_V2}
+        evidence={[
+          {
+            evidence_id: "evd_positions",
+            room_id: "room_night_wire",
+            source_name: "LOCAL · POSITIONS",
+            source_kind: "portfolio",
+            title: "Positions snapshot",
+            locator: "positions",
+            excerpt: "AAPL 22.1%",
+            observation_time: "2026-12-22T22:40:00Z",
+            retrieved_at: "2026-12-22T22:40:00Z",
+          },
+        ]}
+        rebriefComparisons={[REBRIEF_COMPARISON_V1_V2]}
+      />,
+    );
+
+    fireEvent.click(within(historyBar).getByRole("button", { name: "Δ diff v1 → v2" }));
+    const deltaV1V2Region = within(historyBar).getByRole("region", {
+      name: "Re-brief delta v1 to v2",
+    });
+    expect(deltaV1V2Region.textContent).toContain("Missing source · evd_missing_v2");
+    expect(deltaV1V2Region.textContent).not.toContain("evd_missing_v3");
   });
 });

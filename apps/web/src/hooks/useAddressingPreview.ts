@@ -2228,6 +2228,7 @@ export function useAskZoneController({
       setMentionDismissedAtText(null);
       setCursorPosition(selectionStart ?? nextValue.length);
       if (!isControlled) {
+        uncontrolledDraftRef.current = nextValue;
         setUncontrolledDraft(nextValue);
       }
       onValueChange?.(nextValue);
@@ -2346,6 +2347,7 @@ export function useAskZoneController({
             accepted === true &&
             uncontrolledDraftRef.current === currentDraft
           ) {
+            uncontrolledDraftRef.current = "";
             setUncontrolledDraft("");
             setCursorPosition(0);
           }

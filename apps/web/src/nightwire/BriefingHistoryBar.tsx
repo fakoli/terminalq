@@ -368,8 +368,18 @@ export function BriefingHistoryBar({
     return null;
   }
 
-  const resolvedCompareEvidence = compareTarget
-    ? resolveEvidenceForIds(compareTarget.evidence_ids, evidence)
+  const pairedComparisonBriefing = matchedComparison
+    ? (sortedBriefings.find(
+        (item) =>
+          item.artifact_id ===
+          (matchedComparison.previous_briefing_artifact_id === activeBriefing.artifact_id
+            ? matchedComparison.current_briefing_artifact_id
+            : matchedComparison.previous_briefing_artifact_id),
+      ) ?? null)
+    : null;
+  const evidenceTarget = matchedComparison ? pairedComparisonBriefing : compareTarget;
+  const resolvedCompareEvidence = evidenceTarget
+    ? resolveEvidenceForIds(evidenceTarget.evidence_ids, evidence)
     : { items: [], missingIds: [] };
   const compareMissingEvidenceIds = resolvedCompareEvidence.missingIds;
   const compareTargetVerdict =
