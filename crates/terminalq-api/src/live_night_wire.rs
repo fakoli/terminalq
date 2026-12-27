@@ -36,6 +36,7 @@ use crate::night_wire_mandate::{
 };
 use crate::policy_guard::apply_no_store_headers;
 use crate::routes;
+use crate::sse::LIVE_OWNER_ONLY_EVENT_ID_PREFIX;
 use crate::submission::{SubmissionRequest, safe_room_instance};
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -1121,18 +1122,18 @@ async fn append_live_events_to_durable_store(
     .map_err(|_| ())?;
 
     tx.commit().await.map_err(|_| ())?;
-    if let Some(ref dispatcher) = bridge.dispatcher {
-        dispatcher.wake();
-    }
     Ok(())
 }
 
 /// Atomically persists the updated [`LiveRoomState`] AND appends every pending
 /// durable SSE event in the room's single authoritative event space:
 /// - For store-backed rooms (present in `live/store.sqlite3`'s `rooms` table
-///   when `durable_store` is attached), events are persisted into `durable_events`
-///   and dispatched via `EventDispatcher`/`SseService` with sidecar-persisted
-///   owner-only visibility scopes (`F001`).
+///   when `durable_store` is attached):
+///   1. Persist only idempotent owner-only visibility metadata in sidecar SQLite
+///      (never mutating `live_night_wire_rooms` before `durable_events` commits),
+///   2. Commit `durable_events` + `room_mutation_heads` in `live/store.sqlite3`,
+///   3. Only after step 2 commits, persist `live_night_wire_rooms`, update the
+///      in-memory LRU cache, and wake `EventDispatcher` (`F001`, `F010`).
 /// - For sidecar-only rooms (or when no `durable_store` bridge is attached),
 ///   events are persisted atomically in sidecar `live_durable_events` and
 ///   broadcast via `LiveEventLog` (`F-04`, `F-05`).
@@ -1158,47 +1159,44 @@ async fn commit_room_and_events_atomically(
             .durable_store
             .as_ref()
             .expect("durable_store checked above");
-        // Persist owner-only event visibility scopes + room snapshot state in
-        // sidecar SQLite FIRST so restart replay and live dispatch always enforce
-        // fail-closed owner isolation before `durable_events` becomes visible.
-        let mut sidecar_tx = sidecar_pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|_| ())?;
-        ensure_owner_scope_table(&mut sidecar_tx)
-            .await
-            .map_err(|_| ())?;
-        sqlx::query(
-            "INSERT INTO live_night_wire_rooms (room_id, state_json, updated_at)
-             VALUES (?, ?, ?)
-             ON CONFLICT(room_id) DO UPDATE SET
-                 state_json = excluded.state_json,
-                 updated_at = excluded.updated_at",
-        )
-        .bind(&room.room_id)
-        .bind(&state_json)
-        .bind(updated_at)
-        .execute(&mut *sidecar_tx)
-        .await
-        .map_err(|_| ())?;
-        for evt in &events {
-            if let Some(ref owner_id) = evt.owner_only_principal_id {
-                sqlx::query(
-                    "INSERT OR REPLACE INTO live_owner_only_event_scopes \
-                     (event_id, room_id, owner_principal_id) VALUES (?, ?, ?)",
-                )
-                .bind(&evt.event_id)
-                .bind(&room.room_id)
-                .bind(owner_id)
-                .execute(&mut *sidecar_tx)
+        // Step 1: Persist ONLY idempotent owner-only event visibility scopes in
+        // sidecar SQLite first (do NOT write `live_night_wire_rooms` yet so a
+        // failed durable-store commit never advances revision or idempotency,
+        // `F010`).
+        let has_owner_scoped = events
+            .iter()
+            .any(|evt| evt.owner_only_principal_id.is_some());
+        if has_owner_scoped {
+            let mut scope_tx = sidecar_pool
+                .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(|_| ())?;
+            ensure_owner_scope_table(&mut scope_tx)
+                .await
+                .map_err(|_| ())?;
+            for evt in &events {
+                if let Some(ref owner_id) = evt.owner_only_principal_id {
+                    sqlx::query(
+                        "INSERT OR REPLACE INTO live_owner_only_event_scopes \
+                         (event_id, room_id, owner_principal_id) VALUES (?, ?, ?)",
+                    )
+                    .bind(&evt.event_id)
+                    .bind(&room.room_id)
+                    .bind(owner_id)
+                    .execute(&mut *scope_tx)
+                    .await
+                    .map_err(|_| ())?;
+                }
             }
+            scope_tx.commit().await.map_err(|_| ())?;
         }
-        sidecar_tx.commit().await.map_err(|_| ())?;
 
+        // Step 2: Commit durable events into authoritative `live/store.sqlite3`.
         append_live_events_to_durable_store(bridge, &room.room_id, actor_id, &events).await?;
 
+        // Step 3: Commit `live_night_wire_rooms` + update LRU cache + wake
+        // dispatcher ONLY after `durable_events` succeeded (`F010`).
+        persist_live_room_state_only(service, room, updated_at).await?;
         {
             let mut rooms = service.rooms.lock().await;
             rooms.insert_bounded(
@@ -1206,6 +1204,9 @@ async fn commit_room_and_events_atomically(
                 room.clone(),
                 service.bounds.max_cached_rooms,
             );
+        }
+        if let Some(ref dispatcher) = bridge.dispatcher {
+            dispatcher.wake();
         }
         return Ok(());
     }
@@ -1894,9 +1895,10 @@ async fn live_update_mandate(
 
     let room_tag = live_room_event_tag(&room.room_id);
     let mandate_event = PendingLiveEvent {
-        event_id: format!(
-            "evt_live_{room_tag}_mandate_{:04}_{:04}",
-            room.revision, room.mandate_version
+        event_id: live_event_id(
+            mandate_owner_scope.is_some(),
+            &room_tag,
+            format!("mandate_{:04}_{:04}", room.revision, room.mandate_version),
         ),
         event_type: "mandate.updated".to_owned(),
         entity_id: mandate_artifact.artifact_id.clone(),
@@ -2574,7 +2576,11 @@ fn apply_live_convening_to_room(
         });
 
         events.push(PendingLiveEvent {
-            event_id: format!("evt_live_{room_tag}_ctb_{rev:04}_{}", idx + 1),
+            event_id: live_event_id(
+                item_owner_scope.is_some(),
+                &room_tag,
+                format!("ctb_{rev:04}_{}", idx + 1),
+            ),
             event_type: "contribution.created".to_owned(),
             entity_id: ctb_id.clone(),
             entity_revision: 1,
@@ -2628,7 +2634,11 @@ fn apply_live_convening_to_room(
         owner_only_principal_id: briefing_owner_scope.clone(),
     });
     events.push(PendingLiveEvent {
-        event_id: format!("evt_live_{room_tag}_ctb_{rev:04}_atlas"),
+        event_id: live_event_id(
+            briefing_owner_scope.is_some(),
+            &room_tag,
+            format!("ctb_{rev:04}_atlas"),
+        ),
         event_type: "contribution.created".to_owned(),
         entity_id: atlas_ctb_id.clone(),
         entity_revision: 1,
@@ -2746,7 +2756,11 @@ fn apply_live_convening_to_room(
     }
 
     events.push(PendingLiveEvent {
-        event_id: format!("evt_live_{room_tag}_brief_{:04}", room.briefing_version),
+        event_id: live_event_id(
+            briefing_owner_scope.is_some(),
+            &room_tag,
+            format!("brief_{:04}", room.briefing_version),
+        ),
         event_type: "artifact.published".to_owned(),
         entity_id: briefing_id.clone(),
         entity_revision: room.briefing_version,
@@ -3321,6 +3335,14 @@ fn unavailable_no_store(instance: &str) -> Response {
     let mut resp = ProblemDetails::unavailable(instance).into_response();
     apply_no_store_headers(&mut resp);
     resp
+}
+
+fn live_event_id(owner_only: bool, room_tag: &str, suffix: String) -> String {
+    if owner_only {
+        format!("{LIVE_OWNER_ONLY_EVENT_ID_PREFIX}{room_tag}_{suffix}")
+    } else {
+        format!("evt_live_{room_tag}_{suffix}")
+    }
 }
 
 fn live_room_event_tag(room_id: &str) -> String {

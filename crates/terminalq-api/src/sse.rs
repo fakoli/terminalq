@@ -56,6 +56,9 @@ pub const DEFAULT_WATERMARK_CAP: usize = 4_096;
 /// Maximum number of owner-only live Night Wire event scopes retained in memory
 /// (authoritative persistence lives in the live sidecar SQLite table).
 pub const DEFAULT_OWNER_SCOPE_CAP: usize = 8_192;
+/// Self-describing event-ID prefix for `OwnerOnly` live Night Wire events so
+/// LRU eviction from `owner_only_event_scopes` can never fail open (`F009`).
+pub const LIVE_OWNER_ONLY_EVENT_ID_PREFIX: &str = "evt_live_own_";
 
 /// Resource limits for replay and active delivery registrations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -485,9 +488,7 @@ async fn hydrate_live_owner_event_scopes(
     service: &SseService,
     room_id: &RoomId,
 ) -> Result<(), ()> {
-    let Ok(pool) = live_portfolio.sidecar_pool().await else {
-        return Ok(());
-    };
+    let pool = live_portfolio.sidecar_pool().await.map_err(|_| ())?;
     let rows: Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
         "SELECT event_id, owner_principal_id FROM live_owner_only_event_scopes WHERE room_id = ?",
     )
@@ -678,7 +679,7 @@ struct PendingOverflow {
     recovery_floor: i64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct HubInner {
     next_id: u64,
     next_overflow_generation: u64,
@@ -691,7 +692,28 @@ struct HubInner {
     room_revocation_watermark_order: VecDeque<String>,
     owner_only_event_scopes: HashMap<String, String>,
     owner_only_event_scopes_order: VecDeque<String>,
+    owner_scope_cap: usize,
     map_bounds: SseMapBounds,
+}
+
+impl Default for HubInner {
+    fn default() -> Self {
+        Self {
+            next_id: 0,
+            next_overflow_generation: 0,
+            subscribers: HashMap::new(),
+            pending_overflow: HashMap::new(),
+            pending_overflow_order: VecDeque::new(),
+            auth_change_watermarks: HashMap::new(),
+            auth_change_watermark_order: VecDeque::new(),
+            room_revocation_watermarks: HashMap::new(),
+            room_revocation_watermark_order: VecDeque::new(),
+            owner_only_event_scopes: HashMap::new(),
+            owner_only_event_scopes_order: VecDeque::new(),
+            owner_scope_cap: DEFAULT_OWNER_SCOPE_CAP,
+            map_bounds: SseMapBounds::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -805,6 +827,7 @@ impl EventHub {
         if let Ok(mut guard) = self.inner.lock() {
             let inner = &mut *guard;
             let key = event_id.to_owned();
+            let cap = inner.owner_scope_cap.max(1);
             inner
                 .owner_only_event_scopes
                 .insert(key.clone(), owner_principal_id.to_owned());
@@ -812,18 +835,54 @@ impl EventHub {
             evict_lru_to_cap(
                 &mut inner.owner_only_event_scopes,
                 &mut inner.owner_only_event_scopes_order,
-                DEFAULT_OWNER_SCOPE_CAP,
+                cap,
                 Some(&key),
                 |_| true,
             );
         }
     }
 
-    fn owner_only_event_scope(&self, event_id: &str) -> Option<String> {
+    fn set_owner_scope_cap(&self, cap: usize) {
+        if let Ok(mut guard) = self.inner.lock() {
+            let inner = &mut *guard;
+            let effective = cap.max(1);
+            inner.owner_scope_cap = effective;
+            evict_lru_to_cap(
+                &mut inner.owner_only_event_scopes,
+                &mut inner.owner_only_event_scopes_order,
+                effective,
+                None,
+                |_| true,
+            );
+        }
+    }
+
+    fn resolve_event_scope(
+        &self,
+        event_id: &str,
+        event_type: &str,
+        payload_json: &str,
+        actor_principal_id: Option<&PrincipalId>,
+    ) -> PrivacyDeliveryScope {
         let Ok(inner) = self.inner.lock() else {
-            return None;
+            return match privacy_delivery_scope(event_type, payload_json) {
+                PrivacyDeliveryScope::OwnerOnly(_) => PrivacyDeliveryScope::OwnerOnly(None),
+                PrivacyDeliveryScope::RoomMembers => {
+                    if event_id.starts_with(LIVE_OWNER_ONLY_EVENT_ID_PREFIX) {
+                        PrivacyDeliveryScope::OwnerOnly(None)
+                    } else {
+                        PrivacyDeliveryScope::RoomMembers
+                    }
+                }
+            };
         };
-        inner.owner_only_event_scopes.get(event_id).cloned()
+        resolve_event_scope_locked(
+            &inner,
+            event_id,
+            event_type,
+            payload_json,
+            actor_principal_id,
+        )
     }
 
     fn register(
@@ -1124,15 +1183,13 @@ impl EventHub {
                 .retain(|key| !(key.room_id == room_id && key.principal_id == removed_pid));
         }
 
-        let privacy_scope = match privacy_delivery_scope(event.event_type(), event.payload_json()) {
-            PrivacyDeliveryScope::OwnerOnly(owner) => PrivacyDeliveryScope::OwnerOnly(owner),
-            PrivacyDeliveryScope::RoomMembers => {
-                match inner.owner_only_event_scopes.get(event.event_id()) {
-                    Some(owner) => PrivacyDeliveryScope::OwnerOnly(Some(owner.clone())),
-                    None => PrivacyDeliveryScope::RoomMembers,
-                }
-            }
-        };
+        let privacy_scope = resolve_event_scope_locked(
+            &inner,
+            event.event_id(),
+            event.event_type(),
+            event.payload_json(),
+            event.actor_principal_id(),
+        );
         let is_service_revoked = event.event_type() == "service.revoked";
         let recovery_floor = event.room_sequence();
         if is_service_revoked {
@@ -1274,15 +1331,13 @@ impl EventHub {
             return 0;
         };
         let room_id = event.room_id().as_str();
-        let privacy_scope = match privacy_delivery_scope(event.event_type(), event.payload_json()) {
-            PrivacyDeliveryScope::OwnerOnly(owner) => PrivacyDeliveryScope::OwnerOnly(owner),
-            PrivacyDeliveryScope::RoomMembers => {
-                match inner.owner_only_event_scopes.get(event.event_id()) {
-                    Some(owner) => PrivacyDeliveryScope::OwnerOnly(Some(owner.clone())),
-                    None => PrivacyDeliveryScope::RoomMembers,
-                }
-            }
-        };
+        let privacy_scope = resolve_event_scope_locked(
+            &inner,
+            event.event_id(),
+            event.event_type(),
+            event.payload_json(),
+            event.actor_principal_id(),
+        );
         if effective_revocation {
             record_room_revocation_watermark_locked(&mut inner, room_id.to_owned(), seq.max(1));
         }
@@ -1395,6 +1450,31 @@ impl EventHub {
             record_pending_overflow_locked(&mut inner, key, overflow);
         }
         delivered_count
+    }
+}
+
+fn resolve_event_scope_locked(
+    inner: &HubInner,
+    event_id: &str,
+    event_type: &str,
+    payload_json: &str,
+    actor_principal_id: Option<&PrincipalId>,
+) -> PrivacyDeliveryScope {
+    match privacy_delivery_scope(event_type, payload_json) {
+        PrivacyDeliveryScope::OwnerOnly(owner) => PrivacyDeliveryScope::OwnerOnly(owner),
+        PrivacyDeliveryScope::RoomMembers => match inner.owner_only_event_scopes.get(event_id) {
+            Some(owner) => PrivacyDeliveryScope::OwnerOnly(Some(owner.clone())),
+            None if event_id.starts_with(LIVE_OWNER_ONLY_EVENT_ID_PREFIX) => {
+                // Self-describing fail-closed fallback: even if an `evt_live_own_*`
+                // scope entry was evicted from the bounded LRU cache, it remains
+                // strictly scoped to its durable `actor_principal_id` (or `None`
+                // matching zero principals if absent) and can never fail open (`F009`).
+                PrivacyDeliveryScope::OwnerOnly(
+                    actor_principal_id.map(|pid| pid.as_str().to_owned()),
+                )
+            }
+            None => PrivacyDeliveryScope::RoomMembers,
+        },
     }
 }
 
@@ -1715,6 +1795,14 @@ impl SseService {
     pub fn record_owner_only_event_scope(&self, event_id: &str, owner_principal_id: &str) {
         self.hub
             .record_owner_only_event_scope(event_id, owner_principal_id);
+    }
+
+    /// Overrides the in-memory LRU capacity of `owner_only_event_scopes` (used
+    /// by tests to verify fail-closed eviction behavior under `F009`).
+    pub fn with_owner_scope_cap(self, cap: usize) -> Self {
+        assert!(cap > 0, "owner scope cap must be positive");
+        self.hub.set_owner_scope_cap(cap);
+        self
     }
 
     /// Publishes an authorized [`PrivacyDurableEvent`] to live subscribers
@@ -2338,14 +2426,13 @@ impl RoomEventStream {
         if !self.advance_sequence(sequence)? {
             return Ok(None);
         }
-        if let PrivacyDeliveryScope::OwnerOnly(owner_opt) =
-            privacy_delivery_scope(event.event_type(), event.payload_json())
-        {
+        if let PrivacyDeliveryScope::OwnerOnly(owner_opt) = self.hub.resolve_event_scope(
+            event.event_id(),
+            event.event_type(),
+            event.payload_json(),
+            event.actor_principal_id(),
+        ) {
             if owner_opt.as_deref() != Some(self.principal_id.as_str()) {
-                return Ok(None);
-            }
-        } else if let Some(owner_id) = self.hub.owner_only_event_scope(event.event_id()) {
-            if owner_id != self.principal_id.as_str() {
                 return Ok(None);
             }
         }

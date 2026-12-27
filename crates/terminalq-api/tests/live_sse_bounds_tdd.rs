@@ -30,7 +30,10 @@ use terminalq_api::server::{
     initialize_services, router_with_auth_and_live, router_with_auth_and_services,
     router_with_auth_and_sse,
 };
-use terminalq_api::sse::{PublishDisposition, SUBSCRIBER_QUEUE_BOUND, SseMapBounds, SseService};
+use terminalq_api::sse::{
+    LIVE_OWNER_ONLY_EVENT_ID_PREFIX, PublishDisposition, SUBSCRIBER_QUEUE_BOUND, SseMapBounds,
+    SseService,
+};
 use terminalq_domain::bot::BotId;
 use terminalq_domain::bot_run::BotRunId;
 use terminalq_domain::identity::{Principal, PrincipalId, PrincipalKind};
@@ -1229,6 +1232,336 @@ async fn live_mode_store_backed_room_unifies_night_wire_sse_and_snapshot_waterma
     assert_eq!(next_frame.id, Some(last_nw_seq + 1));
 
     services.shutdown().await;
+}
+
+// ============================================================================
+// Test 1c (F009): Sidecar DB error fails closed (503) & evicted OwnerOnly
+// scopes never fail open on live dispatch or Last-Event-ID replay
+// ============================================================================
+
+#[tokio::test]
+async fn live_sse_sidecar_error_fails_closed_and_evicted_owner_scopes_never_leak() {
+    // Part A: Obstructing the live sidecar DB causes `GET /api/v1/rooms/{id}/events`
+    // to fail closed with HTTP 503 rather than subscribing without owner scopes.
+    let home = ScratchHome::new("f009-sidecar-fail-closed");
+    let config = home.live_config();
+    let prepared = initialize_services(&config)
+        .await
+        .expect("initialize live services");
+    let pool = prepared.mutations().pool().clone();
+    let room_id = "room_live_f009_sidecar";
+    seed_live_principals_and_shared_room(&pool, room_id).await;
+
+    let sidecar_path = config
+        .live_root
+        .join("data")
+        .join("live_intelligence.sqlite3");
+    std::fs::create_dir(&sidecar_path).expect("obstruct sidecar db path with directory");
+
+    let services = prepared.start_dispatcher();
+    let auth_member = AuthState::from_bootstrap_secret_for_principal(
+        SECRET_MEMBER,
+        Mode::Live,
+        member_principal(),
+    );
+    let app_member = router_with_auth_and_services(
+        config.clone(),
+        LiveDependencies::default(),
+        auth_member,
+        services.clone(),
+    );
+    let member_cookie = bootstrap_cookie(&app_member, SECRET_MEMBER).await;
+
+    let resp = HttpSseReader::open_raw(&app_member, room_id, Some(&member_cookie), Some("0")).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unreadable sidecar DB must fail closed with 503 instead of subscribing without owner scopes"
+    );
+    services.shutdown().await;
+
+    // Part B: Even when `owner_only_event_scopes` has a tiny LRU cap (`2`) and the
+    // target `evt_live_own_*` event ID is evicted before live dispatch AND replay,
+    // a non-owner member STILL never receives it while the owner does!
+    let home_b = ScratchHome::new("f009-evicted-owner-scope");
+    let config_b = home_b.live_config();
+    let pool_b = open_local(&config_b.store_path(), false)
+        .await
+        .expect("open live store");
+    let owner_pid = PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).expect("owner pid");
+    let member_pid = PrincipalId::parse(MEMBER_ID).expect("member pid");
+    sqlx::query(
+        "INSERT OR IGNORE INTO principals (id, kind, display_name, created_at)
+         VALUES (?, 'human', ?, '2026-12-20T10:00:00Z')",
+    )
+    .bind(owner_pid.as_str())
+    .bind(LOCAL_OWNER_DISPLAY_NAME)
+    .execute(&pool_b)
+    .await
+    .expect("seed owner");
+    let evict_room_str = "room_f009_evict_scope";
+    let evict_room = RoomId::parse(evict_room_str).expect("room id");
+    seed_live_principals_and_shared_room(&pool_b, evict_room_str).await;
+
+    let sse = SseService::new(EventStore::new(pool_b.clone())).with_owner_scope_cap(2);
+    let mutations = AtomicMutationStore::new(pool_b.clone());
+    mutations.initialize().await.expect("init mutations");
+
+    let mut owner_live = sse
+        .subscribe(&owner_pid, &evict_room, Some("0"))
+        .await
+        .expect("owner subscribe");
+    let mut member_live = sse
+        .subscribe(&member_pid, &evict_room, Some("0"))
+        .await
+        .expect("member subscribe");
+
+    // Commit one OwnerOnly `evt_live_own_*` event followed by one public `submission.filing` event.
+    let private_evt_id = format!("{LIVE_OWNER_ONLY_EVENT_ID_PREFIX}test_brief_0001");
+    mutations
+        .create_resource(CreateResourceMutation {
+            actor_principal_id: owner_pid.clone(),
+            operation: "room_submission_create".to_owned(),
+            idempotency_key: IdempotencyKey::parse("f009-evict-priv:0001").expect("key"),
+            request_fingerprint: RequestFingerprint::from_bytes(b"f009-evict-priv-1"),
+            room_id: evict_room.clone(),
+            resource_id: ResourceId::parse("brief_f009_0001").expect("resource"),
+            expected_room_revision: None,
+            unmatchable_expected_room_revision: None,
+            final_room_revision_json_pointer: None,
+            state_json: r#"{"status":"current"}"#.to_owned(),
+            occurred_at: "2026-12-20T12:00:00Z".to_owned(),
+            events: vec![
+                NewEvent::new(
+                    EventId::parse(&private_evt_id).expect("event id"),
+                    "artifact.published",
+                    r#"{"artifact_id":"brief_f009_0001","artifact_kind":"briefing","revision":1,"version":1,"status":"current"}"#,
+                    "2026-12-20T12:00:01Z",
+                )
+                .expect("private event"),
+            ],
+        })
+        .await
+        .expect("commit private event");
+    let public_evt = commit_single_event(&mutations, &pool_b, &evict_room, &owner_pid, 2).await;
+
+    // Record the private scope, then flood 5 unrelated entries to evict it completely (cap = 2)!
+    sse.record_owner_only_event_scope(&private_evt_id, owner_pid.as_str());
+    for i in 1..=5 {
+        sse.record_owner_only_event_scope(&format!("evt_other_evict_{i:04}"), owner_pid.as_str());
+    }
+
+    // Publish both events live: owner sees both, non-owner MUST skip the evicted `evt_live_own_*`
+    // event and receive ONLY seq 2 (`submission.filing`) without breaking sequence continuity!
+    let all_committed = EventStore::new(pool_b.clone())
+        .committed_after(&evict_room, 0)
+        .await
+        .expect("read committed events");
+    assert_eq!(all_committed.len(), 2);
+    let _ = sse.publish_committed(all_committed[0].clone());
+    let _ = sse.publish_committed(public_evt);
+
+    let owner_f1 = tokio::time::timeout(Duration::from_secs(1), owner_live.next_frame())
+        .await
+        .expect("owner frame 1")
+        .expect("frame");
+    let owner_f2 = tokio::time::timeout(Duration::from_secs(1), owner_live.next_frame())
+        .await
+        .expect("owner frame 2")
+        .expect("frame");
+    assert_eq!(
+        (owner_f1.id(), owner_f1.event()),
+        (Some(1), "artifact.published")
+    );
+    assert_eq!(
+        (owner_f2.id(), owner_f2.event()),
+        (Some(2), "submission.filing")
+    );
+
+    let member_f1 = tokio::time::timeout(Duration::from_secs(1), member_live.next_frame())
+        .await
+        .expect("member receives only public frame 2")
+        .expect("frame");
+    assert_eq!(
+        (member_f1.id(), member_f1.event()),
+        (Some(2), "submission.filing"),
+        "evicted evt_live_own_* event must never leak to non-owner during live dispatch"
+    );
+
+    // Replay from `Last-Event-ID: 0` with evicted scope cache MUST ALSO hide seq 1 from non-owner!
+    let mut member_replay = sse
+        .subscribe(&member_pid, &evict_room, Some("0"))
+        .await
+        .expect("member replay subscribe");
+    let replayed = tokio::time::timeout(Duration::from_secs(1), member_replay.next_frame())
+        .await
+        .expect("member replay frame")
+        .expect("frame");
+    assert_eq!(
+        (replayed.id(), replayed.event()),
+        (Some(2), "submission.filing"),
+        "evicted evt_live_own_* event must never leak to non-owner during Last-Event-ID replay"
+    );
+}
+
+// ============================================================================
+// Test 1d (F010): Failed durable_events commit does NOT advance sidecar
+// `live_night_wire_rooms` revision or commit the idempotency key
+// ============================================================================
+
+#[tokio::test]
+async fn live_store_backed_commit_failure_does_not_advance_sidecar_room_or_idempotency() {
+    let home = ScratchHome::new("f010-atomic-order");
+    let config = home.live_config();
+    let anvil = MockLocalAnvil::start().await;
+    let live_deps = LiveDependencies {
+        opt_in: true,
+        endpoint: Some(anvil.endpoint.clone()),
+    };
+    let now = utc("2026-12-22T20:30:00Z");
+
+    // Seed a store-backed room in `live/store.sqlite3` and install a transient
+    // trigger that aborts `INSERT INTO durable_events` once so `append_live_events_to_durable_store`
+    // fails deterministically!
+    let store_pool = open_local(&config.store_path(), false)
+        .await
+        .expect("open live store");
+    let owner_pid = PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).expect("owner pid");
+    sqlx::query(
+        "INSERT OR IGNORE INTO principals (id, kind, display_name, created_at)
+         VALUES (?, 'human', ?, '2026-12-20T10:00:00Z')",
+    )
+    .bind(owner_pid.as_str())
+    .bind(LOCAL_OWNER_DISPLAY_NAME)
+    .execute(&store_pool)
+    .await
+    .expect("seed owner");
+    let room_id = "room_f010_rollback";
+    seed_live_principals_and_shared_room(&store_pool, room_id).await;
+
+    let portfolio = LivePortfolioService::from_config(&config, live_deps.clone())
+        .with_clock(fixed_clock("2026-12-22T20:30:00Z"));
+    let orch_cfg = LiveOrchestratorConfig::loopback(&anvil.endpoint, "anvil/llm.primary");
+    let barrier = Arc::new(DisclosureBarrier::new(
+        Arc::clone(portfolio.revocation_bus()),
+        Arc::new(DenyAllDisclosureVerifier),
+    ));
+    let orchestrator =
+        Arc::new(LiveNightWireOrchestrator::new(orch_cfg, barrier).expect("live orchestrator"));
+    let live_nw = LiveNightWireService::with_components(
+        portfolio.clone(),
+        Some(orchestrator),
+        Arc::new(StaticLiveObservationSource::new(sample_live_observations(
+            now,
+        ))),
+        LiveNightWireOptions::default(),
+    )
+    .with_durable_store(store_pool.clone(), None, None);
+
+    let auth =
+        AuthState::from_bootstrap_secret_for_principal(SECRET_OWNER, Mode::Live, owner_principal());
+    let app = router_with_auth_and_live(
+        config.clone(),
+        live_deps,
+        auth,
+        portfolio.clone(),
+        Some(live_nw.clone()),
+    );
+    let cookie = bootstrap_cookie(&app, SECRET_OWNER).await;
+
+    let (status, _, imported) = send_json(
+        &app,
+        Method::POST,
+        PORTFOLIO_IMPORTS_PATH,
+        Some(&cookie),
+        Some(sample_csv_import_request("f010-pimp:0001")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sha = imported["content_sha256"].as_str().expect("sha");
+    anvil.set_portfolio_evidence_id(format!("ev_portfolio_{}", &sha[..12]));
+
+    // Install fault trigger on `live/store.sqlite3` `durable_events` so the first
+    // store-backed submission fails inside `append_live_events_to_durable_store`.
+    sqlx::raw_sql(
+        "CREATE TRIGGER fail_f010_durable_insert
+         BEFORE INSERT ON durable_events
+         WHEN NEW.room_id = 'room_f010_rollback'
+         BEGIN
+             SELECT RAISE(ABORT, 'simulated durable_events write outage');
+         END;",
+    )
+    .execute(&store_pool)
+    .await
+    .expect("install fault trigger");
+
+    let sub_body = json!({
+        "prompt": "Review AAPL concentration under simulated durable outage.",
+        "idempotency_key": "f010-sub-retry:0001"
+    });
+    let (status, _, err_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/rooms/{room_id}/submissions"),
+        Some(&cookie),
+        Some(sub_body.clone()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "failed durable_events write must return 503: {err_resp}"
+    );
+
+    // Sidecar `live_night_wire_rooms` MUST NOT have advanced revision or committed the idempotency key!
+    let (status, _, snap_after_fail) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/rooms/{room_id}/snapshot"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        snap_after_fail["revision"], 0,
+        "failed durable_events write must not advance sidecar room revision"
+    );
+    assert_eq!(snap_after_fail["watermark"]["event_seq"], 0);
+
+    // Drop the fault trigger and retry with the EXACT SAME `idempotency_key`:
+    // it MUST execute cleanly (NOT serve a phantom cached result from the failed attempt)
+    // and commit both `durable_events` and `live_night_wire_rooms` at revision 1!
+    sqlx::query("DROP TRIGGER fail_f010_durable_insert")
+        .execute(&store_pool)
+        .await
+        .expect("drop fault trigger");
+    let calls_before_retry = anvil.calls();
+    let (status, _, ok_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/rooms/{room_id}/submissions"),
+        Some(&cookie),
+        Some(sub_body),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "retry after outage must succeed: {ok_resp}"
+    );
+    assert_eq!(ok_resp["revision"], 1);
+    assert!(
+        anvil.calls() > calls_before_retry,
+        "retry must execute fresh instead of replaying an uncommitted idempotency record"
+    );
+    let durable_cnt: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM durable_events WHERE room_id = ?")
+            .bind(room_id)
+            .fetch_one(&store_pool)
+            .await
+            .expect("count durable_events");
+    assert!(durable_cnt > 0);
 }
 
 // ============================================================================
