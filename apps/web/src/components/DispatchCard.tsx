@@ -174,7 +174,7 @@ export function DispatchCardView({
       <p className="nw-dispatch-body">{contribution.body}</p>
 
       {uniqueEvidenceIds.length > 0 ? (
-        <div className="nw-source-chips" aria-label="Linked sources">
+        <div className="nw-source-chips" role="group" aria-label="Linked sources">
           {uniqueEvidenceIds.map((evidenceId) => {
             const matched = evidenceLookup.get(evidenceId);
             const isExpanded = activeExpandedId === evidenceId;

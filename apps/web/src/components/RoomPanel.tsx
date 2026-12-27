@@ -240,6 +240,7 @@ export function VerdictStrip({
             <div
               key={entry.dissent_id}
               className="nw-dissent-line"
+              role="note"
               aria-label="Verdict dissent"
               data-dissent-id={entry.dissent_id}
             >

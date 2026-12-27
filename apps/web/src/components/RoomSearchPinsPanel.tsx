@@ -560,7 +560,7 @@ export function RoomSearchPinsPanelView({
       </form>
 
       {activePinTarget && canCreatePersonalPin ? (
-        <div className="tq-inspector-section" aria-label="Pin selected item">
+        <div className="tq-inspector-section" role="region" aria-label="Pin selected item">
           <div className="tq-inspector-section-head">
             <h3 className="tq-inspector-section-title">Pin selected item</h3>
             <span className="tq-meta-line">{activePinTarget.target_id}</span>

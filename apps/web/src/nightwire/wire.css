@@ -795,11 +795,487 @@
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
-  margin-top: 7px;
+  margin-top: 5px;
   font-family: var(--nw-font-mono);
-  font-size: var(--nw-size-note);
+  font-size: var(--nw-size-label);
   letter-spacing: 0.02em;
   color: var(--nw-micro);
+}
+
+/* ---------- Night Wire v2 Chat Stream, Collapsed Threads, Mentions & Delta Tables ---------- */
+.nightwire-channel-name {
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-note);
+  font-weight: 600;
+  color: var(--nw-bone);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.nightwire-channel-meta {
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  color: var(--nw-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nightwire-pin-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--nw-hairline-amber);
+  background-color: var(--nw-amber-tint);
+  padding: 2px 8px;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  color: var(--nw-amber);
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.nightwire-pin-pill:hover {
+  background-color: var(--nw-agent-selected-bg);
+}
+
+.nightwire-wire-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--nw-hairline);
+  background-color: transparent;
+  padding: 2px 7px;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--nw-bone-2);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.nightwire-wire-filter-chip.is-filtered {
+  border-color: var(--nw-hairline-amber);
+  color: var(--nw-amber);
+}
+
+.nightwire-chat-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-width: 0;
+}
+
+.nightwire-msg {
+  display: grid;
+  grid-template-columns: var(--nw-mark-size) minmax(0, 1fr);
+  gap: 10px;
+  padding: 8px 8px 9px 6px;
+  border-bottom: 1px solid var(--nw-hairline-subtle);
+  transition: background-color 0.12s ease;
+  min-width: 0;
+}
+
+.nightwire-msg:last-child {
+  border-bottom: 0;
+}
+
+.nightwire-msg:hover {
+  background-color: var(--nw-rail-bg);
+}
+
+.nightwire-msg.is-highlight {
+  background-color: var(--nw-amber-tint);
+  outline: 1px solid var(--nw-hairline-amber);
+  outline-offset: -1px;
+}
+
+.nightwire-sigil {
+  width: var(--nw-mark-size);
+  height: var(--nw-mark-size);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--nw-hairline);
+  background-color: var(--nw-card-bg);
+  font-family: var(--nw-font-serif);
+  font-weight: 600;
+  font-size: var(--nw-size-body);
+  color: var(--nw-bone);
+  flex: 0 0 auto;
+  border-radius: 0;
+}
+
+.nightwire-sigil.is-sm {
+  width: 20px;
+  height: 20px;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  font-weight: 500;
+}
+
+.nightwire-msg-action-btn {
+  border: 1px solid var(--nw-hairline);
+  background-color: transparent;
+  padding: 1px 6px;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--nw-dim);
+  opacity: 1;
+  cursor: pointer;
+}
+
+.nightwire-msg-action-btn:hover {
+  border-color: var(--nw-hairline-amber);
+  color: var(--nw-amber);
+}
+
+.nightwire-msg-reply-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  color: var(--nw-system-blue);
+  margin-bottom: 3px;
+}
+
+.nightwire-mention-tok {
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-note);
+  color: var(--nw-system-blue);
+  background-color: var(--nw-blue-tint);
+  border: 1px solid var(--nw-system-blue-border);
+  padding: 0 4px;
+}
+
+.nightwire-mention-tok.is-desk {
+  color: var(--nw-amber);
+  background-color: var(--nw-amber-tint);
+  border-color: var(--nw-hairline-amber);
+}
+
+/* Slack-style collapsed @desk thread summary bar + live inline progress pill (D001) */
+.nightwire-thread-wrap {
+  margin-top: 7px;
+  min-width: 0;
+}
+
+.nightwire-thread-bar {
+  width: 100%;
+  max-width: 780px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: nowrap;
+  padding: 5px 10px;
+  min-height: 32px;
+  border: 1px solid var(--nw-hairline);
+  background-color: var(--nw-panel-bg);
+  color: var(--nw-bone);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.nightwire-thread-bar:hover,
+.nightwire-thread-bar[aria-expanded="true"] {
+  border-color: var(--nw-hairline-amber);
+  background-color: var(--nw-agent-selected-bg);
+}
+
+.nightwire-thread-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: nowrap;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.nightwire-sigil-stack {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.nightwire-thread-count {
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  font-weight: 500;
+  color: var(--nw-bone);
+  white-space: nowrap;
+}
+
+.nightwire-thread-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 6px;
+  border: 1px solid var(--nw-hairline-amber);
+  background-color: var(--nw-amber-tint);
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  color: var(--nw-amber);
+  white-space: nowrap;
+}
+
+.nightwire-thread-dissent {
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border: 1px solid var(--nw-dissent-flag-border);
+  color: var(--nw-dissent-red);
+  padding: 0 5px;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.nightwire-thread-cta {
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--nw-amber);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.nightwire-thread-panel {
+  margin-top: 7px;
+  margin-left: 8px;
+  padding-left: 20px;
+  border-left: 1px solid var(--nw-hairline-amber);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.nightwire-thread-item {
+  background-color: var(--nw-card-bg);
+  border: 1px solid var(--nw-hairline);
+  padding: 9px 12px 8px;
+  min-width: 0;
+}
+
+.nightwire-thread-item.is-dissent {
+  border-color: var(--nw-dissent-flag-border);
+}
+
+.nightwire-thread-item.is-handoff {
+  border-color: var(--nw-system-blue-border);
+  background-color: var(--nw-blue-card-bg);
+}
+
+/* Conditional auto-scroll "↓ New reply" jump pill (D004) */
+.nightwire-new-reply-pill {
+  position: sticky;
+  bottom: 10px;
+  align-self: flex-end;
+  z-index: 25;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid var(--nw-hairline-amber);
+  background-color: var(--nw-agent-selected-bg);
+  color: var(--nw-amber);
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+  opacity: 1;
+}
+
+.nightwire-new-reply-pill:hover {
+  background-color: var(--nw-amber);
+  color: var(--nw-masthead-ink);
+}
+
+/* Reply preview banner, @mention popover, and RESPONDERS strip */
+.nightwire-reply-preview {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  margin-bottom: 6px;
+  border: 1px solid var(--nw-hairline-amber);
+  background-color: var(--nw-card-bg);
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  color: var(--nw-bone-2);
+  min-width: 0;
+}
+
+.nightwire-reply-preview-text {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nightwire-mention-preview {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 4px 8px;
+  margin-bottom: 6px;
+  border: 1px solid var(--nw-system-blue-border);
+  background-color: var(--nw-blue-card-bg);
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  min-width: 0;
+}
+
+.nightwire-mp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border: 1px solid var(--nw-system-blue-border);
+  color: var(--nw-system-blue);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.nightwire-mp-chip.is-warn {
+  border-color: var(--nw-hairline-amber);
+  color: var(--nw-amber);
+  background-color: var(--nw-agent-selected-bg);
+}
+
+.nightwire-mp-filter {
+  color: var(--nw-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.nightwire-mention-popover {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: calc(100% + 1px);
+  z-index: 40;
+  background-color: var(--nw-panel-bg);
+  border: 1px solid var(--nw-hairline-amber);
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.nightwire-mention-opt {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 82px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  text-align: left;
+  border: 0;
+  border-bottom: 1px solid var(--nw-hairline-subtle);
+  background-color: transparent;
+  padding: 7px 10px;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-data);
+  color: var(--nw-bone);
+  cursor: pointer;
+}
+
+.nightwire-mention-opt:last-child {
+  border-bottom: 0;
+}
+
+.nightwire-mention-opt:hover,
+.nightwire-mention-opt.is-active,
+.nightwire-mention-opt[aria-selected="true"] {
+  background-color: var(--nw-agent-selected-bg);
+  color: var(--nw-amber);
+}
+
+/* Tool Receipt & Approval Card wrapping for long tool IDs */
+.nightwire-receipt-body,
+.nightwire-approval-scope {
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr);
+  gap: 2px 10px;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  line-height: 1.4;
+  min-width: 0;
+}
+
+.nightwire-receipt-body dt,
+.nightwire-approval-scope dt {
+  color: var(--nw-micro);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.nightwire-receipt-body dd,
+.nightwire-approval-scope dd {
+  margin: 0;
+  color: var(--nw-bone-2);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+
+/* Row-aligned Re-brief v(N-1) -> vN delta table */
+.nightwire-delta-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+}
+
+.nightwire-delta-table th,
+.nightwire-delta-table td {
+  text-align: left;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--nw-hairline-subtle);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.nightwire-delta-table th {
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--nw-micro);
+  font-weight: 500;
+  background-color: var(--nw-ask-bg);
+}
+
+.nightwire-delta-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.nightwire-delta-table tr.is-changed td {
+  background-color: var(--nw-amber-tint);
+}
+
+.nightwire-delta-old {
+  color: var(--nw-muted);
+  text-decoration: line-through;
+}
+
+.nightwire-delta-new {
+  color: var(--nw-bone);
+}
+
+.nightwire-delta-new.is-amber {
+  color: var(--nw-amber);
+  font-weight: 500;
 }
 
 /* ---------- Responsive Wire Refinements ---------- */
@@ -816,6 +1292,12 @@
 
   .nightwire-dispatch-empty {
     padding-left: var(--nw-dispatch-inset-mobile);
+  }
+
+  .nightwire-receipt-body,
+  .nightwire-approval-scope {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
   }
 }
 

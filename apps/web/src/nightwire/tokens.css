@@ -25,24 +25,31 @@
   --nw-mast-ink-dim: #402A10;
   --nw-mast-badge-rule: #4F3313;
   --nw-mast-ink-soft: #241709;
+  --nw-mast-privacy-bg: rgba(24, 17, 10, 0.11);
+  --nw-mast-privacy-border: #3A230B;
   --nw-clock-mark: #1F1408;
 
   /* Signal amber & reading ink */
   --nw-amber: #F0A44C;
   --nw-amber-dim: #B98647;
+  --nw-amber-tint: rgba(240, 164, 76, 0.08);
   --nw-bone: #E9DECB;
   --nw-bone-2: #D2C6B2;
   --nw-dim: #B6A790;
   --nw-micro: #B3A288;
+  --nw-muted: #9E8F78;
   --nw-dim-strong: #5D5140;
   --nw-placeholder: #8B7C64;
 
   /* Semantic inks & flat tints */
   --nw-system-blue: #8FB2D6;
   --nw-system-blue-border: rgba(143, 178, 214, 0.4);
+  --nw-blue-tint: rgba(143, 178, 214, 0.1);
+  --nw-blue-card-bg: #11161D;
   --nw-positive-green: #59C07F;
   --nw-positive-green-hover: #7EDBA4;
   --nw-positive-border: rgba(98, 201, 138, 0.4);
+  --nw-green-card-bg: #0F1913;
   --nw-action-ink: #0C1F14;
   --nw-dissent-red: #F07A64;
   --nw-dissent-ink: #E8C9BF;
@@ -52,8 +59,11 @@
   --nw-dissent-card-hover: rgba(240, 122, 100, 0.08);
   --nw-dissent-border: rgba(240, 122, 100, 0.55);
   --nw-dissent-flag-border: rgba(240, 122, 100, 0.45);
+  --nw-red-card-bg: #1D1210;
   --nw-watching: #7D725F;
   --nw-scroll-thumb: #6A4B28;
+  --nw-scrim: rgba(8, 6, 4, 0.82);
+  --nw-toast-bg: #18130C;
 
   /* Flat hairlines & zero-radius geometry */
   --nw-hairline: rgba(233, 222, 203, 0.16);
@@ -105,6 +115,10 @@
   --nw-mark-size: 28px;
   --nw-mark-size-mobile: 24px;
   --nw-dot-size: 6px;
+  --nw-touch-min: 36px;
+  --nw-mobile-composer-max: 108px;
+  --nw-mobile-composer-target: 96px;
+  --nw-toast-top: 56px;
 }
 
 /* Preserve foundation shell <=1120px column-width tokens when Night Wire styles co-load. */

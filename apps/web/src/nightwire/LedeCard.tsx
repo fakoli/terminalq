@@ -579,6 +579,7 @@ export function LedeCardView({
         <div
           id={comparePanelId}
           className="nightwire-version-compare"
+          role="region"
           aria-label="Prior briefing comparison"
         >
           <div className="nightwire-version-compare-head">
