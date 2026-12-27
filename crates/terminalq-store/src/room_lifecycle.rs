@@ -28,6 +28,45 @@ use terminalq_domain::room_policy::{
 /// Default policy reason recorded on temporary room expiry tombstones and events.
 pub const DEFAULT_EXPIRY_POLICY_REASON: &str = "temporary_room_ttl_expired";
 
+/// Canonical desk-chief coordinator bot principal identifier for `Personal Desk`
+/// (`night_wire`) rooms (`PRD-09 D003`).
+pub const DEFAULT_NIGHT_WIRE_COORDINATOR_PRINCIPAL_ID: &str = "prn_atlas_bot";
+
+/// Resolves the default [`RoomReplyPolicy`] for a newly created room when no
+/// explicit override is supplied (`PRD-09 D003`).
+///
+/// - `Personal Desk` (`RoomProfile::NightWire`) rooms default to
+///   `coordinator_opt_in` bound to [`DEFAULT_NIGHT_WIRE_COORDINATOR_PRINCIPAL_ID`]
+///   (`ATLAS`) whenever that coordinator bot is part of the room's initial roster,
+///   falling back to `explicit_only` when the coordinator is absent so storage
+///   never fabricates an invalid coordinator reference.
+/// - `Shared` / `General` (`RoomProfile::General`) rooms always default to
+///   `explicit_only` regardless of which bots are in the initial roster.
+pub fn default_reply_policy_for_profile(
+    profile: RoomProfile,
+    initial_bot_principal_ids: &[PrincipalId],
+) -> RoomReplyPolicy {
+    match profile {
+        RoomProfile::NightWire => {
+            if let Some(atlas) = initial_bot_principal_ids
+                .iter()
+                .find(|id| id.as_str() == DEFAULT_NIGHT_WIRE_COORDINATOR_PRINCIPAL_ID)
+            {
+                RoomReplyPolicy::new(
+                    RoomReplyPolicyMode::CoordinatorOptIn,
+                    Some(atlas.clone()),
+                    true,
+                    true,
+                )
+                .expect("coordinator_opt_in with Some(atlas) is always valid")
+            } else {
+                RoomReplyPolicy::explicit_only(true, true)
+            }
+        }
+        RoomProfile::General => RoomReplyPolicy::explicit_only(true, true),
+    }
+}
+
 const DEFAULT_ARCHIVE_REVOKE_REASON: &str = "room_archived";
 const DEFAULT_EXPIRY_REVOKE_REASON: &str = "temporary_room_expired";
 const EXPIRED_ROOM_TITLE_PLACEHOLDER: &str = "[expired]";
@@ -258,6 +297,47 @@ impl RoomReplyPolicyRecord {
             allow_broadcast: policy.allow_broadcast(),
             allow_handoffs: policy.allow_handoffs(),
         }
+    }
+
+    /// Validates a wire-level reply policy record fail-closed into a domain [`RoomReplyPolicy`].
+    ///
+    /// Rejects missing, blank, or syntactically invalid `coordinator_principal_id`
+    /// whenever `mode == "coordinator_opt_in"`, and rejects any non-null coordinator
+    /// when `mode == "explicit_only"`.
+    pub fn try_to_domain(&self) -> Result<RoomReplyPolicy, RoomLifecycleError> {
+        let mode = match self.mode.as_str() {
+            "explicit_only" => RoomReplyPolicyMode::ExplicitOnly,
+            "coordinator_opt_in" => RoomReplyPolicyMode::CoordinatorOptIn,
+            _ => {
+                return Err(validation_error(
+                    "reply_policy.mode",
+                    "invalid_enum",
+                    "Reply policy mode must be explicit_only or coordinator_opt_in.",
+                ));
+            }
+        };
+        let coordinator = match self.coordinator_principal_id.as_deref() {
+            Some(raw) => {
+                if !is_contract_identifier(raw) {
+                    return Err(validation_error(
+                        "reply_policy.coordinator_principal_id",
+                        "invalid_identifier",
+                        "Coordinator principal identifier must match the contract identifier format.",
+                    ));
+                }
+                let parsed = PrincipalId::parse(raw).map_err(|_| {
+                    validation_error(
+                        "reply_policy.coordinator_principal_id",
+                        "invalid_identifier",
+                        "Coordinator principal identifier must match the contract identifier format.",
+                    )
+                })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+        RoomReplyPolicy::new(mode, coordinator, self.allow_broadcast, self.allow_handoffs)
+            .map_err(map_policy_validation_error)
     }
 }
 
@@ -569,7 +649,9 @@ impl RoomLifecycleStore {
             }
         }
 
-        let reply_policy = command.reply_policy.clone().unwrap_or_default();
+        let reply_policy = command.reply_policy.clone().unwrap_or_else(|| {
+            default_reply_policy_for_profile(command.profile, &command.initial_bot_principal_ids)
+        });
         if let Some(coordinator_id) = reply_policy.coordinator_principal_id() {
             if !seen_bots.contains(coordinator_id.as_str()) {
                 return Err(validation_error(
@@ -1204,6 +1286,36 @@ impl RoomLifecycleStore {
         .await?;
         tx.commit().await?;
         Ok(detail)
+    }
+
+    /// Validates a wire-level [`RoomReplyPolicyRecord`] fail-closed and applies
+    /// it via [`Self::update_room`] without altering existing room state,
+    /// revision, or durable events on any validation failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_reply_policy_record(
+        &self,
+        room_id: RoomId,
+        actor_principal_id: PrincipalId,
+        reply_policy: RoomReplyPolicyRecord,
+        expected_revision: u64,
+        expected_policy_revision: Option<u64>,
+        idempotency_key: Option<IdempotencyKey>,
+        now: String,
+    ) -> Result<RoomDetailRecord, RoomLifecycleError> {
+        let validated = reply_policy.try_to_domain()?;
+        self.update_room(UpdateRoomCommand {
+            room_id,
+            actor_principal_id,
+            title: None,
+            purpose: None,
+            reply_policy: Some(validated),
+            execution_limits: None,
+            expected_revision,
+            expected_policy_revision,
+            idempotency_key,
+            now,
+        })
+        .await
     }
 
     /// Owner-only extension of an active temporary room's expiry deadline (D006).
@@ -3033,8 +3145,8 @@ async fn ensure_active_bot_member(
     room_id: &RoomId,
     bot_id: &PrincipalId,
 ) -> Result<(), RoomLifecycleError> {
-    let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT p.kind, rmd.status \
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT p.kind, rmd.status, rmd.room_role \
          FROM room_member_details rmd \
          JOIN principals p ON p.id = rmd.principal_id \
          WHERE rmd.room_id = ? AND rmd.principal_id = ?",
@@ -3044,11 +3156,13 @@ async fn ensure_active_bot_member(
     .fetch_optional(conn)
     .await?;
     match row {
-        Some((kind, status)) if kind == "bot" && status == "active" => Ok(()),
+        Some((kind, status, role)) if kind == "bot" && status == "active" && role != "viewer" => {
+            Ok(())
+        }
         _ => Err(validation_error(
             "reply_policy.coordinator_principal_id",
             "unknown_coordinator",
-            "Coordinator principal must be an active bot member of the room.",
+            "Coordinator principal must be an active non-viewer bot member of the room.",
         )),
     }
 }
