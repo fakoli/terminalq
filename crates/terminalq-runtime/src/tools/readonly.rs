@@ -1416,10 +1416,16 @@ pub fn deterministic_calculate_manifest_spec() -> ToolManifestSpec {
                 "type": "string",
                 "enum": ["single_name_equity", "broad_market_etf", "fixed_income_etf", "cash"]
             },
-            "shares": { "type": ["integer", "null"], "minimum": 0, "maximum": u64::MAX },
+            "shares": { "type": ["number", "null"], "minimum": 0 },
             "market_value_cents": { "type": "integer", "minimum": 0, "maximum": i64::MAX },
             "last_price_cents": { "type": ["integer", "null"], "minimum": 0, "maximum": i64::MAX },
-            "change_bps": { "type": ["integer", "null"], "minimum": i64::MIN, "maximum": i64::MAX }
+            "change_bps": { "type": ["integer", "null"], "minimum": i64::MIN, "maximum": i64::MAX },
+            "cost_basis_cents": { "type": ["integer", "null"], "minimum": 0, "maximum": i64::MAX },
+            "sector": { "type": ["string", "null"], "minLength": 1, "maxLength": 120 },
+            "source_currency": { "type": ["string", "null"], "minLength": 3, "maxLength": 8 },
+            "source_market_value": { "type": ["number", "null"], "minimum": 0 },
+            "fx_rate_applied": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+            "fx_as_of": { "type": ["string", "null"], "minLength": 1, "maxLength": 32 }
         }
     });
 
