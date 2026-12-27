@@ -1519,7 +1519,6 @@ async fn worker_panic_drains_siblings_cleans_sqlite_state_and_unblocks_next_fifo
 // ============================================================================
 
 struct DetachedTimeoutWorkerExecutor {
-    worker_started: Arc<Notify>,
     harness_cancelled: Arc<std::sync::atomic::AtomicBool>,
     worker_cancelled: Arc<std::sync::atomic::AtomicBool>,
     detached_stopped: Arc<Notify>,
@@ -1532,7 +1531,6 @@ impl ScheduledBotExecutor for DetachedTimeoutWorkerExecutor {
         ctx: IsolatedRunContext,
         lifecycle: RunLifecycleHandle,
     ) -> BoxedExecutionFuture {
-        let worker_started = Arc::clone(&self.worker_started);
         let harness_cancelled = Arc::clone(&self.harness_cancelled);
         let worker_cancelled = Arc::clone(&self.worker_cancelled);
         let detached_stopped = Arc::clone(&self.detached_stopped);
@@ -1546,7 +1544,6 @@ impl ScheduledBotExecutor for DetachedTimeoutWorkerExecutor {
             let mut cancel_token = lifecycle.cancel_token();
             let worker_token = lifecycle.worker_cancel_token();
             tokio::spawn(async move {
-                worker_started.notify_one();
                 let _reason = cancel_token.cancelled().await;
                 harness_cancelled.store(true, Ordering::SeqCst);
                 if worker_token.is_cancelled() {
@@ -1586,7 +1583,6 @@ async fn timeout_actively_cancels_detached_worker_and_fences_stale_writes_by_gen
     .await;
     let turn_id = msg.turn.as_ref().unwrap().turn_id.clone();
 
-    let worker_started = Arc::new(Notify::new());
     let harness_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let detached_stopped = Arc::new(Notify::new());
@@ -1596,7 +1592,6 @@ async fn timeout_actively_cancels_detached_worker_and_fences_stale_writes_by_gen
         fixture.turns.clone(),
         RevocationBus::new(),
         Arc::new(DetachedTimeoutWorkerExecutor {
-            worker_started: Arc::clone(&worker_started),
             harness_cancelled: Arc::clone(&harness_cancelled),
             worker_cancelled: Arc::clone(&worker_cancelled),
             detached_stopped: Arc::clone(&detached_stopped),

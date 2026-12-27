@@ -1165,3 +1165,86 @@ fn hung_os_keyring_command_times_out_promptly_and_unblocks_concurrent_revoke_bin
         "timeout error must never leak secret material"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn orphaned_descendant_holding_pipe_and_oversized_stdout_fail_closed() {
+    use std::time::{Duration, Instant};
+    use terminalq_runtime::os_keyring::MAX_KEYCHAIN_OUTPUT_BYTES;
+
+    // 1. F6: Child exits (or times out) while a detached background descendant
+    //    outside its process group holds stdout open past the grace window ->
+    //    runner returns CommandSpawnError::TimedOut promptly instead of hanging
+    //    forever in `.join()`.
+    let bounded_runner = ProcessKeychainRunner::with_timeout(Duration::from_millis(120));
+    let detached_pipe_spec = KeychainCommandSpec {
+        program: "/bin/sh".to_string(),
+        args: vec![
+            "-c".to_string(),
+            // Prefer `setsid` when available so the sleeper lives in its own
+            // session/process group, falling back to a background subshell.
+            "(command -v setsid >/dev/null 2>&1 && setsid /bin/sh -c 'sleep 2' &) || (sleep 2 &); exit 0"
+                .to_string(),
+        ],
+        env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+        stdin_payload: None,
+    };
+    let start = Instant::now();
+    let detached_res = bounded_runner.run(&detached_pipe_spec);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "runner must not block waiting on orphaned descendant holding pipe open, elapsed={elapsed:?}"
+    );
+    // When setsid detached the sleeper outside the process group, pipe drain
+    // times out fail-closed; when setsid is unavailable, kill_process_group
+    // reaps it promptly. Either way it never hangs!
+    if let Err(err) = detached_res {
+        assert_eq!(err, CommandSpawnError::TimedOut);
+    }
+
+    // 2. F10: Oversized keychain stdout (> MAX_KEYCHAIN_OUTPUT_BYTES) must fail
+    //    closed with OutputTruncated -> StoreUnavailableReason::InvalidOutput
+    //    instead of returning a silently truncated secret value!
+    let oversized_runner = ProcessKeychainRunner::with_timeout(Duration::from_secs(5));
+    let oversized_bytes = MAX_KEYCHAIN_OUTPUT_BYTES + 8_192;
+    let oversized_spec = KeychainCommandSpec {
+        program: "/bin/sh".to_string(),
+        args: vec![
+            "-c".to_string(),
+            format!("head -c {oversized_bytes} /dev/zero | tr '\\0' 'A'"),
+        ],
+        env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+        stdin_payload: None,
+    };
+    let trunc_err = oversized_runner
+        .run(&oversized_spec)
+        .expect_err("oversized keychain stdout must fail closed");
+    assert_eq!(trunc_err, CommandSpawnError::OutputTruncated);
+
+    // Verify OsKeyringClient maps OutputTruncated -> StoreUnavailableReason::InvalidOutput.
+    struct TruncatingRunner;
+    impl KeychainCommandRunner for TruncatingRunner {
+        fn run(
+            &self,
+            _spec: &KeychainCommandSpec,
+        ) -> Result<KeychainCommandOutput, CommandSpawnError> {
+            Err(CommandSpawnError::OutputTruncated)
+        }
+    }
+    let client = OsKeyringClient::with_runner(
+        KeychainBackendKind::LinuxSecretTool,
+        Arc::new(TruncatingRunner),
+    );
+    let resolve_err = client
+        .resolve(&principal("prn_alice"), &vault_ref("vlt_oversized_01"))
+        .expect_err("truncated lookup must fail closed");
+    assert!(matches!(
+        resolve_err,
+        BrokerError::StoreUnavailable {
+            backend: KeychainBackendKind::LinuxSecretTool,
+            reason: StoreUnavailableReason::InvalidOutput,
+            ..
+        }
+    ));
+}

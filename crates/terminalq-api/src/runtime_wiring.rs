@@ -7,10 +7,12 @@
 //! - `TurnScheduler` executing turns through `RunExecutor`, `ContextAssembler`,
 //!   `ToolBroker`, `ReadOnlyToolSuite`/`ReadOnlySuiteWorker`,
 //!   `SyntheticHarnessAdapter` / opt-in `LocalAnvilAdapter`, and live
-//!   `RuntimeCancellationRegistry` harness/worker handle registration,
+//!   `RuntimeCancellationRegistry` harness/worker handle registration with
+//!   synchronous cancellation propagation,
 //! - Bounded background lifecycle maintenance sweeps (temporary-room expiry
 //!   purges, resumable `PurgeWorker`, and `idempotency_records` TTL pruning)
-//!   with cooperative yielding and graceful `watch`-channel shutdown.
+//!   with cooperative yielding, sanitized failure telemetry, and graceful
+//!   `watch`-channel shutdown.
 
 #![forbid(unsafe_code)]
 
@@ -21,19 +23,18 @@ use crate::server::ServerError;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::json;
 use sqlx::SqlitePool;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 use terminalq_domain::approval::DisclosureAudience;
 use terminalq_domain::bot::{
-    BotCapability, BotDefinition, BotDefinitionSpec, BotId, BotOutputType, BotVersion,
-    DEFAULT_LOCAL_ENDPOINT_ID, HarnessId, ModelSelection, ProcessingDestination, ProcessingPolicy,
-    RoomBotGrants, ToolId, ToolVersion,
+    BotCapability, BotDefinition, BotId, BotOutputType, BotVersion, DEFAULT_LOCAL_ENDPOINT_ID,
+    HarnessId, ModelSelection, RoomBotGrants, ToolId, ToolVersion,
 };
 use terminalq_domain::bot_run::{
-    BotRunId, CancellationScope, ExecutionGeneration, MAX_RUN_TIME_BUDGET_MS, TurnBudget, TurnId,
+    BotRunId, ExecutionGeneration, MAX_RUN_TIME_BUDGET_MS, TurnBudget, TurnId,
 };
 use terminalq_domain::identity::{Principal, PrincipalId, PrincipalKind};
 use terminalq_domain::ids::Revision;
@@ -47,13 +48,16 @@ use terminalq_runtime::context::{ContextAssembler, EmptyMemoryQueryProvider};
 use terminalq_runtime::execution::{
     AuthorizedEvidence, CompletionPolicy, CompletionPolicyConfig, ExecutionPlan, OutputValidator,
     RoomCompletionProfile, RunExecutionError, RunExecutionRequest, RunExecutionStores, RunExecutor,
-    StoreApprovalVerifier,
+    StoreApprovalVerifier, ValidationPolicy,
 };
 use terminalq_runtime::harness::{
-    DEFAULT_LOCAL_ANVIL_HARNESS_ID, DEFAULT_SYNTHETIC_ENDPOINT_ID, DEFAULT_SYNTHETIC_HARNESS_ID,
-    ExecutionRestrictions, HarnessAdapter, LocalAnvilAdapter, LocalAnvilConfig, SyntheticClock,
-    SyntheticHarnessAdapter, SyntheticHarnessConfig, SyntheticIdGenerator,
-    SyntheticScriptedResponse, default_synthetic_model,
+    BoxFuture, DEFAULT_LOCAL_ANVIL_HARNESS_ID, DEFAULT_SYNTHETIC_ENDPOINT_ID,
+    DEFAULT_SYNTHETIC_HARNESS_ID, ExecutionRestrictions, HarnessAdapter, HarnessCancelHandle,
+    HarnessCapabilities, HarnessExecutionHandle, HarnessExecutionRequest, HarnessHealth,
+    HarnessStartError, HarnessVersion, LocalAnvilAdapter, LocalAnvilConfig,
+    RestrictionVerification, RestrictionViolation, SyntheticClock, SyntheticHarnessAdapter,
+    SyntheticHarnessConfig, SyntheticIdGenerator, SyntheticScriptedResponse, TerminalOutcomeDetail,
+    default_synthetic_model, outcome_channel,
 };
 use terminalq_runtime::revocation_bus::RevocationBus;
 use terminalq_runtime::scheduler::{
@@ -71,7 +75,7 @@ use terminalq_runtime::tools::{
 };
 use terminalq_store::approvals::ApprovalStore;
 use terminalq_store::bot_runs::{
-    BotRunStore, BotRunStoreError, CancelScopeCommand, CreateRootRunCommand, EventCauseKind,
+    BotRunStore, BotRunStoreError, CreateRootRunCommand, EventCauseKind,
     ExecutionMode as StoreExecutionMode,
 };
 use terminalq_store::deletion_journal::{PrivacyJournal, PurgeWorker};
@@ -85,11 +89,13 @@ use terminalq_store::run_recovery::{
 use terminalq_store::runtime_audit::RuntimeAuditStore;
 use terminalq_store::runtime_bots::{
     ProcessingDestinationKind, ProcessingDestinationRecord, ProcessingPolicyRecord,
-    RegisterBotCommand, RuntimeBotStore, RuntimeBotStoreError, UpsertBotRoomGrantCommand,
+    RegisterBotCommand, RuntimeBotStore, RuntimeBotStoreError, StoredBotRoomGrant,
+    UpsertBotRoomGrantCommand,
 };
 use terminalq_store::tool_calls::ToolCallStore;
 use terminalq_store::turns::{
     MissingContributionReason, RoomBotRunStatus, SettleTurnCommand, TerminateRunCommand, TurnStore,
+    TurnStoreError,
 };
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -109,6 +115,9 @@ pub const DEFAULT_MAX_EXPIRED_ROOMS_PER_TICK: usize = 16;
 /// (`4` complete 7-surface deletion jobs per tick).
 pub const DEFAULT_MAX_PURGE_SURFACES_PER_TICK: usize = 28;
 
+/// Default maximum `PurgeWorker` jobs inspected per maintenance tick.
+pub const DEFAULT_MAX_PURGE_JOBS_PER_TICK: usize = 8;
+
 /// Default retention window for `idempotency_records` before background pruning.
 pub const DEFAULT_IDEMPOTENCY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -119,12 +128,23 @@ pub const DEFAULT_MAX_IDEMPOTENCY_PRUNES_PER_TICK: usize = 256;
 /// before falling back to abort.
 const SHUTDOWN_JOIN_GRACE: Duration = Duration::from_secs(2);
 
-/// Deterministic evidence identifier used for bounded room-context grounding.
+/// Deterministic evidence identifier used strictly for synthetic room-context grounding.
 const ROOM_CONTEXT_EVIDENCE_ID: &str = "ev_room_context";
 
 /// Fixed UTC baseline used for deterministic synthetic adapter/tool timestamps.
 const SYNTHETIC_EPOCH_MS: u64 = 1_768_035_600_000;
 const SYNTHETIC_EPOCH_RFC3339: &str = "2026-01-10T09:00:00Z";
+
+// Sanitized room-visible failure detail messages (never expose internal SQL,
+// table names, file paths, or backend diagnostics in room state/SSE).
+const SAFE_ERR_INVALID_PARAMS: &str = "Bot run parameters failed validation.";
+const SAFE_ERR_STORAGE_UNAVAILABLE: &str = "Runtime storage is temporarily unavailable.";
+const SAFE_ERR_BOT_CONFIG_UNAVAILABLE: &str =
+    "Bot runtime configuration or room grant is unavailable.";
+const SAFE_ERR_NO_ROOM_GRANT: &str = "Bot does not have an active room grant.";
+const SAFE_ERR_EXECUTION_FAILED: &str = "Bot run execution failed.";
+const SAFE_ERR_HARNESS_UNAVAILABLE: &str = "Runtime harness is unavailable.";
+const SAFE_ERR_LIVE_NOT_CONFIGURED: &str = "Live local runtime adapter is not configured.";
 
 /// Configuration for the supervised lifecycle maintenance background worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +152,7 @@ pub struct LifecycleMaintenanceConfig {
     pub sweep_interval: Duration,
     pub max_expired_rooms_per_tick: usize,
     pub max_purge_surfaces_per_tick: usize,
+    pub max_purge_jobs_per_tick: usize,
     pub idempotency_ttl: Duration,
     pub max_idempotency_prunes_per_tick: usize,
 }
@@ -142,19 +163,24 @@ impl Default for LifecycleMaintenanceConfig {
             sweep_interval: DEFAULT_MAINTENANCE_SWEEP_INTERVAL,
             max_expired_rooms_per_tick: DEFAULT_MAX_EXPIRED_ROOMS_PER_TICK,
             max_purge_surfaces_per_tick: DEFAULT_MAX_PURGE_SURFACES_PER_TICK,
+            max_purge_jobs_per_tick: DEFAULT_MAX_PURGE_JOBS_PER_TICK,
             idempotency_ttl: DEFAULT_IDEMPOTENCY_TTL,
             max_idempotency_prunes_per_tick: DEFAULT_MAX_IDEMPOTENCY_PRUNES_PER_TICK,
         }
     }
 }
 
-/// Summary of work performed during a single bounded lifecycle maintenance tick.
+/// Summary of work and sanitized per-phase error telemetry captured during a
+/// single bounded lifecycle maintenance tick (`F8`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MaintenanceTickReport {
     pub expired_rooms_purged: usize,
+    pub expiry_errors: usize,
     pub purge_jobs_completed: usize,
     pub purge_surfaces_executed: usize,
+    pub purge_error: Option<String>,
     pub idempotency_records_pruned: usize,
+    pub idempotency_error: Option<String>,
 }
 
 /// Runs startup restart recovery once after acquiring store ownership and before
@@ -163,7 +189,8 @@ pub struct MaintenanceTickReport {
 ///    `tool_calls`, and stale `bot_run_leases` transition atomically to
 ///    `interrupted`/`uncertain` with incremented `execution_generation`.
 /// 2. Reconciles any pre-existing `running` or `awaiting_approval` rows in
-///    `room_bot_runs` so crashed runs never block per-bot room FIFO slots.
+///    `room_bot_runs` so crashed runs never block per-bot room FIFO slots,
+///    propagating unexpected storage/transaction failures fail-closed (`F3`).
 pub async fn run_startup_recovery(
     pool: &SqlitePool,
     recovered_at: &str,
@@ -208,15 +235,20 @@ async fn reconcile_interrupted_room_runs(
     let mut touched_turns: BTreeSet<(String, String)> = BTreeSet::new();
 
     for (raw_room_id, turn_id, run_id, generation) in active_room_runs {
-        let Ok(room_id) = RoomId::parse(&raw_room_id) else {
-            continue;
-        };
-        let expected_generation = u64::try_from(generation).ok();
-        let _ = turn_store
+        let room_id = RoomId::parse(&raw_room_id).map_err(|_| ServerError::Store {
+            message: "invalid room_id encountered during startup room-run reconciliation"
+                .to_owned(),
+        })?;
+        let expected_generation = u64::try_from(generation).map_err(|_| ServerError::Store {
+            message: "invalid execution_generation encountered during startup room-run recovery"
+                .to_owned(),
+        })?;
+
+        match turn_store
             .terminate_run(TerminateRunCommand {
-                room_id: room_id.clone(),
+                room_id,
                 run_id,
-                expected_execution_generation: expected_generation,
+                expected_execution_generation: Some(expected_generation),
                 terminal_status: RoomBotRunStatus::Failed,
                 reason: MissingContributionReason::Failed,
                 detail: "Run was interrupted by a server restart before completion.".to_owned(),
@@ -225,21 +257,48 @@ async fn reconcile_interrupted_room_runs(
                 elapsed_ms: 0,
                 now: recovered_at.to_owned(),
             })
-            .await;
-        touched_turns.insert((raw_room_id, turn_id));
+            .await
+        {
+            Ok(_) => {
+                touched_turns.insert((raw_room_id, turn_id));
+            }
+            Err(
+                TurnStoreError::IllegalStateTransition { .. }
+                | TurnStoreError::StaleExecutionGeneration { .. }
+                | TurnStoreError::NotFound,
+            ) => {}
+            Err(error) => {
+                return Err(ServerError::Store {
+                    message: format!(
+                        "cannot reconcile interrupted room bot run on startup: {error}"
+                    ),
+                });
+            }
+        }
     }
 
     for (raw_room_id, turn_id) in touched_turns {
-        let Ok(room_id) = RoomId::parse(&raw_room_id) else {
-            continue;
-        };
-        let _ = turn_store
+        let room_id = RoomId::parse(&raw_room_id).map_err(|_| ServerError::Store {
+            message: "invalid room_id encountered during startup turn settlement".to_owned(),
+        })?;
+        match turn_store
             .settle_turn(SettleTurnCommand {
                 room_id,
                 turn_id,
                 now: recovered_at.to_owned(),
             })
-            .await;
+            .await
+        {
+            Ok(_) => {}
+            // Expected when a turn still has another queued sibling run or was
+            // already settled concurrently.
+            Err(TurnStoreError::IllegalStateTransition { .. } | TurnStoreError::NotFound) => {}
+            Err(error) => {
+                return Err(ServerError::Store {
+                    message: format!("cannot settle reconciled room turn on startup: {error}"),
+                });
+            }
+        }
     }
 
     Ok(())
@@ -247,8 +306,12 @@ async fn reconcile_interrupted_room_runs(
 
 /// Executes one bounded lifecycle maintenance sweep across:
 /// - Expired temporary rooms (capped at `config.max_expired_rooms_per_tick`),
-/// - Pending deletion jobs via `PurgeWorker` (capped at `config.max_purge_surfaces_per_tick`),
+/// - Pending deletion jobs via `PurgeWorker` (capped at `config.max_purge_jobs_per_tick`
+///   and `config.max_purge_surfaces_per_tick`),
 /// - Expired `idempotency_records` (capped at `config.max_idempotency_prunes_per_tick`).
+///
+/// Phases execute independently and record sanitized per-phase failure telemetry
+/// on [`MaintenanceTickReport`] rather than silently discarding errors (`F8`).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_maintenance_tick(
     pool: &SqlitePool,
@@ -268,7 +331,7 @@ pub async fn run_maintenance_tick(
     }
 
     // 1. Bounded temporary-room expiry sweep.
-    report.expired_rooms_purged = sweep_expired_temporary_rooms_bounded(
+    let (expired_purged, expiry_errors) = sweep_expired_temporary_rooms_bounded(
         pool,
         cancellation_registry,
         dispatcher,
@@ -278,30 +341,42 @@ pub async fn run_maintenance_tick(
         shutdown_rx,
     )
     .await;
+    report.expired_rooms_purged = expired_purged;
+    report.expiry_errors = expiry_errors;
 
     if *shutdown_rx.borrow() {
         return report;
     }
     tokio::task::yield_now().await;
 
-    // 2. Bounded resumable PurgeWorker sweep across all 7 purge surfaces.
+    // 2. Bounded resumable PurgeWorker sweep across all 7 purge surfaces (`F9`).
     if let Some(journal) = privacy_journal {
-        let max_surfaces = config.max_purge_surfaces_per_tick.max(1);
         let worker = PurgeWorker::new(pool.clone(), journal.clone(), policy_mode)
-            .with_max_surfaces_per_run(max_surfaces);
-        if let Ok(purge_report) = worker.run_once(&now_rfc3339).await {
-            let surfaces_executed: usize = purge_report
-                .jobs
-                .iter()
-                .map(|job| job.surfaces_processed_this_run.len())
-                .sum();
-            let completed = usize::try_from(purge_report.completed_jobs).unwrap_or(usize::MAX);
-            report.purge_jobs_completed = completed;
-            report.purge_surfaces_executed = surfaces_executed;
-            if completed > 0 || surfaces_executed > 0 {
-                dispatcher.wake();
+            .with_max_surfaces_per_run(config.max_purge_surfaces_per_tick)
+            .with_max_jobs_per_run(config.max_purge_jobs_per_tick);
+        match worker.run_once(&now_rfc3339).await {
+            Ok(purge_report) => {
+                let surfaces_executed: usize = purge_report
+                    .jobs
+                    .iter()
+                    .map(|job| job.surfaces_processed_this_run.len())
+                    .sum();
+                let completed = usize::try_from(purge_report.completed_jobs).unwrap_or(usize::MAX);
+                report.purge_jobs_completed = completed;
+                report.purge_surfaces_executed = surfaces_executed;
+                if purge_report.failed_jobs > 0 {
+                    report.purge_error = Some("purge_job_surface_failed".to_owned());
+                }
+                if completed > 0 || surfaces_executed > 0 {
+                    dispatcher.wake();
+                }
+            }
+            Err(_) => {
+                report.purge_error = Some("purge_worker_unavailable".to_owned());
             }
         }
+    } else if config.max_purge_surfaces_per_tick > 0 && config.max_purge_jobs_per_tick > 0 {
+        report.purge_error = Some("privacy_journal_unavailable".to_owned());
     }
 
     if *shutdown_rx.borrow() {
@@ -310,13 +385,17 @@ pub async fn run_maintenance_tick(
     tokio::task::yield_now().await;
 
     // 3. Bounded idempotency_records TTL pruning.
-    report.idempotency_records_pruned = prune_expired_idempotency_records(
+    match prune_expired_idempotency_records(
         pool,
         now_dt,
         config.idempotency_ttl,
         config.max_idempotency_prunes_per_tick,
     )
-    .await;
+    .await
+    {
+        Ok(pruned) => report.idempotency_records_pruned = pruned,
+        Err(code) => report.idempotency_error = Some(code.to_owned()),
+    }
 
     report
 }
@@ -329,9 +408,9 @@ async fn sweep_expired_temporary_rooms_bounded(
     now_dt: DateTime<Utc>,
     now_rfc3339: &str,
     shutdown_rx: &watch::Receiver<bool>,
-) -> usize {
+) -> (usize, usize) {
     if max_rooms_per_tick == 0 {
-        return 0;
+        return (0, 0);
     }
 
     // Inspect a bounded candidate window ordered by earliest expiration so one
@@ -354,11 +433,12 @@ async fn sweep_expired_temporary_rooms_bounded(
     .await
     {
         Ok(rows) => rows,
-        Err(_) => return 0,
+        Err(_) => return (0, 1),
     };
 
     let lifecycle = RoomLifecycleStore::new(pool.clone());
     let mut purged_count = 0usize;
+    let mut error_count = 0usize;
 
     for (raw_room_id, status_str, expires_at, tombstone_expired_at) in candidates {
         if *shutdown_rx.borrow() || purged_count >= max_rooms_per_tick {
@@ -373,12 +453,14 @@ async fn sweep_expired_temporary_rooms_bounded(
             continue;
         };
         let Ok(deadline_dt) = DateTime::parse_from_rfc3339(deadline_raw) else {
+            error_count = error_count.saturating_add(1);
             continue;
         };
         if deadline_dt.with_timezone(&Utc) > now_dt {
             continue;
         }
         let Ok(room_id) = RoomId::parse(&raw_room_id) else {
+            error_count = error_count.saturating_add(1);
             continue;
         };
 
@@ -400,8 +482,11 @@ async fn sweep_expired_temporary_rooms_bounded(
                 }
                 dispatcher.wake();
             }
+            // Concurrent promotion/archive/renewal/already-purged race is benign.
             Err(RoomLifecycleError::Conflict { .. } | RoomLifecycleError::NotFound) => {}
-            Err(_) => {}
+            Err(_) => {
+                error_count = error_count.saturating_add(1);
+            }
         }
 
         // Cooperatively yield between rooms so concurrent API requests keep
@@ -409,7 +494,7 @@ async fn sweep_expired_temporary_rooms_bounded(
         tokio::task::yield_now().await;
     }
 
-    purged_count
+    (purged_count, error_count)
 }
 
 async fn prune_expired_idempotency_records(
@@ -417,9 +502,9 @@ async fn prune_expired_idempotency_records(
     now_dt: DateTime<Utc>,
     ttl: Duration,
     max_prunes_per_tick: usize,
-) -> usize {
+) -> Result<usize, &'static str> {
     if max_prunes_per_tick == 0 {
-        return 0;
+        return Ok(0);
     }
 
     let chrono_ttl =
@@ -427,16 +512,13 @@ async fn prune_expired_idempotency_records(
     let cutoff = now_dt - chrono_ttl;
     let scan_limit = i64::try_from(max_prunes_per_tick.saturating_mul(2)).unwrap_or(512);
 
-    let rows: Vec<(i64, String)> = match sqlx::query_as(
+    let rows: Vec<(i64, String)> = sqlx::query_as(
         "SELECT rowid, created_at FROM idempotency_records ORDER BY created_at ASC LIMIT ?",
     )
     .bind(scan_limit)
     .fetch_all(pool)
     .await
-    {
-        Ok(rows) => rows,
-        Err(_) => return 0,
-    };
+    .map_err(|_| "idempotency_query_failed")?;
 
     let mut expired_rowids = Vec::new();
     for (rowid, created_at) in rows {
@@ -452,26 +534,161 @@ async fn prune_expired_idempotency_records(
     }
 
     if expired_rowids.is_empty() {
-        return 0;
+        return Ok(0);
     }
 
-    let Ok(mut tx) = pool.begin_with("BEGIN IMMEDIATE").await else {
-        return 0;
-    };
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| "idempotency_tx_begin_failed")?;
     let mut deleted = 0usize;
     for rowid in expired_rowids {
-        if let Ok(res) = sqlx::query("DELETE FROM idempotency_records WHERE rowid = ?")
+        let res = sqlx::query("DELETE FROM idempotency_records WHERE rowid = ?")
             .bind(rowid)
             .execute(&mut *tx)
             .await
-        {
-            deleted = deleted.saturating_add(usize::try_from(res.rows_affected()).unwrap_or(0));
+            .map_err(|_| "idempotency_delete_failed")?;
+        deleted = deleted.saturating_add(usize::try_from(res.rows_affected()).unwrap_or(0));
+    }
+    tx.commit()
+        .await
+        .map_err(|_| "idempotency_tx_commit_failed")?;
+    Ok(deleted)
+}
+
+// ============================================================================
+// LinkedCancelHarnessAdapter: Synchronous cancel propagation into live harness
+// ============================================================================
+
+/// Shared map linking active scheduled `BotRunId`s to their scheduler-owned
+/// parent [`HarnessCancelHandle`] so `start()` synchronously attaches the real
+/// adapter cancel handle (`F4`).
+type RunCancelLinkMap = Arc<Mutex<HashMap<BotRunId, HarnessCancelHandle>>>;
+
+struct LinkedCancelHarnessAdapter {
+    inner: Arc<dyn HarnessAdapter>,
+    run_cancels: RunCancelLinkMap,
+    normalize_local_anvil_payload: bool,
+}
+
+impl LinkedCancelHarnessAdapter {
+    fn new(
+        inner: Arc<dyn HarnessAdapter>,
+        run_cancels: RunCancelLinkMap,
+        normalize_local_anvil_payload: bool,
+    ) -> Self {
+        Self {
+            inner,
+            run_cancels,
+            normalize_local_anvil_payload,
         }
     }
-    if tx.commit().await.is_ok() {
-        deleted
-    } else {
-        0
+}
+
+/// Adapts `LocalAnvilAdapter`'s strict OpenAI JSON schema (`observations`,
+/// `interpretations`, `citations` as `array<string> | null`) to the
+/// `StructuredBotDraft` wire shape expected by `OutputValidator` without
+/// fabricating any observations or tool evidence.
+fn normalize_local_anvil_contribution_payload(payload: &mut serde_json::Value) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    for field in ["observations", "interpretations", "citations"] {
+        if let Some(val) = obj.get_mut(field) {
+            if val.is_null() {
+                *val = serde_json::Value::Array(Vec::new());
+            }
+        }
+    }
+    if let Some(serde_json::Value::Array(items)) = obj.get_mut("interpretations") {
+        for item in items.iter_mut() {
+            if let Some(text) = item.as_str() {
+                *item = json!({
+                    "text": text,
+                    "supporting_evidence_ids": [],
+                    "based_on_observations": []
+                });
+            }
+        }
+    }
+}
+
+impl HarnessAdapter for LinkedCancelHarnessAdapter {
+    fn id(&self) -> &HarnessId {
+        self.inner.id()
+    }
+
+    fn version(&self) -> &HarnessVersion {
+        self.inner.version()
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn verify_restrictions(
+        &self,
+        restrictions: &ExecutionRestrictions,
+    ) -> Result<RestrictionVerification, RestrictionViolation> {
+        self.inner.verify_restrictions(restrictions)
+    }
+
+    fn health(&self) -> BoxFuture<'_, HarnessHealth> {
+        self.inner.health()
+    }
+
+    fn start(
+        &self,
+        request: HarnessExecutionRequest,
+    ) -> BoxFuture<'_, Result<HarnessExecutionHandle, HarnessStartError>> {
+        let run_id = request.run_id.clone();
+        let run_cancels = Arc::clone(&self.run_cancels);
+        let normalize = self.normalize_local_anvil_payload;
+        let start_fut = self.inner.start(request);
+        Box::pin(async move {
+            let mut handle = start_fut.await?;
+            let parent = run_cancels
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(&run_id).cloned());
+            if let Some(parent_cancel) = parent {
+                parent_cancel.link_child(handle.cancel.clone());
+            }
+            if normalize {
+                let (out_tx, out_rx) = outcome_channel(
+                    handle.run_id.clone(),
+                    handle.execution_generation,
+                    handle.versions.clone(),
+                );
+                let inner_outcome = handle.outcome;
+                tokio::spawn(async move {
+                    let mut terminal = inner_outcome.wait().await;
+                    if let TerminalOutcomeDetail::Completed {
+                        output_type: BotOutputType::Contribution,
+                        ref mut payload,
+                    } = terminal.detail
+                    {
+                        normalize_local_anvil_contribution_payload(payload);
+                    }
+                    let _ = out_tx.send(terminal);
+                });
+                handle.outcome = out_rx;
+            }
+            Ok(handle)
+        })
+    }
+}
+
+struct RunCancelLinkGuard {
+    run_cancels: RunCancelLinkMap,
+    run_id: BotRunId,
+}
+
+impl Drop for RunCancelLinkGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.run_cancels.lock() {
+            guard.remove(&self.run_id);
+        }
     }
 }
 
@@ -486,17 +703,19 @@ async fn prune_expired_idempotency_records(
 /// registered), `ToolBroker` + `ReadOnlySuiteWorker` + `StoreApprovalVerifier`,
 /// `SyntheticHarnessAdapter` (synthetic mode) or opt-in `LocalAnvilAdapter`
 /// (live mode), `OutputValidator`, `CompletionPolicy`, `RunExecutor`, and live
-/// `RuntimeCancellationRegistry` registration/unregistration.
+/// `RuntimeCancellationRegistry` registration/unregistration with synchronous
+/// harness cancellation propagation.
 pub struct ServerRuntimeExecutor {
     pool: SqlitePool,
     mode: Mode,
     revocation_bus: Arc<RevocationBus>,
     cancellation_registry: RuntimeCancellationRegistry,
+    run_cancels: RunCancelLinkMap,
     run_executor: Option<Arc<RunExecutor>>,
     harness_id: HarnessId,
     default_model: ModelSelection,
     local_endpoint_id: String,
-    unavailable_reason: Option<String>,
+    unavailable_reason: Option<&'static str>,
 }
 
 impl fmt::Debug for ServerRuntimeExecutor {
@@ -585,6 +804,8 @@ impl ServerRuntimeExecutor {
             )),
         };
 
+        let run_cancels: RunCancelLinkMap = Arc::new(Mutex::new(HashMap::new()));
+
         match mode {
             Mode::Synthetic => {
                 let default_payload = json!({
@@ -610,9 +831,14 @@ impl ServerRuntimeExecutor {
                     SyntheticClock::stepped(SYNTHETIC_EPOCH_MS, 50).expect("valid synthetic clock");
                 let config = SyntheticHarnessConfig::new(clock, SyntheticIdGenerator::default())
                     .with_default_response(default_response);
-                let harness: Arc<dyn HarnessAdapter> = Arc::new(
+                let inner_harness: Arc<dyn HarnessAdapter> = Arc::new(
                     SyntheticHarnessAdapter::new(config).expect("valid synthetic harness adapter"),
                 );
+                let harness: Arc<dyn HarnessAdapter> = Arc::new(LinkedCancelHarnessAdapter::new(
+                    inner_harness,
+                    Arc::clone(&run_cancels),
+                    false,
+                ));
                 let executor = RunExecutor::new(
                     context_assembler,
                     shared_registry,
@@ -627,6 +853,7 @@ impl ServerRuntimeExecutor {
                     mode,
                     revocation_bus,
                     cancellation_registry,
+                    run_cancels,
                     run_executor: Some(Arc::new(executor)),
                     harness_id: HarnessId::parse(DEFAULT_SYNTHETIC_HARNESS_ID)
                         .expect("valid synthetic harness id"),
@@ -645,13 +872,27 @@ impl ServerRuntimeExecutor {
                     let config = LocalAnvilConfig::loopback(endpoint_url);
                     match LocalAnvilAdapter::new(config) {
                         Ok(adapter) => {
-                            let harness: Arc<dyn HarnessAdapter> = Arc::new(adapter);
+                            let inner_harness: Arc<dyn HarnessAdapter> = Arc::new(adapter);
+                            let harness: Arc<dyn HarnessAdapter> =
+                                Arc::new(LinkedCancelHarnessAdapter::new(
+                                    inner_harness,
+                                    Arc::clone(&run_cancels),
+                                    true,
+                                ));
+                            // Live mode never fabricates synthetic `document_retrieve`/`CacheHit`
+                            // tool evidence for plain room-context turns (`F5`), while still
+                            // strictly enforcing grounding for any observations, numerical claims,
+                            // conflicts, and dissent links.
+                            let live_validator = OutputValidator::new(ValidationPolicy {
+                                require_observation_interpretation_separation: false,
+                                ..ValidationPolicy::default()
+                            });
                             let executor = RunExecutor::new(
                                 context_assembler,
                                 shared_registry,
                                 tool_broker,
                                 harness,
-                                OutputValidator::default(),
+                                live_validator,
                                 CompletionPolicy::new(CompletionPolicyConfig::default()),
                                 stores,
                             );
@@ -660,6 +901,7 @@ impl ServerRuntimeExecutor {
                                 mode,
                                 revocation_bus,
                                 cancellation_registry,
+                                run_cancels,
                                 run_executor: Some(Arc::new(executor)),
                                 harness_id,
                                 default_model,
@@ -667,18 +909,17 @@ impl ServerRuntimeExecutor {
                                 unavailable_reason: None,
                             }
                         }
-                        Err(err) => Self {
+                        Err(_) => Self {
                             pool,
                             mode,
                             revocation_bus,
                             cancellation_registry,
+                            run_cancels,
                             run_executor: None,
                             harness_id,
                             default_model,
                             local_endpoint_id: DEFAULT_LOCAL_ENDPOINT_ID.to_owned(),
-                            unavailable_reason: Some(format!(
-                                "local Anvil adapter configuration rejected: {err}"
-                            )),
+                            unavailable_reason: Some(SAFE_ERR_LIVE_NOT_CONFIGURED),
                         },
                     }
                 } else {
@@ -687,14 +928,12 @@ impl ServerRuntimeExecutor {
                         mode,
                         revocation_bus,
                         cancellation_registry,
+                        run_cancels,
                         run_executor: None,
                         harness_id,
                         default_model,
                         local_endpoint_id: DEFAULT_LOCAL_ENDPOINT_ID.to_owned(),
-                        unavailable_reason: Some(
-                            "live mode requires an explicitly configured local Anvil loopback endpoint"
-                                .to_owned(),
-                        ),
+                        unavailable_reason: Some(SAFE_ERR_LIVE_NOT_CONFIGURED),
                     }
                 }
             }
@@ -709,7 +948,7 @@ impl ServerRuntimeExecutor {
         let Ok(run_id) = BotRunId::parse(&ctx.run_id) else {
             return BotExecutionOutcome::Failed {
                 reason: MissingContributionReason::Failed,
-                detail: "invalid bot run identifier".to_owned(),
+                detail: SAFE_ERR_INVALID_PARAMS.to_owned(),
                 tool_calls_used: 0,
                 tokens_used: 0,
             };
@@ -717,7 +956,7 @@ impl ServerRuntimeExecutor {
         let Ok(turn_id) = TurnId::parse(&ctx.turn_id) else {
             return BotExecutionOutcome::Failed {
                 reason: MissingContributionReason::Failed,
-                detail: "invalid turn identifier".to_owned(),
+                detail: SAFE_ERR_INVALID_PARAMS.to_owned(),
                 tool_calls_used: 0,
                 tokens_used: 0,
             };
@@ -725,20 +964,31 @@ impl ServerRuntimeExecutor {
         let Ok(execution_generation) = ExecutionGeneration::new(ctx.execution_generation) else {
             return BotExecutionOutcome::Failed {
                 reason: MissingContributionReason::Failed,
-                detail: "invalid execution_generation".to_owned(),
+                detail: SAFE_ERR_INVALID_PARAMS.to_owned(),
                 tool_calls_used: 0,
                 tokens_used: 0,
             };
         };
 
-        let resolved_bot_id = self
-            .resolve_or_default_bot_id(&ctx.bot_principal_id)
-            .await
+        let existing_bot_id = match self.lookup_registered_bot_id(&ctx.bot_principal_id).await {
+            Ok(found) => found,
+            Err(_) => {
+                return BotExecutionOutcome::Failed {
+                    reason: MissingContributionReason::Failed,
+                    detail: SAFE_ERR_STORAGE_UNAVAILABLE.to_owned(),
+                    tool_calls_used: 0,
+                    tokens_used: 0,
+                };
+            }
+        };
+        let resolved_bot_id = existing_bot_id
+            .clone()
             .unwrap_or_else(|| fallback_bot_id_for_principal(&ctx.bot_principal_id));
         let worker_id = format!("wrk_{}", ctx.run_id);
 
         // Register live harness and worker cancellation handles so external
-        // `/runs/{run_id}/cancel` immediately signals this in-flight run.
+        // `/runs/{run_id}/cancel` and scheduler wall timeouts synchronously
+        // cancel the active adapter handle (`F4`).
         self.cancellation_registry
             .register_harness(ActiveHarnessEntry {
                 run_id: run_id.clone(),
@@ -765,6 +1015,14 @@ impl ServerRuntimeExecutor {
             worker_id,
         };
 
+        if let Ok(mut guard) = self.run_cancels.lock() {
+            guard.insert(run_id.clone(), lifecycle.cancel_handle().clone());
+        }
+        let _link_guard = RunCancelLinkGuard {
+            run_cancels: Arc::clone(&self.run_cancels),
+            run_id: run_id.clone(),
+        };
+
         if lifecycle.is_cancelled() {
             return BotExecutionOutcome::Cancelled {
                 detail: lifecycle
@@ -779,8 +1037,8 @@ impl ServerRuntimeExecutor {
                 reason: MissingContributionReason::Unavailable,
                 detail: self
                     .unavailable_reason
-                    .clone()
-                    .unwrap_or_else(|| "runtime harness is unavailable".to_owned()),
+                    .unwrap_or(SAFE_ERR_HARNESS_UNAVAILABLE)
+                    .to_owned(),
                 tool_calls_used: 0,
                 tokens_used: 0,
             };
@@ -792,6 +1050,7 @@ impl ServerRuntimeExecutor {
                 &run_id,
                 &turn_id,
                 execution_generation,
+                existing_bot_id,
                 &lifecycle,
             )
             .await
@@ -800,29 +1059,7 @@ impl ServerRuntimeExecutor {
             Err(outcome) => return *outcome,
         };
 
-        // Bridge scheduler timeout / external cancellation into RunExecutor::cancel_scope
-        // so active harness streams and isolated workers stop promptly.
-        let cancel_bridge_executor = Arc::clone(run_executor);
-        let cancel_bridge_run_id = run_id.clone();
-        let cancel_bridge_actor = ctx.initiator_principal_id.clone();
-        let mut cancel_token = lifecycle.cancel_token();
-        let bridge_handle = tokio::spawn(async move {
-            let reason = cancel_token.cancelled().await;
-            let now =
-                DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Secs, true);
-            let _ = cancel_bridge_executor
-                .cancel_scope(CancelScopeCommand {
-                    scope: CancellationScope::Run(cancel_bridge_run_id),
-                    actor_principal_id: Some(cancel_bridge_actor),
-                    failure_code: Some("cancelled_by_runtime".to_owned()),
-                    failure_detail: Some(reason),
-                    occurred_at: now,
-                })
-                .await;
-        });
-
         let exec_result = run_executor.execute_run(prepared).await;
-        bridge_handle.abort();
 
         match exec_result {
             Ok(result) => {
@@ -837,27 +1074,30 @@ impl ServerRuntimeExecutor {
                 }
                 outcome
             }
-            Err(RunExecutionError::StaleExecutionGeneration { detail, .. }) => {
-                BotExecutionOutcome::Cancelled { detail }
+            Err(RunExecutionError::StaleExecutionGeneration { .. }) => {
+                BotExecutionOutcome::Cancelled {
+                    detail: "Run was superseded before completion.".to_owned(),
+                }
             }
-            Err(err) => BotExecutionOutcome::Failed {
+            Err(_) => BotExecutionOutcome::Failed {
                 reason: MissingContributionReason::Failed,
-                detail: format!("runtime execution error: {err}"),
+                detail: SAFE_ERR_EXECUTION_FAILED.to_owned(),
                 tool_calls_used: 0,
                 tokens_used: 0,
             },
         }
     }
 
-    async fn resolve_or_default_bot_id(&self, bot_principal_id: &PrincipalId) -> Option<BotId> {
+    async fn lookup_registered_bot_id(
+        &self,
+        bot_principal_id: &PrincipalId,
+    ) -> Result<Option<BotId>, sqlx::Error> {
         let existing: Option<String> =
             sqlx::query_scalar("SELECT bot_id FROM bots WHERE principal_id = ?")
                 .bind(bot_principal_id.as_str())
                 .fetch_optional(&self.pool)
-                .await
-                .ok()
-                .flatten();
-        existing.and_then(|raw| BotId::parse(raw).ok())
+                .await?;
+        Ok(existing.and_then(|raw| BotId::parse(raw).ok()))
     }
 
     async fn prepare_run_execution_request(
@@ -866,6 +1106,7 @@ impl ServerRuntimeExecutor {
         run_id: &BotRunId,
         turn_id: &TurnId,
         execution_generation: ExecutionGeneration,
+        existing_bot_id: Option<BotId>,
         lifecycle: &RunLifecycleHandle,
     ) -> Result<RunExecutionRequest, Box<BotExecutionOutcome>> {
         let now_dt = DateTime::parse_from_rfc3339(&ctx.started_at)
@@ -881,33 +1122,31 @@ impl ServerRuntimeExecutor {
         let policy_revision =
             Revision::new(ctx.policy_revision.max(1)).expect("policy_revision >= 1");
 
-        // Load room owner and initiator display name for domain Principal construction.
+        // Load room owner and initiator display names fail-closed (never mask
+        // storage failures as fallback identities).
         let room_owner_id: String =
             sqlx::query_scalar("SELECT owner_principal_id FROM rooms WHERE id = ?")
                 .bind(ctx.room_id.as_str())
                 .fetch_optional(&self.pool)
                 .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| ctx.initiator_principal_id.as_str().to_owned());
-        let owner_pid = PrincipalId::parse(&room_owner_id)
-            .unwrap_or_else(|_| ctx.initiator_principal_id.clone());
+                .map_err(|_| safe_storage_failure())?
+                .ok_or_else(safe_storage_failure)?;
+        let owner_pid =
+            PrincipalId::parse(&room_owner_id).map_err(|_| safe_validation_failure())?;
 
         let initiator_name: String =
             sqlx::query_scalar("SELECT display_name FROM principals WHERE id = ?")
                 .bind(ctx.initiator_principal_id.as_str())
                 .fetch_optional(&self.pool)
                 .await
-                .ok()
-                .flatten()
+                .map_err(|_| safe_storage_failure())?
                 .unwrap_or_else(|| "Room Member".to_owned());
         let owner_name: String =
             sqlx::query_scalar("SELECT display_name FROM principals WHERE id = ?")
                 .bind(owner_pid.as_str())
                 .fetch_optional(&self.pool)
                 .await
-                .ok()
-                .flatten()
+                .map_err(|_| safe_storage_failure())?
                 .unwrap_or_else(|| LOCAL_OWNER_DISPLAY_NAME.to_owned());
 
         let initiating_user = Principal::new(
@@ -915,42 +1154,22 @@ impl ServerRuntimeExecutor {
             PrincipalKind::Human,
             &initiator_name,
         )
-        .map_err(|err| {
-            Box::new(BotExecutionOutcome::Failed {
-                reason: MissingContributionReason::Failed,
-                detail: format!("invalid initiating principal: {err}"),
-                tool_calls_used: 0,
-                tokens_used: 0,
-            })
-        })?;
+        .map_err(|_| safe_validation_failure())?;
         let owner_principal = Principal::new(owner_pid.clone(), PrincipalKind::Human, &owner_name)
-            .map_err(|err| {
-                Box::new(BotExecutionOutcome::Failed {
-                    reason: MissingContributionReason::Failed,
-                    detail: format!("invalid room owner principal: {err}"),
-                    tool_calls_used: 0,
-                    tokens_used: 0,
-                })
-            })?;
+            .map_err(|_| safe_validation_failure())?;
         let acting_bot_principal = Principal::new(
             ctx.bot_principal_id.clone(),
             PrincipalKind::Bot,
             &ctx.bot_display_name,
         )
-        .map_err(|err| {
-            Box::new(BotExecutionOutcome::Failed {
-                reason: MissingContributionReason::Failed,
-                detail: format!("invalid bot principal: {err}"),
-                tool_calls_used: 0,
-                tokens_used: 0,
-            })
-        })?;
+        .map_err(|_| safe_validation_failure())?;
 
-        let (bot_definition, bot_version_for_store) = self
-            .ensure_bot_registered_and_granted(
+        let (bot_definition, bot_version_for_store, room_bot_grants, destination_record) = self
+            .resolve_bot_and_room_grants(
                 ctx,
                 &owner_principal,
                 &acting_bot_principal,
+                existing_bot_id,
                 policy_revision,
                 &now_str,
             )
@@ -960,24 +1179,12 @@ impl ServerRuntimeExecutor {
             .run_timeout_seconds
             .saturating_mul(1_000)
             .clamp(1_000, MAX_RUN_TIME_BUDGET_MS);
-        let budget = TurnBudget::new(budget_time_ms, 16_000, 8, 2).map_err(|err| {
-            Box::new(BotExecutionOutcome::Failed {
-                reason: MissingContributionReason::Failed,
-                detail: format!("invalid run budget: {err}"),
-                tool_calls_used: 0,
-                tokens_used: 0,
-            })
-        })?;
+        let budget =
+            TurnBudget::new(budget_time_ms, 16_000, 8, 2).map_err(|_| safe_validation_failure())?;
 
         let store_mode = match self.mode {
             Mode::Synthetic => StoreExecutionMode::Synthetic,
             Mode::Live => StoreExecutionMode::Live,
-        };
-        let destination_record = ProcessingDestinationRecord {
-            kind: ProcessingDestinationKind::Local,
-            endpoint_id: Some(self.local_endpoint_id.clone()),
-            destination_id: None,
-            provider_id: None,
         };
 
         // Ensure durable `bot_runs` row exists for RunExecutor lease & generation fencing.
@@ -1005,38 +1212,16 @@ impl ServerRuntimeExecutor {
             Err(BotRunStoreError::Conflict { .. }) => {
                 // Already created for this run_id; proceed cleanly.
             }
-            Err(err) => {
+            Err(BotRunStoreError::Forbidden { .. }) => {
                 return Err(Box::new(BotExecutionOutcome::Failed {
-                    reason: MissingContributionReason::Failed,
-                    detail: format!("cannot initialize durable bot_runs record: {err}"),
+                    reason: MissingContributionReason::ApprovalDenied,
+                    detail: SAFE_ERR_NO_ROOM_GRANT.to_owned(),
                     tool_calls_used: 0,
                     tokens_used: 0,
                 }));
             }
+            Err(_) => return Err(safe_storage_failure()),
         }
-
-        let local_policy =
-            ProcessingPolicy::local_only(&self.local_endpoint_id).map_err(|err| {
-                Box::new(BotExecutionOutcome::Failed {
-                    reason: MissingContributionReason::Failed,
-                    detail: format!("invalid local processing policy: {err}"),
-                    tool_calls_used: 0,
-                    tokens_used: 0,
-                })
-            })?;
-
-        let room_bot_grants = RoomBotGrants::new(
-            ctx.room_id.clone(),
-            policy_revision,
-            default_readonly_capabilities(),
-            default_readonly_tools(),
-            BTreeSet::from([
-                BotOutputType::Contribution,
-                BotOutputType::EvidenceSummary,
-                BotOutputType::CalculationReport,
-            ]),
-            local_policy,
-        );
 
         let room = Room::new(
             ctx.room_id.clone(),
@@ -1047,14 +1232,7 @@ impl ServerRuntimeExecutor {
                 ctx.bot_principal_id.clone(),
             ],
         )
-        .map_err(|err| {
-            Box::new(BotExecutionOutcome::Failed {
-                reason: MissingContributionReason::Failed,
-                detail: format!("invalid room domain model: {err}"),
-                tool_calls_used: 0,
-                tokens_used: 0,
-            })
-        })?;
+        .map_err(|_| safe_validation_failure())?;
         let room_context = RoomPolicyContext::new(room, policy_revision)
             .with_allowed_bot(bot_definition.bot_id().clone());
 
@@ -1076,14 +1254,7 @@ impl ServerRuntimeExecutor {
             HistoryBoundary::explicit_range(0, None, "room history").expect("valid boundary"),
             None,
         )
-        .map_err(|err| {
-            Box::new(BotExecutionOutcome::Failed {
-                reason: MissingContributionReason::Failed,
-                detail: format!("invalid initiating room member: {err}"),
-                tool_calls_used: 0,
-                tokens_used: 0,
-            })
-        })?;
+        .map_err(|_| safe_validation_failure())?;
 
         let bot_disclosure = BotCapabilityDisclosure::new(
             owner_principal.display_name(),
@@ -1102,22 +1273,22 @@ impl ServerRuntimeExecutor {
             HistoryBoundary::explicit_range(0, None, "room history").expect("valid boundary"),
             Some(bot_disclosure),
         )
-        .map_err(|err| {
-            Box::new(BotExecutionOutcome::Failed {
-                reason: MissingContributionReason::Failed,
-                detail: format!("invalid bot room member: {err}"),
-                tool_calls_used: 0,
-                tokens_used: 0,
-            })
-        })?;
+        .map_err(|_| safe_validation_failure())?;
 
         let tool_exec_mode = match self.mode {
             Mode::Synthetic => ToolExecutionMode::Synthetic,
             Mode::Live => ToolExecutionMode::Live,
         };
         let (messages, artifacts) = build_context_assembly_inputs(ctx);
-        let room_context_evidence =
-            build_room_context_evidence(ctx, run_id, &now_str, tool_exec_mode);
+        // Never fabricate `document_retrieve` / `CacheHit` tool receipts in
+        // `Mode::Live` (`F5`); synthetic room-context evidence fixtures stay
+        // strictly confined to `Mode::Synthetic`.
+        let pre_authorized_evidence = match self.mode {
+            Mode::Synthetic => {
+                vec![build_synthetic_room_context_evidence(ctx, run_id, &now_str)]
+            }
+            Mode::Live => Vec::new(),
+        };
         let contribution_id = ResourceId::parse(format!("cnt_{}", run_id.as_str()))
             .unwrap_or_else(|_| ResourceId::parse("cnt_run_output").expect("valid resource id"));
 
@@ -1127,7 +1298,12 @@ impl ServerRuntimeExecutor {
             tool_exec_mode,
         );
 
-        let requested_destination = ProcessingDestination::local(&self.local_endpoint_id).ok();
+        let requested_destination = Some(
+            bot_definition
+                .processing_policy()
+                .default_destination()
+                .clone(),
+        );
 
         Ok(RunExecutionRequest {
             run_id: run_id.clone(),
@@ -1170,7 +1346,7 @@ impl ServerRuntimeExecutor {
             supplemental_evidence: Vec::new(),
             planned_tools: Vec::new(),
             pre_observed_sources: Default::default(),
-            pre_authorized_evidence: vec![room_context_evidence],
+            pre_authorized_evidence,
             known_contributions: Vec::new(),
             required_conflicts: Vec::new(),
             required_dissent_contribution_ids: BTreeSet::new(),
@@ -1181,133 +1357,90 @@ impl ServerRuntimeExecutor {
         })
     }
 
-    async fn ensure_bot_registered_and_granted(
+    /// Resolves durable bot registration and room grants without overriding
+    /// persisted restrictions (`F2`):
+    /// - Propagates SQLite lookup errors fail-closed.
+    /// - Preserves persisted `BotDefinitionSpec` capabilities, tools, output
+    ///   types, and processing policy verbatim.
+    /// - Preserves any persisted `StoredBotRoomGrant` verbatim (never replacing
+    ///   it with permissive defaults).
+    /// - Only auto-provisions an initial synthetic bot/grant in `Mode::Synthetic`
+    ///   when no persisted bot or grant exists yet; in `Mode::Live`, missing
+    ///   registrations or grants fail closed immediately.
+    async fn resolve_bot_and_room_grants(
         &self,
         ctx: &IsolatedRunContext,
         owner: &Principal,
         bot_principal: &Principal,
+        existing_bot_id: Option<BotId>,
         policy_revision: Revision,
         now_str: &str,
-    ) -> Result<(BotDefinition, BotVersion), Box<BotExecutionOutcome>> {
+    ) -> Result<
+        (
+            BotDefinition,
+            BotVersion,
+            RoomBotGrants,
+            ProcessingDestinationRecord,
+        ),
+        Box<BotExecutionOutcome>,
+    > {
         let bot_store = RuntimeBotStore::new(self.pool.clone());
 
-        let existing_bot_id = self.resolve_or_default_bot_id(&ctx.bot_principal_id).await;
-        let bot_id = existing_bot_id
-            .clone()
-            .unwrap_or_else(|| fallback_bot_id_for_principal(&ctx.bot_principal_id));
-
-        let local_dest = ProcessingDestinationRecord {
-            kind: ProcessingDestinationKind::Local,
-            endpoint_id: Some(self.local_endpoint_id.clone()),
-            destination_id: None,
-            provider_id: None,
-        };
-        let mut proc_policy_rec = ProcessingPolicyRecord::local_default();
-        proc_policy_rec.default_destination = local_dest;
-        proc_policy_rec.allowed_local_endpoints = vec![
-            DEFAULT_SYNTHETIC_ENDPOINT_ID.to_owned(),
-            DEFAULT_LOCAL_ENDPOINT_ID.to_owned(),
-        ];
-
-        if existing_bot_id.is_none() {
-            let register_result = bot_store
-                .register_bot(RegisterBotCommand {
-                    bot_id: bot_id.clone(),
-                    principal_id: Some(bot_principal.id().clone()),
-                    operator_principal_id: owner.id().clone(),
-                    display_name: ctx.bot_display_name.clone(),
-                    role: "Room Specialist Bot".to_owned(),
-                    instructions:
-                        "Provide concise, grounded responses based on authorized room context."
-                            .to_owned(),
-                    instructions_summary: "Grounded room specialist".to_owned(),
-                    harness_id: self.harness_id.clone(),
-                    model_selection: self.default_model.clone(),
-                    declared_capabilities: default_readonly_capabilities(),
-                    required_tools: default_readonly_tools(),
-                    supported_output_types: BTreeSet::from([
-                        BotOutputType::Contribution,
-                        BotOutputType::EvidenceSummary,
-                        BotOutputType::CalculationReport,
-                    ]),
-                    processing_policy: proc_policy_rec.clone(),
-                    occurred_at: now_str.to_owned(),
-                })
-                .await;
-            match register_result {
-                Ok(_) | Err(RuntimeBotStoreError::Conflict { .. }) => {}
-                Err(err) => {
+        let bot_id = match existing_bot_id {
+            Some(found) => found,
+            None => {
+                if matches!(self.mode, Mode::Live) {
                     return Err(Box::new(BotExecutionOutcome::Failed {
-                        reason: MissingContributionReason::Failed,
-                        detail: format!("cannot register runtime bot definition: {err}"),
+                        reason: MissingContributionReason::ApprovalDenied,
+                        detail: SAFE_ERR_NO_ROOM_GRANT.to_owned(),
                         tool_calls_used: 0,
                         tokens_used: 0,
                     }));
                 }
+                let synthetic_bot_id = fallback_bot_id_for_principal(&ctx.bot_principal_id);
+                let proc_policy_rec = synthetic_default_processing_policy(&self.local_endpoint_id);
+                match bot_store
+                    .register_bot(RegisterBotCommand {
+                        bot_id: synthetic_bot_id.clone(),
+                        principal_id: Some(bot_principal.id().clone()),
+                        operator_principal_id: owner.id().clone(),
+                        display_name: ctx.bot_display_name.clone(),
+                        role: "Room Specialist Bot".to_owned(),
+                        instructions:
+                            "Provide concise, grounded responses based on authorized room context."
+                                .to_owned(),
+                        instructions_summary: "Grounded room specialist".to_owned(),
+                        harness_id: self.harness_id.clone(),
+                        model_selection: self.default_model.clone(),
+                        declared_capabilities: default_readonly_capabilities(),
+                        required_tools: default_readonly_tools(),
+                        supported_output_types: BTreeSet::from([
+                            BotOutputType::Contribution,
+                            BotOutputType::EvidenceSummary,
+                            BotOutputType::CalculationReport,
+                        ]),
+                        processing_policy: proc_policy_rec,
+                        occurred_at: now_str.to_owned(),
+                    })
+                    .await
+                {
+                    Ok(_) | Err(RuntimeBotStoreError::Conflict { .. }) => synthetic_bot_id,
+                    Err(_) => return Err(safe_bot_config_failure()),
+                }
             }
-        }
-
-        // Ensure the bot has an active room grant for `ctx.room_id`.
-        let grant_exists: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM bot_room_grants WHERE room_id = ? AND bot_id = ? LIMIT 1",
-        )
-        .bind(ctx.room_id.as_str())
-        .bind(bot_id.as_str())
-        .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten();
-        if grant_exists.is_none() {
-            let _ = bot_store
-                .upsert_room_grant(UpsertBotRoomGrantCommand {
-                    room_id: ctx.room_id.clone(),
-                    bot_id: bot_id.clone(),
-                    granted_by_principal_id: owner.id().clone(),
-                    policy_revision,
-                    expected_policy_revision: None,
-                    allowed_capabilities: default_readonly_capabilities(),
-                    allowed_tool_ids: default_readonly_tools(),
-                    room_processing_policy: proc_policy_rec,
-                    personal_resource_access_granted: false,
-                    private_publish_permission_granted: false,
-                    updated_at: now_str.to_owned(),
-                })
-                .await;
-        }
+        };
 
         let detail = bot_store
             .get_bot_detail(&bot_id, Some(&ctx.room_id))
             .await
-            .map_err(|err| {
-                Box::new(BotExecutionOutcome::Failed {
-                    reason: MissingContributionReason::Failed,
-                    detail: format!("cannot load registered bot definition: {err}"),
-                    tool_calls_used: 0,
-                    tokens_used: 0,
-                })
-            })?;
+            .map_err(|err| map_bot_store_failure(&err))?;
         let current_ver = detail
             .versions
             .iter()
             .find(|v| v.version == detail.bot.current_version)
             .or_else(|| detail.versions.last())
-            .ok_or_else(|| {
-                Box::new(BotExecutionOutcome::Failed {
-                    reason: MissingContributionReason::Failed,
-                    detail: "registered bot missing version metadata".to_owned(),
-                    tool_calls_used: 0,
-                    tokens_used: 0,
-                })
-            })?;
-        let version =
-            BotVersion::new(current_ver.version).unwrap_or_else(|_| BotVersion::initial());
-        let harness = HarnessId::parse(current_ver.harness_id.as_str())
-            .unwrap_or_else(|_| self.harness_id.clone());
-        let model_selection = ModelSelection::new(
-            &current_ver.model_selection.provider_alias,
-            &current_ver.model_selection.model_id,
-        )
-        .unwrap_or_else(|_| self.default_model.clone());
+            .ok_or_else(safe_bot_config_failure)?;
+
         let instructions: String = sqlx::query_scalar(
             "SELECT instructions FROM bot_versions WHERE bot_id = ? AND version = ?",
         )
@@ -1315,48 +1448,67 @@ impl ServerRuntimeExecutor {
         .bind(i64::from(current_ver.version))
         .fetch_optional(&self.pool)
         .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| current_ver.instructions_summary.clone());
-        let local_policy =
-            ProcessingPolicy::local_only(&self.local_endpoint_id).map_err(|err| {
-                Box::new(BotExecutionOutcome::Failed {
-                    reason: MissingContributionReason::Failed,
-                    detail: format!("invalid bot processing policy: {err}"),
-                    tool_calls_used: 0,
-                    tokens_used: 0,
-                })
-            })?;
+        .map_err(|_| safe_storage_failure())?
+        .ok_or_else(safe_bot_config_failure)?;
 
-        let definition = BotDefinition::new(
-            bot_id,
-            version,
-            owner,
-            BotDefinitionSpec {
-                role: current_ver.role.clone(),
-                instructions,
-                harness,
-                model_selection,
-                declared_capabilities: default_readonly_capabilities(),
-                required_tools: default_readonly_tools(),
-                supported_output_types: BTreeSet::from([
-                    BotOutputType::Contribution,
-                    BotOutputType::EvidenceSummary,
-                    BotOutputType::CalculationReport,
-                ]),
-                processing_policy: local_policy,
-            },
-        )
-        .map_err(|err| {
-            Box::new(BotExecutionOutcome::Failed {
-                reason: MissingContributionReason::Failed,
-                detail: format!("invalid bot definition: {err}"),
-                tool_calls_used: 0,
-                tokens_used: 0,
-            })
-        })?;
+        let definition = current_ver
+            .to_domain_definition(owner, instructions)
+            .map_err(|_| safe_bot_config_failure())?;
+        let version = definition.version();
+        let supported_output_types = current_ver
+            .parsed_output_types()
+            .map_err(|_| safe_bot_config_failure())?;
 
-        Ok((definition, version))
+        // Load persisted room grant fail-closed: NEVER treat SQLite errors as
+        // missing grants, and NEVER overwrite an existing restricted grant!
+        let existing_grant = bot_store
+            .get_room_grant(&ctx.room_id, &bot_id)
+            .await
+            .map_err(|err| map_bot_store_failure(&err))?;
+
+        let stored_grant = match existing_grant {
+            Some(grant) => grant,
+            None => {
+                if matches!(self.mode, Mode::Live) {
+                    return Err(Box::new(BotExecutionOutcome::Failed {
+                        reason: MissingContributionReason::ApprovalDenied,
+                        detail: SAFE_ERR_NO_ROOM_GRANT.to_owned(),
+                        tool_calls_used: 0,
+                        tokens_used: 0,
+                    }));
+                }
+                let synthetic_policy = synthetic_default_processing_policy(&self.local_endpoint_id);
+                bot_store
+                    .upsert_room_grant(UpsertBotRoomGrantCommand {
+                        room_id: ctx.room_id.clone(),
+                        bot_id: bot_id.clone(),
+                        granted_by_principal_id: owner.id().clone(),
+                        policy_revision,
+                        expected_policy_revision: None,
+                        allowed_capabilities: definition.declared_capabilities().clone(),
+                        allowed_tool_ids: definition.required_tools().clone(),
+                        room_processing_policy: synthetic_policy,
+                        personal_resource_access_granted: false,
+                        private_publish_permission_granted: false,
+                        updated_at: now_str.to_owned(),
+                    })
+                    .await
+                    .map_err(|err| map_bot_store_failure(&err))?
+            }
+        };
+
+        let room_bot_grants = build_domain_room_bot_grants(
+            &ctx.room_id,
+            policy_revision,
+            &stored_grant,
+            supported_output_types,
+        )?;
+        let destination_record = stored_grant
+            .effective_processing_policy
+            .default_destination
+            .clone();
+
+        Ok((definition, version, room_bot_grants, destination_record))
     }
 }
 
@@ -1370,11 +1522,12 @@ impl ScheduledBotExecutor for ServerRuntimeExecutor {
         let mode = self.mode;
         let revocation_bus = Arc::clone(&self.revocation_bus);
         let cancellation_registry = self.cancellation_registry.clone();
+        let run_cancels = Arc::clone(&self.run_cancels);
         let run_executor = self.run_executor.clone();
         let harness_id = self.harness_id.clone();
         let default_model = self.default_model.clone();
         let local_endpoint_id = self.local_endpoint_id.clone();
-        let unavailable_reason = self.unavailable_reason.clone();
+        let unavailable_reason = self.unavailable_reason;
 
         Box::pin(async move {
             let runner = ServerRuntimeExecutor {
@@ -1382,6 +1535,7 @@ impl ScheduledBotExecutor for ServerRuntimeExecutor {
                 mode,
                 revocation_bus,
                 cancellation_registry,
+                run_cancels,
                 run_executor,
                 harness_id,
                 default_model,
@@ -1403,6 +1557,108 @@ impl Drop for CancellationRegistrationGuard {
     fn drop(&mut self) {
         self.registry.unregister_harness(&self.run_id);
         self.registry.unregister_worker(&self.worker_id);
+    }
+}
+
+fn safe_storage_failure() -> Box<BotExecutionOutcome> {
+    Box::new(BotExecutionOutcome::Failed {
+        reason: MissingContributionReason::Failed,
+        detail: SAFE_ERR_STORAGE_UNAVAILABLE.to_owned(),
+        tool_calls_used: 0,
+        tokens_used: 0,
+    })
+}
+
+fn safe_bot_config_failure() -> Box<BotExecutionOutcome> {
+    Box::new(BotExecutionOutcome::Failed {
+        reason: MissingContributionReason::Failed,
+        detail: SAFE_ERR_BOT_CONFIG_UNAVAILABLE.to_owned(),
+        tool_calls_used: 0,
+        tokens_used: 0,
+    })
+}
+
+fn safe_validation_failure() -> Box<BotExecutionOutcome> {
+    Box::new(BotExecutionOutcome::Failed {
+        reason: MissingContributionReason::Failed,
+        detail: SAFE_ERR_INVALID_PARAMS.to_owned(),
+        tool_calls_used: 0,
+        tokens_used: 0,
+    })
+}
+
+fn map_bot_store_failure(err: &RuntimeBotStoreError) -> Box<BotExecutionOutcome> {
+    match err {
+        RuntimeBotStoreError::Storage(_) => safe_storage_failure(),
+        RuntimeBotStoreError::Forbidden { .. } => Box::new(BotExecutionOutcome::Failed {
+            reason: MissingContributionReason::ApprovalDenied,
+            detail: SAFE_ERR_NO_ROOM_GRANT.to_owned(),
+            tool_calls_used: 0,
+            tokens_used: 0,
+        }),
+        _ => safe_bot_config_failure(),
+    }
+}
+
+fn synthetic_default_processing_policy(local_endpoint_id: &str) -> ProcessingPolicyRecord {
+    let local_dest = ProcessingDestinationRecord {
+        kind: ProcessingDestinationKind::Local,
+        endpoint_id: Some(local_endpoint_id.to_owned()),
+        destination_id: None,
+        provider_id: None,
+    };
+    let mut proc_policy_rec = ProcessingPolicyRecord::local_default();
+    proc_policy_rec.default_destination = local_dest;
+    proc_policy_rec.allowed_local_endpoints = vec![
+        DEFAULT_SYNTHETIC_ENDPOINT_ID.to_owned(),
+        DEFAULT_LOCAL_ENDPOINT_ID.to_owned(),
+    ];
+    proc_policy_rec
+}
+
+fn build_domain_room_bot_grants(
+    room_id: &RoomId,
+    policy_revision: Revision,
+    grant: &StoredBotRoomGrant,
+    supported_output_types: BTreeSet<BotOutputType>,
+) -> Result<RoomBotGrants, Box<BotExecutionOutcome>> {
+    let mut allowed_capabilities = BTreeSet::new();
+    for raw_cap in &grant.granted_capabilities {
+        let cap = parse_capability_str(raw_cap).ok_or_else(safe_bot_config_failure)?;
+        allowed_capabilities.insert(cap);
+    }
+    let mut allowed_tools = BTreeSet::new();
+    for raw_tool in &grant.allowed_tool_ids {
+        let tool = ToolId::parse(raw_tool).map_err(|_| safe_bot_config_failure())?;
+        allowed_tools.insert(tool);
+    }
+    let processing_policy = grant
+        .effective_processing_policy
+        .to_domain()
+        .map_err(|_| safe_bot_config_failure())?;
+    let grant_rev =
+        Revision::new(grant.policy_revision.max(policy_revision.get())).unwrap_or(policy_revision);
+
+    Ok(RoomBotGrants::new(
+        room_id.clone(),
+        grant_rev,
+        allowed_capabilities,
+        allowed_tools,
+        supported_output_types,
+        processing_policy,
+    ))
+}
+
+fn parse_capability_str(value: &str) -> Option<BotCapability> {
+    match value {
+        "read_room_context" => Some(BotCapability::ReadRoomContext),
+        "read_memory" => Some(BotCapability::ReadMemory),
+        "read_documents" => Some(BotCapability::ReadDocuments),
+        "inspect_portfolio" => Some(BotCapability::InspectPortfolio),
+        "deterministic_calculation" => Some(BotCapability::DeterministicCalculation),
+        "delegate_handoff" => Some(BotCapability::DelegateHandoff),
+        "publish_contribution" => Some(BotCapability::PublishContribution),
+        _ => None,
     }
 }
 
@@ -1453,28 +1709,29 @@ fn sanitize_handle(display_name: &str, fallback: &str) -> String {
     }
 }
 
-fn build_room_context_evidence(
+/// Constructs a synthetic room-context evidence envelope strictly for
+/// `Mode::Synthetic` runs (`F5`). Never invoked in `Mode::Live`.
+fn build_synthetic_room_context_evidence(
     ctx: &IsolatedRunContext,
     run_id: &BotRunId,
     now_str: &str,
-    execution_mode: ToolExecutionMode,
 ) -> AuthorizedEvidence {
     let evidence_id =
         EvidenceId::parse(ROOM_CONTEXT_EVIDENCE_ID).expect("valid room context evidence id");
     let call_id = ToolCallId::parse(format!("tc_{}", run_id.as_str()))
         .unwrap_or_else(|_| ToolCallId::parse("tc_room_context").expect("valid tool call id"));
     let locator = format!(
-        "room://{}/cutoff/{}",
+        "synthetic://room/{}/cutoff/{}",
         ctx.room_id.as_str(),
         ctx.input_cutoff_seq
     );
     let source_ref = SourceReference::new(
         locator,
-        "Room Context",
+        "Synthetic Room Context",
         EvidenceSourceKind::Document,
         Some(evidence_id.clone()),
     )
-    .expect("valid room context source ref");
+    .expect("valid synthetic room context source ref");
     let envelope = EvidenceEnvelope {
         call_id,
         evidence_id,
@@ -1486,7 +1743,7 @@ fn build_room_context_evidence(
         source_refs: vec![source_ref],
         observation_time: now_str.to_owned(),
         retrieved_at: now_str.to_owned(),
-        execution_mode,
+        execution_mode: ToolExecutionMode::Synthetic,
         cache_status: CacheStatus::CacheHit,
         warnings: Vec::new(),
         visibility: EvidenceVisibility::Room,
@@ -1520,6 +1777,7 @@ pub struct BackgroundRuntimeSupervisor {
     scheduler: TurnScheduler,
     scheduler_wakeup: Arc<Notify>,
     maintenance_wakeup: Arc<Notify>,
+    last_maintenance_report: Arc<Mutex<Option<MaintenanceTickReport>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     shutdown_completed: AtomicBool,
 }
@@ -1571,6 +1829,7 @@ impl BackgroundRuntimeSupervisor {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let scheduler_wakeup = scheduler.wakeup_handle();
         let maintenance_wakeup = Arc::new(Notify::new());
+        let last_maintenance_report = Arc::new(Mutex::new(None));
         let mut tasks = Vec::new();
 
         if auto_scheduler_enabled {
@@ -1589,6 +1848,7 @@ impl BackgroundRuntimeSupervisor {
 
         let maint_wakeup = Arc::clone(&maintenance_wakeup);
         let maint_shutdown = shutdown_rx;
+        let maint_report_slot = Arc::clone(&last_maintenance_report);
         tasks.push(tokio::spawn(run_maintenance_loop(
             pool,
             privacy_journal,
@@ -1598,6 +1858,7 @@ impl BackgroundRuntimeSupervisor {
             maintenance_config,
             maint_wakeup,
             maint_shutdown,
+            maint_report_slot,
         )));
 
         Self {
@@ -1605,6 +1866,7 @@ impl BackgroundRuntimeSupervisor {
             scheduler,
             scheduler_wakeup,
             maintenance_wakeup,
+            last_maintenance_report,
             tasks: Mutex::new(tasks),
             shutdown_completed: AtomicBool::new(false),
         }
@@ -1632,6 +1894,14 @@ impl BackgroundRuntimeSupervisor {
         self.maintenance_wakeup.notify_one();
     }
 
+    /// Returns the most recent bounded maintenance tick report, if any tick has completed.
+    pub fn last_maintenance_report(&self) -> Option<MaintenanceTickReport> {
+        self.last_maintenance_report
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
     /// Returns `true` if graceful shutdown has been initiated.
     pub fn is_shutdown_signalled(&self) -> bool {
         *self.shutdown_tx.borrow()
@@ -1649,7 +1919,7 @@ impl BackgroundRuntimeSupervisor {
     }
 
     /// Signals graceful shutdown to all background workers, cancels any
-    /// in-flight scheduled runs, and awaits task completion cleanly.
+    /// in-flight scheduled runs synchronously, and awaits task completion cleanly.
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         self.scheduler.cancel_all_active("server_shutdown");
@@ -1747,6 +2017,7 @@ async fn run_maintenance_loop(
     config: LifecycleMaintenanceConfig,
     wakeup: Arc<Notify>,
     mut shutdown_rx: watch::Receiver<bool>,
+    last_report: Arc<Mutex<Option<MaintenanceTickReport>>>,
 ) {
     let sweep_interval = if config.sweep_interval.is_zero() {
         Duration::from_millis(50)
@@ -1767,7 +2038,7 @@ async fn run_maintenance_loop(
         }
 
         let now_dt = DateTime::<Utc>::from(SystemTime::now());
-        let _ = run_maintenance_tick(
+        let report = run_maintenance_tick(
             &pool,
             privacy_journal.as_ref(),
             policy_mode,
@@ -1778,5 +2049,8 @@ async fn run_maintenance_loop(
             &shutdown_rx,
         )
         .await;
+        if let Ok(mut guard) = last_report.lock() {
+            *guard = Some(report);
+        }
     }
 }

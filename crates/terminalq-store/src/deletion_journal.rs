@@ -3011,6 +3011,7 @@ pub struct PurgeWorker {
     mode: PolicyMode,
     hooks: HashMap<DeletionSurfaceKind, Arc<dyn SurfacePurgeHook>>,
     max_surfaces_per_run: Option<usize>,
+    max_jobs_per_run: Option<usize>,
 }
 
 impl PurgeWorker {
@@ -3021,6 +3022,7 @@ impl PurgeWorker {
             mode,
             hooks: HashMap::new(),
             max_surfaces_per_run: None,
+            max_jobs_per_run: None,
         }
     }
 
@@ -3042,28 +3044,71 @@ impl PurgeWorker {
         self
     }
 
-    /// Executes one resumable sweep over all incomplete deletion jobs
-    /// (`queued`, `in_progress`, `failed`).
+    /// Bounds the maximum number of incomplete deletion jobs inspected per
+    /// [`Self::run_once`] call so large backlogs drain in bounded ticks.
+    pub fn with_max_jobs_per_run(mut self, max_jobs: usize) -> Self {
+        self.max_jobs_per_run = Some(max_jobs);
+        self
+    }
+
+    /// Executes one resumable sweep over incomplete deletion jobs
+    /// (`queued`, `in_progress`, `failed`), honoring any configured per-run
+    /// job and surface caps.
     pub async fn run_once(&self, now: &str) -> Result<PurgeBatchReport, DeletionJournalError> {
         // Fail closed if the independent journal has been tampered with.
         self.journal.verify_integrity().await?;
         let now_dt = validate_utc_timestamp(now, "now")?;
         let now_iso = format_utc(now_dt);
 
-        let job_rows = sqlx::query(
-            "SELECT deletion_id, owner_principal_id, target_kind, target_id_digest,
-                    status, purge_target_seconds, revision, requested_at
-             FROM deletion_jobs
-             WHERE status IN ('queued', 'in_progress', 'failed')
-             ORDER BY requested_at ASC, deletion_id ASC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        if self.max_surfaces_per_run == Some(0) || self.max_jobs_per_run == Some(0) {
+            return Ok(PurgeBatchReport::default());
+        }
+
+        // At most `max_surfaces_per_run` distinct jobs can have >= 1 surface
+        // executed in one sweep, so bound SQL selection tightly.
+        let effective_job_limit = match (self.max_jobs_per_run, self.max_surfaces_per_run) {
+            (Some(jobs), Some(surfaces)) => Some(jobs.min(surfaces)),
+            (Some(jobs), None) => Some(jobs),
+            (None, Some(surfaces)) => Some(surfaces),
+            (None, None) => None,
+        };
+
+        let job_rows = if let Some(limit) = effective_job_limit {
+            let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            sqlx::query(
+                "SELECT deletion_id, owner_principal_id, target_kind, target_id_digest,
+                        status, purge_target_seconds, revision, requested_at
+                 FROM deletion_jobs
+                 WHERE status IN ('queued', 'in_progress', 'failed')
+                 ORDER BY requested_at ASC, deletion_id ASC
+                 LIMIT ?",
+            )
+            .bind(sql_limit)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT deletion_id, owner_principal_id, target_kind, target_id_digest,
+                        status, purge_target_seconds, revision, requested_at
+                 FROM deletion_jobs
+                 WHERE status IN ('queued', 'in_progress', 'failed')
+                 ORDER BY requested_at ASC, deletion_id ASC",
+            )
+            .fetch_all(&self.pool)
+            .await?
+        };
 
         let mut report = PurgeBatchReport::default();
         let mut surfaces_executed_total: usize = 0;
 
         for row in job_rows {
+            // Stop before mutating additional queued jobs once the per-run
+            // surface budget is already exhausted.
+            if let Some(limit) = self.max_surfaces_per_run {
+                if surfaces_executed_total >= limit {
+                    break;
+                }
+            }
             let deletion_id: String = row.try_get("deletion_id")?;
             let owner_principal_id: String = row.try_get("owner_principal_id")?;
             let target_kind = DeletionTargetKind::parse(&row.try_get::<String, _>("target_kind")?)?;

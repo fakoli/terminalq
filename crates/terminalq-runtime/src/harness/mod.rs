@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use terminalq_domain::approval::ApprovalBinding;
@@ -539,9 +540,31 @@ impl std::error::Error for HarnessStartError {}
 #[derive(Debug, Clone)]
 pub struct HarnessCancelHandle {
     tx: watch::Sender<Option<String>>,
+    linked: Arc<Mutex<Vec<HarnessCancelHandle>>>,
 }
 
 impl HarnessCancelHandle {
+    /// Links a downstream [`HarnessCancelHandle`] so cancelling this handle
+    /// synchronously cancels the child handle on the same thread without
+    /// waiting on any background task. If this handle is already cancelled,
+    /// `child` is cancelled immediately.
+    pub fn link_child(&self, child: HarnessCancelHandle) {
+        let already_cancelled = {
+            let mut guard = self
+                .linked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let existing_reason = self.tx.borrow().clone();
+            if existing_reason.is_none() {
+                guard.push(child.clone());
+            }
+            existing_reason
+        };
+        if let Some(reason) = already_cancelled {
+            child.cancel(reason);
+        }
+    }
+
     /// Signals cancellation with a reason. Returns `true` if this call transitioned
     /// the handle from active to cancelled; subsequent calls preserve the first reason.
     pub fn cancel(&self, reason: impl Into<String>) -> bool {
@@ -551,14 +574,26 @@ impl HarnessCancelHandle {
         } else {
             reason
         };
-        self.tx.send_if_modified(|slot| {
+        let transitioned = self.tx.send_if_modified(|slot| {
             if slot.is_none() {
-                *slot = Some(normalized);
+                *slot = Some(normalized.clone());
                 true
             } else {
                 false
             }
-        })
+        });
+        let effective_reason = self.tx.borrow().clone().unwrap_or(normalized);
+        let children = {
+            let mut guard = self
+                .linked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        for child in children {
+            child.cancel(effective_reason.clone());
+        }
+        transitioned
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -600,7 +635,13 @@ impl HarnessCancelToken {
 /// Creates a paired cancellation handle and adapter-side cancellation token.
 pub fn cancel_pair() -> (HarnessCancelHandle, HarnessCancelToken) {
     let (tx, rx) = watch::channel(None);
-    (HarnessCancelHandle { tx }, HarnessCancelToken { rx })
+    (
+        HarnessCancelHandle {
+            tx,
+            linked: Arc::new(Mutex::new(Vec::new())),
+        },
+        HarnessCancelToken { rx },
+    )
 }
 
 /// Active execution handle returned by [`HarnessAdapter::start`].

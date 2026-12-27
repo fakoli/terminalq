@@ -296,7 +296,7 @@ pub fn run_blocking_with_allowed_origin(
             let (listener, local) = bind(port)
                 .await
                 .map_err(|error: ServerError| error.to_string())?;
-            let services = prepared.start_dispatcher();
+            let services = prepared.with_live_dependencies(live).start_dispatcher();
             let (handoff, handoff_lifetime) = match allowed_origin.as_ref() {
                 Some(origin) => (
                     ActiveHandoff::RemoteOrigin(RemoteBootstrapHandoff::create(

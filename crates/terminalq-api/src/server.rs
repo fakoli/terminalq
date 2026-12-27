@@ -26,7 +26,8 @@ use crate::runtime_routes::{
     RuntimeCancellationHook, RuntimeCancellationRegistry, RuntimeRoutesState,
 };
 use crate::runtime_wiring::{
-    BackgroundRuntimeSupervisor, LifecycleMaintenanceConfig, run_startup_recovery,
+    BackgroundRuntimeSupervisor, LifecycleMaintenanceConfig, MaintenanceTickReport,
+    run_startup_recovery,
 };
 use crate::services_disclosure_routes::ServicesDisclosureState;
 use axum::Extension;
@@ -325,6 +326,20 @@ impl PreparedServerServices {
         self
     }
 
+    /// Propagates explicitly opted-in live endpoint configuration from
+    /// [`LiveDependencies`] into the live runtime adapter before starting
+    /// background dispatch (`F1`).
+    pub fn with_live_dependencies(mut self, live: &LiveDependencies) -> Self {
+        if matches!(self.mode, Mode::Live) && live.opt_in {
+            if let Some(endpoint) = live.endpoint.as_deref().map(str::trim) {
+                if !endpoint.is_empty() {
+                    self.local_anvil_endpoint_url = Some(endpoint.to_owned());
+                }
+            }
+        }
+        self
+    }
+
     /// Reusable runtime cancellation hook wired into `terminalq-02-rooms`'s
     /// `POST /api/v1/rooms/{room_id}/runs/{run_id}/cancel` route.
     pub fn runtime_cancellation_hook(&self) -> RuntimeCancellationHook {
@@ -457,6 +472,12 @@ impl ServerServices {
     /// (temporary-room expiry, `PurgeWorker`, and idempotency pruning).
     pub fn trigger_maintenance_sweep(&self) {
         self.runtime_supervisor.trigger_maintenance_sweep();
+    }
+
+    /// Returns the most recent bounded lifecycle maintenance tick report, if
+    /// any tick has completed.
+    pub fn last_maintenance_report(&self) -> Option<MaintenanceTickReport> {
+        self.runtime_supervisor.last_maintenance_report()
     }
 
     /// Returns `true` once all supervised background runtime and maintenance
@@ -1342,7 +1363,7 @@ pub async fn serve_on_with_auth(
     preferences: terminalq_store::preferences::PreferenceStore,
 ) -> Result<(), ServerError> {
     let prepared = Box::pin(initialize_services_with_preferences(&config, preferences)).await?;
-    let services = prepared.start_dispatcher();
+    let services = prepared.with_live_dependencies(&live).start_dispatcher();
     serve_on_with_auth_and_services(listener, config, live, auth, services).await
 }
 

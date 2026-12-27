@@ -1313,8 +1313,12 @@ impl TurnScheduler {
                             run_timeout_seconds
                         ),
                     };
+                    // Synchronously cancel any linked harness handles and isolated
+                    // workers BEFORE dropping `exec_fut`, then allow a brief bounded
+                    // drain window so cooperative executors release leases cleanly.
                     cancel_handle.cancel(detail.clone());
                     worker_cancel.cancel();
+                    let _ = tokio::time::timeout(Duration::from_millis(150), &mut exec_fut).await;
                     BotExecutionOutcome::TimedOut { detail }
                 }
                 reason = external_cancel.cancelled() => {
