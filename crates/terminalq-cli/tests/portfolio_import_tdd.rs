@@ -781,3 +781,109 @@ fn help_and_usage_errors_are_clear() {
     let missing_file = run_tq(&["portfolio", "import"], &[]);
     assert_eq!(missing_file.status.code(), Some(2));
 }
+
+#[tokio::test]
+async fn cli_portfolio_import_is_immediately_visible_to_live_portfolio_service() {
+    use terminalq_api::config::{AppConfig, Mode};
+    use terminalq_api::health::LiveDependencies;
+    use terminalq_api::live_portfolio::LivePortfolioService;
+    use terminalq_live::adapters::LiveProviderStatus;
+
+    let root = scratch_dir("cli-api-unity");
+    let home = root.join("home");
+    let json_path = root.join("fractional_holdings.json");
+    write_file(
+        &json_path,
+        r#"{
+            "as_of": "2026-01-10",
+            "currency": "USD",
+            "holdings": [
+                {
+                    "symbol": "AAPL",
+                    "name": "Apple Inc.",
+                    "asset_class": "single_name_equity",
+                    "quantity": 12.3456,
+                    "market_value": 2469.12,
+                    "currency": "USD"
+                },
+                {
+                    "symbol": "VTI",
+                    "name": "Vanguard Total Stock Market ETF",
+                    "asset_class": "equity_etf",
+                    "quantity": 10.5,
+                    "market_value": 2835.0,
+                    "currency": "USD"
+                }
+            ]
+        }"#,
+    );
+
+    let out = run_tq(
+        &[
+            "portfolio",
+            "import",
+            "--file",
+            json_path.to_str().unwrap(),
+            "--home",
+            home.to_str().unwrap(),
+            "--mode",
+            "live",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "CLI import failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout).expect("CLI JSON summary");
+
+    // Cold-start LivePortfolioService (never touching live_intelligence.sqlite3)
+    // and verify it reads the exact CLI-imported book and marks local_portfolio healthy.
+    let app_config = AppConfig::new(&home, Mode::Live);
+    let service = LivePortfolioService::from_config(&app_config, LiveDependencies::default());
+    let bundle = service
+        .latest_bundle_for_owner(terminalq_api::auth::LOCAL_OWNER_PRINCIPAL_ID, None)
+        .await
+        .expect("query latest bundle")
+        .expect("CLI-imported book must be visible to LivePortfolioService");
+
+    assert_eq!(
+        bundle.record.import_id,
+        summary["import_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        bundle.record.content_sha256,
+        summary["content_sha256"].as_str().unwrap()
+    );
+    let aapl = bundle
+        .record
+        .holdings
+        .iter()
+        .find(|h| h.symbol == "AAPL")
+        .unwrap();
+    assert!((aapl.quantity - 12.3456).abs() < 1e-12);
+    let vti = bundle
+        .record
+        .holdings
+        .iter()
+        .find(|h| h.symbol == "VTI")
+        .unwrap();
+    assert!((vti.quantity - 10.5).abs() < 1e-12);
+    assert_eq!(vti.asset_class, "equity_etf");
+
+    let health_providers = service
+        .evaluate_health_live_providers()
+        .await
+        .expect("live providers");
+    let local_portfolio = health_providers
+        .iter()
+        .find(|p| p.provider_id == "local_portfolio")
+        .unwrap();
+    assert!(local_portfolio.configured);
+    assert_eq!(local_portfolio.status, LiveProviderStatus::Healthy);
+
+    let _ = fs::remove_dir_all(&root);
+}

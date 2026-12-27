@@ -75,10 +75,7 @@ use crate::prompts::{LIVE_PROMPT_SCHEMA_VERSION, dispatch_draft_schema, lede_dra
 
 /// Environment variable that must be set to exact `"1"` to enable live Night
 /// Wire smoke execution.
-pub const LIVE_OPT_IN_ENV_VAR: &str = "TERMINALQ_LIVE_OPT_IN";
-
-/// Exact opt-in environment value required to unlock [`LiveSmokeGate`].
-pub const LIVE_OPT_IN_REQUIRED_VALUE: &str = "1";
+pub use crate::live_policy::{LIVE_OPT_IN_ENV_VAR, LIVE_OPT_IN_REQUIRED_VALUE};
 
 /// Required authorization capability for the live Night Wire smoke.
 pub const LIVE_SMOKE_CAPABILITY: &str = "live-night-wire";
@@ -182,18 +179,19 @@ pub struct LiveNightWireOptIn {
 }
 
 impl LiveNightWireOptIn {
-    /// Enables opt-in ONLY when `value == Some("1")`.
+    /// Enables opt-in ONLY when `value == Some("1")` (via canonical [`crate::live_policy::parse_live_opt_in`]).
     pub fn from_env_value(value: Option<&str>) -> Self {
         Self {
-            enabled: value == Some(LIVE_OPT_IN_REQUIRED_VALUE),
+            enabled: crate::live_policy::parse_live_opt_in(value),
         }
     }
 
     /// Reads ONLY [`LIVE_OPT_IN_ENV_VAR`] from the process environment.
     /// Ambient `*_API_KEY` variables are never inspected for opt-in.
     pub fn from_process_env() -> Self {
-        let raw = std::env::var(LIVE_OPT_IN_ENV_VAR).ok();
-        Self::from_env_value(raw.as_deref())
+        Self {
+            enabled: crate::live_policy::live_opt_in_from_env(),
+        }
     }
 
     /// Returns `true` iff `TERMINALQ_LIVE_OPT_IN=1` was explicitly supplied.

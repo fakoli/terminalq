@@ -52,6 +52,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
 use terminalq_domain::bot_run::{ExecutionGeneration, TurnId};
@@ -63,10 +65,11 @@ use terminalq_finance::{
     format_signed_pts, format_tenths_pct,
 };
 use terminalq_live::adapters::{EvidenceCacheStatus, EvidenceFreshnessStatus, LiveProviderKind};
+use terminalq_live::cache::RevocationBus as LiveCacheRevocationBus;
 use terminalq_live::conflict_ledger::{ConflictLedgerConfig, LiveObservationBatch};
-use terminalq_live::disclosure::{
-    DenyAllDisclosureVerifier, DisclosureBarrier, LiveBriefingHistory, PublicationVisibility,
-};
+use terminalq_live::disclosure::{DisclosureBarrier, LiveBriefingHistory, PublicationVisibility};
+use terminalq_live::live_adapters::{OptInLiveObservationSource, StoreDisclosureVerifier};
+use terminalq_live::live_policy::validate_loopback_endpoint;
 use terminalq_live::orchestrator::{
     LiveNightWireOrchestrator, LiveNightWireRequest, LiveNightWireResult, LiveOrchestratorConfig,
     LivePortfolioContext, OrchestrationError,
@@ -90,22 +93,75 @@ const FALLBACK_MANDATE_INSTANCE: &str = "/api/v1/rooms/_/mandate";
 const FALLBACK_SNAPSHOT_INSTANCE: &str = "/api/v1/rooms/_/snapshot";
 const LIVE_EVENTS_INSTANCE: &str = "/api/v1/rooms/events";
 
+/// Boxed async future returned by [`LiveObservationSource::load_observations_for_book`].
+pub type ObservationFuture<'a> = Pin<Box<dyn Future<Output = LiveObservationBatch> + Send + 'a>>;
+
 /// Pluggable read-only live observation provider for live Night Wire rooms.
 ///
-/// Default implementation returns an empty [`LiveObservationBatch`] (never
-/// reading synthetic fixtures). Tests and production callers inject recorded
-/// or live read-only adapter batches here.
+/// Production live mode uses [`OptInLiveObservationSourceAdapter`] backed by
+/// [`OptInLiveObservationSource`] (strictly gated by `TERMINALQ_LIVE_OPT_IN`).
+/// Tests may inject [`StaticLiveObservationSource`] for deterministic replay.
 pub trait LiveObservationSource: Send + Sync + fmt::Debug {
     fn load_observations(&self, room_id: &str, now: DateTime<Utc>) -> LiveObservationBatch;
+
+    /// Asynchronously fetches real read-only observations for the authenticated
+    /// owner and portfolio symbols (defaulting to synchronous [`Self::load_observations`]).
+    fn load_observations_for_book<'a>(
+        &'a self,
+        room_id: &'a str,
+        _owner_principal_id: &'a PrincipalId,
+        _policy_version: u64,
+        _symbols: &'a [String],
+        now: DateTime<Utc>,
+    ) -> ObservationFuture<'a> {
+        let batch = self.load_observations(room_id, now);
+        Box::pin(async move { batch })
+    }
 }
 
-/// Default offline-safe observation source returning zero synthetic data.
-#[derive(Debug, Default)]
-pub struct EmptyLiveObservationSource;
+/// Production opt-in live observation source adapter wired to real read-only
+/// market/macro/SEC adapters and synchronized with [`LivePortfolioService`]'s
+/// provider health registry (`TQ-106`).
+#[derive(Debug, Clone)]
+pub struct OptInLiveObservationSourceAdapter {
+    inner: OptInLiveObservationSource,
+    portfolio: LivePortfolioService,
+}
 
-impl LiveObservationSource for EmptyLiveObservationSource {
+impl OptInLiveObservationSourceAdapter {
+    pub fn from_portfolio(portfolio: LivePortfolioService) -> Self {
+        let inner = OptInLiveObservationSource::new(
+            portfolio.adapters_config().clone(),
+            LiveCacheRevocationBus::new(),
+        );
+        Self { inner, portfolio }
+    }
+}
+
+impl LiveObservationSource for OptInLiveObservationSourceAdapter {
     fn load_observations(&self, _room_id: &str, _now: DateTime<Utc>) -> LiveObservationBatch {
+        // Synchronous callers without book/owner context fail closed with zero synthetic data.
         LiveObservationBatch::new()
+    }
+
+    fn load_observations_for_book<'a>(
+        &'a self,
+        _room_id: &'a str,
+        owner_principal_id: &'a PrincipalId,
+        policy_version: u64,
+        symbols: &'a [String],
+        now: DateTime<Utc>,
+    ) -> ObservationFuture<'a> {
+        Box::pin(async move {
+            let batch = self
+                .inner
+                .fetch_observations(owner_principal_id, policy_version, symbols, now)
+                .await;
+            for health_input in self.inner.provider_health_inputs_from_batch(&batch, now) {
+                self.portfolio.registry().upsert_provider(health_input);
+            }
+            batch
+        })
     }
 }
 
@@ -307,23 +363,25 @@ impl fmt::Debug for LiveNightWireService {
 }
 
 impl LiveNightWireService {
-    /// Creates a live Night Wire service from [`LivePortfolioService`] and
-    /// default fail-closed settings.
+    /// Creates a live Night Wire service from [`LivePortfolioService`] wired to
+    /// the real opt-in live observation adapter source and SQLite-backed
+    /// [`StoreDisclosureVerifier`] (`TQ-106`).
     ///
     /// When `portfolio.live_dependencies()` specifies `opt_in: true` and a valid
-    /// loopback `http://127.0.0.1:<port>` endpoint, constructs a loopback-only
-    /// [`LiveNightWireOrchestrator`] with `NoPaidSpend` and a deny-by-default
-    /// [`DisclosureBarrier`]. When unconfigured, keeps `orchestrator = None` so
-    /// live room mutations fail closed with HTTP `503`.
+    /// canonical IPv4 loopback `http://127.0.0.1:<port>` endpoint, constructs a
+    /// loopback-only [`LiveNightWireOrchestrator`] with `NoPaidSpend` and a real
+    /// SQLite-backed [`DisclosureBarrier`]. When unconfigured, keeps
+    /// `orchestrator = None` so live room mutations fail closed with HTTP `503`.
     pub fn from_portfolio(portfolio: LivePortfolioService) -> Self {
-        let options = LiveNightWireOptions::default();
+        let mut options = LiveNightWireOptions::default();
+        if let Some(ref model_id) = portfolio.adapters_config().model_id {
+            options.model_id = model_id.clone();
+        }
         let orchestrator = build_default_orchestrator(&portfolio, &options);
-        Self::with_components(
-            portfolio,
-            orchestrator,
-            Arc::new(EmptyLiveObservationSource),
-            options,
-        )
+        let observations = Arc::new(OptInLiveObservationSourceAdapter::from_portfolio(
+            portfolio.clone(),
+        ));
+        Self::with_components(portfolio, orchestrator, observations, options)
     }
 
     /// Creates a live Night Wire service with explicit orchestrator, observation
@@ -434,16 +492,38 @@ fn build_default_orchestrator(
     let endpoint = deps
         .endpoint
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?;
+        .filter(|value| !value.trim().is_empty())?;
+    if validate_loopback_endpoint(endpoint).is_err() {
+        return None;
+    }
     let cfg = LiveOrchestratorConfig::loopback(endpoint, &options.model_id);
+    let verifier = StoreDisclosureVerifier::new(
+        portfolio.live_store_path().to_path_buf(),
+        portfolio.disclosure_consumption_db_path(),
+    );
     let barrier = Arc::new(DisclosureBarrier::new(
         Arc::clone(portfolio.revocation_bus()),
-        Arc::new(DenyAllDisclosureVerifier),
+        Arc::new(verifier),
     ));
     LiveNightWireOrchestrator::new(cfg, barrier)
         .ok()
         .map(Arc::new)
+}
+
+fn collect_bundle_symbols(bundle: &StoredLivePortfolioBundle) -> Vec<String> {
+    let mut symbols: Vec<String> = bundle
+        .book
+        .valued_portfolio
+        .holdings
+        .iter()
+        .map(|h| h.symbol.clone())
+        .collect();
+    if let Some(ref wl) = bundle.book.watchlist {
+        for entry in &wl.entries {
+            symbols.push(entry.symbol.clone());
+        }
+    }
+    symbols
 }
 
 // ============================================================================
@@ -736,10 +816,6 @@ async fn live_submit(
 
     let now = state.service.portfolio.now();
     let now_rfc3339 = now.to_rfc3339_opts(SecondsFormat::Secs, true);
-    let observations = state
-        .service
-        .observations
-        .load_observations(&room_id_str, now);
     let enqueued_epoch = state.service.portfolio.revocation_bus().epoch();
     let turn_seq = room.revision.saturating_add(1);
 
@@ -747,6 +823,18 @@ async fn live_submit(
     else {
         return internal_no_store(instance);
     };
+    let book_symbols = collect_bundle_symbols(&bundle);
+    let observations = state
+        .service
+        .observations
+        .load_observations_for_book(
+            &room_id_str,
+            owner_principal.id(),
+            room.policy_version,
+            &book_symbols,
+            now,
+        )
+        .await;
     let Ok(turn_id) = TurnId::parse(format!("trn_live_{turn_seq:04}")) else {
         return internal_no_store(instance);
     };
@@ -1054,10 +1142,6 @@ async fn live_update_mandate(
         Ok(None) | Err(_) => return unavailable_no_store(instance),
     };
 
-    let observations = state
-        .service
-        .observations
-        .load_observations(&room_id_str, now);
     let enqueued_epoch = state.service.portfolio.revocation_bus().epoch();
     let turn_seq = room.revision.saturating_add(1);
 
@@ -1065,6 +1149,18 @@ async fn live_update_mandate(
     else {
         return internal_no_store(instance);
     };
+    let book_symbols = collect_bundle_symbols(&bundle);
+    let observations = state
+        .service
+        .observations
+        .load_observations_for_book(
+            &room_id_str,
+            owner_principal.id(),
+            room.policy_version,
+            &book_symbols,
+            now,
+        )
+        .await;
     let Ok(turn_id) = TurnId::parse(format!("trn_live_rebrief_{turn_seq:04}")) else {
         return internal_no_store(instance);
     };

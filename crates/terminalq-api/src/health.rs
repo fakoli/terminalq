@@ -3,9 +3,9 @@
 use crate::config::{AppConfig, Mode};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
-use std::net::ToSocketAddrs;
 use std::time::SystemTime;
 use terminalq_domain::DOMAIN_MODEL_VERSION;
+use terminalq_live::{DEFAULT_LOOPBACK_PROBE_TIMEOUT, probe_loopback_endpoint};
 use terminalq_store::STORE_SCHEMA_VERSION;
 
 /// Application version reported consistently across surfaces.
@@ -120,26 +120,10 @@ fn selected_config_matches_mode(config: &AppConfig) -> bool {
     table.get("mode").and_then(toml::Value::as_str) == Some(config.mode.as_str())
 }
 
-/// Returns true when the local live smoke endpoint accepts a TCP connection.
+/// Returns true when the local live smoke endpoint passes canonical IPv4
+/// loopback (`http://127.0.0.1:<port>`) validation and accepts a TCP connection.
 fn live_endpoint_available(endpoint: &str) -> bool {
-    let Some(rest) = endpoint.strip_prefix("http://") else {
-        return false;
-    };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let Ok(addrs) = host_port.to_socket_addrs() else {
-        return false;
-    };
-    for addr in addrs {
-        if !addr.ip().is_loopback() {
-            continue;
-        }
-        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100))
-            .is_ok()
-        {
-            return true;
-        }
-    }
-    false
+    probe_loopback_endpoint(endpoint, DEFAULT_LOOPBACK_PROBE_TIMEOUT).unwrap_or(false)
 }
 
 /// Returns actionable remediation for an unsafe or permission-drifted layout.
@@ -218,14 +202,14 @@ impl HealthReport {
                 synthetic_isolated: isolated,
             },
             Mode::Live => {
-                let endpoint_text = live.endpoint.as_deref().map(str::trim);
-                let endpoint_present = endpoint_text.is_some_and(|value| !value.is_empty());
+                let endpoint_raw = live.endpoint.as_deref();
+                let endpoint_present = endpoint_raw.is_some_and(|value| !value.trim().is_empty());
                 let endpoint_available = isolated
                     && safe
                     && config_matches
                     && live.opt_in
                     && endpoint_present
-                    && endpoint_text.is_some_and(live_endpoint_available);
+                    && endpoint_raw.is_some_and(live_endpoint_available);
                 let configured = endpoint_available;
                 Self {
                     status: if configured {

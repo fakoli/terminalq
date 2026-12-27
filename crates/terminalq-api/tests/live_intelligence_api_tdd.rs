@@ -1190,15 +1190,15 @@ async fn live_routes_enforce_auth_host_origin_spoof_headers_and_strict_400_valid
                 "quantity": 10.0, "market_value": 2000.0, "currency": "USD"
             }]
         }),
-        // Mixed currencies
+        // Unsupported ISO 4217 currency in mixed-currency import -> 400 (PRD-09 D004)
         json!({
             "source_format": "json",
-            "account_label": "Mixed Currency",
+            "account_label": "Unsupported Currency",
             "as_of": "2026-12-22",
             "currency": "USD",
             "holdings": [
                 {"symbol": "AAPL", "name": "Apple", "asset_class": "single_name_equity", "quantity": 10.0, "market_value": 2000.0, "currency": "USD"},
-                {"symbol": "SAP", "name": "SAP", "asset_class": "single_name_equity", "quantity": 5.0, "market_value": 1000.0, "currency": "EUR"}
+                {"symbol": "VALE", "name": "Vale SA", "asset_class": "single_name_equity", "quantity": 5.0, "market_value": 1000.0, "currency": "BRL"}
             ]
         }),
         // Target mix sum != 100.0 +/- 0.1
@@ -1247,6 +1247,30 @@ async fn live_routes_enforce_auth_host_origin_spoof_headers_and_strict_400_valid
         assert_eq!(problem["code"], "validation_error");
         assert!(problem["errors"].as_array().is_some_and(|e| !e.is_empty()));
     }
+
+    // 6b. Supported mixed currency (EUR) without live FX opt-in fails closed with HTTP 503
+    //     (never substituting a 1.0 multiplier, PRD-09 D004).
+    let mixed_eur_payload = json!({
+        "source_format": "json",
+        "account_label": "Mixed EUR Without Live FX",
+        "as_of": "2026-12-22",
+        "currency": "USD",
+        "holdings": [
+            {"symbol": "AAPL", "name": "Apple", "asset_class": "single_name_equity", "quantity": 10.0, "market_value": 2000.0, "currency": "USD"},
+            {"symbol": "SAP", "name": "SAP", "asset_class": "single_name_equity", "quantity": 5.0, "market_value": 1000.0, "currency": "EUR"}
+        ]
+    });
+    let (status, headers, problem) = send_json(
+        &app,
+        Method::POST,
+        PORTFOLIO_IMPORTS_PATH,
+        Some(&cookie),
+        Some(mixed_eur_payload.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_problem_headers(&headers);
+    assert_eq!(problem["code"], "store_unavailable");
 
     // 7. Invalid query params on provider status -> 400 ValidationProblem.
     let (status, headers, problem) = send_json(
@@ -2128,4 +2152,204 @@ async fn synthetic_mode_keeps_live_routes_inactive_and_omits_health_live_provide
             .iter()
             .all(|p| p["status"] == "unconfigured" && p["configured"] == false)
     );
+}
+
+#[tokio::test]
+async fn cli_store_import_is_visible_to_live_api_health_and_fx_normalization_after_restart() {
+    use terminalq_api::health::{HealthReport, HealthStatus};
+    use terminalq_live::adapters::LiveProviderStatus;
+    use terminalq_live::fx::StaticSyntheticFxProvider;
+    use terminalq_live::portfolio_ingest::{
+        PortfolioIngestFormat, PortfolioIngestOptions, parse_portfolio_json_with_fx,
+    };
+    use terminalq_live::portfolio_store::{ImportPortfolioRequest, LivePortfolioStore};
+
+    let home = ScratchHome::new("cli-api-unity");
+    let config = home.config(Mode::Live);
+    let now = utc("2026-12-22T21:05:00Z");
+
+    // 1. Write mixed-currency fractional-share book directly via CLI's `LivePortfolioStore::open`.
+    let fx = StaticSyntheticFxProvider::with_as_of(NaiveDate::from_ymd_opt(2026, 12, 20).unwrap());
+    let ingest_opts = PortfolioIngestOptions {
+        reference_now: now,
+        ..PortfolioIngestOptions::default()
+    };
+    let cli_book_json = json!({
+        "as_of": "2026-12-20",
+        "currency": "USD",
+        "holdings": [
+            {
+                "symbol": "AAPL",
+                "name": "Apple Inc.",
+                "asset_class": "single_name_equity",
+                "quantity": 12.3456,
+                "market_value": 2469.12,
+                "currency": "USD",
+                "cost_basis": 2000.0,
+                "sector": "Technology"
+            },
+            {
+                "symbol": "SAP",
+                "name": "SAP SE",
+                "asset_class": "single_name_equity",
+                "quantity": 5.5,
+                "market_value": 1000.0,
+                "currency": "EUR",
+                "cost_basis": 900.0,
+                "sector": "Software"
+            }
+        ]
+    })
+    .to_string();
+    let cli_book =
+        parse_portfolio_json_with_fx(&cli_book_json, &ingest_opts, &fx).expect("parse cli book");
+    let live_store_path = config.live_root.join("store.sqlite3");
+    let cli_store = LivePortfolioStore::open(&live_store_path)
+        .await
+        .expect("open cli live store");
+    let owner_pid = cli_store.owner_principal_id().clone();
+    let cli_receipt = cli_store
+        .import_book(ImportPortfolioRequest {
+            owner_principal_id: owner_pid,
+            idempotency_key: terminalq_domain::ids::IdempotencyKey::parse("cli-api-unity-0001")
+                .unwrap(),
+            source_format: PortfolioIngestFormat::Json,
+            book: cli_book.clone(),
+            imported_at: now,
+            vault_ref: Some("vlt_cli_api_unity_01".to_owned()),
+        })
+        .await
+        .expect("commit cli book");
+    cli_store.close().await;
+
+    // 2. Cold-start fresh LivePortfolioService (simulating server restart) and verify
+    //    GET /api/v1/portfolio/imports/latest + Health.live_providers see identical rows!
+    let live_deps = LiveDependencies::default();
+    let portfolio = LivePortfolioService::from_config(&config, live_deps.clone())
+        .with_clock(fixed_clock("2026-12-22T21:05:00Z"))
+        .with_fx_provider(Arc::new(fx));
+    let (auth, secret) = test_auth(Mode::Live, owner_principal());
+    let app = router_with_auth_and_live(config.clone(), live_deps, auth, portfolio.clone(), None);
+    let cookie = bootstrap_cookie(&app, &secret).await;
+
+    let (status, headers, latest) = send_json(
+        &app,
+        Method::GET,
+        PORTFOLIO_IMPORTS_LATEST_PATH,
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_no_store_headers(&headers);
+    assert_eq!(latest["import_id"], cli_receipt.import_id);
+    assert_eq!(latest["content_sha256"], cli_book.content_sha256);
+    assert_eq!(latest["revision"], 1);
+    let holdings = latest["holdings"].as_array().unwrap();
+    assert_eq!(holdings.len(), 2);
+    let aapl = holdings.iter().find(|h| h["symbol"] == "AAPL").unwrap();
+    assert!((aapl["quantity"].as_f64().unwrap() - 12.3456).abs() < 1e-12);
+    assert!(aapl.get("source_currency").is_none());
+    let sap = holdings.iter().find(|h| h["symbol"] == "SAP").unwrap();
+    assert!((sap["quantity"].as_f64().unwrap() - 5.5).abs() < 1e-12);
+    assert_eq!(sap["source_currency"], "EUR");
+    assert_eq!(sap["source_market_value"], 1000.0);
+    assert_eq!(sap["fx_rate_applied"], 1.08);
+    assert_eq!(sap["fx_as_of"], "2026-12-20");
+
+    // Health.live_providers marks local_portfolio healthy (configured) immediately after CLI import.
+    let providers = portfolio
+        .evaluate_health_live_providers()
+        .await
+        .expect("live providers");
+    let local_p = providers
+        .iter()
+        .find(|p| p.provider_id == "local_portfolio")
+        .unwrap();
+    assert!(local_p.configured);
+    assert_eq!(local_p.status, LiveProviderStatus::Healthy);
+
+    // 3. POST /api/v1/portfolio/imports with mixed USD + EUR normalizes via FX provider
+    //    and advances revision atomically from 1 -> 2 on the unified store!
+    let api_mixed_req = json!({
+        "source_format": "json",
+        "account_label": "API Mixed Book",
+        "as_of": "2026-12-22",
+        "currency": "USD",
+        "holdings": [
+            {
+                "symbol": "MSFT",
+                "name": "Microsoft Corp.",
+                "asset_class": "single_name_equity",
+                "quantity": 3.75,
+                "market_value": 1500.0,
+                "currency": "USD"
+            },
+            {
+                "symbol": "SAP",
+                "name": "SAP SE",
+                "asset_class": "single_name_equity",
+                "quantity": 10.25,
+                "market_value": 2000.0,
+                "currency": "EUR"
+            }
+        ],
+        "expected_revision": 1,
+        "idempotency_key": "api-mixed-fx-0001"
+    });
+    let (status, _, created) = send_json(
+        &app,
+        Method::POST,
+        PORTFOLIO_IMPORTS_PATH,
+        Some(&cookie),
+        Some(api_mixed_req.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["revision"], 2);
+    let sap2 = created["holdings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["symbol"] == "SAP")
+        .unwrap();
+    assert!((sap2["quantity"].as_f64().unwrap() - 10.25).abs() < 1e-12);
+    assert!((sap2["market_value"].as_f64().unwrap() - 2160.0).abs() < 1e-6);
+    assert_eq!(sap2["source_currency"], "EUR");
+    assert_eq!(sap2["fx_rate_applied"], 1.08);
+
+    // 4. HealthReport::for_config and LivePortfolioService::evaluate_health_live_providers
+    //    agree 100% on loopback endpoints (rejecting localhost, [::1], 127.0.0.2, userinfo).
+    let live_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = live_listener.local_addr().unwrap().port();
+    for (endpoint, expected_ok) in [
+        (format!("http://127.0.0.1:{port}"), true),
+        (format!("http://localhost:{port}"), false),
+        (format!("http://[::1]:{port}"), false),
+        (format!("http://127.0.0.2:{port}"), false),
+        (format!("http://user@127.0.0.1:{port}"), false),
+    ] {
+        let deps = LiveDependencies {
+            opt_in: true,
+            endpoint: Some(endpoint.clone()),
+        };
+        let health = HealthReport::for_config(&config, &deps);
+        let svc = LivePortfolioService::from_config(&config, deps);
+        let provs = svc.evaluate_health_live_providers().await.unwrap();
+        let anvil = provs
+            .iter()
+            .find(|p| p.provider_id == "local_anvil")
+            .unwrap();
+        assert_eq!(
+            health.status == HealthStatus::Ok,
+            expected_ok,
+            "HealthReport mismatch for {endpoint}"
+        );
+        assert_eq!(
+            anvil.status == LiveProviderStatus::Healthy,
+            expected_ok,
+            "live_providers local_anvil mismatch for {endpoint}"
+        );
+    }
+    drop(live_listener);
 }

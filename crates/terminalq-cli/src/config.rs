@@ -67,10 +67,7 @@ impl CliConfig {
             }
         };
         let live = LiveDependencies {
-            opt_in: matches!(
-                std::env::var("TERMINALQ_LIVE_OPT_IN").as_deref(),
-                Ok("1") | Ok("true") | Ok("TRUE")
-            ),
+            opt_in: terminalq_live::live_opt_in_from_env(),
             endpoint: std::env::var("TERMINALQ_LIVE_ENDPOINT")
                 .ok()
                 .filter(|value| !value.trim().is_empty()),

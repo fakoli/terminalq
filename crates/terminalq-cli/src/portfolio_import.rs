@@ -15,12 +15,15 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use terminalq_api::config::{AppConfig, Mode, env_home};
+use terminalq_api::live_portfolio::load_live_adapters_config;
 use terminalq_domain::ids::IdempotencyKey;
 use terminalq_live::{
-    BindingAccessMode, ImportPortfolioRequest, IngestError, LIVE_PORTFOLIO_ROOM_ID,
+    BindingAccessMode, BoundedHttpClient, DEFAULT_FRED_FX_OBSERVATIONS_PATH, FredFxRateProvider,
+    FxRateProvider, HttpClientConfig, ImportPortfolioRequest, IngestError, LIVE_PORTFOLIO_ROOM_ID,
     LivePortfolioStore, LivePortfolioStoreError, PortfolioImportReceipt, PortfolioIngestFormat,
-    PortfolioIngestOptions, ValidationIssue, ingest_portfolio_file, ingest_target_mix_file,
-    ingest_watchlist_file, validate_vault_ref,
+    PortfolioIngestOptions, SUPPORTED_FX_CURRENCIES, ValidationIssue, ingest_portfolio_file,
+    ingest_portfolio_file_with_fx, ingest_target_mix_file, ingest_watchlist_file,
+    live_opt_in_from_env, validate_vault_ref,
 };
 use terminalq_store::provision::lock_store_path;
 use terminalq_store::startup::{StoreOwnershipError, acquire_local_ownership};
@@ -364,6 +367,19 @@ pub async fn execute_import(
     ingest_options: &PortfolioIngestOptions,
     imported_at: DateTime<Utc>,
 ) -> Result<PortfolioImportSummary, PortfolioImportError> {
+    execute_import_with_fx(args, ingest_options, imported_at, None).await
+}
+
+/// Validates all inputs first (optionally normalizing mixed ISO 4217 currencies
+/// via `fx_provider`, or via opt-in read-only FRED FX when `TERMINALQ_LIVE_OPT_IN=1`
+/// and a FRED endpoint is configured), then atomically persists the validated
+/// portfolio book into `live/store.sqlite3` (`TQ-105`, `TQ-132`, `D004`).
+pub async fn execute_import_with_fx(
+    args: &PortfolioImportArgs,
+    ingest_options: &PortfolioIngestOptions,
+    imported_at: DateTime<Utc>,
+    fx_provider: Option<&dyn FxRateProvider>,
+) -> Result<PortfolioImportSummary, PortfolioImportError> {
     // 1. Validate mode before reading files or touching any store directory.
     resolve_live_mode(args.mode.as_deref())?;
 
@@ -388,11 +404,73 @@ pub async fn execute_import(
         })?;
     }
 
+    let home = args.home.clone().unwrap_or_else(env_home);
+    let app_config = AppConfig::new(home, Mode::Live);
+
     // 3. Parse and validate all local input files before touching the live store.
     let source_format = PortfolioIngestFormat::from_path(&args.file)
         .map_err(|err| map_ingest_error("portfolio", err))?;
-    let mut book = ingest_portfolio_file(&args.file, ingest_options)
-        .map_err(|err| map_ingest_error("portfolio", err))?;
+    let mut book = match fx_provider {
+        Some(provider) => ingest_portfolio_file_with_fx(&args.file, ingest_options, None, provider)
+            .map_err(|err| map_ingest_error("portfolio", err))?,
+        None => match ingest_portfolio_file(&args.file, ingest_options) {
+            Ok(book) => book,
+            Err(IngestError::ValidationFailed { issues })
+                if !issues.is_empty() && issues.iter().all(|i| i.code == "mixed_currency") =>
+            {
+                let opt_in = live_opt_in_from_env();
+                let adapters_cfg = load_live_adapters_config(&app_config, opt_in);
+                if let Some(fred_base_url) = adapters_cfg.fred_base_url.as_deref() {
+                    let http_cfg = HttpClientConfig {
+                        allow_loopback_http: adapters_cfg.allow_loopback_http
+                            || fred_base_url.starts_with("http://127.0.0.1:"),
+                        ..HttpClientConfig::default()
+                    };
+                    let http = BoundedHttpClient::new(http_cfg).map_err(|err| {
+                        PortfolioImportError::runtime(
+                            "fx_rate_unavailable",
+                            format!("cannot initialize FRED FX client: {err}"),
+                            vec![ValidationIssue {
+                                field: "currency".to_owned(),
+                                row: None,
+                                code: "fx_rate_unavailable".to_owned(),
+                                message: "live FX provider could not be initialized".to_owned(),
+                            }],
+                        )
+                    })?;
+                    let fred_provider = FredFxRateProvider::prefetch_from_http(
+                        &http,
+                        fred_base_url,
+                        DEFAULT_FRED_FX_OBSERVATIONS_PATH,
+                        None,
+                        SUPPORTED_FX_CURRENCIES,
+                        None,
+                    )
+                    .await
+                    .map_err(|err| {
+                        PortfolioImportError::runtime(
+                            err.error_code(),
+                            err.to_string(),
+                            vec![ValidationIssue {
+                                field: "currency".to_owned(),
+                                row: None,
+                                code: err.error_code().to_owned(),
+                                message: err.to_string(),
+                            }],
+                        )
+                    })?;
+                    ingest_portfolio_file_with_fx(&args.file, ingest_options, None, &fred_provider)
+                        .map_err(|err| map_ingest_error("portfolio", err))?
+                } else {
+                    return Err(map_ingest_error(
+                        "portfolio",
+                        IngestError::ValidationFailed { issues },
+                    ));
+                }
+            }
+            Err(err) => return Err(map_ingest_error("portfolio", err)),
+        },
+    };
 
     if let Some(targets_path) = args.targets.as_deref() {
         let target_mix = ingest_target_mix_file(targets_path, ingest_options)
@@ -419,8 +497,6 @@ pub async fn execute_import(
 
     // 4. All inputs are validated. Prepare ONLY the isolated `live/` root
     // (never creating or touching `synthetic/`).
-    let home = args.home.clone().unwrap_or_else(env_home);
-    let app_config = AppConfig::new(home, Mode::Live);
     prepare_live_root_only(&app_config).map_err(|err| {
         PortfolioImportError::runtime(
             "live_store_directory_error",
@@ -781,6 +857,13 @@ fn map_store_error(error: LivePortfolioStoreError) -> PortfolioImportError {
                 format!(
                     "idempotency conflict (409): idempotency key {idempotency_key:?} was already used for a different portfolio import"
                 ),
+                Vec::new(),
+            )
+        }
+        LivePortfolioStoreError::StaleRevision { expected, actual } => {
+            PortfolioImportError::runtime(
+                "stale_revision",
+                format!("revision conflict (409): expected revision {expected}, actual {actual}"),
                 Vec::new(),
             )
         }
