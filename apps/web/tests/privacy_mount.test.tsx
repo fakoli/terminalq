@@ -8,9 +8,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import goldenMemories from "../../../contracts/examples/memories.json";
 import nightWireSnapshotRaw from "../../../contracts/examples/night-wire-snapshot.json";
 import goldenPreferences from "../../../contracts/examples/preferences.json";
+import baselineRoomSnapshotRaw from "../../../contracts/examples/room-snapshot.json";
 import goldenSession from "../../../contracts/examples/session.json";
 import { App } from "../src/App";
-import { TerminalQApp } from "../src/TerminalQApp";
+import type { RoomSnapshot } from "../src/hooks/useLastRoom";
+import { TerminalQApp, TerminalQAppView } from "../src/TerminalQApp";
 
 const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -1423,5 +1425,74 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
     for (const stream of sseStreams) {
       stream.close();
     }
+  });
+
+  it("never falls back to owner_principal_id in the baseline fallback shell when principalId is omitted or belongs to a non-owner member", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/rooms")) {
+        return jsonResponse({ rooms: [] }, 200);
+      }
+      if (url.includes("/bots")) {
+        return jsonResponse({ items: [] }, 200);
+      }
+      if (url.includes("/runs")) {
+        return jsonResponse({ room_id: "room_night_wire", items: [] }, 200);
+      }
+      if (url.includes("/tool-calls")) {
+        return jsonResponse({ items: [] }, 200);
+      }
+      if (url.includes("/me/approvals")) {
+        return jsonResponse({ principal_id: "prn_member_analyst", items: [] }, 200);
+      }
+      return jsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const emittedWhenOmitted: Array<string | null> = [];
+    const { rerender } = render(
+      <TerminalQAppView
+        productName="TerminalQ"
+        enableMultiRoom={true}
+        state={{
+          status: "ready",
+          roomId: "room_night_wire",
+          snapshot: baselineRoomSnapshotRaw as unknown as RoomSnapshot,
+          notice: null,
+        }}
+        onActiveRoomChange={(ctx) => {
+          emittedWhenOmitted.push(ctx.principalId);
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(emittedWhenOmitted.length).toBeGreaterThan(0);
+    });
+    expect(emittedWhenOmitted.every((id) => id === null)).toBe(true);
+    expect(emittedWhenOmitted).not.toContain("prn_owner_human");
+
+    const emittedForMember: Array<string | null> = [];
+    rerender(
+      <TerminalQAppView
+        productName="TerminalQ"
+        enableMultiRoom={true}
+        principalId="prn_member_analyst"
+        state={{
+          status: "ready",
+          roomId: "room_night_wire",
+          snapshot: baselineRoomSnapshotRaw as unknown as RoomSnapshot,
+          notice: null,
+        }}
+        onActiveRoomChange={(ctx) => {
+          emittedForMember.push(ctx.principalId);
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(emittedForMember).toContain("prn_member_analyst");
+    });
+    expect(emittedForMember).not.toContain("prn_owner_human");
   });
 });

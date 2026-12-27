@@ -1069,14 +1069,14 @@ function MultiRoomWorkspaceView({
       roomTitle: initialSnapshot.room.title,
       roomRevision: initialSnapshot.room.revision,
       roomExpiresAt: null,
-      principalId: initialSnapshot.room.owner_principal_id,
+      principalId: principalId ?? null,
     });
   }, [
     initialRoomId,
-    initialSnapshot.room.owner_principal_id,
     initialSnapshot.room.revision,
     initialSnapshot.room.title,
     onActiveRoomChange,
+    principalId,
     useBaselineFallbackShell,
   ]);
 
