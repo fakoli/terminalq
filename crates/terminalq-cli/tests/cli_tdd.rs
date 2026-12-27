@@ -792,7 +792,7 @@ fn configured_live_mode_agrees_across_start_health_and_diagnose() {
         .args([
             "diagnose", "--home", &home_arg, "--mode", "live", "--port", "0",
         ])
-        .env("TERMINALQ_LIVE_OPT_IN", "true")
+        .env("TERMINALQ_LIVE_OPT_IN", "1")
         .env("TERMINALQ_LIVE_ENDPOINT", "http://127.0.0.1:9/smoke")
         .env_remove("TERMINALQ_MODE")
         .output()
@@ -805,11 +805,27 @@ fn configured_live_mode_agrees_across_start_health_and_diagnose() {
     let live_port = live_listener.local_addr().expect("dummy live addr").port();
     let endpoint_owned = format!("http://127.0.0.1:{live_port}/smoke");
     let endpoint = endpoint_owned.as_str();
-    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+    // TQ-130: non-"1" TERMINALQ_LIVE_OPT_IN values (such as "true") must be rejected identically
+    // across CLI, health, live portfolio, and live smoke validators.
+    let rejected_true = Command::new(env!("CARGO_BIN_EXE_tq"))
         .args([
             "diagnose", "--home", &home_arg, "--mode", "live", "--port", "0",
         ])
         .env("TERMINALQ_LIVE_OPT_IN", "true")
+        .env("TERMINALQ_LIVE_ENDPOINT", endpoint)
+        .env_remove("TERMINALQ_MODE")
+        .output()
+        .expect("diagnose non-1 opt-in");
+    assert!(rejected_true.status.success());
+    let rejected_true_text = String::from_utf8_lossy(&rejected_true.stdout);
+    assert!(rejected_true_text.contains("startup_stage: unconfigured"));
+    assert!(rejected_true_text.contains("Live mode is unconfigured"));
+
+    let diagnose = Command::new(env!("CARGO_BIN_EXE_tq"))
+        .args([
+            "diagnose", "--home", &home_arg, "--mode", "live", "--port", "0",
+        ])
+        .env("TERMINALQ_LIVE_OPT_IN", "1")
         .env("TERMINALQ_LIVE_ENDPOINT", endpoint)
         .env_remove("TERMINALQ_MODE")
         .output()
@@ -825,7 +841,7 @@ fn configured_live_mode_agrees_across_start_health_and_diagnose() {
         .args([
             "start", "--home", &home_arg, "--mode", "live", "--port", "0",
         ])
-        .env("TERMINALQ_LIVE_OPT_IN", "true")
+        .env("TERMINALQ_LIVE_OPT_IN", "1")
         .env("TERMINALQ_LIVE_ENDPOINT", endpoint)
         .env("TERMINALQ_BROWSER", "true")
         .env_remove("TERMINALQ_MODE")
@@ -875,7 +891,7 @@ fn symlinked_state_roots_and_config_files_are_rejected_and_not_ready() {
         .args([
             "diagnose", "--home", &home_arg, "--mode", "live", "--port", "0",
         ])
-        .env("TERMINALQ_LIVE_OPT_IN", "true")
+        .env("TERMINALQ_LIVE_OPT_IN", "1")
         .env("TERMINALQ_LIVE_ENDPOINT", "http://127.0.0.1:9/smoke")
         .env_remove("TERMINALQ_MODE")
         .output()
@@ -898,7 +914,7 @@ fn symlinked_state_roots_and_config_files_are_rejected_and_not_ready() {
         .args([
             "diagnose", "--home", &home_arg, "--mode", "live", "--port", "0",
         ])
-        .env("TERMINALQ_LIVE_OPT_IN", "true")
+        .env("TERMINALQ_LIVE_OPT_IN", "1")
         .env("TERMINALQ_LIVE_ENDPOINT", "http://127.0.0.1:9/smoke")
         .env_remove("TERMINALQ_MODE")
         .output()

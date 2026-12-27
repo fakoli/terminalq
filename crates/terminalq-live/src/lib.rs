@@ -13,6 +13,8 @@ pub mod disclosure;
 pub mod fx;
 pub mod grounding;
 pub mod http_client;
+pub mod live_adapters;
+pub mod live_policy;
 pub mod live_smoke;
 pub mod orchestrator;
 pub mod portfolio_ingest;
@@ -76,6 +78,13 @@ pub use http_client::{
     ReadOnlyRequest, RequestHeader, canonicalize_sanitized_query, format_sanitized_query,
     sanitize_url_locator, validate_request_url,
 };
+pub use live_adapters::{
+    LiveObservationAdaptersConfig, OptInLiveObservationSource, StoreDisclosureVerifier,
+};
+pub use live_policy::{
+    DEFAULT_LOOPBACK_PROBE_TIMEOUT, is_loopback_host, live_opt_in_from_env, parse_live_opt_in,
+    probe_loopback_endpoint, validate_loopback_endpoint,
+};
 pub use live_smoke::{
     DEFAULT_UNVERIFIED_LIVE_CAPABILITIES, LIVE_OPT_IN_ENV_VAR, LIVE_OPT_IN_REQUIRED_VALUE,
     LIVE_SMOKE_CAPABILITY, LIVE_SMOKE_CONTRACT_ID, LIVE_SMOKE_COST_LABEL, LIVE_SMOKE_DATA_SCOPE,
@@ -104,7 +113,8 @@ pub use portfolio_ingest::{
 pub use portfolio_store::{
     BindingAccessMode, ImportPortfolioRequest, LIVE_PORTFOLIO_OPERATION, LIVE_PORTFOLIO_ROOM_ID,
     LiveBookQueryState, LivePortfolioStore, LivePortfolioStoreError, PersistedPortfolioImport,
-    PortfolioImportReceipt, PortfolioServiceBinding, validate_vault_ref,
+    PersistedPortfolioImportRecord, PortfolioImportOptions, PortfolioImportReceipt,
+    PortfolioImportReceiptWithMeta, PortfolioServiceBinding, validate_vault_ref,
 };
 pub use prompts::{
     AuthorizedPortfolioPromptContext, DispatchDraft, LIVE_PROMPT_SCHEMA_VERSION, LedeDraft,

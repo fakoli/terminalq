@@ -51,7 +51,6 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -63,14 +62,24 @@ use terminalq_domain::policy::{
     ProtectedSurface, ResolvedCaller,
 };
 use terminalq_domain::room::RoomId;
-use terminalq_finance::{AssetClass, CapStatusKind, RiskBand, format_tenths_pct, format_usd_cents};
+use terminalq_finance::{AssetClass, CapStatusKind, RiskBand, format_tenths_pct};
 use terminalq_live::adapters::{LiveProviderEndpointKind, LiveProviderKind, LiveProviderStatus};
+use terminalq_live::cache::RevocationBus as LiveCacheRevocationBus;
+use terminalq_live::fx::{
+    DEFAULT_FRED_FX_OBSERVATIONS_PATH, FredFxRateProvider, FxRateProvider, is_supported_fx_currency,
+};
+use terminalq_live::http_client::{BoundedHttpClient, HttpClientConfig};
+use terminalq_live::live_adapters::{LiveObservationAdaptersConfig, OptInLiveObservationSource};
+use terminalq_live::live_policy::{
+    DEFAULT_LOOPBACK_PROBE_TIMEOUT, probe_loopback_endpoint as canonical_probe_loopback_endpoint,
+};
 use terminalq_live::portfolio_ingest::{
     IngestError, PortfolioIngestFormat, PortfolioIngestOptions, ValidatedPortfolioBook,
-    ValidatedTargetMix, parse_portfolio_json, parse_rfc4180_csv,
+    ValidatedTargetMix, parse_portfolio_json, parse_portfolio_json_with_fx, parse_rfc4180_csv,
 };
 use terminalq_live::portfolio_store::{
     ImportPortfolioRequest, LIVE_PORTFOLIO_ROOM_ID, LivePortfolioStore, LivePortfolioStoreError,
+    PersistedPortfolioImportRecord, PortfolioImportOptions,
 };
 use terminalq_live::provider_health::{
     LiveOperatingMode, LiveProvidersStatus, ProviderHealthInput, ProviderHealthSummary,
@@ -80,6 +89,7 @@ use terminalq_live::watchlist_ingest::{ValidatedWatchlist, WatchlistEntry};
 use terminalq_runtime::revocation_bus::{
     AccountRef, RevocationBus as RuntimeRevocationBus, ServiceBindingRegistration,
 };
+use terminalq_store::idempotency::RequestFingerprint;
 use terminalq_store::service_bindings::{
     ConnectServiceBindingRequest, ServiceBindingError, ServiceBindingStore,
     ServiceConnectionStatus, ServiceProviderKind, VaultStatus,
@@ -395,6 +405,14 @@ pub struct PortfolioImportedHolding {
     pub cost_basis: Option<f64>,
     pub sector: Option<String>,
     pub flags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_market_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_rate_applied: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx_as_of: Option<String>,
 }
 
 /// Wire portfolio import record matching `components.schemas.PortfolioImportRecord`.
@@ -687,6 +705,100 @@ impl LiveEventLog {
             staged.owner_only_principal_id.as_deref(),
         );
         Ok(staged.frame)
+    }
+
+    /// Idempotently appends a durable event keyed by `event_id`: if `event_id`
+    /// already exists in `live_durable_events`, returns `(existing_frame, false)`
+    /// without duplicating the row or re-broadcasting; otherwise inserts,
+    /// commits, broadcasts, and returns `(frame, true)` (`F-03`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn append_and_publish_idempotent(
+        &self,
+        room_id: &str,
+        event_id: &str,
+        event_type: &str,
+        entity_id: &str,
+        entity_revision: u64,
+        cause_kind: &str,
+        actor_principal_id: &str,
+        request_id: &str,
+        occurred_at: &str,
+        payload: &serde_json::Value,
+        owner_only_principal_id: Option<&str>,
+    ) -> Result<(LiveSseFrame, bool), sqlx::Error> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let existing = sqlx::query(
+            "SELECT room_id, room_seq, event_id, event_type, entity_id, entity_revision,
+                    cause_kind, actor_principal_id, request_id, occurred_at, payload_json
+             FROM live_durable_events
+             WHERE event_id = ?",
+        )
+        .bind(event_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(row) = existing {
+            let stored_room_id: String = row.try_get("room_id")?;
+            let seq: i64 = row.try_get("room_seq")?;
+            let stored_event_id: String = row.try_get("event_id")?;
+            let stored_event_type: String = row.try_get("event_type")?;
+            let stored_entity_id: String = row.try_get("entity_id")?;
+            let stored_entity_rev: i64 = row.try_get("entity_revision")?;
+            let stored_cause_kind: String = row.try_get("cause_kind")?;
+            let stored_actor_id: String = row.try_get("actor_principal_id")?;
+            let stored_request_id: String = row.try_get("request_id")?;
+            let stored_occurred_at: String = row.try_get("occurred_at")?;
+            let stored_payload_json: String = row.try_get("payload_json")?;
+            let stored_payload: serde_json::Value = serde_json::from_str(&stored_payload_json)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            tx.commit().await?;
+            return Ok((
+                LiveSseFrame {
+                    id: Some(seq),
+                    event: stored_event_type.clone(),
+                    data: serde_json::json!({
+                        "event_id": stored_event_id,
+                        "room_id": stored_room_id,
+                        "room_seq": seq,
+                        "event_type": stored_event_type,
+                        "entity_id": stored_entity_id,
+                        "entity_revision": stored_entity_rev,
+                        "cause": {
+                            "kind": stored_cause_kind,
+                            "actor_principal_id": stored_actor_id,
+                            "request_id": stored_request_id,
+                        },
+                        "occurred_at": stored_occurred_at,
+                        "payload": stored_payload,
+                    }),
+                },
+                false,
+            ));
+        }
+
+        let staged = Self::append_in_tx(
+            &mut tx,
+            room_id,
+            event_id,
+            event_type,
+            entity_id,
+            entity_revision,
+            cause_kind,
+            actor_principal_id,
+            request_id,
+            occurred_at,
+            payload,
+            owner_only_principal_id,
+        )
+        .await?;
+        tx.commit().await?;
+        self.broadcast(
+            &staged.room_id,
+            staged.seq,
+            &staged.frame,
+            staged.owner_only_principal_id.as_deref(),
+        );
+        Ok((staged.frame, true))
     }
 
     fn broadcast(
@@ -1058,40 +1170,141 @@ impl LiveProviderRegistry {
     }
 }
 
-/// Evaluates canonical loopback (`127.0.0.1`) reachability for `local_anvil`.
+/// Evaluates canonical loopback (`127.0.0.1`) reachability for `local_anvil`
+/// using the shared `terminalq-live` loopback validator (`TQ-130`).
 pub(crate) fn probe_loopback_endpoint(endpoint: &str) -> Result<bool, &'static str> {
-    let trimmed = endpoint.trim();
-    let Some(rest) = trimmed.strip_prefix("http://") else {
-        return Err("local_anvil_non_loopback");
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return Err("local_anvil_non_loopback");
+    canonical_probe_loopback_endpoint(endpoint, DEFAULT_LOOPBACK_PROBE_TIMEOUT)
+        .map_err(|_| "local_anvil_non_loopback")
+}
+
+/// Loads opt-in `[live]` and `[live.providers.*]` adapter settings from
+/// `home/live/config.toml` (and safe non-secret endpoint env overrides) strictly
+/// behind `opt_in == true`. Never inspects or stores `*_API_KEY` environment
+/// variables.
+pub fn load_live_adapters_config(
+    config: &AppConfig,
+    opt_in: bool,
+) -> LiveObservationAdaptersConfig {
+    if config.mode != Mode::Live || !opt_in {
+        return LiveObservationAdaptersConfig::disabled();
     }
-    let Some((host, port_str)) = authority.rsplit_once(':') else {
-        return Err("local_anvil_non_loopback");
+    let mut out = LiveObservationAdaptersConfig {
+        opt_in: true,
+        ..LiveObservationAdaptersConfig::default()
     };
-    if host != "127.0.0.1" {
-        return Err("local_anvil_non_loopback");
-    }
-    let Ok(port) = port_str.parse::<u16>() else {
-        return Err("local_anvil_non_loopback");
-    };
-    if port == 0 {
-        return Err("local_anvil_non_loopback");
-    }
-    let Ok(addrs) = authority.to_socket_addrs() else {
-        return Ok(false);
-    };
-    for addr in addrs {
-        if !addr.ip().is_loopback() {
-            continue;
+
+    let toml_path = config.live_root.join("config.toml");
+    if let Ok(contents) = std::fs::read_to_string(&toml_path) {
+        if let Ok(root) = contents.parse::<toml::Value>() {
+            if let Some(live_table) = root.get("live").and_then(toml::Value::as_table) {
+                if let Some(model) = live_table
+                    .get("model_id")
+                    .and_then(toml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    out.model_id = Some(model.to_owned());
+                }
+                if let Some(allow) = live_table
+                    .get("allow_loopback_http")
+                    .and_then(toml::Value::as_bool)
+                {
+                    out.allow_loopback_http = allow;
+                }
+                if let Some(providers) = live_table.get("providers").and_then(toml::Value::as_table)
+                {
+                    if let Some(mq) = providers
+                        .get("market_quotes")
+                        .and_then(toml::Value::as_table)
+                    {
+                        let enabled = mq
+                            .get("enabled")
+                            .and_then(toml::Value::as_bool)
+                            .unwrap_or(true);
+                        if enabled {
+                            out.market_quotes_base_url = mq
+                                .get("base_url")
+                                .and_then(toml::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned);
+                        }
+                    }
+                    if let Some(fred) = providers.get("fred_macro").and_then(toml::Value::as_table)
+                    {
+                        let enabled = fred
+                            .get("enabled")
+                            .and_then(toml::Value::as_bool)
+                            .unwrap_or(true);
+                        if enabled {
+                            out.fred_base_url = fred
+                                .get("base_url")
+                                .and_then(toml::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned);
+                            if let Some(series) = fred.get("series").and_then(toml::Value::as_array)
+                            {
+                                out.fred_series = series
+                                    .iter()
+                                    .filter_map(toml::Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                                    .collect();
+                            }
+                        }
+                    }
+                    if let Some(sec) = providers.get("sec_edgar").and_then(toml::Value::as_table) {
+                        let enabled = sec
+                            .get("enabled")
+                            .and_then(toml::Value::as_bool)
+                            .unwrap_or(true);
+                        if enabled {
+                            out.sec_edgar_base_url = sec
+                                .get("base_url")
+                                .and_then(toml::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned);
+                        }
+                    }
+                }
+            }
         }
-        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
-            return Ok(true);
-        }
     }
-    Ok(false)
+
+    if out.market_quotes_base_url.is_none() {
+        out.market_quotes_base_url = std::env::var("TERMINALQ_LIVE_QUOTES_URL")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+    }
+    if out.fred_base_url.is_none() {
+        out.fred_base_url = std::env::var("TERMINALQ_LIVE_FRED_URL")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+    }
+    if out.sec_edgar_base_url.is_none() {
+        out.sec_edgar_base_url = std::env::var("TERMINALQ_LIVE_SEC_URL")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+    }
+
+    if !out.allow_loopback_http {
+        out.allow_loopback_http = [
+            out.market_quotes_base_url.as_deref(),
+            out.fred_base_url.as_deref(),
+            out.sec_edgar_base_url.as_deref(),
+        ]
+        .iter()
+        .flatten()
+        .any(|url| url.starts_with("http://127.0.0.1:"));
+    }
+
+    out
 }
 
 fn build_default_provider_inputs(
@@ -1197,8 +1410,7 @@ fn build_default_provider_inputs(
         let endpoint = live_deps
             .endpoint
             .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty());
+            .filter(|v| !v.trim().is_empty());
         match (live_deps.opt_in, endpoint) {
             (true, Some(ep)) => match probe_loopback_endpoint(ep) {
                 Ok(true) => {
@@ -1261,12 +1473,16 @@ pub struct LivePortfolioService {
     mode: Mode,
     live_store_path: PathBuf,
     sidecar_db_path: PathBuf,
+    disclosure_consumption_db_path: PathBuf,
     live_deps: LiveDependencies,
+    adapters_config: LiveObservationAdaptersConfig,
+    fx_provider: Option<Arc<dyn FxRateProvider>>,
     registry: LiveProviderRegistry,
     events: Arc<tokio::sync::OnceCell<LiveEventLog>>,
     sidecar_pool: Arc<tokio::sync::OnceCell<SqlitePool>>,
     import_lock: Arc<tokio::sync::Mutex<()>>,
     revocation_bus: Arc<RuntimeRevocationBus>,
+    cache_revocation_bus: Arc<LiveCacheRevocationBus>,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     authorized_rooms: Arc<RwLock<HashMap<String, HashSet<String>>>>,
     room_owners: Arc<RwLock<HashMap<String, String>>>,
@@ -1291,6 +1507,20 @@ impl LivePortfolioService {
             LIVE_PORTFOLIO_ROOM_ID.to_owned(),
             crate::auth::LOCAL_OWNER_PRINCIPAL_ID.to_owned(),
         );
+        let adapters_config = load_live_adapters_config(config, live_deps.opt_in);
+        let registry = LiveProviderRegistry::new();
+        let cache_revocation_bus = LiveCacheRevocationBus::new();
+        let clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> =
+            Arc::new(|| DateTime::<Utc>::from(SystemTime::now()));
+        if config.mode == Mode::Live && adapters_config.opt_in {
+            let source = OptInLiveObservationSource::new(
+                adapters_config.clone(),
+                Arc::clone(&cache_revocation_bus),
+            );
+            for input in source.configured_provider_health_inputs((clock)()) {
+                registry.upsert_provider(input);
+            }
+        }
         Self {
             mode: config.mode,
             live_store_path: config.live_root.join("store.sqlite3"),
@@ -1298,13 +1528,20 @@ impl LivePortfolioService {
                 .live_root
                 .join("data")
                 .join("live_intelligence.sqlite3"),
+            disclosure_consumption_db_path: config
+                .live_root
+                .join("data")
+                .join("live_disclosure_consumptions.sqlite3"),
             live_deps,
-            registry: LiveProviderRegistry::new(),
+            adapters_config,
+            fx_provider: None,
+            registry,
             events: Arc::new(tokio::sync::OnceCell::new()),
             sidecar_pool: Arc::new(tokio::sync::OnceCell::new()),
             import_lock: Arc::new(tokio::sync::Mutex::new(())),
             revocation_bus: RuntimeRevocationBus::new(),
-            clock: Arc::new(|| DateTime::<Utc>::from(SystemTime::now())),
+            cache_revocation_bus,
+            clock,
             authorized_rooms: Arc::new(RwLock::new(HashMap::new())),
             room_owners: Arc::new(RwLock::new(owners)),
         }
@@ -1313,6 +1550,65 @@ impl LivePortfolioService {
     pub fn with_registry(mut self, registry: LiveProviderRegistry) -> Self {
         self.registry = registry;
         self
+    }
+
+    /// Injects an explicit deterministic [`FxRateProvider`] (e.g.,
+    /// `StaticSyntheticFxProvider` for offline/fixture FX tests or a preloaded
+    /// `FredFxRateProvider`).
+    pub fn with_fx_provider(mut self, provider: Arc<dyn FxRateProvider>) -> Self {
+        self.fx_provider = Some(provider);
+        self
+    }
+
+    /// Overrides the opt-in live adapter configuration and refreshes configured
+    /// provider readiness entries in the registry.
+    pub fn with_adapters_config(mut self, adapters_config: LiveObservationAdaptersConfig) -> Self {
+        if self.mode == Mode::Live && adapters_config.opt_in {
+            let source = OptInLiveObservationSource::new(
+                adapters_config.clone(),
+                Arc::clone(&self.cache_revocation_bus),
+            );
+            for input in source.configured_provider_health_inputs((self.clock)()) {
+                self.registry.upsert_provider(input);
+            }
+        }
+        self.adapters_config = adapters_config;
+        self
+    }
+
+    pub fn adapters_config(&self) -> &LiveObservationAdaptersConfig {
+        &self.adapters_config
+    }
+
+    pub fn disclosure_consumption_db_path(&self) -> PathBuf {
+        self.disclosure_consumption_db_path.clone()
+    }
+
+    /// Returns the shared cache [`LiveCacheRevocationBus`] wired into live
+    /// observation adapters so binding, principal, and policy revocations
+    /// immediately purge and block cached observations (`F-02`).
+    pub fn cache_revocation_bus(&self) -> &Arc<LiveCacheRevocationBus> {
+        &self.cache_revocation_bus
+    }
+
+    /// Propagates a principal revocation into both the runtime revocation bus
+    /// and the shared live adapter cache revocation bus (`F-02`).
+    pub fn revoke_principal(&self, principal_id: &PrincipalId) {
+        let now = (self.clock)();
+        let _ = self.revocation_bus.revoke_principal(principal_id, now);
+        self.cache_revocation_bus
+            .revoke_principal(principal_id, now);
+    }
+
+    /// Advances the minimum active `policy_version` for `principal_id` on both
+    /// the runtime revocation bus and the shared live adapter cache bus (`F-02`).
+    pub fn advance_policy_version(&self, principal_id: &PrincipalId, min_policy_version: u64) {
+        let now = (self.clock)();
+        let _ = self
+            .revocation_bus
+            .advance_policy_version(principal_id, min_policy_version, now);
+        self.cache_revocation_bus
+            .advance_policy_version(principal_id, min_policy_version, now);
     }
 
     pub fn with_revocation_bus(mut self, bus: Arc<RuntimeRevocationBus>) -> Self {
@@ -1482,17 +1778,13 @@ impl LivePortfolioService {
         if principal_id == crate::auth::LOCAL_OWNER_PRINCIPAL_ID {
             return true;
         }
-        if let Ok(pool) = self.sidecar_pool().await {
-            let count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM live_portfolio_imports WHERE owner_principal_id = ?",
+        if self.mode == Mode::Live {
+            return LivePortfolioStore::owner_has_import_readonly(
+                &self.live_store_path,
+                principal_id,
             )
-            .bind(principal_id)
-            .fetch_one(&pool)
             .await
-            .unwrap_or(0);
-            if count > 0 {
-                return true;
-            }
+            .unwrap_or(false);
         }
         false
     }
@@ -1537,7 +1829,8 @@ impl LivePortfolioService {
     }
 
     /// Reads the latest committed `StoredLivePortfolioBundle` for `owner_principal_id`
-    /// (with optional `provider_binding_id` filter) from isolated live storage.
+    /// (with optional `provider_binding_id` filter) authoritatively from the unified
+    /// `LivePortfolioStore` in `live/store.sqlite3` (`TQ-105`).
     ///
     /// Returns `Ok(None)` in synthetic mode or when no live book has been imported.
     pub async fn latest_bundle_for_owner(
@@ -1548,66 +1841,32 @@ impl LivePortfolioService {
         if self.mode != Mode::Live {
             return Ok(None);
         }
-        if !self.sidecar_db_path.is_file() && self.sidecar_pool.get().is_none() {
-            return Ok(None);
+        match LivePortfolioStore::read_latest_for_owner_readonly(
+            &self.live_store_path,
+            owner_principal_id,
+            provider_binding_id,
+        )
+        .await
+        {
+            Ok(Some(persisted)) => Ok(Some(persisted_record_to_bundle(persisted))),
+            Ok(None) => Ok(None),
+            Err(LivePortfolioStoreError::Storage(err)) => Err(err),
+            Err(other) => Err(sqlx::Error::Io(std::io::Error::other(other.to_string()))),
         }
-        let pool = self.sidecar_pool().await?;
-        let row: Option<(String, String)> = match provider_binding_id {
-            Some(binding_id) => {
-                sqlx::query_as(
-                    "SELECT record_json, book_json
-                     FROM live_portfolio_imports
-                     WHERE owner_principal_id = ? AND provider_binding_id = ?
-                     ORDER BY revision DESC
-                     LIMIT 1",
-                )
-                .bind(owner_principal_id)
-                .bind(binding_id)
-                .fetch_optional(&pool)
-                .await?
-            }
-            None => {
-                sqlx::query_as(
-                    "SELECT record_json, book_json
-                     FROM live_portfolio_imports
-                     WHERE owner_principal_id = ?
-                     ORDER BY revision DESC
-                     LIMIT 1",
-                )
-                .bind(owner_principal_id)
-                .fetch_optional(&pool)
-                .await?
-            }
-        };
-        let Some((record_json, book_json)) = row else {
-            return Ok(None);
-        };
-        let mut record: PortfolioImportRecord =
-            serde_json::from_str(&record_json).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-        record.idempotency_replayed = None;
-        let book: ValidatedPortfolioBook =
-            serde_json::from_str(&book_json).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-        Ok(Some(StoredLivePortfolioBundle { record, book }))
     }
 
-    /// Returns whether ANY local portfolio import exists in the isolated live store
-    /// (used for unauthenticated `Health.live_providers` without exposing holdings).
+    /// Returns whether ANY local portfolio import exists in the unified live store
+    /// `live/store.sqlite3` (used for unauthenticated `Health.live_providers`
+    /// without exposing holdings).
     pub async fn any_live_portfolio_record(&self) -> Option<PortfolioImportRecord> {
         if self.mode != Mode::Live {
             return None;
         }
-        if !self.sidecar_db_path.is_file() && self.sidecar_pool.get().is_none() {
-            return None;
-        }
-        let pool = self.sidecar_pool().await.ok()?;
-        let record_json: Option<String> = sqlx::query_scalar(
-            "SELECT record_json FROM live_portfolio_imports ORDER BY id DESC LIMIT 1",
-        )
-        .fetch_optional(&pool)
-        .await
-        .ok()
-        .flatten();
-        record_json.and_then(|json| serde_json::from_str(&json).ok())
+        LivePortfolioStore::read_any_latest_readonly(&self.live_store_path)
+            .await
+            .ok()
+            .flatten()
+            .map(|persisted| persisted_record_to_bundle(persisted).record)
     }
 
     /// Evaluates `Health.live_providers` for `/api/v1/health` and `/api/v1/diagnostics`.
@@ -1679,7 +1938,7 @@ impl LivePortfolioService {
     }
 
     /// Revokes an owner-scoped portfolio `ServiceBinding` inside the isolated live store
-    /// (helper for live tests and revocation workflows).
+    /// and immediately purges cached live observations for that binding (`F-02`).
     pub async fn mark_binding_revoked_in_live_store(
         &self,
         owner_principal_id: &str,
@@ -1687,6 +1946,8 @@ impl LivePortfolioService {
     ) -> Result<(), sqlx::Error> {
         let now = (self.clock)();
         let _ = self.revocation_bus.revoke_service_binding(binding_id, now);
+        self.cache_revocation_bus
+            .revoke_service_binding(binding_id, now);
         let pool = self.sidecar_pool().await?;
         sqlx::query(
             "INSERT OR REPLACE INTO live_revoked_bindings (binding_id, owner_principal_id, revoked_at)
@@ -1743,25 +2004,6 @@ async fn init_sidecar_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             payload_json TEXT NOT NULL,
             owner_only_principal_id TEXT,
             PRIMARY KEY (room_id, room_seq)
-        )",
-    )
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS live_portfolio_imports (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            import_id TEXT NOT NULL UNIQUE,
-            owner_principal_id TEXT NOT NULL,
-            provider_binding_id TEXT NOT NULL,
-            vault_ref TEXT NOT NULL,
-            revision INTEGER NOT NULL,
-            idempotency_key TEXT NOT NULL,
-            request_fingerprint TEXT NOT NULL,
-            record_json TEXT NOT NULL,
-            book_json TEXT NOT NULL,
-            imported_at TEXT NOT NULL,
-            UNIQUE (owner_principal_id, revision),
-            UNIQUE (owner_principal_id, idempotency_key)
         )",
     )
     .execute(pool)
@@ -1939,13 +2181,19 @@ async fn create_portfolio_import(
         );
     }
 
-    // Validate wire fields and build authoritative terminalq-live + terminalq-finance book.
+    // Validate wire fields and build authoritative terminalq-live + terminalq-finance book
+    // (with deterministic FX normalization for mixed ISO 4217 currencies per PRD-09 D004).
     let now = state.service.now();
-    let prepared = match validate_and_prepare_import(&request, now) {
+    let prepared = match validate_and_prepare_import(&state.service, &request, now).await {
         Ok(prepared) => prepared,
-        Err(errors) => {
+        Err(PrepareImportError::Validation(errors)) => {
             let mut resp =
                 ProblemDetails::validation(PORTFOLIO_IMPORTS_PATH, errors).into_response();
+            apply_no_store_headers(&mut resp);
+            return resp;
+        }
+        Err(PrepareImportError::FxUnavailable) => {
+            let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
             apply_no_store_headers(&mut resp);
             return resp;
         }
@@ -1999,8 +2247,9 @@ async fn create_portfolio_import(
         }
     };
 
-    // Open isolated live SQLite store (refuses synthetic stores fail-closed).
-    let live_store = match LivePortfolioStore::open_for_owner(
+    // Open the single authoritative live SQLite store (`live/store.sqlite3`)
+    // scoped to this human owner (refuses synthetic stores fail-closed, TQ-105).
+    let live_store = match LivePortfolioStore::open_owner_scoped(
         state.service.live_store_path(),
         owner_principal_id.clone(),
         session.principal.display_name,
@@ -2014,38 +2263,6 @@ async fn create_portfolio_import(
                 PORTFOLIO_IMPORTS_PATH,
             );
         }
-        Err(LivePortfolioStoreError::Unauthorized) => {
-            // Multi-owner live store fallback: verify existing store is not synthetic
-            // and allow isolated per-owner import tracking without mutating another owner's room.
-            match open_non_synthetic_live_pool(state.service.live_store_path()).await {
-                Ok(pool) => {
-                    return commit_multi_owner_import(
-                        &state.service,
-                        &sidecar_pool,
-                        &pool,
-                        &session,
-                        &caller,
-                        &request,
-                        prepared,
-                        &target_room_id,
-                        now,
-                    )
-                    .await;
-                }
-                Err(LivePortfolioStoreError::SyntheticStoreForbidden) => {
-                    return portfolio_import_conflict_response(
-                        PortfolioImportConflictCode::ModeConflict,
-                        PORTFOLIO_IMPORTS_PATH,
-                    );
-                }
-                Err(_) => {
-                    let mut resp =
-                        ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
-                    apply_no_store_headers(&mut resp);
-                    return resp;
-                }
-            }
-        }
         Err(_) => {
             let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
             apply_no_store_headers(&mut resp);
@@ -2053,19 +2270,11 @@ async fn create_portfolio_import(
         }
     };
 
-    let Ok(live_pool) =
-        terminalq_store::startup::open_local(state.service.live_store_path(), false).await
-    else {
-        live_store.close().await;
-        let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
-        apply_no_store_headers(&mut resp);
-        return resp;
-    };
-    let response = commit_single_or_multi_owner_import(
+    let response = commit_unified_portfolio_import(
         &state.service,
         &sidecar_pool,
-        Some(&live_store),
-        &live_pool,
+        &live_store,
+        &owner_principal_id,
         &session,
         &caller,
         &request,
@@ -2074,61 +2283,16 @@ async fn create_portfolio_import(
         now,
     )
     .await;
-    live_pool.close().await;
     live_store.close().await;
     response
 }
 
-async fn open_non_synthetic_live_pool(
-    live_db_path: &Path,
-) -> Result<SqlitePool, LivePortfolioStoreError> {
-    let pool = terminalq_store::startup::open_local(live_db_path, false).await?;
-    let synthetic_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM rooms WHERE id = 'room_night_wire'")
-            .fetch_one(&pool)
-            .await?;
-    if synthetic_count > 0 {
-        pool.close().await;
-        return Err(LivePortfolioStoreError::SyntheticStoreForbidden);
-    }
-    Ok(pool)
-}
-
 #[allow(clippy::too_many_arguments)]
-async fn commit_multi_owner_import(
+async fn commit_unified_portfolio_import(
     service: &LivePortfolioService,
     sidecar_pool: &SqlitePool,
-    live_pool: &SqlitePool,
-    session: &Session,
-    caller: &ResolvedCaller,
-    request: &PortfolioImportWireRequest,
-    prepared: PreparedPortfolioImport,
-    target_room_id: &str,
-    now: DateTime<Utc>,
-) -> Response {
-    let response = commit_single_or_multi_owner_import(
-        service,
-        sidecar_pool,
-        None,
-        live_pool,
-        session,
-        caller,
-        request,
-        prepared,
-        target_room_id,
-        now,
-    )
-    .await;
-    live_pool.close().await;
-    response
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn commit_single_or_multi_owner_import(
-    service: &LivePortfolioService,
-    sidecar_pool: &SqlitePool,
-    live_store: Option<&LivePortfolioStore>,
-    live_pool: &SqlitePool,
+    live_store: &LivePortfolioStore,
+    owner_principal_id: &PrincipalId,
     session: &Session,
     caller: &ResolvedCaller,
     request: &PortfolioImportWireRequest,
@@ -2139,6 +2303,7 @@ async fn commit_single_or_multi_owner_import(
     let owner_id = session.principal.principal_id;
     let now_rfc3339 = now.to_rfc3339_opts(SecondsFormat::Secs, true);
     let now_ms = u64::try_from(now.timestamp_millis().max(0)).unwrap_or(0);
+    let live_pool = live_store.pool();
 
     // Ensure principal exists in live_pool so ServiceBindingStore FK constraints succeed.
     if sqlx::query(
@@ -2224,67 +2389,79 @@ async fn commit_single_or_multi_owner_import(
     };
 
     // Compute canonical JSON request fingerprint including expected_revision (F-07).
-    let request_fingerprint = compute_import_fingerprint(
+    let request_fingerprint_hex = compute_import_fingerprint(
         owner_id,
         request,
         &prepared.book.content_sha256,
         target_room_id,
     );
+    let store_fingerprint = RequestFingerprint::from_bytes(request_fingerprint_hex.as_bytes());
 
-    // Check principal-scoped idempotency_key before mutating state.
-    if let Some(idem_key) = request.idempotency_key.as_deref() {
-        let existing: Option<(String, String)> = match sqlx::query_as(
-            "SELECT request_fingerprint, record_json
-             FROM live_portfolio_imports
-             WHERE owner_principal_id = ? AND idempotency_key = ?",
-        )
-        .bind(owner_id)
-        .bind(idem_key)
-        .fetch_optional(sidecar_pool)
-        .await
-        {
-            Ok(row) => row,
-            Err(_) => {
-                let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
-                apply_no_store_headers(&mut resp);
-                return resp;
-            }
+    // Check principal-scoped idempotency_key against `live/store.sqlite3` BEFORE
+    // creating any new ServiceBinding or emitting SSE events.
+    if let Some(idem_key_raw) = request.idempotency_key.as_deref() {
+        let Ok(parsed_idem) = IdempotencyKey::parse(idem_key_raw) else {
+            let mut resp = routes::internal_problem(PORTFOLIO_IMPORTS_PATH);
+            apply_no_store_headers(&mut resp);
+            return resp;
         };
-
-        if let Some((stored_fp, record_json)) = existing {
-            if stored_fp != request_fingerprint {
+        match live_store
+            .lookup_idempotency(owner_principal_id, &parsed_idem, &store_fingerprint)
+            .await
+        {
+            Ok(Some(existing)) => {
+                let mut record = persisted_record_to_bundle(existing).record;
+                record.idempotency_replayed = Some(true);
+                let event_log = match service.event_log().await {
+                    Ok(log) => log,
+                    Err(_) => {
+                        let mut resp =
+                            ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
+                        apply_no_store_headers(&mut resp);
+                        return resp;
+                    }
+                };
+                if finalize_portfolio_import_side_effects(
+                    service,
+                    &event_log,
+                    owner_principal_id,
+                    target_room_id,
+                    &record,
+                )
+                .await
+                .is_err()
+                {
+                    let mut resp =
+                        ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
+                    apply_no_store_headers(&mut resp);
+                    return resp;
+                }
+                return json_no_store(StatusCode::CREATED, record);
+            }
+            Ok(None) => {}
+            Err(LivePortfolioStoreError::ImportConflict { .. }) => {
                 return portfolio_import_conflict_response(
                     PortfolioImportConflictCode::ConflictingIdempotencyKey,
                     PORTFOLIO_IMPORTS_PATH,
                 );
             }
-            let Ok(mut record) = serde_json::from_str::<PortfolioImportRecord>(&record_json) else {
-                let mut resp = routes::internal_problem(PORTFOLIO_IMPORTS_PATH);
+            Err(_) => {
+                let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
                 apply_no_store_headers(&mut resp);
                 return resp;
-            };
-            record.idempotency_replayed = Some(true);
-            return json_no_store(StatusCode::CREATED, record);
+            }
         }
     }
 
-    // Check optimistic concurrency (expected_revision against owner's latest revision).
-    let current_revision: u64 = match sqlx::query_scalar::<_, Option<i64>>(
-        "SELECT MAX(revision) FROM live_portfolio_imports WHERE owner_principal_id = ?",
-    )
-    .bind(owner_id)
-    .fetch_one(sidecar_pool)
-    .await
-    {
-        Ok(Some(rev)) if rev >= 0 => rev as u64,
-        Ok(_) => 0,
+    // Check optimistic concurrency BEFORE creating any new ServiceBinding.
+    let current_revision = match live_store.current_room_revision().await {
+        Ok(rev) => rev,
         Err(_) => {
             let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
             apply_no_store_headers(&mut resp);
             return resp;
         }
     };
-
     if let Some(expected) = request.expected_revision {
         if expected.unmatchable_guard() != current_revision {
             return portfolio_import_conflict_response(
@@ -2298,7 +2475,12 @@ async fn commit_single_or_multi_owner_import(
     let effective_idem_key = request
         .idempotency_key
         .clone()
-        .unwrap_or_else(|| format!("pimp_{}_{}", next_revision, &request_fingerprint[..16]));
+        .unwrap_or_else(|| format!("pimp_{}_{}", next_revision, &request_fingerprint_hex[..16]));
+    let Ok(store_idem_key) = IdempotencyKey::parse(effective_idem_key.clone()) else {
+        let mut resp = routes::internal_problem(PORTFOLIO_IMPORTS_PATH);
+        apply_no_store_headers(&mut resp);
+        return resp;
+    };
 
     // Derive deterministic contract-valid identifiers.
     let short_hex = derive_short_hex(owner_id, &effective_idem_key, &prepared.book.content_sha256);
@@ -2388,91 +2570,108 @@ async fn commit_single_or_multi_owner_import(
         }
     };
 
-    // Commit into isolated `live/store.sqlite3` via `LivePortfolioStore::import_book`.
-    if let Some(store) = live_store {
-        let Ok(owner_pid) = PrincipalId::parse(owner_id) else {
-            let mut resp = routes::internal_problem(PORTFOLIO_IMPORTS_PATH);
-            apply_no_store_headers(&mut resp);
-            return resp;
+    let (expected_room_revision, unmatchable_expected_room_revision) =
+        match request.expected_revision {
+            None => (None, None),
+            Some(ExpectedRevision::FitsU64(v)) => match Revision::new(v) {
+                Ok(rev) => (Some(rev), None),
+                Err(_) => (None, Some(v)),
+            },
+            Some(ExpectedRevision::AboveU64) => (None, Some(u64::MAX)),
         };
-        let Ok(store_idem_key) = IdempotencyKey::parse(effective_idem_key.clone()) else {
-            let mut resp = routes::internal_problem(PORTFOLIO_IMPORTS_PATH);
-            apply_no_store_headers(&mut resp);
-            return resp;
-        };
-        let store_req = ImportPortfolioRequest {
-            owner_principal_id: owner_pid,
-            idempotency_key: store_idem_key,
-            source_format: request.source_format,
-            book: prepared.book.clone(),
-            imported_at: now,
-            vault_ref: Some(vault_ref.clone()),
-        };
-        match store.import_book(store_req).await {
-            Ok(_) => {}
-            Err(LivePortfolioStoreError::ImportConflict { .. }) => {
-                return portfolio_import_conflict_response(
-                    PortfolioImportConflictCode::ConflictingIdempotencyKey,
-                    PORTFOLIO_IMPORTS_PATH,
-                );
-            }
-            Err(LivePortfolioStoreError::SyntheticStoreForbidden) => {
-                return portfolio_import_conflict_response(
-                    PortfolioImportConflictCode::ModeConflict,
-                    PORTFOLIO_IMPORTS_PATH,
-                );
-            }
-            Err(_) => {
-                let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
-                apply_no_store_headers(&mut resp);
-                return resp;
-            }
+
+    let store_req = ImportPortfolioRequest {
+        owner_principal_id: owner_principal_id.clone(),
+        idempotency_key: store_idem_key,
+        source_format: request.source_format,
+        book: prepared.book,
+        imported_at: now,
+        vault_ref: Some(vault_ref),
+    };
+    let store_opts = PortfolioImportOptions {
+        account_label: Some(prepared.account_label),
+        provider_binding_id: Some(provider_binding_id.clone()),
+        single_name_cap_pct: prepared.single_name_cap_pct,
+        warnings: prepared.warnings,
+        holding_asset_class_overrides: prepared.holding_asset_class_overrides,
+        expected_room_revision,
+        unmatchable_expected_room_revision,
+        request_fingerprint_override: Some(store_fingerprint),
+        import_id_override: Some(import_id),
+        event_id_override: Some(format!("evt_live_pimp_{short_hex}")),
+    };
+
+    // Single authoritative atomic commit into `live/store.sqlite3` (TQ-105).
+    let receipt = match live_store
+        .import_book_with_options(store_req, store_opts)
+        .await
+    {
+        Ok(receipt) => receipt,
+        Err(LivePortfolioStoreError::ImportConflict { .. }) => {
+            return portfolio_import_conflict_response(
+                PortfolioImportConflictCode::ConflictingIdempotencyKey,
+                PORTFOLIO_IMPORTS_PATH,
+            );
         }
+        Err(LivePortfolioStoreError::StaleRevision { .. }) => {
+            return portfolio_import_conflict_response(
+                PortfolioImportConflictCode::StaleRevision,
+                PORTFOLIO_IMPORTS_PATH,
+            );
+        }
+        Err(LivePortfolioStoreError::SyntheticStoreForbidden) => {
+            return portfolio_import_conflict_response(
+                PortfolioImportConflictCode::ModeConflict,
+                PORTFOLIO_IMPORTS_PATH,
+            );
+        }
+        Err(_) => {
+            let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
+            apply_no_store_headers(&mut resp);
+            return resp;
+        }
+    };
+
+    let mut record = persisted_record_to_bundle(receipt.record).record;
+    record.idempotency_replayed = Some(receipt.replayed);
+
+    if finalize_portfolio_import_side_effects(
+        service,
+        &event_log,
+        owner_principal_id,
+        target_room_id,
+        &record,
+    )
+    .await
+    .is_err()
+    {
+        let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
+        apply_no_store_headers(&mut resp);
+        return resp;
     }
 
-    let record = PortfolioImportRecord {
-        import_id: import_id.clone(),
-        owner_principal_id: owner_id.to_owned(),
-        provider_binding_id: provider_binding_id.clone(),
-        vault_ref: vault_ref.clone(),
-        mode: "live".to_owned(),
-        source_format: request.source_format,
-        account_label: prepared.account_label,
-        as_of: prepared.book.as_of.clone(),
-        currency: prepared.book.currency.clone(),
-        revision: next_revision,
-        content_sha256: prepared.book.content_sha256.clone(),
-        holding_count: prepared.holdings.len(),
-        cap_eligible_count: prepared.cap_eligible_count,
-        watchlist_count: prepared.watchlist_symbols.len(),
-        total_market_value: prepared.book.valued_portfolio.total_value,
-        total_market_value_display: prepared.book.valued_portfolio.total_value_display.clone(),
-        read_only: true,
-        auto_granted_bot_count: 0,
-        target_mix: prepared.target_mix_summary,
-        cap_status: prepared.cap_status,
-        holdings: prepared.holdings,
-        watchlist_symbols: prepared.watchlist_symbols,
-        warnings: prepared.warnings,
-        imported_at: now_rfc3339.clone(),
-        idempotency_replayed: Some(false),
-    };
+    json_no_store(StatusCode::CREATED, record)
+}
 
-    let Ok(record_json) = serde_json::to_string(&record) else {
-        let mut resp = routes::internal_problem(PORTFOLIO_IMPORTS_PATH);
-        apply_no_store_headers(&mut resp);
-        return resp;
-    };
-    let Ok(book_json) = serde_json::to_string(&prepared.book) else {
-        let mut resp = routes::internal_problem(PORTFOLIO_IMPORTS_PATH);
-        apply_no_store_headers(&mut resp);
-        return resp;
-    };
-
-    // Atomically persist import metadata + durable metadata-only `portfolio.imported`
-    // SSE frame in one BEGIN IMMEDIATE SQLite transaction (F-04).
-    let event_id = format!("evt_pimp_{short_hex}");
-    let request_id = format!("req_pimp_{short_hex}");
+/// Idempotently emits the durable `portfolio.imported` SSE frame (inserting and
+/// broadcasting strictly once per `import_id`) and ensures the active read-only
+/// `ServiceBinding` is registered on `RevocationBus`, allowing clean recovery on
+/// idempotent retry after any transient sidecar failure (`F-03`).
+async fn finalize_portfolio_import_side_effects(
+    service: &LivePortfolioService,
+    event_log: &LiveEventLog,
+    owner_principal_id: &PrincipalId,
+    target_room_id: &str,
+    record: &PortfolioImportRecord,
+) -> Result<(), sqlx::Error> {
+    let owner_id = owner_principal_id.as_str();
+    let suffix = record
+        .import_id
+        .strip_prefix("pimp_live_")
+        .or_else(|| record.import_id.strip_prefix("book_live_"))
+        .unwrap_or(&record.import_id);
+    let event_id = format!("evt_pimp_{suffix}");
+    let request_id = format!("req_pimp_{suffix}");
     let event_payload = serde_json::json!({
         "import_id": record.import_id,
         "owner_principal_id": record.owner_principal_id,
@@ -2495,90 +2694,34 @@ async fn commit_single_or_multi_owner_import(
         None
     };
 
-    let mut tx = match sidecar_pool.begin_with("BEGIN IMMEDIATE").await {
-        Ok(tx) => tx,
-        Err(_) => {
-            let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
-            apply_no_store_headers(&mut resp);
-            return resp;
-        }
-    };
+    let _ = event_log
+        .append_and_publish_idempotent(
+            target_room_id,
+            &event_id,
+            "portfolio.imported",
+            &record.import_id,
+            record.revision,
+            "mutation",
+            owner_id,
+            &request_id,
+            &record.imported_at,
+            &event_payload,
+            owner_only,
+        )
+        .await?;
 
-    if sqlx::query(
-        "INSERT INTO live_portfolio_imports (
-            import_id, owner_principal_id, provider_binding_id, vault_ref,
-            revision, idempotency_key, request_fingerprint, record_json,
-            book_json, imported_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&import_id)
-    .bind(owner_id)
-    .bind(&provider_binding_id)
-    .bind(&vault_ref)
-    .bind(i64::try_from(next_revision).unwrap_or(i64::MAX))
-    .bind(&effective_idem_key)
-    .bind(&request_fingerprint)
-    .bind(&record_json)
-    .bind(&book_json)
-    .bind(&now_rfc3339)
-    .execute(&mut *tx)
-    .await
-    .is_err()
-    {
-        let _ = tx.rollback().await;
-        let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
-        apply_no_store_headers(&mut resp);
-        return resp;
-    }
-
-    let staged = match LiveEventLog::append_in_tx(
-        &mut tx,
-        target_room_id,
-        &event_id,
-        "portfolio.imported",
-        &record.import_id,
-        record.revision,
-        "mutation",
-        owner_id,
-        &request_id,
-        &now_rfc3339,
-        &event_payload,
-        owner_only,
-    )
-    .await
-    {
-        Ok(staged) => staged,
-        Err(_) => {
-            let _ = tx.rollback().await;
-            let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
-            apply_no_store_headers(&mut resp);
-            return resp;
-        }
-    };
-
-    if tx.commit().await.is_err() {
-        let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
-        apply_no_store_headers(&mut resp);
-        return resp;
-    }
-
-    // Register active read-only binding on runtime RevocationBus only after commit succeeds.
-    if let (Ok(owner_pid), Ok(acct_ref)) = (
-        PrincipalId::parse(owner_id),
-        AccountRef::parse(format!("acct_local_{short_hex}")),
-    ) {
+    if let Ok(acct_ref) = AccountRef::parse(format!("acct_local_{suffix}")) {
         let _ = service
             .revocation_bus()
             .register_service_binding(ServiceBindingRegistration {
-                binding_id: provider_binding_id,
-                owner_principal_id: owner_pid,
+                binding_id: record.provider_binding_id.clone(),
+                owner_principal_id: owner_principal_id.clone(),
                 account_ref: acct_ref,
                 policy_version: 1,
             });
     }
 
-    event_log.publish_committed_batch(&[staged]);
-    json_no_store(StatusCode::CREATED, record)
+    Ok(())
 }
 
 async fn get_latest_portfolio_import(
@@ -2682,17 +2825,151 @@ async fn get_live_providers_status(
 }
 
 // ============================================================================
+// Unified Store-to-Wire Projection (TQ-105 / TQ-132)
+// ============================================================================
+
+const DEFAULT_CLI_ACCOUNT_LABEL: &str = "Local Portfolio Book (Read-Only)";
+
+/// Projects an authoritative [`PersistedPortfolioImportRecord`] stored in
+/// `live/store.sqlite3` into the OpenAPI-aligned [`StoredLivePortfolioBundle`],
+/// preserving exact fractional shares, currency-aware display strings, and
+/// optional mixed-currency FX provenance identically for CLI and API imports.
+pub fn persisted_record_to_bundle(
+    persisted: PersistedPortfolioImportRecord,
+) -> StoredLivePortfolioBundle {
+    let PersistedPortfolioImportRecord {
+        import,
+        account_label,
+        single_name_cap_pct,
+        warnings,
+        holding_asset_class_overrides,
+    } = persisted;
+
+    let effective_risk_band = import.book.cap_evaluation.risk_band;
+    let custom_cap_pct =
+        single_name_cap_pct.unwrap_or_else(|| f64::from(effective_risk_band.cap_pct()));
+
+    let mut holdings = Vec::with_capacity(import.book.valued_portfolio.holdings.len());
+    let mut cap_eligible_count = 0_usize;
+    for vh in &import.book.valued_portfolio.holdings {
+        if vh.cap_eligible {
+            cap_eligible_count += 1;
+        }
+        let mut flags = Vec::new();
+        if vh.cap_eligible && vh.weight_pct > custom_cap_pct + 0.05 {
+            flags.push("cap".to_owned());
+        }
+        let asset_class = holding_asset_class_overrides
+            .get(&vh.symbol)
+            .map(String::as_str)
+            .filter(|raw| {
+                matches!(
+                    *raw,
+                    "single_name_equity" | "equity_etf" | "fixed_income_etf" | "bond" | "cash"
+                )
+            })
+            .unwrap_or_else(|| asset_class_wire_str(vh.asset_class))
+            .to_owned();
+
+        holdings.push(PortfolioImportedHolding {
+            symbol: vh.symbol.clone(),
+            name: vh.name.clone(),
+            asset_class,
+            cap_eligible: vh.cap_eligible,
+            quantity: vh.shares.unwrap_or(0.0),
+            market_value: vh.market_value,
+            market_value_display: vh.market_value_display.clone(),
+            weight_pct: vh.weight_pct,
+            weight_display: vh.weight_display.clone(),
+            currency: import.book.currency.clone(),
+            cost_basis: vh.cost_basis,
+            sector: vh.sector.clone(),
+            flags,
+            source_currency: vh.source_currency.clone(),
+            source_market_value: vh.source_market_value,
+            fx_rate_applied: vh.fx_rate_applied,
+            fx_as_of: vh.fx_as_of.clone(),
+        });
+    }
+
+    let watchlist_symbols: Vec<String> = import
+        .book
+        .watchlist
+        .as_ref()
+        .map(|wl| wl.entries.iter().map(|e| e.symbol.clone()).collect())
+        .unwrap_or_default();
+
+    let cap_status = compute_wire_cap_status(&import.book, single_name_cap_pct);
+    let target_mix = import.book.target_mix.map(|tm| {
+        let display = format!(
+            "Target {}% eq \u{00B7} {}% FI \u{00B7} {}% cash",
+            format_compact_pct(tm.equity_pct()),
+            format_compact_pct(tm.fixed_income_pct()),
+            format_compact_pct(tm.cash_pct()),
+        );
+        PortfolioTargetMixSummary {
+            equity_pct: tm.equity_pct(),
+            fixed_income_pct: tm.fixed_income_pct(),
+            cash_pct: tm.cash_pct(),
+            total_pct: tm.sum_pct(),
+            single_name_cap_pct,
+            display,
+        }
+    });
+
+    let vault_ref = import.service_binding.vault_ref.unwrap_or_else(|| {
+        let short: String = import.book.content_sha256.chars().take(16).collect();
+        format!("vlt_live_portfolio_{short}")
+    });
+
+    let record = PortfolioImportRecord {
+        import_id: import.import_id,
+        owner_principal_id: import.owner_principal_id,
+        provider_binding_id: import.service_binding.binding_id,
+        vault_ref,
+        mode: "live".to_owned(),
+        source_format: import.source_format,
+        account_label: account_label.unwrap_or_else(|| DEFAULT_CLI_ACCOUNT_LABEL.to_owned()),
+        as_of: import.book.as_of.clone(),
+        currency: import.book.currency.clone(),
+        revision: import.room_revision,
+        content_sha256: import.book.content_sha256.clone(),
+        holding_count: holdings.len(),
+        cap_eligible_count,
+        watchlist_count: watchlist_symbols.len(),
+        total_market_value: import.book.valued_portfolio.total_value,
+        total_market_value_display: import.book.valued_portfolio.total_value_display.clone(),
+        read_only: true,
+        auto_granted_bot_count: 0,
+        target_mix,
+        cap_status,
+        holdings,
+        watchlist_symbols,
+        warnings,
+        imported_at: import.imported_at,
+        idempotency_replayed: None,
+    };
+
+    StoredLivePortfolioBundle {
+        record,
+        book: import.book,
+    }
+}
+
+// ============================================================================
 // Validation, Normalization & Finance Mapping
 // ============================================================================
+
+enum PrepareImportError {
+    Validation(Vec<ProblemFieldError>),
+    FxUnavailable,
+}
 
 struct PreparedPortfolioImport {
     account_label: String,
     book: ValidatedPortfolioBook,
-    target_mix_summary: Option<PortfolioTargetMixSummary>,
-    cap_status: PortfolioBookCapStatus,
-    holdings: Vec<PortfolioImportedHolding>,
-    cap_eligible_count: usize,
-    watchlist_symbols: Vec<String>,
+    single_name_cap_pct: Option<f64>,
+    holding_asset_class_overrides: BTreeMap<String, String>,
     warnings: Vec<String>,
 }
 
@@ -2707,10 +2984,11 @@ struct NormalizedHoldingMeta {
     sector: Option<String>,
 }
 
-fn validate_and_prepare_import(
+async fn validate_and_prepare_import(
+    service: &LivePortfolioService,
     request: &PortfolioImportWireRequest,
     now: DateTime<Utc>,
-) -> Result<PreparedPortfolioImport, Vec<ProblemFieldError>> {
+) -> Result<PreparedPortfolioImport, PrepareImportError> {
     let mut errors = Vec::new();
 
     let account_label = request.account_label.trim();
@@ -2789,7 +3067,7 @@ fn validate_and_prepare_import(
     }
 
     if !errors.is_empty() {
-        return Err(errors);
+        return Err(PrepareImportError::Validation(errors));
     }
 
     // Parse & normalize holdings metadata from either JSON or pure-Rust RFC 4180 CSV.
@@ -2797,11 +3075,13 @@ fn validate_and_prepare_import(
         PortfolioIngestFormat::Json => {
             let raw_holdings = request.holdings.as_ref().expect("checked above");
             if raw_holdings.is_empty() || raw_holdings.len() > MAX_HOLDINGS_COUNT {
-                return Err(vec![ProblemFieldError::sanitized(
-                    "holdings",
-                    "invalid_length",
-                    "Holdings must contain between 1 and 500 entries.",
-                )]);
+                return Err(PrepareImportError::Validation(vec![
+                    ProblemFieldError::sanitized(
+                        "holdings",
+                        "invalid_length",
+                        "Holdings must contain between 1 and 500 entries.",
+                    ),
+                ]));
             }
             let mut metas = Vec::with_capacity(raw_holdings.len());
             for (idx, h) in raw_holdings.iter().enumerate() {
@@ -2856,51 +3136,61 @@ fn validate_and_prepare_import(
                 });
             }
             if !errors.is_empty() {
-                return Err(errors);
+                return Err(PrepareImportError::Validation(errors));
             }
             metas
         }
         PortfolioIngestFormat::Csv => {
             let csv_text = request.holdings_csv.as_deref().expect("checked above");
             if csv_text.trim().is_empty() {
-                return Err(vec![ProblemFieldError::sanitized(
-                    "holdings_csv",
-                    "empty_csv",
-                    "CSV holdings payload must not be empty.",
-                )]);
+                return Err(PrepareImportError::Validation(vec![
+                    ProblemFieldError::sanitized(
+                        "holdings_csv",
+                        "empty_csv",
+                        "CSV holdings payload must not be empty.",
+                    ),
+                ]));
             }
             if csv_text.len() > MAX_HOLDINGS_CSV_BYTES {
-                return Err(vec![ProblemFieldError::sanitized(
-                    "holdings_csv",
-                    "payload_too_large",
-                    "CSV holdings payload exceeds the 256 KiB UTF-8 byte limit.",
-                )]);
+                return Err(PrepareImportError::Validation(vec![
+                    ProblemFieldError::sanitized(
+                        "holdings_csv",
+                        "payload_too_large",
+                        "CSV holdings payload exceeds the 256 KiB UTF-8 byte limit.",
+                    ),
+                ]));
             }
-            parse_csv_holdings_for_api(csv_text, &request.currency, &request.as_of)?
+            parse_csv_holdings_for_api(csv_text, &request.currency, &request.as_of)
+                .map_err(PrepareImportError::Validation)?
         }
     };
 
     if holding_metas.is_empty() || holding_metas.len() > MAX_HOLDINGS_COUNT {
-        return Err(vec![ProblemFieldError::sanitized(
-            "holdings",
-            "invalid_length",
-            "Portfolio must contain between 1 and 500 holdings.",
-        )]);
+        return Err(PrepareImportError::Validation(vec![
+            ProblemFieldError::sanitized(
+                "holdings",
+                "invalid_length",
+                "Portfolio must contain between 1 and 500 holdings.",
+            ),
+        ]));
     }
 
     // Validate optional target_mix (100.0 +/- 0.1 and single_name_cap_pct 1..=100).
     let (validated_target, single_name_cap_pct) = match &request.target_mix {
         Some(tm) => {
             let validated =
-                ValidatedTargetMix::new(tm.equity_pct, tm.fixed_income_pct, tm.cash_pct)
-                    .map_err(ingest_error_to_problem_fields)?;
+                ValidatedTargetMix::new(tm.equity_pct, tm.fixed_income_pct, tm.cash_pct).map_err(
+                    |err| PrepareImportError::Validation(ingest_error_to_problem_fields(err)),
+                )?;
             if let Some(cap) = tm.single_name_cap_pct {
                 if !cap.is_finite() || !(1.0..=100.0).contains(&cap) {
-                    return Err(vec![ProblemFieldError::sanitized(
-                        "target_mix.single_name_cap_pct",
-                        "out_of_range",
-                        "single_name_cap_pct must be between 1 and 100 when present.",
-                    )]);
+                    return Err(PrepareImportError::Validation(vec![
+                        ProblemFieldError::sanitized(
+                            "target_mix.single_name_cap_pct",
+                            "out_of_range",
+                            "single_name_cap_pct must be between 1 and 100 when present.",
+                        ),
+                    ]));
                 }
             }
             (Some(validated), tm.single_name_cap_pct)
@@ -2909,18 +3199,19 @@ fn validate_and_prepare_import(
     };
 
     // Validate optional watchlist items (unique uppercase symbols, max 200).
-    let (validated_watchlist, watchlist_symbols) = match &request.watchlist {
+    let validated_watchlist = match &request.watchlist {
         Some(items) => {
             if items.len() > MAX_WATCHLIST_COUNT {
-                return Err(vec![ProblemFieldError::sanitized(
-                    "watchlist",
-                    "invalid_length",
-                    "Watchlist may contain at most 200 symbols.",
-                )]);
+                return Err(PrepareImportError::Validation(vec![
+                    ProblemFieldError::sanitized(
+                        "watchlist",
+                        "invalid_length",
+                        "Watchlist may contain at most 200 symbols.",
+                    ),
+                ]));
             }
             let mut seen = HashSet::with_capacity(items.len());
             let mut entries = Vec::with_capacity(items.len());
-            let mut symbols = Vec::with_capacity(items.len());
             for (idx, item) in items.iter().enumerate() {
                 let sym = item.symbol.trim();
                 if !is_valid_portfolio_symbol(sym) {
@@ -2955,7 +3246,6 @@ fn validate_and_prepare_import(
                         ));
                     }
                 }
-                symbols.push(sym.to_owned());
                 entries.push(WatchlistEntry {
                     symbol: sym.to_owned(),
                     name: Some(item.label.trim().to_owned()),
@@ -2965,25 +3255,32 @@ fn validate_and_prepare_import(
                 });
             }
             if !errors.is_empty() {
-                return Err(errors);
+                return Err(PrepareImportError::Validation(errors));
             }
             if entries.is_empty() {
-                (None, Vec::new())
+                None
             } else {
                 let mut wl = ValidatedWatchlist {
                     entries,
                     content_sha256: String::new(),
                 };
                 wl.content_sha256 = wl.recompute_content_sha256();
-                (Some(wl), symbols)
+                Some(wl)
             }
         }
-        None => (None, Vec::new()),
+        None => None,
     };
 
     // Delegate canonical portfolio validation + terminalq-finance valuation to
-    // `terminalq_live::parse_portfolio_json` so every live ingest invariant is enforced.
+    // `terminalq_live::parse_portfolio_json` / `parse_portfolio_json_with_fx`
+    // so every live ingest & FX normalization invariant is enforced identically.
+    let base_currency_upper = request.currency.trim().to_ascii_uppercase();
+    let mut has_mixed_currency = false;
+    let mut all_currencies: BTreeSet<String> = BTreeSet::new();
+    all_currencies.insert(base_currency_upper.clone());
+
     let mut canonical_json_holdings = Vec::with_capacity(holding_metas.len());
+    let mut holding_asset_class_overrides = BTreeMap::new();
     for (idx, h) in holding_metas.iter().enumerate() {
         let Some(live_asset_class) = map_wire_asset_class_to_live(&h.asset_class) else {
             errors.push(ProblemFieldError::sanitized(
@@ -2993,17 +3290,39 @@ fn validate_and_prepare_import(
             ));
             continue;
         };
-        canonical_json_holdings.push(serde_json::json!({
-            "symbol": h.symbol,
-            "name": h.name,
-            "asset_class": live_asset_class,
-            "quantity": h.quantity,
-            "market_value": h.market_value,
-            "currency": h.currency,
-        }));
+        if matches!(
+            h.asset_class.as_str(),
+            "single_name_equity" | "equity_etf" | "fixed_income_etf" | "bond" | "cash"
+        ) {
+            holding_asset_class_overrides
+                .insert(h.symbol.to_ascii_uppercase(), h.asset_class.clone());
+        }
+        let row_ccy_upper = h.currency.trim().to_ascii_uppercase();
+        if row_ccy_upper != base_currency_upper {
+            has_mixed_currency = true;
+        }
+        all_currencies.insert(row_ccy_upper);
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("symbol".to_owned(), serde_json::json!(h.symbol));
+        obj.insert("name".to_owned(), serde_json::json!(h.name));
+        obj.insert(
+            "asset_class".to_owned(),
+            serde_json::json!(live_asset_class),
+        );
+        obj.insert("quantity".to_owned(), serde_json::json!(h.quantity));
+        obj.insert("market_value".to_owned(), serde_json::json!(h.market_value));
+        obj.insert("currency".to_owned(), serde_json::json!(h.currency));
+        if let Some(cb) = h.cost_basis {
+            obj.insert("cost_basis".to_owned(), serde_json::json!(cb));
+        }
+        if let Some(ref sec) = h.sector {
+            obj.insert("sector".to_owned(), serde_json::json!(sec));
+        }
+        canonical_json_holdings.push(serde_json::Value::Object(obj));
     }
     if !errors.is_empty() {
-        return Err(errors);
+        return Err(PrepareImportError::Validation(errors));
     }
 
     let canonical_json = serde_json::json!({
@@ -3012,11 +3331,11 @@ fn validate_and_prepare_import(
         "holdings": canonical_json_holdings,
     });
     let canonical_json_str = serde_json::to_string(&canonical_json).map_err(|_| {
-        vec![ProblemFieldError::sanitized(
+        PrepareImportError::Validation(vec![ProblemFieldError::sanitized(
             "$body",
             "invalid_json",
             "A valid JSON request body is required.",
-        )]
+        )])
     })?;
 
     let effective_risk_band = match single_name_cap_pct {
@@ -3030,90 +3349,88 @@ fn validate_and_prepare_import(
         allowed_root: None,
         risk_band: effective_risk_band,
     };
-    let mut book = parse_portfolio_json(&canonical_json_str, &ingest_options)
-        .map_err(ingest_error_to_problem_fields)?;
+
+    let mut book = if !has_mixed_currency {
+        parse_portfolio_json(&canonical_json_str, &ingest_options)
+            .map_err(|err| PrepareImportError::Validation(ingest_error_to_problem_fields(err)))?
+    } else {
+        // Mixed-currency book (PRD-09 D004 / T908):
+        // 1. Validate that all referenced currencies are supported FX currencies (HTTP 400).
+        for ccy in &all_currencies {
+            if !is_supported_fx_currency(ccy) {
+                return Err(PrepareImportError::Validation(vec![
+                    ProblemFieldError::sanitized(
+                        "currency",
+                        "unsupported_currency",
+                        safe_validation_message_for_code("unsupported_currency"),
+                    ),
+                ]));
+            }
+        }
+        // 2. Resolve deterministic FX provider: injected provider (fixture/test) or
+        //    opt-in read-only FRED FX behind TERMINALQ_LIVE_OPT_IN. Never substitute 1.0!
+        let parsed = if let Some(ref provider) = service.fx_provider {
+            parse_portfolio_json_with_fx(&canonical_json_str, &ingest_options, provider.as_ref())
+        } else if service.live_deps.opt_in {
+            let Some(fred_base_url) = service.adapters_config.fred_base_url.as_deref() else {
+                return Err(PrepareImportError::FxUnavailable);
+            };
+            let http_cfg = HttpClientConfig {
+                allow_loopback_http: service.adapters_config.allow_loopback_http
+                    || fred_base_url.starts_with("http://127.0.0.1:"),
+                ..HttpClientConfig::default()
+            };
+            let http =
+                BoundedHttpClient::new(http_cfg).map_err(|_| PrepareImportError::FxUnavailable)?;
+            let currency_refs: Vec<&str> = all_currencies.iter().map(String::as_str).collect();
+            let fred_provider = FredFxRateProvider::prefetch_from_http(
+                &http,
+                fred_base_url,
+                DEFAULT_FRED_FX_OBSERVATIONS_PATH,
+                None,
+                &currency_refs,
+                Some(request.as_of.trim()),
+            )
+            .await
+            .map_err(|err| {
+                if err.http_status() == 503 {
+                    PrepareImportError::FxUnavailable
+                } else {
+                    PrepareImportError::Validation(vec![ProblemFieldError::sanitized(
+                        "currency",
+                        err.error_code(),
+                        safe_validation_message_for_code(err.error_code()),
+                    )])
+                }
+            })?;
+            parse_portfolio_json_with_fx(&canonical_json_str, &ingest_options, &fred_provider)
+        } else {
+            return Err(PrepareImportError::FxUnavailable);
+        };
+
+        parsed.map_err(|err| {
+            if err.is_fx_rate_unavailable() {
+                PrepareImportError::FxUnavailable
+            } else {
+                PrepareImportError::Validation(ingest_error_to_problem_fields(err))
+            }
+        })?
+    };
+
     if let Some(tm) = validated_target {
         book = book
             .with_target_mix(tm)
-            .map_err(ingest_error_to_problem_fields)?;
+            .map_err(|err| PrepareImportError::Validation(ingest_error_to_problem_fields(err)))?;
     }
     if let Some(wl) = validated_watchlist {
         book = book.with_watchlist(wl);
     }
 
-    // Build wire holdings preserving caller quantity, cost_basis, sector while using
-    // server-computed terminalq-finance valuation, weight, and cap_eligible fields.
-    let meta_by_symbol: HashMap<String, &NormalizedHoldingMeta> = holding_metas
-        .iter()
-        .map(|m| (m.symbol.to_ascii_uppercase(), m))
-        .collect();
-
-    let custom_cap_pct =
-        single_name_cap_pct.unwrap_or_else(|| f64::from(effective_risk_band.cap_pct()));
-    let mut holdings = Vec::with_capacity(book.valued_portfolio.holdings.len());
-    let mut cap_eligible_count = 0_usize;
-
-    for vh in &book.valued_portfolio.holdings {
-        if vh.cap_eligible {
-            cap_eligible_count += 1;
-        }
-        let meta = meta_by_symbol.get(&vh.symbol);
-        let mut flags = Vec::new();
-        if vh.cap_eligible && vh.weight_pct > custom_cap_pct + 0.05 {
-            flags.push("cap".to_owned());
-        }
-        holdings.push(PortfolioImportedHolding {
-            symbol: vh.symbol.clone(),
-            name: vh.name.clone(),
-            asset_class: meta
-                .map(|m| m.asset_class.as_str())
-                .filter(|raw| {
-                    matches!(
-                        *raw,
-                        "single_name_equity" | "equity_etf" | "fixed_income_etf" | "bond" | "cash"
-                    )
-                })
-                .unwrap_or_else(|| asset_class_wire_str(vh.asset_class))
-                .to_owned(),
-            cap_eligible: vh.cap_eligible,
-            quantity: meta.map_or(0.0, |m| m.quantity),
-            market_value: vh.market_value,
-            market_value_display: format_currency_cents(vh.market_value_cents, &book.currency),
-            weight_pct: vh.weight_pct,
-            weight_display: vh.weight_display.clone(),
-            currency: book.currency.clone(),
-            cost_basis: meta.and_then(|m| m.cost_basis),
-            sector: meta.and_then(|m| m.sector.clone()),
-            flags,
-        });
-    }
-
-    let cap_status = compute_wire_cap_status(&book, single_name_cap_pct);
-    let target_mix_summary = validated_target.map(|tm| {
-        let display = format!(
-            "Target {}% eq \u{00B7} {}% FI \u{00B7} {}% cash",
-            format_compact_pct(tm.equity_pct()),
-            format_compact_pct(tm.fixed_income_pct()),
-            format_compact_pct(tm.cash_pct()),
-        );
-        PortfolioTargetMixSummary {
-            equity_pct: tm.equity_pct(),
-            fixed_income_pct: tm.fixed_income_pct(),
-            cash_pct: tm.cash_pct(),
-            total_pct: tm.sum_pct(),
-            single_name_cap_pct,
-            display,
-        }
-    });
-
     Ok(PreparedPortfolioImport {
         account_label: account_label.to_owned(),
         book,
-        target_mix_summary,
-        cap_status,
-        holdings,
-        cap_eligible_count,
-        watchlist_symbols,
+        single_name_cap_pct,
+        holding_asset_class_overrides,
         warnings: Vec::new(),
     })
 }
@@ -3375,19 +3692,6 @@ fn asset_class_wire_str(ac: AssetClass) -> &'static str {
     }
 }
 
-fn format_currency_cents(cents: i64, currency: &str) -> String {
-    if currency == "USD" {
-        format_usd_cents(cents)
-    } else {
-        let usd = format_usd_cents(cents);
-        if let Some(stripped) = usd.strip_prefix('$') {
-            format!("{currency} {stripped}")
-        } else {
-            format!("{currency} {usd}")
-        }
-    }
-}
-
 fn format_compact_pct(val: f64) -> String {
     if (val - val.round()).abs() < 1e-6 {
         format!("{}", val.round() as i64)
@@ -3466,6 +3770,10 @@ fn safe_validation_message_for_code(code: &str) -> &'static str {
         "mixed_currency" => {
             "All holdings in an imported portfolio must share one ISO 4217 currency."
         }
+        "unsupported_currency" => {
+            "Currency is not supported for deterministic ISO 4217 FX normalization."
+        }
+        "fx_rate_unavailable" => "Required live FX rate is unavailable.",
         "invalid_currency" => "Currency must be a valid 3-letter uppercase ISO 4217 code.",
         "future_as_of" => "Valuation as_of date must not be in the future.",
         "invalid_as_of" | "mixed_as_of" => {
