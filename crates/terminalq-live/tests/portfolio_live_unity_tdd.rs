@@ -1016,3 +1016,157 @@ async fn opt_in_live_observation_source_gates_network_and_fetches_real_loopback_
         .expect("quotes health signal");
     assert!(quotes_health.unreachable);
 }
+
+#[tokio::test]
+async fn unprobed_configured_adapters_report_unavailable_and_failed_fetches_degrade_health() {
+    use terminalq_live::adapters::LiveProviderStatus;
+    use terminalq_live::provider_health::evaluate_live_providers;
+
+    let fail_upstream = Arc::new(AtomicBool::new(false));
+    let fail_flag = Arc::clone(&fail_upstream);
+
+    let stub = LoopbackStubServer::start(Arc::new(move |target| {
+        if fail_flag.load(Ordering::SeqCst) {
+            return (503, r#"{"error":"upstream_down"}"#.to_owned());
+        }
+        if target.starts_with("/v1/quote") {
+            (
+                200,
+                json!({
+                    "symbol": "AAPL",
+                    "currency": "USD",
+                    "price": 212.50,
+                    "previous_close": 210.00,
+                    "observation_time": "2026-12-22T20:55:00Z"
+                })
+                .to_string(),
+            )
+        } else if target.starts_with("/fred/series/observations") {
+            (
+                200,
+                json!({
+                    "series_id": "DGS10",
+                    "units": "Percent",
+                    "frequency": "Daily",
+                    "observation_time": "2026-12-22T20:00:00Z",
+                    "observations": [
+                        { "date": "2026-12-21", "value": "4.20" },
+                        { "date": "2026-12-22", "value": "4.25" }
+                    ]
+                })
+                .to_string(),
+            )
+        } else {
+            (404, r#"{"error":"not_found"}"#.to_owned())
+        }
+    }))
+    .await;
+
+    let now = utc("2026-12-22T21:00:00Z");
+    let owner = PrincipalId::parse("usr_owner_f01").unwrap();
+    let revocation_bus = LiveCacheRevocationBus::new();
+    let cfg = LiveObservationAdaptersConfig {
+        opt_in: true,
+        market_quotes_base_url: Some(stub.base_url.clone()),
+        fred_base_url: Some(stub.base_url.clone()),
+        fred_series: vec!["DGS10".to_owned()],
+        sec_edgar_base_url: None,
+        allow_loopback_http: true,
+        model_id: None,
+    };
+    let source = OptInLiveObservationSource::new(cfg, Arc::clone(&revocation_bus));
+
+    // 1. Before any verified fetch succeeds, configured adapters MUST report
+    //    `Unavailable` with `provider_not_yet_observed` (never `Healthy`).
+    let no_conflicts = BTreeMap::new();
+    let initial_inputs = source.configured_provider_health_inputs(now);
+    assert_eq!(initial_inputs.len(), 2);
+    let initial_eval =
+        evaluate_live_providers(&initial_inputs, &no_conflicts, now).expect("initial eval");
+    for provider_id in ["market_quotes", "fred_macro"] {
+        let entry = initial_eval
+            .iter()
+            .find(|p| p.provider_id == provider_id)
+            .expect("configured provider present");
+        assert!(entry.configured);
+        assert_eq!(
+            entry.status,
+            LiveProviderStatus::Unavailable,
+            "unprobed {provider_id} must report Unavailable, not Healthy"
+        );
+        assert_eq!(
+            entry.diagnostic_code.as_deref(),
+            Some("provider_not_yet_observed"),
+            "unprobed {provider_id} diagnostic_code mismatch"
+        );
+    }
+
+    // 2. After a verified live fetch succeeds, both providers transition to `Healthy`.
+    let ok_batch = source
+        .fetch_observations_for_binding(&owner, Some("bnd_f01_01"), 1, &["AAPL".to_owned()], now)
+        .await;
+    let ok_eval = evaluate_live_providers(
+        &source.provider_health_inputs_from_batch(&ok_batch, now),
+        &no_conflicts,
+        now,
+    )
+    .expect("ok eval");
+    for provider_id in ["market_quotes", "fred_macro"] {
+        let entry = ok_eval
+            .iter()
+            .find(|p| p.provider_id == provider_id)
+            .expect("healthy provider present");
+        assert_eq!(entry.status, LiveProviderStatus::Healthy);
+    }
+
+    // 3. After an adapter `Err(...)` (e.g. revocation) on a subsequent fetch,
+    //    `fetch_observations_for_binding` MUST NOT drop errors and MUST surface
+    //    `Unavailable` health inputs to downgrade previously `Healthy` providers.
+    revocation_bus.revoke_service_binding("bnd_f01_01", now);
+    let err_batch = source
+        .fetch_observations_for_binding(
+            &owner,
+            Some("bnd_f01_01"),
+            1,
+            &["AAPL".to_owned()],
+            now + chrono::Duration::seconds(1),
+        )
+        .await;
+    assert_eq!(err_batch.quotes.len(), 1);
+    assert_eq!(err_batch.macro_series.len(), 1);
+    assert_eq!(
+        err_batch.quotes[0].freshness_status,
+        EvidenceFreshnessStatus::Unavailable
+    );
+    assert_eq!(
+        err_batch.quotes[0].diagnostic_code.as_deref(),
+        Some("adapter_revoked")
+    );
+    assert_eq!(
+        err_batch.macro_series[0].freshness_status,
+        EvidenceFreshnessStatus::Unavailable
+    );
+    assert_eq!(
+        err_batch.macro_series[0].diagnostic_code.as_deref(),
+        Some("adapter_revoked")
+    );
+
+    let failed_eval = evaluate_live_providers(
+        &source.provider_health_inputs_from_batch(&err_batch, now + chrono::Duration::seconds(1)),
+        &no_conflicts,
+        now + chrono::Duration::seconds(1),
+    )
+    .expect("failed eval");
+    for provider_id in ["market_quotes", "fred_macro"] {
+        let entry = failed_eval
+            .iter()
+            .find(|p| p.provider_id == provider_id)
+            .expect("failed provider present");
+        assert_eq!(
+            entry.status,
+            LiveProviderStatus::Unavailable,
+            "failed fetch must downgrade {provider_id} from Healthy to Unavailable"
+        );
+        assert_eq!(entry.diagnostic_code.as_deref(), Some("adapter_revoked"));
+    }
+}

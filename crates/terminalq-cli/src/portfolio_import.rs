@@ -6,6 +6,7 @@
 //! output summaries strictly redact raw holdings symbols, quantities, and
 //! monetary values.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -21,9 +22,9 @@ use terminalq_live::{
     BindingAccessMode, BoundedHttpClient, DEFAULT_FRED_FX_OBSERVATIONS_PATH, FredFxRateProvider,
     FxRateProvider, HttpClientConfig, ImportPortfolioRequest, IngestError, LIVE_PORTFOLIO_ROOM_ID,
     LivePortfolioStore, LivePortfolioStoreError, PortfolioImportReceipt, PortfolioIngestFormat,
-    PortfolioIngestOptions, SUPPORTED_FX_CURRENCIES, ValidationIssue, ingest_portfolio_file,
-    ingest_portfolio_file_with_fx, ingest_target_mix_file, ingest_watchlist_file,
-    live_opt_in_from_env, validate_vault_ref,
+    PortfolioIngestOptions, ValidationIssue, ingest_portfolio_file, ingest_portfolio_file_with_fx,
+    ingest_target_mix_file, ingest_watchlist_file, is_supported_fx_currency, live_opt_in_from_env,
+    parse_rfc4180_csv, read_bounded_utf8_file, validate_vault_ref,
 };
 use terminalq_store::provision::lock_store_path;
 use terminalq_store::startup::{StoreOwnershipError, acquire_local_ownership};
@@ -421,6 +422,45 @@ pub async fn execute_import_with_fx(
                 let opt_in = live_opt_in_from_env();
                 let adapters_cfg = load_live_adapters_config(&app_config, opt_in);
                 if let Some(fred_base_url) = adapters_cfg.fred_base_url.as_deref() {
+                    // Inspect the file's `as_of` date and referenced currencies BEFORE
+                    // making any HTTP request so unsupported currencies fail closed with
+                    // zero network calls and historical books fetch only the needed
+                    // FRED series with `observation_end=<as_of>` (F-04).
+                    let raw_text = read_bounded_utf8_file(
+                        &args.file,
+                        ingest_options.allowed_root.as_deref(),
+                        ingest_options.max_bytes,
+                    )
+                    .map_err(|err| map_ingest_error("portfolio", err))?;
+                    let (file_as_of, referenced_currencies) =
+                        extract_portfolio_fx_inputs(source_format, &raw_text)
+                            .map_err(|err| map_ingest_error("portfolio", err))?;
+
+                    for ccy in &referenced_currencies {
+                        if !is_supported_fx_currency(ccy) {
+                            return Err(PortfolioImportError::runtime(
+                                "unsupported_currency",
+                                format!(
+                                    "unsupported ISO 4217 currency for FX normalization: {ccy}"
+                                ),
+                                vec![ValidationIssue {
+                                    field: "currency".to_owned(),
+                                    row: None,
+                                    code: "unsupported_currency".to_owned(),
+                                    message: format!(
+                                        "unsupported ISO 4217 currency for FX normalization: {ccy}"
+                                    ),
+                                }],
+                            ));
+                        }
+                    }
+
+                    let currency_refs: Vec<&str> = referenced_currencies
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|ccy| *ccy != "USD")
+                        .collect();
+
                     let http_cfg = HttpClientConfig {
                         allow_loopback_http: adapters_cfg.allow_loopback_http
                             || fred_base_url.starts_with("http://127.0.0.1:"),
@@ -443,8 +483,8 @@ pub async fn execute_import_with_fx(
                         fred_base_url,
                         DEFAULT_FRED_FX_OBSERVATIONS_PATH,
                         None,
-                        SUPPORTED_FX_CURRENCIES,
-                        None,
+                        &currency_refs,
+                        file_as_of.as_deref(),
                     )
                     .await
                     .map_err(|err| {
@@ -641,6 +681,91 @@ pub fn format_summary_human(summary: &PortfolioImportSummary) -> String {
         let _ = write!(out, " vault_ref={vault_ref}");
     }
     out
+}
+
+fn extract_portfolio_fx_inputs(
+    format: PortfolioIngestFormat,
+    raw_text: &str,
+) -> Result<(Option<String>, BTreeSet<String>), IngestError> {
+    let mut as_of: Option<String> = None;
+    let mut currencies = BTreeSet::new();
+
+    match format {
+        PortfolioIngestFormat::Json => {
+            let value: serde_json::Value =
+                serde_json::from_str(raw_text).map_err(|err| IngestError::MalformedJson {
+                    message: err.to_string(),
+                })?;
+            if let Some(top_as_of) = value
+                .get("as_of")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                as_of = Some(top_as_of.to_owned());
+            }
+            if let Some(top_ccy) = value
+                .get("currency")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                currencies.insert(top_ccy.to_ascii_uppercase());
+            }
+            if let Some(holdings) = value.get("holdings").and_then(serde_json::Value::as_array) {
+                for holding in holdings {
+                    if let Some(ccy) = holding
+                        .get("currency")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        currencies.insert(ccy.to_ascii_uppercase());
+                    }
+                    if as_of.is_none() {
+                        if let Some(row_as_of) = holding
+                            .get("as_of")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            as_of = Some(row_as_of.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        PortfolioIngestFormat::Csv => {
+            let (headers, rows) = parse_rfc4180_csv(raw_text)?;
+            let ccy_idx = headers.iter().position(|h| {
+                h.trim_start_matches('\u{feff}')
+                    .trim()
+                    .eq_ignore_ascii_case("currency")
+            });
+            let as_of_idx = headers.iter().position(|h| {
+                h.trim_start_matches('\u{feff}')
+                    .trim()
+                    .eq_ignore_ascii_case("as_of")
+            });
+            for row in &rows {
+                if let Some(idx) = ccy_idx {
+                    if let Some(cell) = row.get(idx).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        currencies.insert(cell.to_ascii_uppercase());
+                    }
+                }
+                if as_of.is_none() {
+                    if let Some(idx) = as_of_idx {
+                        if let Some(cell) = row.get(idx).map(|s| s.trim()).filter(|s| !s.is_empty())
+                        {
+                            as_of = Some(cell.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((as_of, currencies))
 }
 
 fn resolve_live_mode(explicit_mode: Option<&str>) -> Result<(), PortfolioImportError> {

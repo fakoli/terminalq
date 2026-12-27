@@ -65,7 +65,6 @@ use terminalq_finance::{
     format_signed_pts, format_tenths_pct,
 };
 use terminalq_live::adapters::{EvidenceCacheStatus, EvidenceFreshnessStatus, LiveProviderKind};
-use terminalq_live::cache::RevocationBus as LiveCacheRevocationBus;
 use terminalq_live::conflict_ledger::{ConflictLedgerConfig, LiveObservationBatch};
 use terminalq_live::disclosure::{DisclosureBarrier, LiveBriefingHistory, PublicationVisibility};
 use terminalq_live::live_adapters::{OptInLiveObservationSource, StoreDisclosureVerifier};
@@ -105,11 +104,13 @@ pub trait LiveObservationSource: Send + Sync + fmt::Debug {
     fn load_observations(&self, room_id: &str, now: DateTime<Utc>) -> LiveObservationBatch;
 
     /// Asynchronously fetches real read-only observations for the authenticated
-    /// owner and portfolio symbols (defaulting to synchronous [`Self::load_observations`]).
+    /// owner, active portfolio `service_binding_id`, and portfolio symbols
+    /// (defaulting to synchronous [`Self::load_observations`]).
     fn load_observations_for_book<'a>(
         &'a self,
         room_id: &'a str,
         _owner_principal_id: &'a PrincipalId,
+        _service_binding_id: Option<&'a str>,
         _policy_version: u64,
         _symbols: &'a [String],
         now: DateTime<Utc>,
@@ -120,8 +121,9 @@ pub trait LiveObservationSource: Send + Sync + fmt::Debug {
 }
 
 /// Production opt-in live observation source adapter wired to real read-only
-/// market/macro/SEC adapters and synchronized with [`LivePortfolioService`]'s
-/// provider health registry (`TQ-106`).
+/// market/macro/SEC adapters, sharing [`LivePortfolioService`]'s cache
+/// revocation bus and synchronized with its provider health registry
+/// (`TQ-106`, `F-01`, `F-02`).
 #[derive(Debug, Clone)]
 pub struct OptInLiveObservationSourceAdapter {
     inner: OptInLiveObservationSource,
@@ -132,7 +134,7 @@ impl OptInLiveObservationSourceAdapter {
     pub fn from_portfolio(portfolio: LivePortfolioService) -> Self {
         let inner = OptInLiveObservationSource::new(
             portfolio.adapters_config().clone(),
-            LiveCacheRevocationBus::new(),
+            Arc::clone(portfolio.cache_revocation_bus()),
         );
         Self { inner, portfolio }
     }
@@ -148,6 +150,7 @@ impl LiveObservationSource for OptInLiveObservationSourceAdapter {
         &'a self,
         _room_id: &'a str,
         owner_principal_id: &'a PrincipalId,
+        service_binding_id: Option<&'a str>,
         policy_version: u64,
         symbols: &'a [String],
         now: DateTime<Utc>,
@@ -155,7 +158,13 @@ impl LiveObservationSource for OptInLiveObservationSourceAdapter {
         Box::pin(async move {
             let batch = self
                 .inner
-                .fetch_observations(owner_principal_id, policy_version, symbols, now)
+                .fetch_observations_for_binding(
+                    owner_principal_id,
+                    service_binding_id,
+                    policy_version,
+                    symbols,
+                    now,
+                )
                 .await;
             for health_input in self.inner.provider_health_inputs_from_batch(&batch, now) {
                 self.portfolio.registry().upsert_provider(health_input);
@@ -830,6 +839,7 @@ async fn live_submit(
         .load_observations_for_book(
             &room_id_str,
             owner_principal.id(),
+            Some(bundle.record.provider_binding_id.as_str()),
             room.policy_version,
             &book_symbols,
             now,
@@ -1156,6 +1166,7 @@ async fn live_update_mandate(
         .load_observations_for_book(
             &room_id_str,
             owner_principal.id(),
+            Some(bundle.record.provider_binding_id.as_str()),
             room.policy_version,
             &book_symbols,
             now,

@@ -707,6 +707,100 @@ impl LiveEventLog {
         Ok(staged.frame)
     }
 
+    /// Idempotently appends a durable event keyed by `event_id`: if `event_id`
+    /// already exists in `live_durable_events`, returns `(existing_frame, false)`
+    /// without duplicating the row or re-broadcasting; otherwise inserts,
+    /// commits, broadcasts, and returns `(frame, true)` (`F-03`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn append_and_publish_idempotent(
+        &self,
+        room_id: &str,
+        event_id: &str,
+        event_type: &str,
+        entity_id: &str,
+        entity_revision: u64,
+        cause_kind: &str,
+        actor_principal_id: &str,
+        request_id: &str,
+        occurred_at: &str,
+        payload: &serde_json::Value,
+        owner_only_principal_id: Option<&str>,
+    ) -> Result<(LiveSseFrame, bool), sqlx::Error> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let existing = sqlx::query(
+            "SELECT room_id, room_seq, event_id, event_type, entity_id, entity_revision,
+                    cause_kind, actor_principal_id, request_id, occurred_at, payload_json
+             FROM live_durable_events
+             WHERE event_id = ?",
+        )
+        .bind(event_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(row) = existing {
+            let stored_room_id: String = row.try_get("room_id")?;
+            let seq: i64 = row.try_get("room_seq")?;
+            let stored_event_id: String = row.try_get("event_id")?;
+            let stored_event_type: String = row.try_get("event_type")?;
+            let stored_entity_id: String = row.try_get("entity_id")?;
+            let stored_entity_rev: i64 = row.try_get("entity_revision")?;
+            let stored_cause_kind: String = row.try_get("cause_kind")?;
+            let stored_actor_id: String = row.try_get("actor_principal_id")?;
+            let stored_request_id: String = row.try_get("request_id")?;
+            let stored_occurred_at: String = row.try_get("occurred_at")?;
+            let stored_payload_json: String = row.try_get("payload_json")?;
+            let stored_payload: serde_json::Value = serde_json::from_str(&stored_payload_json)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            tx.commit().await?;
+            return Ok((
+                LiveSseFrame {
+                    id: Some(seq),
+                    event: stored_event_type.clone(),
+                    data: serde_json::json!({
+                        "event_id": stored_event_id,
+                        "room_id": stored_room_id,
+                        "room_seq": seq,
+                        "event_type": stored_event_type,
+                        "entity_id": stored_entity_id,
+                        "entity_revision": stored_entity_rev,
+                        "cause": {
+                            "kind": stored_cause_kind,
+                            "actor_principal_id": stored_actor_id,
+                            "request_id": stored_request_id,
+                        },
+                        "occurred_at": stored_occurred_at,
+                        "payload": stored_payload,
+                    }),
+                },
+                false,
+            ));
+        }
+
+        let staged = Self::append_in_tx(
+            &mut tx,
+            room_id,
+            event_id,
+            event_type,
+            entity_id,
+            entity_revision,
+            cause_kind,
+            actor_principal_id,
+            request_id,
+            occurred_at,
+            payload,
+            owner_only_principal_id,
+        )
+        .await?;
+        tx.commit().await?;
+        self.broadcast(
+            &staged.room_id,
+            staged.seq,
+            &staged.frame,
+            staged.owner_only_principal_id.as_deref(),
+        );
+        Ok((staged.frame, true))
+    }
+
     fn broadcast(
         &self,
         room_id: &str,
@@ -1388,6 +1482,7 @@ pub struct LivePortfolioService {
     sidecar_pool: Arc<tokio::sync::OnceCell<SqlitePool>>,
     import_lock: Arc<tokio::sync::Mutex<()>>,
     revocation_bus: Arc<RuntimeRevocationBus>,
+    cache_revocation_bus: Arc<LiveCacheRevocationBus>,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     authorized_rooms: Arc<RwLock<HashMap<String, HashSet<String>>>>,
     room_owners: Arc<RwLock<HashMap<String, String>>>,
@@ -1414,12 +1509,13 @@ impl LivePortfolioService {
         );
         let adapters_config = load_live_adapters_config(config, live_deps.opt_in);
         let registry = LiveProviderRegistry::new();
+        let cache_revocation_bus = LiveCacheRevocationBus::new();
         let clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> =
             Arc::new(|| DateTime::<Utc>::from(SystemTime::now()));
         if config.mode == Mode::Live && adapters_config.opt_in {
             let source = OptInLiveObservationSource::new(
                 adapters_config.clone(),
-                LiveCacheRevocationBus::new(),
+                Arc::clone(&cache_revocation_bus),
             );
             for input in source.configured_provider_health_inputs((clock)()) {
                 registry.upsert_provider(input);
@@ -1444,6 +1540,7 @@ impl LivePortfolioService {
             sidecar_pool: Arc::new(tokio::sync::OnceCell::new()),
             import_lock: Arc::new(tokio::sync::Mutex::new(())),
             revocation_bus: RuntimeRevocationBus::new(),
+            cache_revocation_bus,
             clock,
             authorized_rooms: Arc::new(RwLock::new(HashMap::new())),
             room_owners: Arc::new(RwLock::new(owners)),
@@ -1469,7 +1566,7 @@ impl LivePortfolioService {
         if self.mode == Mode::Live && adapters_config.opt_in {
             let source = OptInLiveObservationSource::new(
                 adapters_config.clone(),
-                LiveCacheRevocationBus::new(),
+                Arc::clone(&self.cache_revocation_bus),
             );
             for input in source.configured_provider_health_inputs((self.clock)()) {
                 self.registry.upsert_provider(input);
@@ -1485,6 +1582,33 @@ impl LivePortfolioService {
 
     pub fn disclosure_consumption_db_path(&self) -> PathBuf {
         self.disclosure_consumption_db_path.clone()
+    }
+
+    /// Returns the shared cache [`LiveCacheRevocationBus`] wired into live
+    /// observation adapters so binding, principal, and policy revocations
+    /// immediately purge and block cached observations (`F-02`).
+    pub fn cache_revocation_bus(&self) -> &Arc<LiveCacheRevocationBus> {
+        &self.cache_revocation_bus
+    }
+
+    /// Propagates a principal revocation into both the runtime revocation bus
+    /// and the shared live adapter cache revocation bus (`F-02`).
+    pub fn revoke_principal(&self, principal_id: &PrincipalId) {
+        let now = (self.clock)();
+        let _ = self.revocation_bus.revoke_principal(principal_id, now);
+        self.cache_revocation_bus
+            .revoke_principal(principal_id, now);
+    }
+
+    /// Advances the minimum active `policy_version` for `principal_id` on both
+    /// the runtime revocation bus and the shared live adapter cache bus (`F-02`).
+    pub fn advance_policy_version(&self, principal_id: &PrincipalId, min_policy_version: u64) {
+        let now = (self.clock)();
+        let _ = self
+            .revocation_bus
+            .advance_policy_version(principal_id, min_policy_version, now);
+        self.cache_revocation_bus
+            .advance_policy_version(principal_id, min_policy_version, now);
     }
 
     pub fn with_revocation_bus(mut self, bus: Arc<RuntimeRevocationBus>) -> Self {
@@ -1814,7 +1938,7 @@ impl LivePortfolioService {
     }
 
     /// Revokes an owner-scoped portfolio `ServiceBinding` inside the isolated live store
-    /// (helper for live tests and revocation workflows).
+    /// and immediately purges cached live observations for that binding (`F-02`).
     pub async fn mark_binding_revoked_in_live_store(
         &self,
         owner_principal_id: &str,
@@ -1822,6 +1946,8 @@ impl LivePortfolioService {
     ) -> Result<(), sqlx::Error> {
         let now = (self.clock)();
         let _ = self.revocation_bus.revoke_service_binding(binding_id, now);
+        self.cache_revocation_bus
+            .revoke_service_binding(binding_id, now);
         let pool = self.sidecar_pool().await?;
         sqlx::query(
             "INSERT OR REPLACE INTO live_revoked_bindings (binding_id, owner_principal_id, revoked_at)
@@ -2286,6 +2412,30 @@ async fn commit_unified_portfolio_import(
             Ok(Some(existing)) => {
                 let mut record = persisted_record_to_bundle(existing).record;
                 record.idempotency_replayed = Some(true);
+                let event_log = match service.event_log().await {
+                    Ok(log) => log,
+                    Err(_) => {
+                        let mut resp =
+                            ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
+                        apply_no_store_headers(&mut resp);
+                        return resp;
+                    }
+                };
+                if finalize_portfolio_import_side_effects(
+                    service,
+                    &event_log,
+                    owner_principal_id,
+                    target_room_id,
+                    &record,
+                )
+                .await
+                .is_err()
+                {
+                    let mut resp =
+                        ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
+                    apply_no_store_headers(&mut resp);
+                    return resp;
+                }
                 return json_no_store(StatusCode::CREATED, record);
             }
             Ok(None) => {}
@@ -2485,13 +2635,43 @@ async fn commit_unified_portfolio_import(
     let mut record = persisted_record_to_bundle(receipt.record).record;
     record.idempotency_replayed = Some(receipt.replayed);
 
-    if receipt.replayed {
-        return json_no_store(StatusCode::CREATED, record);
+    if finalize_portfolio_import_side_effects(
+        service,
+        &event_log,
+        owner_principal_id,
+        target_room_id,
+        &record,
+    )
+    .await
+    .is_err()
+    {
+        let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
+        apply_no_store_headers(&mut resp);
+        return resp;
     }
 
-    // Emit durable metadata-only `portfolio.imported` SSE frame after authoritative commit.
-    let event_id = format!("evt_pimp_{short_hex}");
-    let request_id = format!("req_pimp_{short_hex}");
+    json_no_store(StatusCode::CREATED, record)
+}
+
+/// Idempotently emits the durable `portfolio.imported` SSE frame (inserting and
+/// broadcasting strictly once per `import_id`) and ensures the active read-only
+/// `ServiceBinding` is registered on `RevocationBus`, allowing clean recovery on
+/// idempotent retry after any transient sidecar failure (`F-03`).
+async fn finalize_portfolio_import_side_effects(
+    service: &LivePortfolioService,
+    event_log: &LiveEventLog,
+    owner_principal_id: &PrincipalId,
+    target_room_id: &str,
+    record: &PortfolioImportRecord,
+) -> Result<(), sqlx::Error> {
+    let owner_id = owner_principal_id.as_str();
+    let suffix = record
+        .import_id
+        .strip_prefix("pimp_live_")
+        .or_else(|| record.import_id.strip_prefix("book_live_"))
+        .unwrap_or(&record.import_id);
+    let event_id = format!("evt_pimp_{suffix}");
+    let request_id = format!("req_pimp_{suffix}");
     let event_payload = serde_json::json!({
         "import_id": record.import_id,
         "owner_principal_id": record.owner_principal_id,
@@ -2514,8 +2694,8 @@ async fn commit_unified_portfolio_import(
         None
     };
 
-    if event_log
-        .append_and_publish(
+    let _ = event_log
+        .append_and_publish_idempotent(
             target_room_id,
             &event_id,
             "portfolio.imported",
@@ -2528,27 +2708,20 @@ async fn commit_unified_portfolio_import(
             &event_payload,
             owner_only,
         )
-        .await
-        .is_err()
-    {
-        let mut resp = ProblemDetails::unavailable(PORTFOLIO_IMPORTS_PATH).into_response();
-        apply_no_store_headers(&mut resp);
-        return resp;
-    }
+        .await?;
 
-    // Register active read-only binding on runtime RevocationBus only after commit succeeds.
-    if let Ok(acct_ref) = AccountRef::parse(format!("acct_local_{short_hex}")) {
+    if let Ok(acct_ref) = AccountRef::parse(format!("acct_local_{suffix}")) {
         let _ = service
             .revocation_bus()
             .register_service_binding(ServiceBindingRegistration {
-                binding_id: provider_binding_id,
+                binding_id: record.provider_binding_id.clone(),
                 owner_principal_id: owner_principal_id.clone(),
                 account_ref: acct_ref,
                 policy_version: 1,
             });
     }
 
-    json_no_store(StatusCode::CREATED, record)
+    Ok(())
 }
 
 async fn get_latest_portfolio_import(

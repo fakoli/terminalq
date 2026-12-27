@@ -31,10 +31,11 @@ use tokio::sync::OnceCell;
 
 use crate::adapters::{
     AdapterRequestContext, DEFAULT_FRED_PROVIDER_ID, DEFAULT_FRED_SERIES,
-    DEFAULT_MARKET_QUOTES_PROVIDER_ID, DEFAULT_SEC_EDGAR_PROVIDER_ID, EvidenceFreshnessStatus,
-    FredMacroAdapter, FredProviderConfig, LiveProviderEndpointKind, LiveProviderKind,
-    MarketQuotesAdapter, MarketQuotesProviderConfig, SecEdgarAdapter, SecEdgarProviderConfig,
-    SecFormType,
+    DEFAULT_MARKET_QUOTES_PROVIDER_ID, DEFAULT_SEC_EDGAR_PROVIDER_ID, EvidenceCacheStatus,
+    EvidenceEnvelope, EvidenceFreshnessStatus, FredAdapterError, FredMacroAdapter,
+    FredProviderConfig, LiveProviderEndpointKind, LiveProviderKind, MarketQuoteError,
+    MarketQuotesAdapter, MarketQuotesProviderConfig, SecEdgarAdapter, SecEdgarAdapterError,
+    SecEdgarProviderConfig, SecFormType,
 };
 use crate::cache::RevocationBus;
 use crate::conflict_ledger::LiveObservationBatch;
@@ -45,6 +46,7 @@ use crate::disclosure::{
 use crate::http_client::{BoundedHttpClient, HttpClientConfig};
 use crate::live_policy::parse_live_opt_in;
 use crate::provider_health::{ProviderHealthInput, ProviderObservationSignal};
+use terminalq_finance::EvidenceSourceKind;
 
 /// Maximum distinct portfolio symbols queried per live observation refresh.
 const MAX_OBSERVED_SYMBOLS_PER_FETCH: usize = 20;
@@ -240,54 +242,50 @@ impl OptInLiveObservationSource {
     }
 
     /// Builds initial [`ProviderHealthInput`] entries for every adapter that is
-    /// genuinely configured and opted in (never claiming unconfigured adapters
-    /// are healthy).
+    /// genuinely configured and opted in.
+    ///
+    /// Leaves `last_observation_at` and `last_success_at` as `None` so
+    /// [`crate::provider_health::evaluate_provider_health`] honestly reports
+    /// `Unavailable` (`diagnostic_code: "provider_not_yet_observed"`) until a
+    /// real fetch succeeds (never falsely claiming unprobed adapters are `Healthy`).
     pub fn configured_provider_health_inputs(
         &self,
-        now: DateTime<Utc>,
+        _now: DateTime<Utc>,
     ) -> Vec<ProviderHealthInput> {
         if !self.config.opt_in {
             return Vec::new();
         }
         let mut inputs = Vec::new();
         if self.market_quotes.is_some() {
-            let mut input = ProviderHealthInput::configured(
+            inputs.push(ProviderHealthInput::configured(
                 DEFAULT_MARKET_QUOTES_PROVIDER_ID,
                 LiveProviderKind::MarketQuotes,
                 "Market Quotes & 1Y OHLCV",
                 LiveProviderEndpointKind::ExternalReadonly,
-            );
-            input.last_observation_at = Some(now);
-            input.last_success_at = Some(now);
-            inputs.push(input);
+            ));
         }
         if self.fred_macro.is_some() {
-            let mut input = ProviderHealthInput::configured(
+            inputs.push(ProviderHealthInput::configured(
                 DEFAULT_FRED_PROVIDER_ID,
                 LiveProviderKind::MacroFred,
                 "FRED Macro Series (DGS10/DFF/DTWEXBGS)",
                 LiveProviderEndpointKind::ExternalReadonly,
-            );
-            input.last_observation_at = Some(now);
-            input.last_success_at = Some(now);
-            inputs.push(input);
+            ));
         }
         if self.sec_edgar.is_some() {
-            let mut input = ProviderHealthInput::configured(
+            inputs.push(ProviderHealthInput::configured(
                 DEFAULT_SEC_EDGAR_PROVIDER_ID,
                 LiveProviderKind::SecEdgar,
                 "SEC EDGAR Filings & Consensus",
                 LiveProviderEndpointKind::ExternalReadonly,
-            );
-            input.last_observation_at = Some(now);
-            input.last_success_at = Some(now);
-            inputs.push(input);
+            ));
         }
         inputs
     }
 
     /// Builds updated [`ProviderHealthInput`] entries derived from the actual
-    /// fetched envelopes in `batch`.
+    /// fetched envelopes (including fail-closed `Unavailable` error envelopes)
+    /// in `batch`.
     pub fn provider_health_inputs_from_batch(
         &self,
         batch: &LiveObservationBatch,
@@ -308,15 +306,7 @@ impl OptInLiveObservationSource {
             input.observations = batch
                 .quotes
                 .iter()
-                .map(|env| ProviderObservationSignal {
-                    freshness_status: env.freshness_status,
-                    cache_status: env.cache_status,
-                    observation_time: env.observation_time,
-                    retrieved_at: env.retrieved_at,
-                    staleness_seconds: env.staleness_seconds,
-                    diagnostic_code: env.diagnostic_code.clone(),
-                    diagnostic_summary: env.diagnostic_summary.clone(),
-                })
+                .map(ProviderObservationSignal::from_envelope)
                 .collect();
             if input
                 .observations
@@ -324,6 +314,11 @@ impl OptInLiveObservationSource {
                 .all(|o| o.freshness_status == EvidenceFreshnessStatus::Unavailable)
             {
                 input.unreachable = true;
+                input.probe_error_code = input
+                    .observations
+                    .iter()
+                    .find_map(|o| o.diagnostic_code.clone())
+                    .or_else(|| Some("market_quotes_unavailable".to_owned()));
             } else {
                 input.last_success_at = Some(now);
             }
@@ -340,15 +335,7 @@ impl OptInLiveObservationSource {
             input.observations = batch
                 .macro_series
                 .iter()
-                .map(|env| ProviderObservationSignal {
-                    freshness_status: env.freshness_status,
-                    cache_status: env.cache_status,
-                    observation_time: env.observation_time,
-                    retrieved_at: env.retrieved_at,
-                    staleness_seconds: env.staleness_seconds,
-                    diagnostic_code: env.diagnostic_code.clone(),
-                    diagnostic_summary: env.diagnostic_summary.clone(),
-                })
+                .map(ProviderObservationSignal::from_envelope)
                 .collect();
             if input
                 .observations
@@ -356,6 +343,11 @@ impl OptInLiveObservationSource {
                 .all(|o| o.freshness_status == EvidenceFreshnessStatus::Unavailable)
             {
                 input.unreachable = true;
+                input.probe_error_code = input
+                    .observations
+                    .iter()
+                    .find_map(|o| o.diagnostic_code.clone())
+                    .or_else(|| Some("fred_macro_unavailable".to_owned()));
             } else {
                 input.last_success_at = Some(now);
             }
@@ -372,26 +364,14 @@ impl OptInLiveObservationSource {
                 LiveProviderEndpointKind::ExternalReadonly,
             );
             for env in &batch.sec_filings {
-                input.observations.push(ProviderObservationSignal {
-                    freshness_status: env.freshness_status,
-                    cache_status: env.cache_status,
-                    observation_time: env.observation_time,
-                    retrieved_at: env.retrieved_at,
-                    staleness_seconds: env.staleness_seconds,
-                    diagnostic_code: env.diagnostic_code.clone(),
-                    diagnostic_summary: env.diagnostic_summary.clone(),
-                });
+                input
+                    .observations
+                    .push(ProviderObservationSignal::from_envelope(env));
             }
             for env in &batch.consensus_estimates {
-                input.observations.push(ProviderObservationSignal {
-                    freshness_status: env.freshness_status,
-                    cache_status: env.cache_status,
-                    observation_time: env.observation_time,
-                    retrieved_at: env.retrieved_at,
-                    staleness_seconds: env.staleness_seconds,
-                    diagnostic_code: env.diagnostic_code.clone(),
-                    diagnostic_summary: env.diagnostic_summary.clone(),
-                });
+                input
+                    .observations
+                    .push(ProviderObservationSignal::from_envelope(env));
             }
             if input
                 .observations
@@ -399,6 +379,11 @@ impl OptInLiveObservationSource {
                 .all(|o| o.freshness_status == EvidenceFreshnessStatus::Unavailable)
             {
                 input.unreachable = true;
+                input.probe_error_code = input
+                    .observations
+                    .iter()
+                    .find_map(|o| o.diagnostic_code.clone())
+                    .or_else(|| Some("sec_edgar_unavailable".to_owned()));
             } else {
                 input.last_success_at = Some(now);
             }
@@ -408,7 +393,8 @@ impl OptInLiveObservationSource {
         out
     }
 
-    /// Fetches real read-only observations for `symbols` when `opt_in == true`.
+    /// Fetches real read-only observations for `symbols` when `opt_in == true`
+    /// without a bound `ServiceBinding`.
     ///
     /// Fails closed (returning an empty [`LiveObservationBatch`] with zero
     /// network traffic) when `opt_in == false`. Never synthesizes fake prices.
@@ -419,15 +405,44 @@ impl OptInLiveObservationSource {
         symbols: &[String],
         now: DateTime<Utc>,
     ) -> LiveObservationBatch {
+        self.fetch_observations_for_binding(owner_principal_id, None, policy_version, symbols, now)
+            .await
+    }
+
+    /// Fetches real read-only observations for `symbols` scoped to
+    /// `(owner_principal_id, service_binding_id, policy_version)` when
+    /// `opt_in == true`.
+    ///
+    /// Adapter errors (such as revocation, cache, or configuration faults) are
+    /// recorded as explicit fail-closed [`EvidenceFreshnessStatus::Unavailable`]
+    /// envelopes so callers and health registries always observe failures
+    /// instead of retaining stale `Healthy` status.
+    pub async fn fetch_observations_for_binding(
+        &self,
+        owner_principal_id: &PrincipalId,
+        service_binding_id: Option<&str>,
+        policy_version: u64,
+        symbols: &[String],
+        now: DateTime<Utc>,
+    ) -> LiveObservationBatch {
         if !self.config.opt_in {
             return LiveObservationBatch::new();
         }
 
-        let ctx = AdapterRequestContext::without_binding(
-            owner_principal_id.clone(),
-            policy_version.max(1),
-            now,
-        );
+        let effective_pv = policy_version.max(1);
+        let ctx = match service_binding_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(binding_id) => AdapterRequestContext::for_binding(
+                owner_principal_id.clone(),
+                binding_id,
+                effective_pv,
+                now,
+            ),
+            None => AdapterRequestContext::without_binding(
+                owner_principal_id.clone(),
+                effective_pv,
+                now,
+            ),
+        };
 
         let mut normalized_symbols = BTreeSet::new();
         for raw in symbols {
@@ -444,37 +459,229 @@ impl OptInLiveObservationSource {
         let mut batch = LiveObservationBatch::new();
 
         if let Some(ref quotes_adapter) = self.market_quotes {
+            let locator = self
+                .config
+                .market_quotes_base_url
+                .as_deref()
+                .unwrap_or("https://quotes.invalid")
+                .trim_end_matches('/')
+                .to_owned();
             for symbol in &normalized_symbols {
-                if let Ok(env) = quotes_adapter.fetch_quote(&ctx, symbol).await {
-                    batch.quotes.push(env);
+                match quotes_adapter.fetch_quote(&ctx, symbol).await {
+                    Ok(env) => batch.quotes.push(env),
+                    Err(err) => {
+                        let (code, summary) = classify_market_quote_error(&err);
+                        batch.quotes.push(build_adapter_error_envelope(
+                            "quote",
+                            DEFAULT_MARKET_QUOTES_PROVIDER_ID,
+                            LiveProviderKind::MarketQuotes,
+                            "Market Quotes & 1Y OHLCV",
+                            EvidenceSourceKind::MarketData,
+                            &locator,
+                            &format!("symbol={symbol}"),
+                            now,
+                            code,
+                            summary,
+                        ));
+                    }
                 }
             }
         }
 
         if let Some(ref fred_adapter) = self.fred_macro {
-            if let Ok(series_envelopes) = fred_adapter.fetch_configured_series(&ctx).await {
-                batch.macro_series.extend(series_envelopes);
+            let locator = self
+                .config
+                .fred_base_url
+                .as_deref()
+                .unwrap_or("https://fred.invalid")
+                .trim_end_matches('/')
+                .to_owned();
+            match fred_adapter.fetch_configured_series(&ctx).await {
+                Ok(series_envelopes) => batch.macro_series.extend(series_envelopes),
+                Err(err) => {
+                    let (code, summary) = classify_fred_error(&err);
+                    batch.macro_series.push(build_adapter_error_envelope(
+                        "fred",
+                        DEFAULT_FRED_PROVIDER_ID,
+                        LiveProviderKind::MacroFred,
+                        "FRED Macro Series (DGS10/DFF/DTWEXBGS)",
+                        EvidenceSourceKind::MarketData,
+                        &locator,
+                        "series=configured",
+                        now,
+                        code,
+                        summary,
+                    ));
+                }
             }
         }
 
         if let Some(ref sec_adapter) = self.sec_edgar {
+            let locator = self
+                .config
+                .sec_edgar_base_url
+                .as_deref()
+                .unwrap_or("https://sec.invalid")
+                .trim_end_matches('/')
+                .to_owned();
             for symbol in &normalized_symbols {
-                if let Ok(env) = sec_adapter
+                match sec_adapter
                     .fetch_filings(&ctx, symbol, &SecFormType::ALL)
                     .await
                 {
-                    batch.sec_filings.push(env);
+                    Ok(env) => batch.sec_filings.push(env),
+                    Err(err) => {
+                        let (code, summary) = classify_sec_error(&err);
+                        batch.sec_filings.push(build_adapter_error_envelope(
+                            "sec_filings",
+                            DEFAULT_SEC_EDGAR_PROVIDER_ID,
+                            LiveProviderKind::SecEdgar,
+                            "SEC EDGAR Filings & Consensus",
+                            EvidenceSourceKind::Filing,
+                            &locator,
+                            &format!("endpoint=filings&symbol={symbol}"),
+                            now,
+                            code,
+                            summary,
+                        ));
+                    }
                 }
-                if let Ok(env) = sec_adapter
+                match sec_adapter
                     .fetch_consensus_estimate(&ctx, symbol, None)
                     .await
                 {
-                    batch.consensus_estimates.push(env);
+                    Ok(env) => batch.consensus_estimates.push(env),
+                    Err(err) => {
+                        let (code, summary) = classify_sec_error(&err);
+                        batch.consensus_estimates.push(build_adapter_error_envelope(
+                            "sec_consensus",
+                            DEFAULT_SEC_EDGAR_PROVIDER_ID,
+                            LiveProviderKind::SecEdgar,
+                            "SEC EDGAR Filings & Consensus",
+                            EvidenceSourceKind::Filing,
+                            &locator,
+                            &format!("endpoint=consensus&symbol={symbol}"),
+                            now,
+                            code,
+                            summary,
+                        ));
+                    }
                 }
             }
         }
 
         batch
+    }
+}
+
+fn classify_market_quote_error(err: &MarketQuoteError) -> (&'static str, String) {
+    match err {
+        MarketQuoteError::Revoked { .. } => (
+            "adapter_revoked",
+            "Market quotes access denied because principal, binding, or policy was revoked."
+                .to_owned(),
+        ),
+        MarketQuoteError::Cache(_) => (
+            "adapter_cache_error",
+            "Market quotes cache operation failed closed.".to_owned(),
+        ),
+        MarketQuoteError::InvalidSymbol { .. } => (
+            "adapter_invalid_symbol",
+            "Market quotes rejected an invalid ticker symbol.".to_owned(),
+        ),
+        MarketQuoteError::InvalidConfig { .. } => (
+            "adapter_invalid_config",
+            "Market quotes adapter configuration is invalid.".to_owned(),
+        ),
+    }
+}
+
+fn classify_fred_error(err: &FredAdapterError) -> (&'static str, String) {
+    match err {
+        FredAdapterError::Revoked { .. } => (
+            "adapter_revoked",
+            "FRED macro access denied because principal, binding, or policy was revoked."
+                .to_owned(),
+        ),
+        FredAdapterError::Cache(_) => (
+            "adapter_cache_error",
+            "FRED macro cache operation failed closed.".to_owned(),
+        ),
+        FredAdapterError::UnconfiguredSeries { .. } | FredAdapterError::InvalidSeriesId { .. } => (
+            "adapter_invalid_series",
+            "FRED macro adapter rejected an invalid or unconfigured series ID.".to_owned(),
+        ),
+        FredAdapterError::InvalidConfig { .. } => (
+            "adapter_invalid_config",
+            "FRED macro adapter configuration is invalid.".to_owned(),
+        ),
+    }
+}
+
+fn classify_sec_error(err: &SecEdgarAdapterError) -> (&'static str, String) {
+    match err {
+        SecEdgarAdapterError::Revoked { .. } => (
+            "adapter_revoked",
+            "SEC EDGAR access denied because principal, binding, or policy was revoked.".to_owned(),
+        ),
+        SecEdgarAdapterError::Cache(_) => (
+            "adapter_cache_error",
+            "SEC EDGAR cache operation failed closed.".to_owned(),
+        ),
+        SecEdgarAdapterError::InvalidSymbol { .. }
+        | SecEdgarAdapterError::InvalidFiscalPeriod { .. } => (
+            "adapter_invalid_query",
+            "SEC EDGAR adapter rejected an invalid query parameter.".to_owned(),
+        ),
+        SecEdgarAdapterError::InvalidConfig { .. } => (
+            "adapter_invalid_config",
+            "SEC EDGAR adapter configuration is invalid.".to_owned(),
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_adapter_error_envelope<T>(
+    prefix: &str,
+    provider_id: &str,
+    provider_kind: LiveProviderKind,
+    source_name: &str,
+    source_kind: EvidenceSourceKind,
+    locator: &str,
+    query: &str,
+    retrieved_at: DateTime<Utc>,
+    diagnostic_code: &str,
+    diagnostic_summary: String,
+) -> EvidenceEnvelope<T> {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(prefix.as_bytes());
+    hasher.update(b"|");
+    hasher.update(provider_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(query.as_bytes());
+    hasher.update(b"|");
+    hasher.update(diagnostic_code.as_bytes());
+    hasher.update(b"|");
+    hasher.update(retrieved_at.to_rfc3339().as_bytes());
+    let digest = crate::portfolio_ingest::hex_lower(&hasher.finalize());
+    EvidenceEnvelope {
+        evidence_id: format!("ev_{prefix}_err_{}", &digest[..12]),
+        provider_id: provider_id.to_owned(),
+        provider_kind,
+        source_name: source_name.to_owned(),
+        source_kind,
+        locator: locator.to_owned(),
+        query: query.to_owned(),
+        observation_time: None,
+        retrieved_at,
+        freshness_status: EvidenceFreshnessStatus::Unavailable,
+        cache_status: EvidenceCacheStatus::NotApplicable,
+        staleness_seconds: None,
+        diagnostic_code: Some(diagnostic_code.to_owned()),
+        diagnostic_summary: Some(diagnostic_summary),
+        payload: None,
     }
 }
 

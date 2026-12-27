@@ -887,3 +887,266 @@ async fn cli_portfolio_import_is_immediately_visible_to_live_portfolio_service()
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn cli_mixed_currency_historical_import_fetches_only_referenced_fx_as_of_and_rejects_unsupported_without_http()
+ {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let recorded_targets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback FRED FX stub");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking loopback stub");
+    let port = listener.local_addr().expect("stub addr").port();
+
+    let targets_clone = Arc::clone(&recorded_targets);
+    let shutdown_clone = Arc::clone(&shutdown);
+    let server_thread = std::thread::spawn(move || {
+        while !shutdown_clone.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut buf = [0u8; 4096];
+                    if let Ok(n) = stream.read(&mut buf) {
+                        if n > 0 {
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let target = req
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("/")
+                                .to_owned();
+                            targets_clone.lock().unwrap().push(target.clone());
+                            let (status, body) = if target.contains("series_id=DEXUSEU")
+                                && target.contains("observation_end=2024-06-15")
+                            {
+                                (
+                                    "200 OK",
+                                    r#"{"observations":[{"date":"2024-06-14","value":"1.0700"}]}"#,
+                                )
+                            } else {
+                                (
+                                    "500 Internal Server Error",
+                                    r#"{"error":"unexpected_series_or_date"}"#,
+                                )
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let root = scratch_dir("f04-historical-fx");
+    let home = root.join("home");
+    let live_dir = home.join("live");
+    fs::create_dir_all(&live_dir).expect("create home/live");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).expect("chmod home");
+        fs::set_permissions(&live_dir, fs::Permissions::from_mode(0o700)).expect("chmod live");
+    }
+    write_file(
+        &live_dir.join("config.toml"),
+        &format!(
+            "[live]\nallow_loopback_http = true\n\n[live.providers.fred_macro]\nenabled = true\nbase_url = \"http://127.0.0.1:{port}\"\n"
+        ),
+    );
+
+    // 1. Historical mixed-currency JSON book (2024-06-15, USD + EUR ONLY).
+    let historical_json = root.join("historical_mixed.json");
+    write_file(
+        &historical_json,
+        r#"{
+            "as_of": "2024-06-15",
+            "currency": "USD",
+            "holdings": [
+                {
+                    "symbol": "AAPL",
+                    "name": "Apple Inc.",
+                    "asset_class": "single_name_equity",
+                    "quantity": 10.5,
+                    "market_value": 2100.00,
+                    "currency": "USD"
+                },
+                {
+                    "symbol": "SAP",
+                    "name": "SAP SE",
+                    "asset_class": "single_name_equity",
+                    "quantity": 5.25,
+                    "market_value": 1000.00,
+                    "currency": "EUR"
+                }
+            ]
+        }"#,
+    );
+
+    let out = run_tq(
+        &[
+            "portfolio",
+            "import",
+            "--file",
+            historical_json.to_str().unwrap(),
+            "--home",
+            home.to_str().unwrap(),
+            "--mode",
+            "live",
+            "--json",
+        ],
+        &[("TERMINALQ_LIVE_OPT_IN", "1")],
+    );
+    assert!(
+        out.status.success(),
+        "historical mixed-currency CLI import failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Verify ONLY DEXUSEU was requested, with `observation_end=2024-06-15`.
+    {
+        let mut reqs = recorded_targets.lock().unwrap();
+        assert_eq!(
+            reqs.len(),
+            1,
+            "must fetch ONLY referenced non-USD currency (EUR), got: {reqs:?}"
+        );
+        assert!(reqs[0].contains("series_id=DEXUSEU"), "req={}", reqs[0]);
+        assert!(
+            reqs[0].contains("observation_end=2024-06-15"),
+            "req={}",
+            reqs[0]
+        );
+        reqs.clear();
+    }
+
+    // Verify persisted FX provenance & normalized market value in LivePortfolioStore.
+    let persisted = LivePortfolioStore::read_latest_for_owner_readonly(
+        &live_dir.join("store.sqlite3"),
+        SEED_OWNER_PRINCIPAL_ID,
+        None,
+    )
+    .await
+    .expect("read latest book")
+    .expect("historical FX book must persist");
+    let imported_holdings = persisted.import.book.imported_holdings();
+    let sap = imported_holdings
+        .iter()
+        .find(|h| h.symbol == "SAP")
+        .expect("SAP holding");
+    assert!((sap.quantity - 5.25).abs() < 1e-12);
+    assert!((sap.market_value - 1070.0).abs() < 1e-6);
+    assert_eq!(sap.source_currency.as_deref(), Some("EUR"));
+    assert_eq!(sap.source_market_value, Some(1000.0));
+    assert_eq!(sap.fx_rate_applied, Some(1.07));
+    assert_eq!(sap.fx_as_of.as_deref(), Some("2024-06-14"));
+
+    // 2. Historical mixed-currency CSV book (2024-06-15, USD + EUR ONLY).
+    let historical_csv = root.join("historical_mixed.csv");
+    write_file(
+        &historical_csv,
+        "\
+symbol,name,asset_class,quantity,market_value,currency,as_of
+AAPL,Apple Inc.,single_name_equity,10.5,2100.00,USD,2024-06-15
+SAP,SAP SE,single_name_equity,5.25,1000.00,EUR,2024-06-15
+",
+    );
+    let csv_out = run_tq(
+        &[
+            "portfolio",
+            "import",
+            "--file",
+            historical_csv.to_str().unwrap(),
+            "--home",
+            home.to_str().unwrap(),
+            "--mode",
+            "live",
+            "--json",
+        ],
+        &[("TERMINALQ_LIVE_OPT_IN", "1")],
+    );
+    assert!(
+        csv_out.status.success(),
+        "historical mixed-currency CSV import failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&csv_out.stdout),
+        String::from_utf8_lossy(&csv_out.stderr)
+    );
+    {
+        let mut reqs = recorded_targets.lock().unwrap();
+        assert_eq!(reqs.len(), 1, "CSV must fetch only EUR, got: {reqs:?}");
+        assert!(reqs[0].contains("series_id=DEXUSEU"));
+        assert!(reqs[0].contains("observation_end=2024-06-15"));
+        reqs.clear();
+    }
+
+    // 3. Mixed-currency book containing an unsupported currency (`BRL`) MUST fail
+    //    closed with `unsupported_currency` and ZERO HTTP requests!
+    let unsupported_json = root.join("unsupported_mixed.json");
+    write_file(
+        &unsupported_json,
+        r#"{
+            "as_of": "2024-06-15",
+            "currency": "USD",
+            "holdings": [
+                {
+                    "symbol": "AAPL",
+                    "name": "Apple Inc.",
+                    "asset_class": "single_name_equity",
+                    "quantity": 10.0,
+                    "market_value": 2000.00,
+                    "currency": "USD"
+                },
+                {
+                    "symbol": "VALE",
+                    "name": "Vale SA",
+                    "asset_class": "single_name_equity",
+                    "quantity": 50.0,
+                    "market_value": 500.00,
+                    "currency": "BRL"
+                }
+            ]
+        }"#,
+    );
+    let bad_out = run_tq(
+        &[
+            "portfolio",
+            "import",
+            "--file",
+            unsupported_json.to_str().unwrap(),
+            "--home",
+            home.to_str().unwrap(),
+            "--mode",
+            "live",
+            "--json",
+        ],
+        &[("TERMINALQ_LIVE_OPT_IN", "1")],
+    );
+    assert!(!bad_out.status.success());
+    let err_json: serde_json::Value =
+        serde_json::from_slice(&bad_out.stderr).expect("unsupported currency stderr json");
+    assert_eq!(err_json["ok"], false);
+    assert_eq!(err_json["error"]["code"], "unsupported_currency");
+    assert!(
+        recorded_targets.lock().unwrap().is_empty(),
+        "unsupported currency must fail closed with ZERO FRED HTTP requests"
+    );
+
+    shutdown.store(true, Ordering::SeqCst);
+    let _ = server_thread.join();
+    let _ = fs::remove_dir_all(&root);
+}
