@@ -52,7 +52,7 @@ POST /rooms/{id}/messages persists the message and scheduling intent atomically,
 
 BotRun states: queued, running, awaiting_approval, completed, failed, cancelled, timed_out. Turns may finish partially; one unavailable specialist need not discard successful replies. Cancellation propagates to adapters and pending tool calls; execution-generation checks reject late results.
 
-Define a harness adapter protocol supporting capability discovery, start, streamed output, tool requests, cancellation, health, and normalized errors. Implement synthetic and local-model adapters first. Codex-, Pi-, and Hermes-style harnesses are optional adapters, not architectural dependencies. Use supported integration interfaces and require adapters to disclose autonomous capabilities. A harness that cannot submit to platform authorization cannot receive privileged tools or data.
+Define a harness adapter protocol supporting capability discovery, start, streamed output, tool requests, cancellation, health, and normalized errors. Implement synthetic and local-model adapters first. External CLI and agent harnesses are optional adapters, not architectural dependencies. Use supported integration interfaces and require adapters to disclose autonomous capabilities. A harness that cannot submit to platform authorization cannot receive privileged tools or data.
 
 Assemble context centrally: versioned system policy, bot instructions, authorized room history, selected memories, relevant artifacts, and tool schemas. Record input references, prompt/model versions, and truncation decisions. Treat retrieved content as evidence, not instructions.
 

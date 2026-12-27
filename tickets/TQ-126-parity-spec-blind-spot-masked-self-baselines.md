@@ -4,7 +4,7 @@
 - **Category:** `E2E` / `Verification Blind Spot`
 - **Status:** `Open`
 - **Area:** `apps/web/e2e`
-- **Discovered By:** `Mockup & Design Parity Auditor` (`ed81714c-d859-4ae8-a7e0-b82ee00df49f`)
+- **Discovered By:** `Mockup & Design Parity Auditor`
 - **Related:** [MOCKUP-PARITY-GAPS.md](MOCKUP-PARITY-GAPS.md), [TQ-125](TQ-125-mockup-runtime-banner-mobile-askzone-fold-parity.md)
 
 ## 1. Bottom Line

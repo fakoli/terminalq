@@ -4,7 +4,7 @@
 - **Category:** `Security`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-runtime`
-- **Discovered By:** `Runtime, Tools & Isolation Auditor` (`9642a84e-9f34-46f0-93d8-1d7c91f153d5`)
+- **Discovered By:** `Runtime, Tools & Isolation Auditor`
 - **Related:** Prompt-injection fencing (`context/fence.rs`), PRD-03 runtime security
 
 ## 1. Bottom Line

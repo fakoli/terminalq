@@ -4,7 +4,7 @@
 - **Category:** `Bug`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-store`
-- **Discovered By:** `Store, Transactions & Privacy Auditor` (`efae3497-02eb-4e0f-8157-87ed9ed68e98`)
+- **Discovered By:** `Store, Transactions & Privacy Auditor`
 - **Related:** [TQ-109](TQ-109-event-store-drops-privacy-events.md), [TQ-113](TQ-113-unwired-lifecycle-recovery-expiry-purge-workers.md)
 
 ## 1. Bottom Line

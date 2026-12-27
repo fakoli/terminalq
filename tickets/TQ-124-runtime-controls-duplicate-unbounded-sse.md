@@ -4,7 +4,7 @@
 - **Category:** `Bug`
 - **Status:** `Open`
 - **Area:** `apps/web/src/hooks`
-- **Discovered By:** `Frontend Architecture & State Auditor` (`4029478f-8802-4796-a98f-4e0de0e4c717`)
+- **Discovered By:** `Frontend Architecture & State Auditor`
 - **Related:** `apps/web/src/api/sse.ts`, PRD-03 runtime stream reliability
 
 ## 1. Bottom Line

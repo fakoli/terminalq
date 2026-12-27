@@ -4,7 +4,7 @@
 - **Category:** `Security` / `Defect`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-api`
-- **Discovered By:** `API, Auth & SSE Auditor` (`77229e55-2769-4b85-b03c-7a9589da7273`), `Runtime, Tools & Isolation Auditor` (`9642a84e-9f34-46f0-93d8-1d7c91f153d5`)
+- **Discovered By:** `API, Auth & SSE Auditor`, `Runtime, Tools & Isolation Auditor`
 - **Related:** `runtime_routes.rs` idempotency & replay protection
 
 ## 1. Bottom Line

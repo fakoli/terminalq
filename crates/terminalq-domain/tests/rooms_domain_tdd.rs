@@ -43,7 +43,7 @@ fn bot(id: &str, name: &str) -> Principal {
 fn bot_disclosure() -> BotCapabilityDisclosure {
     BotCapabilityDisclosure::new(
         "TerminalQ Local Operator",
-        "local://anvil-serving",
+        "local://model-router",
         vec!["room.read".to_owned(), "market_data.read".to_owned()],
         vec!["room.read".to_owned(), "market_data.read".to_owned()],
         false,

@@ -4,7 +4,7 @@
 - **Category:** `Integration Gap` / `Privacy`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-api`, `crates/terminalq-cli`, `crates/terminalq-store`
-- **Discovered By:** `Store, Transactions & Privacy Auditor` (`efae3497-02eb-4e0f-8157-87ed9ed68e98`)
+- **Discovered By:** `Store, Transactions & Privacy Auditor`
 - **Related:** PRD-02 / PRD-03 / PRD-04 durability & purge SLAs, [TQ-110](TQ-110-run-recovery-omits-room-and-privacy-events.md), [TQ-111](TQ-111-deletion-redaction-breaks-deny-unknown-fields.md)
 
 ## 1. Bottom Line

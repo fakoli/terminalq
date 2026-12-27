@@ -4,7 +4,7 @@
 - **Category:** `Defect` / `Security`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-api`
-- **Discovered By:** `API, Auth & SSE Auditor` (`77229e55-2769-4b85-b03c-7a9589da7273`)
+- **Discovered By:** `API, Auth & SSE Auditor`
 - **Related:** Long-running server memory bounds & SQLite write amplification
 
 ## 1. Bottom Line

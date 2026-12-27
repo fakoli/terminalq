@@ -4,7 +4,7 @@
 - **Category:** `Integration Gap`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-api`, `crates/terminalq-runtime`
-- **Discovered By:** `Runtime, Tools & Isolation Auditor` (`9642a84e-9f34-46f0-93d8-1d7c91f153d5`)
+- **Discovered By:** `Runtime, Tools & Isolation Auditor`
 - **Related:** PRD-02 / PRD-03 multi-bot execution, `POST /api/v1/rooms/{room_id}/messages`, `POST /api/v1/rooms/{room_id}/runs/{run_id}/cancel`
 
 ## 1. Bottom Line

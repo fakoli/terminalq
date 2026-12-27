@@ -16,15 +16,15 @@ Self-contained engineering tickets produced by a 7-session read-only deep-dive a
 
 All 7 parallel read-only audit sessions reported back against `HEAD` (`215bd6a`) and were formally concluded and closed after cross-verification:
 
-| Session Role | Conversation ID | Scope Audited | Status | Key Tickets |
-| --- | --- | --- | --- | --- |
-| **API, Auth & SSE Auditor** | `77229e55-2769-4b85-b03c-7a9589da7273` | `crates/terminalq-api/src/*.rs`, `crates/terminalq-cli/src/*.rs` | Concluded | `TQ-101`, `TQ-114`, `TQ-115`, `TQ-116`, `TQ-133`, `TQ-138` |
-| **Store, Transactions & Privacy Auditor** | `efae3497-02eb-4e0f-8157-87ed9ed68e98` | `crates/terminalq-store/src/*.rs`, `migrations/`, `crates/terminalq-domain/src/*.rs` | Concluded | `TQ-109`, `TQ-110`, `TQ-111`, `TQ-112`, `TQ-113`, `TQ-127`, `TQ-128`, `TQ-138` |
-| **Runtime, Tools & Isolation Auditor** | `9642a84e-9f34-46f0-93d8-1d7c91f153d5` | `crates/terminalq-runtime/src/**/*.rs` + API wiring | Concluded | `TQ-104`, `TQ-119`, `TQ-120`, `TQ-121`, `TQ-129`, `TQ-136` |
-| **Finance & Live Intelligence Auditor** | `f8eb7377-e121-4345-8c2d-17ccbc32fa2d` | `crates/terminalq-finance/src/*.rs`, `crates/terminalq-live/src/**/*.rs` + live API/CLI | Concluded | `TQ-105`, `TQ-106`, `TQ-117`, `TQ-118`, `TQ-130`, `TQ-131`, `TQ-132` |
-| **Frontend Architecture & State Auditor** | `4029478f-8802-4796-a98f-4e0de0e4c717` | `apps/web/src/**/*`, `apps/web/e2e/*`, `crates/terminalq-api/assets/web/*` | Concluded | `TQ-103`, `TQ-107`, `TQ-108`, `TQ-124`, `TQ-134`, `TQ-138` |
-| **Contracts, CI, MSRV & Docs Auditor** | `ca6ba5a9-de5c-43ba-a2d1-43a385eb3a95` | `contracts/*`, `crates/terminalq-qualification/src/*`, `.github/workflows/ci.yml`, docs | Concluded | `TQ-102`, `TQ-103`, `TQ-122`, `TQ-123`, `TQ-136`, `TQ-137` |
-| **Mockup & Design Parity Auditor** | `ed81714c-d859-4ae8-a7e0-b82ee00df49f` | `docs/provenance/frontend/mockups/*`, `01–03` specs, `02-room-ux.md` vs `apps/web` baselines | Concluded | `TQ-107`, `TQ-108`, `TQ-125`, `TQ-126`, `TQ-135` |
+| Session Role | Scope Audited | Status | Key Tickets |
+| --- | --- | --- | --- |
+| **API, Auth & SSE Auditor** | `crates/terminalq-api/src/*.rs`, `crates/terminalq-cli/src/*.rs` | Concluded | `TQ-101`, `TQ-114`, `TQ-115`, `TQ-116`, `TQ-133`, `TQ-138` |
+| **Store, Transactions & Privacy Auditor** | `crates/terminalq-store/src/*.rs`, `migrations/`, `crates/terminalq-domain/src/*.rs` | Concluded | `TQ-109`, `TQ-110`, `TQ-111`, `TQ-112`, `TQ-113`, `TQ-127`, `TQ-128`, `TQ-138` |
+| **Runtime, Tools & Isolation Auditor** | `crates/terminalq-runtime/src/**/*.rs` + API wiring | Concluded | `TQ-104`, `TQ-119`, `TQ-120`, `TQ-121`, `TQ-129`, `TQ-136` |
+| **Finance & Live Intelligence Auditor** | `crates/terminalq-finance/src/*.rs`, `crates/terminalq-live/src/**/*.rs` + live API/CLI | Concluded | `TQ-105`, `TQ-106`, `TQ-117`, `TQ-118`, `TQ-130`, `TQ-131`, `TQ-132` |
+| **Frontend Architecture & State Auditor** | `apps/web/src/**/*`, `apps/web/e2e/*`, `crates/terminalq-api/assets/web/*` | Concluded | `TQ-103`, `TQ-107`, `TQ-108`, `TQ-124`, `TQ-134`, `TQ-138` |
+| **Contracts, CI, MSRV & Docs Auditor** | `contracts/*`, `crates/terminalq-qualification/src/*`, `.github/workflows/ci.yml`, docs | Concluded | `TQ-102`, `TQ-103`, `TQ-122`, `TQ-123`, `TQ-136`, `TQ-137` |
+| **Mockup & Design Parity Auditor** | `docs/provenance/frontend/mockups/*`, `01–03` specs, `02-room-ux.md` vs `apps/web` baselines | Concluded | `TQ-107`, `TQ-108`, `TQ-125`, `TQ-126`, `TQ-135` |
 
 See also: **[MOCKUP-PARITY-GAPS.md](MOCKUP-PARITY-GAPS.md)** for the full side-by-side comparison of the approved Impeccable mockup & specs vs the built application, **[UI-DESIGN-SPEC.md](UI-DESIGN-SPEC.md)** for the resolved Night Wire v2 UX & implementation specification, and **[`mockups/night-wire-v2.html`](mockups/night-wire-v2.html)** for the verified self-contained interactive UI prototype.
 

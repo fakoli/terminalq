@@ -42,7 +42,7 @@ class Chief(Protocol):
   latency are assigned by the orchestrator (not the model).
 - A `LLMGateway` protocol provides `complete_structured(prompt, schema,
   context)` returning a validated Pydantic object. Implementations:
-  - `RouterLLMGateway` — the household/Anvil router or any OpenAI-compatible
+  - `RouterLLMGateway` — a local Anvil router or any OpenAI-compatible
     endpoint; temperature low; JSON-schema structured output.
   - `TemplateGateway` — deterministic authoring used in synthetic mode and as a
     fallback when the live model is unavailable or output fails validation.

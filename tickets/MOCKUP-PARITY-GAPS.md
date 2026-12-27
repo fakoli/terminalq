@@ -1,6 +1,6 @@
 # Night Wire Mockup vs. Built Application — Parity Gap Report
 
-**Audited HEAD:** `215bd6a` · **Primary Session:** `Mockup & Design Parity Auditor` (`ed81714c-d859-4ae8-a7e0-b82ee00df49f`)
+**Audited HEAD:** `215bd6a` · **Audit Area:** `Mockup & Design Parity`
 **Reference Sources (Read-Only):**
 - `docs/provenance/frontend/mockups/night-wire.html`
 - `docs/provenance/frontend/mockups/screenshots/night-wire-desktop.png`

@@ -1,6 +1,6 @@
 //! Isolated SQLite sidecar store for the maintained Skills, Plugins, and MCPs
 //! catalog plus per-bot RPG Character Sheet loadouts, egress policies, and
-//! Hermes-inspired heartbeat configurations.
+//! proactive bot heartbeat configurations.
 //!
 //! Stored in `bot_extensions.sqlite3` alongside `store.sqlite3` (or in-memory
 //! for ephemeral test servers) so existing `STORE_SCHEMA_VERSION = 6` tables
@@ -25,7 +25,7 @@ use crate::bot_tools_live::{
 };
 use crate::mcp_bridge::{MAX_MCP_TIMEOUT_MS, MIN_MCP_TIMEOUT_MS, McpServerConfig, McpTransport};
 
-/// Minimum allowed heartbeat interval in seconds (mirrors Hermes `MIN_INTERVAL_SECONDS = 60`).
+/// Minimum allowed heartbeat interval in seconds (60-second floor to prevent busy-loops).
 pub const MIN_HEARTBEAT_INTERVAL_SECONDS: u64 = 60;
 /// Maximum allowed heartbeat interval in seconds (24 hours).
 pub const MAX_HEARTBEAT_INTERVAL_SECONDS: u64 = 86_400;
@@ -149,7 +149,7 @@ impl BotAttributes {
     }
 }
 
-/// Per-bot Hermes-inspired heartbeat loop configuration and telemetry.
+/// Per-bot proactive heartbeat loop configuration and telemetry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotHeartbeatConfig {
     pub enabled: bool,

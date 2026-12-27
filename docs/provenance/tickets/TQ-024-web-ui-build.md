@@ -43,4 +43,3 @@ backend (TQ-025) before any desktop packaging.
 
 - Mockup currently at `frontend/mockups/night-wire.html`; the scaffold in
   `frontend/app` already compiles, tests and hits `/api/v1/health`.
-- Do **not** open upstream PRs; work stays on `fakoli/*` unless owner asks.

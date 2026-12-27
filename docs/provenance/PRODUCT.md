@@ -8,7 +8,7 @@ web
 
 ## Stack
 
-delegated: single self-contained HTML/CSS/JS mockup (no build step), opened directly in the Hermes desktop preview; chosen because the deliverable is a design mockup, not a deployed app.
+delegated: single self-contained HTML/CSS/JS mockup (no build step), opened directly in a local desktop browser preview; chosen because the deliverable is a design mockup, not a deployed app.
 
 ## Users
 

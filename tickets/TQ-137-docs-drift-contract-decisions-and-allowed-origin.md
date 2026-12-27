@@ -4,7 +4,7 @@
 - **Category:** `Docs Drift`
 - **Status:** `Open`
 - **Area:** `README.md`, `AGENTS.md`, `docs/`, `contracts/openapi.yaml`
-- **Discovered By:** `Contracts, CI, MSRV & Docs Auditor` (`ca6ba5a9-de5c-43ba-a2d1-43a385eb3a95`)
+- **Discovered By:** `Contracts, CI, MSRV & Docs Auditor`
 - **Related:** Commit `215bd6a` (`--allowed-origin`), post-PRD-01–07 state
 
 ## 1. Bottom Line
@@ -17,8 +17,8 @@ Static documentation froze around `2026-12-24` (`287b9597`) and now actively con
 ## 2. Where to Adjust Code
 
 - `docs/contract-decisions.md` (lines 45, 52, 64) -> reflect live CI wiring and `policy_guard.rs:443` `nosniff` header.
-- `README.md` (lines 50-68, 126-147) -> refresh PRD status table from live `anvil-rs status` and document `tq start --allowed-origin` / `TERMINALQ_ALLOWED_ORIGIN`.
-- `AGENTS.md` (lines 14-23, 41-46, 87-96, 125-140, 243-272) -> remove forbidden-draft wording for landed PRDs, document conditional `Secure` remote cookie, and replace hardcoded stop-point SHA with live git/anvil commands.
+- `README.md` (lines 50-68, 126-147) -> refresh PRD status table from current PRD completion status and document `tq start --allowed-origin` / `TERMINALQ_ALLOWED_ORIGIN`.
+- `AGENTS.md` (lines 14-23, 41-46, 87-96, 125-140, 243-272) -> remove forbidden-draft wording for landed PRDs, document conditional `Secure` remote cookie, and replace hardcoded stop-point SHA with live git status commands.
 - `contracts/openapi.yaml` (`/api/v1/session/bootstrap`) -> document conditional `; Secure` attribute and 10-minute remote TTL.
 - `docs/live-verification.md` (lines 9, 130-131) & `docs/night-wire-parity.md` (lines 31-36) -> update to match `evidence.rs`/`promotion.rs` and Vite build prerequisite.
 

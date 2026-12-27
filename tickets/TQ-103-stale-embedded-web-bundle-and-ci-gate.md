@@ -4,7 +4,7 @@
 - **Category:** `Integration Gap` / `CI/Build`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-api/assets/web`, `apps/web`, `.github/workflows/ci.yml`
-- **Discovered By:** `Frontend Architecture & State Auditor` (`4029478f-8802-4796-a98f-4e0de0e4c717`), `Contracts, CI, MSRV & Docs Auditor` (`ca6ba5a9-de5c-43ba-a2d1-43a385eb3a95`)
+- **Discovered By:** `Frontend Architecture & State Auditor`, `Contracts, CI, MSRV & Docs Auditor`
 - **Related:** `apps/web/vite.config.ts:13-14`, `crates/terminalq-api/src/server.rs:58-60`
 
 ## 1. Bottom Line

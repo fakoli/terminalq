@@ -4,7 +4,7 @@
 - **Category:** `Security`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-api`, `crates/terminalq-live`
-- **Discovered By:** `Finance & Live Intelligence Auditor` (`f8eb7377-e121-4345-8c2d-17ccbc32fa2d`)
+- **Discovered By:** `Finance & Live Intelligence Auditor`
 - **Related:** PRD-04 / PRD-07 revocation invariants
 
 ## 1. Bottom Line

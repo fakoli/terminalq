@@ -189,7 +189,7 @@ pub struct SanitizedToolCallReceipt {
 }
 
 impl SanitizedToolCallReceipt {
-    /// Verifies that every textual field on the receipt obeys public-safe
+    /// Verifies that every textual field on the receipt obeys redacted
     /// length, credential, personal-path and private-content invariants.
     pub fn is_sanitized(&self) -> bool {
         if !is_safe_public_summary(&self.safe_input_summary, MAX_SAFE_INPUT_SUMMARY_LEN) {

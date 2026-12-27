@@ -4,7 +4,7 @@
 - **Category:** `Improvement` / `Qualification`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-qualification`, `crates/terminalq-runtime`
-- **Discovered By:** `Contracts, CI, MSRV & Docs Auditor` (`ca6ba5a9-de5c-43ba-a2d1-43a385eb3a95`), `Runtime, Tools & Isolation Auditor` (`9642a84e-9f34-46f0-93d8-1d7c91f153d5`)
+- **Discovered By:** `Contracts, CI, MSRV & Docs Auditor`, `Runtime, Tools & Isolation Auditor`
 - **Related:** `docs/qualification-isolation.md`, `docs/live-verification.md`, `context/truncation.rs`
 
 ## 1. Bottom Line

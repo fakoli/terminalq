@@ -945,7 +945,7 @@ async fn put_bot_loadout(
         } else {
             "active".to_owned()
         };
-        // Hermes invariant: re-anchor `last_fired_at = now` when enabling/resuming
+        // Heartbeat invariant: re-anchor `last_fired_at = now` when enabling/resuming
         // so toggling heartbeat ON does not immediately fire a stale tick.
         let next_last_fired = if !was_active && hb.enabled && next_status == "active" {
             Some(now.clone())

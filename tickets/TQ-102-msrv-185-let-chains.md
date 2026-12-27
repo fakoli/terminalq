@@ -4,7 +4,7 @@
 - **Category:** `CI/Build` / `Bug`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-runtime`, `crates/terminalq-store`, `crates/terminalq-api`, `crates/terminalq-live`
-- **Discovered By:** `Contracts, CI, MSRV & Docs Auditor` (`ca6ba5a9-de5c-43ba-a2d1-43a385eb3a95`)
+- **Discovered By:** `Contracts, CI, MSRV & Docs Auditor`
 - **Related:** `Cargo.toml:8` (`rust-version = "1.85"`), `.github/workflows/ci.yml:35` (`dtolnay/rust-toolchain@1.85.0`)
 
 ## 1. Bottom Line

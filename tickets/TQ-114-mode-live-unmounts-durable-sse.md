@@ -4,7 +4,7 @@
 - **Category:** `Integration Gap`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-api`
-- **Discovered By:** `API, Auth & SSE Auditor` (`77229e55-2769-4b85-b03c-7a9589da7273`)
+- **Discovered By:** `API, Auth & SSE Auditor`
 - **Related:** `Mode::Live`, [TQ-101](TQ-101-cross-principal-privacy-sse-leak.md)
 
 ## 1. Bottom Line

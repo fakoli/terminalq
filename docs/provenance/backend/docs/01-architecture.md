@@ -44,7 +44,7 @@ less familiar). FastAPI is the canonical fit.
 ```
 ┌──────────────────────────┐        ┌────────────────────────────┐
 │ Browser / packaged app   │        │  MCP clients (Claude Code, │
-│ Night Wire web UI        │        │  Hermes, ...)              │
+│ Night Wire web UI        │        │  CLI, ...)                 │
 └───────────┬──────────────┘        └───────────────┬────────────┘
             │ REST + SSE                          │ stdio MCP
             ▼                                     ▼

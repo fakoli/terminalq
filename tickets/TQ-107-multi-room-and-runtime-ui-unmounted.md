@@ -4,7 +4,7 @@
 - **Category:** `UX/Reachability` / `Integration Gap`
 - **Status:** `Open`
 - **Area:** `apps/web/src`
-- **Discovered By:** `Frontend Architecture & State Auditor` (`4029478f-8802-4796-a98f-4e0de0e4c717`), `Mockup & Design Parity Auditor` (`ed81714c-d859-4ae8-a7e0-b82ee00df49f`)
+- **Discovered By:** `Frontend Architecture & State Auditor`, `Mockup & Design Parity Auditor`
 - **Related:** `docs/astra-review/02-room-ux.md`, [MOCKUP-PARITY-GAPS.md](MOCKUP-PARITY-GAPS.md), PRD-02 / PRD-03
 
 ## 1. Bottom Line

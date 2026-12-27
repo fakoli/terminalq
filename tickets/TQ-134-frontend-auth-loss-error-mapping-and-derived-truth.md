@@ -4,7 +4,7 @@
 - **Category:** `Bug` / `Defect`
 - **Status:** `Open`
 - **Area:** `apps/web/src/hooks`, `apps/web/src/components`
-- **Discovered By:** `Frontend Architecture & State Auditor` (`4029478f-8802-4796-a98f-4e0de0e4c717`)
+- **Discovered By:** `Frontend Architecture & State Auditor`
 - **Related:** `AGENTS.md` ("Server owns derived truth"), session-expiry hygiene
 
 ## 1. Bottom Line

@@ -147,7 +147,7 @@ const FORBIDDEN_RECEIPT_SECRET_SUBSTRINGS: &[&str] = &[
     "vault_ref",
 ];
 
-/// Host-local path or private network markers forbidden in public-safe receipts.
+/// Host-local path or private network markers forbidden in redacted receipts.
 const FORBIDDEN_RECEIPT_HOST_MARKERS: &[&str] = &[
     "/home/",
     "/users/",

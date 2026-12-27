@@ -162,7 +162,7 @@ pub struct FencedEvidenceBlock {
 }
 
 /// Returns true if a string contains personal filesystem paths, URL userinfo
-/// (`user:pass@host`), or raw control characters unsuitable for public-safe metadata.
+/// (`user:pass@host`), or raw control characters unsuitable for sanitized metadata.
 pub(crate) fn contains_personal_path_or_userinfo(value: &str) -> bool {
     if value
         .chars()
@@ -200,7 +200,7 @@ const fn is_bidi_control(ch: char) -> bool {
     )
 }
 
-/// Validates a safe, public-hygiene-compliant reference identifier suitable for
+/// Validates a safe, sanitized reference identifier suitable for
 /// fenced blocks and `ContextTruncationReceipt` arrays.
 pub fn validate_fence_ref_id(ref_id: &str) -> Result<(), FenceError> {
     if ref_id.trim().is_empty() {

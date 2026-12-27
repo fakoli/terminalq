@@ -2323,7 +2323,7 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
     expect(screen.getByTestId("rooms-wire-scroll").scrollTop).toBe(215);
   });
 
-  it("verifies WCAG 2.2 AA CSS contracts (reduced motion, focus-visible, 320px reflow) and public-safe hygiene across all T214 files", () => {
+  it("verifies WCAG 2.2 AA CSS contracts (reduced motion, focus-visible, 320px reflow) and path/network redaction across all T214 files", () => {
     const legacyRoomsCss = readFileSync(resolve(WEB_ROOT, "src/styles/rooms.css"), "utf8");
     const roomsCss = readFileSync(resolve(WEB_ROOT, "src/nightwire/rooms.css"), "utf8");
 

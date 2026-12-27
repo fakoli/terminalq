@@ -61,3 +61,9 @@ The verifier fails if any archived file is missing, altered, or if the manifest
 itself is unhealthy. Keep the manifest in sync whenever a provenance file is
 deliberately updated; do not edit provenance files to match new implementation
 without recording the reason.
+
+*Provenance maintenance note:* Internal workflow/preview wording in
+`PRODUCT.md`, `backend/docs/01-architecture.md`,
+`backend/docs/04-agent-orchestration.md`, `docs/redesign.md`, and
+`tickets/TQ-024-web-ui-build.md` was generalized for release and
+`MANIFEST.sha256` regenerated (`DESIGN.md` and visual artifacts untouched).

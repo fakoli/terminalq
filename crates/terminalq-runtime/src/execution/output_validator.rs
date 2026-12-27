@@ -502,7 +502,7 @@ impl ValidationFailure {
         self.issues.iter().any(|issue| issue.code == code)
     }
 
-    /// Produces a bounded, XML-escaped, public-safe correction prompt fragment
+    /// Produces a bounded, XML-escaped, sanitized correction prompt fragment
     /// without leaking any unauthorized or revoked evidence payloads or allowing
     /// model-controlled delimiters to break out of retry fences.
     pub fn to_safe_correction_feedback(&self) -> String {

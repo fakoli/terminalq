@@ -4,7 +4,7 @@
 - **Category:** `Integration Gap`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-api`, `crates/terminalq-live`, `crates/terminalq-cli`
-- **Discovered By:** `Finance & Live Intelligence Auditor` (`f8eb7377-e121-4345-8c2d-17ccbc32fa2d`)
+- **Discovered By:** `Finance & Live Intelligence Auditor`
 - **Related:** PRD-07 live intelligence, `crates/terminalq-live/src/adapters/*`, `crates/terminalq-live/src/disclosure.rs`
 
 ## 1. Bottom Line

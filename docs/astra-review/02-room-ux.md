@@ -173,7 +173,7 @@ Reference: contracts/README.md, Surface at a glance; backend/docs/02-domain-mode
 # Acceptance Themes
 
 
-Use these as independently testable Anvil State PRD boundaries:
+Use these as independently testable PRD boundaries:
 
 - Room lifecycle: create, invite, join, switch, archive and expire rooms; verify history visibility and isolation between users.
 - Conversation: exercise individual mentions, parallel responses, bounded handoffs, cancellation, follow-ups and muted ambient updates.

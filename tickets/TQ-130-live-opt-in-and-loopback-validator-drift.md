@@ -4,7 +4,7 @@
 - **Category:** `Defect` / `Consistency`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-cli`, `crates/terminalq-api`, `crates/terminalq-live`
-- **Discovered By:** `Finance & Live Intelligence Auditor` (`f8eb7377-e121-4345-8c2d-17ccbc32fa2d`)
+- **Discovered By:** `Finance & Live Intelligence Auditor`
 - **Related:** `--mode live` startup diagnostics & `DestinationGuard`
 
 ## 1. Bottom Line
@@ -29,5 +29,5 @@ A single `/api/v1/health` response can therefore report top-level `status: "read
 
 ## 4. Acceptance Criteria & Verification
 
-- [ ] `HealthReport::for_config` with `http://localhost:39362` or `http://[::1]:39362` agrees 100% with `live_providers` (`local_anvil`).
+- [ ] `HealthReport::for_config` with `http://localhost:9411` or `http://[::1]:9411` agrees 100% with `live_providers` (`local_anvil`).
 - [ ] `TERMINALQ_LIVE_OPT_IN` behaves identically across `tq start --mode live` and `terminalq-live-nightwire-smoke`.

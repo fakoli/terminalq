@@ -4,7 +4,7 @@
 - **Category:** `Contract Drift`
 - **Status:** `Open`
 - **Area:** `contracts`, `crates/terminalq-api`, `crates/terminalq-qualification`
-- **Discovered By:** `Contracts, CI, MSRV & Docs Auditor` (`ca6ba5a9-de5c-43ba-a2d1-43a385eb3a95`)
+- **Discovered By:** `Contracts, CI, MSRV & Docs Auditor`
 - **Related:** `contracts/openapi.yaml`, `contracts/examples/health.json`, `AGENTS.md` contract-first rule
 
 ## 1. Bottom Line

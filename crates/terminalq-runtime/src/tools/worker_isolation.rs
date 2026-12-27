@@ -580,7 +580,7 @@ pub struct WorkerExecutionReceipt {
 }
 
 impl WorkerExecutionReceipt {
-    /// Verifies that every textual and quantitative field obeys public-safe
+    /// Verifies that every textual and quantitative field obeys strict
     /// redaction and output-bounding invariants.
     pub fn is_sanitized(&self) -> bool {
         if self.sanitized_summary.trim().is_empty()

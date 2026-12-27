@@ -57,7 +57,7 @@ Mocked tests prove the mock.
 ```
             ┌──────────────────────────────────────────────────────────┐
             │  Clients                                                 │
-            │  Claude Code plugin │ Hermes │ Codex │ Desktop │ CLI     │
+            │  Claude Code plugin │ MCP   │ Codex │ Desktop │ CLI     │
             └──────────────┬───────────────┬───────────┬──────────────┘
                            │ MCP (stdio)   │           │ `tq` CLI
             ┌──────────────▼───────────────┴───────────▼──────────────┐
@@ -278,7 +278,7 @@ breaks (TQ-011).
 ### 3.9 Packaging
 
 - **Core**: installable package `terminalq` exposing `tq` and `tq serve`.
-  Works with any MCP client (Claude Code, Hermes, Codex, Desktop).
+  Works with any MCP client (Claude Code, Codex, Desktop, CLI).
 - **Claude Code plugin**: `.claude-plugin/`, `commands/` (thin wrappers referencing
   prompts), `skills/` (only trigger-routing descriptions if needed), `hooks/`
   (fixed — see §6), `.mcp.json` → `uv run --directory ${CLAUDE_PLUGIN_ROOT} tq serve`.
@@ -367,7 +367,7 @@ specific design moves are listed in `docs/research/07-implications-for-terminalq
 
 ## 10. Open questions for the owner
 
-1. Do you want the desktop/Hermes/Codex clients to use TerminalQ too (D1), or
+1. Do you want desktop/Codex/CLI MCP clients to use TerminalQ too (D1), or
    keep it a Claude Code-only plugin for now?
 2. Is markdown-editing of `~/.terminalq/*.md` a workflow you use by hand? If
    yes, the store can export markdown on ingest-out so hand edits round-trip;

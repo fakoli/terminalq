@@ -4,7 +4,7 @@
 - **Category:** `Defect`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-live`, `crates/terminalq-finance`
-- **Discovered By:** `Finance & Live Intelligence Auditor` (`f8eb7377-e121-4345-8c2d-17ccbc32fa2d`)
+- **Discovered By:** `Finance & Live Intelligence Auditor`
 - **Related:** `tq portfolio import`, `crates/terminalq-finance/src/valuation.rs`
 
 ## 1. Bottom Line

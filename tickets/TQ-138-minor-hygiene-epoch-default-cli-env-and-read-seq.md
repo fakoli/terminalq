@@ -4,7 +4,7 @@
 - **Category:** `Defect` / `Hygiene`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-store`, `crates/terminalq-cli`, `apps/web/src`, workspace formatting
-- **Discovered By:** `Store` (`efae3497-02eb-4e0f-8157-87ed9ed68e98`), `API/CLI` (`77229e55-2769-4b85-b03c-7a9589da7273`), `Frontend` (`4029478f-8802-4796-a98f-4e0de0e4c717`)
+- **Discovered By:** `Store`, `API/CLI`, `Frontend`
 
 ## 1. Bottom Line
 

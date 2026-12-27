@@ -4,7 +4,7 @@
 - **Category:** `Security` / `Store`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-store`
-- **Discovered By:** `Store, Transactions & Privacy Auditor` (`efae3497-02eb-4e0f-8157-87ed9ed68e98`)
+- **Discovered By:** `Store, Transactions & Privacy Auditor`
 - **Related:** PRD-04 memory isolation (`crates/terminalq-store/src/memory_store.rs`)
 
 ## 1. Bottom Line

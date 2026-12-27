@@ -14,9 +14,8 @@ under `docs/provenance/` with a checksum manifest; verify them with
 PRDs record what is deliberately carried forward, what is rebuilt, and what is
 dropped.
 
-Coding agents: read `AGENTS.md` for repository navigation, environment shims,
-verification commands, contract rules, Anvil State workflow, review/landing
-gate, provenance boundaries, and the current stop-point snapshot.
+Contributors and coding agents: read `AGENTS.md` for repository layout,
+verification commands, contract rules, and design provenance boundaries.
 
 ## Product direction
 
@@ -39,12 +38,11 @@ gate, provenance boundaries, and the current stop-point snapshot.
   credentials in an OS store/broker, paid execution disabled unless authorized,
   no trading or money movement.
 
-## PRDs (Anvil State)
+## Architecture & PRDs
 
-Ten Anvil State PRDs are authored, reviewed, owner-approved, planned, and
-complete. Their Markdown sources live in `prds/`; managed revisions live in the
-Anvil State home workspace. All 10 PRDs (`01`–`10`) are complete (**132/132**
-active tasks done, **0** open, **5** withdrawn after scope splits).
+Ten PRDs are authored, reviewed, approved, and complete in `prds/`. All 10 PRDs
+(`01`–`10`) are complete (**132/132** active tasks done, **0** open, **5**
+withdrawn after scope splits).
 
 | PRD ID | Title | Scope | Rev | Status | Total | Done | Open | Waves |
 | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
@@ -66,8 +64,7 @@ records its full decision log under `## Decisions`.
 
 **137 total tasks** across all 10 approved PRDs (**132 done**, **0 open**, and
 **5 withdrawn** after splitting into smaller scoped tasks). All tasks carried a
-priority score and coverage-marked verification commands; `anvil-rs list --open`
-reports **0 open tasks** and **0 active claims**.
+priority score and coverage-marked verification commands.
 
 Scoring rubric: **critical** = release-gating invariant, security, data-loss or
 contract gate; **high** = core user-visible path or integration; **medium** =
@@ -133,7 +130,7 @@ Owner decisions recorded under `## Decisions` in the PRDs:
 tq setup [--home PATH] [--mode synthetic|live]
 
 # Serve the local browser application on 127.0.0.1:7313 (use --port 0 for ephemeral)
-tq start [--home PATH] [--mode synthetic|live] [--port N]
+tq start [--home PATH] [--mode synthetic|live] [--port N] [--allowed-origin URL]
 
 # Report startup stage, versions, mode and remediation without reading private data
 tq diagnose [--home PATH] [--mode synthetic|live] [--port N]
@@ -152,31 +149,9 @@ local Anvil smoke adapter (`TERMINALQ_LIVE_OPT_IN` plus
 `TERMINALQ_LIVE_ENDPOINT`) is supplied. Health, diagnostics and browser chrome
 share the same mode and status vocabulary.
 
-### Anvil State administration
+## Design review provenance
 
-```bash
-anvil-rs status --json                         # workspace state
-anvil-rs prd list --json                      # PRD states, revisions, holders
-anvil-rs prd show --prd terminalq-01-foundation --json
-anvil-rs list --waves --prd terminalq-01-foundation --json
-anvil-rs list --waves --prd terminalq-05-qualification --json
-anvil-rs web                                  # Workbench (edit/read PRDs, answer decisions)
-```
-
-The PRD decision logs cover platform rules, limits, retention, CI, visual
-tolerance, accessibility sign-off, service scopes and live-smoke policy. Owner
-approval is a hard human gate before planning; all seven PRDs are approved and
-planned, with downstream PRDs queued behind their declared PRD prerequisites.
-
-## Review provenance
-
-Three read-only reviews and five initial PRD drafts were produced with **GPT-6.3
-Astra** (`gpt-6.3-astra`, reached through Hermes's `openai-codex` provider)
-subagents on 2026-12-22; the original ticket review, room UX review, and
-architecture review are preserved in `docs/astra-review/`. An earlier pass used
-the older GPT-6 Astra (`gpt-6-astra`); its revisions remain in Anvil State
-history but are superseded by later revisions. On 2026-12-25, PRDs `02`–`04`
-were expanded into zero-conflict wave plans, PRDs `06`–`07` were authored, and
-all five were independently reviewed and adjudicated under the repository's
-`.anvil-review.toml` policy (`gemini-helium-high` reviewer /
-`gemini-4-neon-medium` adjudicator).
+Pre-PRD ticket, room UX, and architecture reviews are preserved as read-only
+design provenance under `docs/astra-review/`. The PRD decision logs cover
+platform rules, limits, retention, CI, visual tolerance, accessibility
+sign-off, service scopes, and live-smoke policy.

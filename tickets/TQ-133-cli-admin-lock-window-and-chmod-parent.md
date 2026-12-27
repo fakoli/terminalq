@@ -4,7 +4,7 @@
 - **Category:** `Bug` / `Security`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-cli`, `crates/terminalq-api`
-- **Discovered By:** `API, Auth & SSE Auditor` (`77229e55-2769-4b85-b03c-7a9589da7273`)
+- **Discovered By:** `API, Auth & SSE Auditor`
 - **Related:** CLI backup/migration safety & RFC 9457 strict JSON contract
 
 ## 1. Bottom Line

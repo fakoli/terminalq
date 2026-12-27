@@ -262,7 +262,7 @@ pub(crate) fn validate_canonical_utc_timestamp(value: &str) -> Result<DateTime<U
 }
 
 /// Returns true if a string contains personal filesystem paths, URL userinfo
-/// (`user:pass@host`) or control characters unsuitable for public-safe metadata.
+/// (`user:pass@host`) or control characters unsuitable for sanitized metadata.
 pub(crate) fn contains_personal_path_or_userinfo(value: &str) -> bool {
     if value.chars().any(|ch| ch.is_control()) {
         return true;

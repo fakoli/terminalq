@@ -21,7 +21,7 @@
 //!      (while the mandatory SSRF baseline still blocks all private/internal targets).
 //!
 //! Optionally honors an explicit operator-configured `TERMINALQ_EGRESS_PROXY_URL`
-//! (e.g., an Anvil Connect HTTP/HTTPS egress proxy) without reading ambient
+//! (e.g., an operator-configured HTTP/HTTPS egress proxy) without reading ambient
 //! `HTTP_PROXY`/`HTTPS_PROXY` environment variables.
 
 #![forbid(unsafe_code)]
@@ -530,7 +530,7 @@ pub fn evaluate_url_against_policy(
     })
 }
 
-/// Optional operator-configured upstream egress proxy URL (e.g., an Anvil Connect
+/// Optional operator-configured upstream egress proxy URL (e.g., a local
 /// HTTP CONNECT egress proxy), read strictly from `TERMINALQ_EGRESS_PROXY_URL`.
 pub fn configured_egress_proxy_url() -> Option<String> {
     std::env::var("TERMINALQ_EGRESS_PROXY_URL")

@@ -1,6 +1,6 @@
-//! Hermes-inspired proactive bot heartbeat runner for `Mode::Live`.
+//! Proactive bot heartbeat runner for `Mode::Live`.
 //!
-//! Incorporates the key operational invariants from Hermes heartbeats:
+//! Enforces key operational heartbeat invariants:
 //! 1. **Minimum interval floor (`60s`)** — prevents busy-loops.
 //! 2. **Real user messages always win (idle-only)** — skips firing if a room
 //!    currently has any active/queued turn or received a human message within

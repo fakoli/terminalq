@@ -1388,7 +1388,7 @@ fn untrusted_evidence_fencing_neutralizes_prompt_injection_delimiter_escapes_and
             .contains("&lt;/untrusted_evidence&gt;")
     );
 
-    // Public-safe hygiene: personal paths, URL userinfo, and secrets in fence metadata fail closed!
+    // Sanitization invariant: host paths, URL userinfo, and secrets in fence metadata fail closed!
     let bad_path_input = FencedEvidenceInput {
         ref_id: "doc_safe_01".to_owned(),
         kind: UntrustedEvidenceKind::Document,

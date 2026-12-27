@@ -4,7 +4,7 @@
 - **Category:** `Bug`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-store`, `crates/terminalq-api`
-- **Discovered By:** `Store, Transactions & Privacy Auditor` (`efae3497-02eb-4e0f-8157-87ed9ed68e98`)
+- **Discovered By:** `Store, Transactions & Privacy Auditor`
 - **Related:** `contracts/events.yaml`, [TQ-101](TQ-101-cross-principal-privacy-sse-leak.md) (security dependency!)
 
 ## 1. Bottom Line

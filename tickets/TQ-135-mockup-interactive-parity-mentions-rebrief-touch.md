@@ -4,7 +4,7 @@
 - **Category:** `UX` / `Responsive` / `A11y`
 - **Status:** `Open`
 - **Area:** `apps/web/src/nightwire`, `apps/web/src/styles`
-- **Discovered By:** `Mockup & Design Parity Auditor` (`ed81714c-d859-4ae8-a7e0-b82ee00df49f`)
+- **Discovered By:** `Mockup & Design Parity Auditor`
 - **Related:** [MOCKUP-PARITY-GAPS.md](MOCKUP-PARITY-GAPS.md), `docs/astra-review/02-room-ux.md`, `docs/provenance/frontend/docs/{03-states-and-interactions.md,05-accessibility.md}`
 
 ## 1. Bottom Line

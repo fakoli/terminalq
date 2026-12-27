@@ -309,7 +309,7 @@ pub fn validate_public_text(field: &'static str, value: &str) -> Result<(), Harn
     Ok(())
 }
 
-/// Validates a [`NormalizedHarnessEvent`] against the public-safe event contract.
+/// Validates a [`NormalizedHarnessEvent`] against the sanitized event contract.
 pub fn validate_public_event(event: &NormalizedHarnessEvent) -> Result<(), HarnessEventError> {
     if event.sequence == 0 {
         return Err(HarnessEventError::NonMonotonicSequence {

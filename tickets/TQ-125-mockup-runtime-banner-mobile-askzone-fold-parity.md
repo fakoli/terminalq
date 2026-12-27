@@ -4,7 +4,7 @@
 - **Category:** `Visual` / `Responsive`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-api`, `crates/terminalq-finance`, `apps/web/src/nightwire`
-- **Discovered By:** `Mockup & Design Parity Auditor` (`ed81714c-d859-4ae8-a7e0-b82ee00df49f`)
+- **Discovered By:** `Mockup & Design Parity Auditor`
 - **Related:** [MOCKUP-PARITY-GAPS.md](MOCKUP-PARITY-GAPS.md), `docs/provenance/frontend/mockups/screenshots/{night-wire-desktop.png,night-wire-mobile.png}`, `docs/provenance/DESIGN.md`
 
 ## 1. Bottom Line

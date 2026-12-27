@@ -4,7 +4,7 @@
 - **Category:** `CI/Build`
 - **Status:** `Open`
 - **Area:** `.github/workflows/ci.yml`, `crates/terminalq-qualification`
-- **Discovered By:** `Contracts, CI, MSRV & Docs Auditor` (`ca6ba5a9-de5c-43ba-a2d1-43a385eb3a95`)
+- **Discovered By:** `Contracts, CI, MSRV & Docs Auditor`
 - **Related:** Release gating, `AGENTS.md` core checks, [TQ-103](TQ-103-stale-embedded-web-bundle-and-ci-gate.md), [TQ-126](TQ-126-parity-spec-blind-spot-masked-self-baselines.md)
 
 ## 1. Bottom Line

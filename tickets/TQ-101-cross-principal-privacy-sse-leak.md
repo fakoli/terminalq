@@ -4,7 +4,7 @@
 - **Category:** `Security` / `Integration Gap`
 - **Status:** `Open`
 - **Area:** `crates/terminalq-api`, `crates/terminalq-store`
-- **Discovered By:** `API, Auth & SSE Auditor` (`77229e55-2769-4b85-b03c-7a9589da7273`)
+- **Discovered By:** `API, Auth & SSE Auditor`
 - **Related:** PRD-04 privacy isolation, `contracts/events.yaml` (`service.revoked`, `disclosure.*`, `memory.updated`, `deletion.progressed`)
 
 ## 1. Bottom Line
