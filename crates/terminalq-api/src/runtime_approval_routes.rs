@@ -80,6 +80,10 @@ impl ApprovalEventSink for SseApprovalEventSink {
             let _ = self.sse.publish_committed(event);
         }
     }
+
+    fn on_publish_error(&self, room_id: &RoomId) {
+        let _ = self.sse.authorization_changed_room(room_id);
+    }
 }
 
 /// Wire response matching `components.schemas.ApprovalDecisionResult`.
@@ -128,8 +132,10 @@ impl RuntimeApprovalRoutesState {
         self
     }
 
-    /// Replaces the [`ApprovalAutoResumer`] used for `APPROVE ONCE` auto-resume.
+    /// Replaces the [`ApprovalAutoResumer`] used for `APPROVE ONCE` auto-resume,
+    /// forwarding the route state's configured clock (`F-009`) and SSE sink.
     pub fn with_auto_resumer(mut self, mut resumer: ApprovalAutoResumer) -> Self {
+        resumer = resumer.with_clock(Arc::clone(&self.clock));
         if let Some(ref sse) = self.sse_sink {
             resumer = resumer.with_event_sink(Arc::new(SseApprovalEventSink { sse: sse.clone() }));
         }
@@ -470,12 +476,7 @@ async fn decide_me_approval(
         let published_contribution_id = if was_approved {
             match RoomId::parse(&outcome.approval.room_id) {
                 Ok(rid) => store
-                    .find_published_followup_contribution(
-                        &rid,
-                        &outcome.approval.approval_id,
-                        &outcome.approval.turn_id,
-                        &outcome.approval.run_id,
-                    )
+                    .find_published_followup_contribution(&rid, &outcome.approval.approval_id)
                     .await
                     .ok()
                     .flatten(),
@@ -484,6 +485,58 @@ async fn decide_me_approval(
         } else {
             None
         };
+
+        // If a prior inline continuation failed and left the approval unconsumed
+        // (`status == "approved"`, `uses_consumed == 0`) with no published
+        // contribution, allow an idempotent retry to recover cleanly (`F-002`).
+        if was_approved
+            && published_contribution_id.is_none()
+            && outcome.approval.status == "approved"
+            && outcome.approval.uses_consumed == 0
+        {
+            if let Some(ref resumer) = state.auto_resumer {
+                match resumer
+                    .trigger_approval_resume(&outcome.approval, &caller.principal_id)
+                    .await
+                {
+                    Ok(ApprovalResumeDispatch::CompletedInline(done)) => {
+                        return json_no_store(
+                            StatusCode::OK,
+                            ApprovalDecisionResponse {
+                                approval: done.approval,
+                                idempotent_replay: true,
+                                resumed_turn_id: Some(done.resumed_turn_id),
+                                resumed_run_id: Some(done.resumed_run_id),
+                                published_contribution_id: Some(done.published_contribution_id),
+                            },
+                        );
+                    }
+                    Ok(ApprovalResumeDispatch::InProgress {
+                        resumed_turn_id,
+                        resumed_run_id,
+                    }) => {
+                        return json_no_store(
+                            StatusCode::OK,
+                            ApprovalDecisionResponse {
+                                approval: outcome.approval,
+                                idempotent_replay: true,
+                                resumed_turn_id: Some(resumed_turn_id),
+                                resumed_run_id: Some(resumed_run_id),
+                                published_contribution_id: None,
+                            },
+                        );
+                    }
+                    Ok(ApprovalResumeDispatch::NotApplicable) => {}
+                    Err(ApprovalResumeError::ApprovalStore(err)) => {
+                        return approval_store_error_response(&instance, err);
+                    }
+                    Err(_) => {
+                        return internal_with_headers(&instance);
+                    }
+                }
+            }
+        }
+
         let (resumed_turn_id, resumed_run_id) =
             if published_contribution_id.is_some() || outcome.approval.status == "consumed" {
                 (
@@ -506,7 +559,9 @@ async fn decide_me_approval(
     }
 
     // Deliver the initial committed `approval.resolved` (and any `toolcall.status`)
-    // durable events strictly AFTER `decide_approval` committed.
+    // durable events strictly AFTER `decide_approval` committed; if reading the
+    // committed range fails, force room SSE resync rather than silently creating
+    // a sequence gap (`F-008`).
     if let Some(ref sse) = state.sse_sink {
         if let (Some(first_seq), Some(last_seq), Ok(room_id)) = (
             outcome.first_event_sequence,
@@ -514,12 +569,17 @@ async fn decide_me_approval(
             RoomId::parse(&outcome.approval.room_id),
         ) {
             let event_store = EventStore::new(pool.clone());
-            if let Ok(events) = event_store
+            match event_store
                 .committed_range(&room_id, first_seq, last_seq)
                 .await
             {
-                for event in events {
-                    let _ = sse.publish_committed(event);
+                Ok(events) => {
+                    for event in events {
+                        let _ = sse.publish_committed(event);
+                    }
+                }
+                Err(_) => {
+                    let _ = sse.authorization_changed_room(&room_id);
                 }
             }
         }

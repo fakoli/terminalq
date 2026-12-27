@@ -36,15 +36,17 @@ use sqlx::SqlitePool;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use terminalq_api::auth::{AuthState, LOCAL_OWNER_PRINCIPAL_ID};
-use terminalq_api::config::Mode;
+use terminalq_api::config::{AppConfig, Mode};
+use terminalq_api::health::LiveDependencies;
 use terminalq_api::rooms_lifecycle::{RoomsLifecycleState, router_with_state as rooms_router};
 use terminalq_api::rooms_messages::{RoomsMessagesState, router_with_state as messages_router};
 use terminalq_api::runtime_approval_routes::{
     RuntimeApprovalRoutesState, router as runtime_approval_router,
 };
+use terminalq_api::server::{initialize_services, router_with_auth_and_services};
 use terminalq_api::services_disclosure_routes::{
     ServicesDisclosureState, router as services_disclosure_router,
 };
@@ -64,8 +66,10 @@ use terminalq_domain::policy::{
 };
 use terminalq_domain::room::{ResourceId, RoomId};
 use terminalq_runtime::approval_resume::{
-    ApprovalContinuationExecutor, ApprovalFollowupContent, ApprovalResumeContext,
-    BoxedApprovalContinuationFuture, DEFAULT_APPROVAL_RESUME_WAIT,
+    ApprovalAutoResumer, ApprovalContinuationExecutor, ApprovalFollowupContent,
+    ApprovalResumeContext, ApprovalResumeError, BoxedApprovalContinuationFuture,
+    BoxedDisclosureContinuationFuture, DEFAULT_APPROVAL_RESUME_WAIT,
+    DefaultSyntheticApprovalExecutor, DisclosureContinuationHook,
 };
 use terminalq_runtime::revocation_bus::RevocationBus;
 use terminalq_store::approvals::{ApprovalStore, RequestApprovalCommand, RevokeApprovalCommand};
@@ -211,6 +215,25 @@ async fn seed_room_turn_and_pending_approval(
     cookie: &str,
     suffix: &str,
     target_resource_id: &str,
+) -> SeededApprovalContext {
+    seed_room_turn_and_pending_approval_with_expiry(
+        pool,
+        app,
+        cookie,
+        suffix,
+        target_resource_id,
+        FIXED_EXPIRES,
+    )
+    .await
+}
+
+async fn seed_room_turn_and_pending_approval_with_expiry(
+    pool: &SqlitePool,
+    app: &Router,
+    cookie: &str,
+    suffix: &str,
+    target_resource_id: &str,
+    expires_at: &str,
 ) -> SeededApprovalContext {
     let owner_id = PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).unwrap();
 
@@ -533,7 +556,7 @@ async fn seed_room_turn_and_pending_approval(
             action_summary: "Read AAPL tax-lot dates and cost basis once.".to_owned(),
             affected_resource_summary: "Local tax-lot table (AAPL only)".to_owned(),
             safe_input_summary: "symbol=AAPL; fields=[lot_date, cost_basis]".to_owned(),
-            expires_at: FIXED_EXPIRES.to_owned(),
+            expires_at: expires_at.to_owned(),
             created_at: FIXED_NOW.to_owned(),
         })
         .await
@@ -1418,4 +1441,931 @@ async fn denied_expired_revoked_and_revoked_service_approvals_return_409_and_pub
         sb_run_status, "awaiting_approval",
         "blocked run must never resume after backing service binding was revoked"
     );
+}
+
+struct FlakyExecutor {
+    attempts: Arc<AtomicUsize>,
+    fail_first: usize,
+}
+
+impl ApprovalContinuationExecutor for FlakyExecutor {
+    fn execute(&self, ctx: ApprovalResumeContext) -> BoxedApprovalContinuationFuture {
+        let attempts = Arc::clone(&self.attempts);
+        let fail_first = self.fail_first;
+        Box::pin(async move {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt <= fail_first {
+                return Err(ApprovalResumeError::Executor(
+                    "simulated transient continuation error".to_owned(),
+                ));
+            }
+            Ok(ApprovalFollowupContent {
+                contribution_kind: "dispatch".to_owned(),
+                title: "Recovered follow-up".to_owned(),
+                summary: "Recovered cleanly on idempotent retry.".to_owned(),
+                body: format!(
+                    "Recovered run {} on attempt {attempt}.",
+                    ctx.approval.run_id
+                ),
+                stance: Some("supports".to_owned()),
+            })
+        })
+    }
+}
+
+struct DelayedFailingExecutor {
+    delay: Duration,
+}
+
+impl ApprovalContinuationExecutor for DelayedFailingExecutor {
+    fn execute(&self, _ctx: ApprovalResumeContext) -> BoxedApprovalContinuationFuture {
+        let delay = self.delay;
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            Err(ApprovalResumeError::Executor(
+                "simulated background continuation failure".to_owned(),
+            ))
+        })
+    }
+}
+
+struct CountingExecutor {
+    invocations: Arc<AtomicUsize>,
+}
+
+impl ApprovalContinuationExecutor for CountingExecutor {
+    fn execute(&self, ctx: ApprovalResumeContext) -> BoxedApprovalContinuationFuture {
+        let invocations = Arc::clone(&self.invocations);
+        Box::pin(async move {
+            invocations.fetch_add(1, Ordering::SeqCst);
+            Ok(ApprovalFollowupContent {
+                contribution_kind: "dispatch".to_owned(),
+                title: "Counted follow-up".to_owned(),
+                summary: "Should only run when preflight allows.".to_owned(),
+                body: format!("Run {} executed.", ctx.approval.run_id),
+                stance: Some("neutral".to_owned()),
+            })
+        })
+    }
+}
+
+struct FailingDisclosureHook;
+
+impl DisclosureContinuationHook for FailingDisclosureHook {
+    fn on_approved(
+        &self,
+        _room_id: RoomId,
+        _source_run_id: String,
+        _published_contribution_id: Option<String>,
+    ) -> BoxedDisclosureContinuationFuture {
+        Box::pin(async move {
+            Err(ApprovalResumeError::Executor(
+                "simulated disclosure hook error".to_owned(),
+            ))
+        })
+    }
+}
+
+/// F-001 + F-007: Production `server::router_with_auth_and_services` wires
+/// `SseService` and `wake_event_dispatcher_on_mutation` onto approval routes,
+/// delivering live `contribution.created`, `toolcall.status`, `botrun.status`,
+/// and `approval.resolved` frames end to end.
+#[tokio::test]
+async fn server_router_wires_approval_sse_and_delivers_live_events() {
+    let seq = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    let home = std::env::temp_dir().join(format!(
+        "terminalq-server-approval-sse-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&home);
+    let cfg = AppConfig::new(&home, Mode::Synthetic);
+    std::fs::create_dir_all(cfg.active_root().join("data")).expect("active data");
+    std::fs::create_dir_all(cfg.live_root.join("data")).expect("live data");
+
+    let prepared = initialize_services(&cfg)
+        .await
+        .expect("initialize_services");
+    let services = prepared.start_dispatcher();
+    let sse = services.sse().clone();
+    let pool = services.mutations().pool().clone();
+    let auth = AuthState::from_bootstrap_secret(TEST_OWNER_SECRET, Mode::Synthetic);
+    let app = router_with_auth_and_services(cfg, LiveDependencies::default(), auth, services);
+
+    let cookie = bootstrap_owner_cookie(&app).await;
+    let future_exp = (DateTime::<Utc>::from(std::time::SystemTime::now())
+        + chrono::Duration::hours(2))
+    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let ctx = seed_room_turn_and_pending_approval_with_expiry(
+        &pool,
+        &app,
+        &cookie,
+        "srv",
+        "res_aapl_srv",
+        &future_exp,
+    )
+    .await;
+
+    let watermark = ApprovalStore::new(pool.clone())
+        .latest_room_event_sequence(&ctx.room_id)
+        .await
+        .unwrap()
+        .to_string();
+    let mut sse_stream = sse
+        .subscribe(&ctx.owner_id, &ctx.room_id, Some(&watermark))
+        .await
+        .expect("subscribe production server SSE");
+
+    let decision_path = format!("/api/v1/me/approvals/{}/decision", ctx.approval_id);
+    let (status, _, body) = send_json(
+        &app,
+        Method::POST,
+        &decision_path,
+        Some(&cookie),
+        Some(json!({
+            "decision": "approve",
+            "expected_policy_revision": 1,
+            "expected_canonical_args_digest": DIGEST_A,
+            "idempotency_key": "idem_server_live_sse_01"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "server decide body={body}");
+    let published_id = body["published_contribution_id"]
+        .as_str()
+        .expect("server router must settle inline and return published_contribution_id")
+        .to_owned();
+
+    let mut saw_contribution = false;
+    let mut saw_toolcall = false;
+    let mut saw_botrun = false;
+    let mut saw_resolved = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let maybe_frame = tokio::time::timeout(remaining, sse_stream.next_frame())
+            .await
+            .ok()
+            .flatten();
+        let Some(frame) = maybe_frame else {
+            break;
+        };
+        match frame.event() {
+            "contribution.created"
+                if frame.data()["payload"]["contribution_id"] == json!(&published_id) =>
+            {
+                saw_contribution = true;
+            }
+            "toolcall.status" if frame.data()["payload"]["status"] == json!("completed") => {
+                saw_toolcall = true;
+            }
+            "botrun.status"
+                if frame.data()["payload"]["status"] == json!("completed")
+                    && frame.data()["payload"]["contribution_id"] == json!(&published_id) =>
+            {
+                saw_botrun = true;
+            }
+            "approval.resolved"
+                if frame.data()["payload"]["status"] == json!("consumed")
+                    && frame.data()["payload"]["published_contribution_id"]
+                        == json!(&published_id) =>
+            {
+                saw_resolved = true;
+            }
+            _ => {}
+        }
+        if saw_contribution && saw_toolcall && saw_botrun && saw_resolved {
+            break;
+        }
+    }
+    assert!(
+        saw_contribution,
+        "production server SSE must emit contribution.created"
+    );
+    assert!(
+        saw_toolcall,
+        "production server SSE must emit toolcall.status(completed)"
+    );
+    assert!(
+        saw_botrun,
+        "production server SSE must emit botrun.status(completed)"
+    );
+    assert!(
+        saw_resolved,
+        "production server SSE must emit approval.resolved(consumed)"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// F-002 + F-005 + F-009:
+/// - Inline continuation failure stays retryable via idempotent replay (never stranded),
+///   while `find_published_followup_contribution` stays scoped strictly to `approval_id`.
+/// - Background failure after inline timeout atomically cancels the unconsumed approval,
+///   fails the run/tool-call, and emits durable failure events over SSE.
+#[tokio::test]
+async fn inline_failure_recovers_on_idempotent_retry_and_background_failure_settles_cleanly() {
+    // Part A: Inline failure -> idempotent retry recovers cleanly (and F-009 forwards clock).
+    let db_a = TempDb::new("inline-recover").await;
+    let auth_a = AuthState::from_bootstrap_secret(TEST_OWNER_SECRET, Mode::Synthetic);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let resumer_a = ApprovalAutoResumer::new(
+        ApprovalStore::new(db_a.pool.clone()),
+        EventStore::new(db_a.pool.clone()),
+    )
+    .with_executor(Arc::new(FlakyExecutor {
+        attempts: Arc::clone(&attempts),
+        fail_first: 1,
+    }));
+    let app_a = terminalq_api::routes::router(auth_a.clone())
+        .merge(rooms_router(RoomsLifecycleState::new(
+            auth_a.clone(),
+            RoomLifecycleStore::new(db_a.pool.clone()),
+        )))
+        .merge(runtime_approval_router(
+            RuntimeApprovalRoutesState::new(auth_a, Some(db_a.pool.clone()))
+                .with_clock(fixed_clock(default_clock_dt()))
+                .with_auto_resumer(resumer_a),
+        ));
+
+    let cookie_a = bootstrap_owner_cookie(&app_a).await;
+    let ctx_a = seed_room_turn_and_pending_approval(
+        &db_a.pool,
+        &app_a,
+        &cookie_a,
+        "flaky",
+        "res_aapl_flaky",
+    )
+    .await;
+
+    // Seed an unrelated earlier bot dispatch on the SAME `(turn_id, run_id)` to prove
+    // F-005 never misattributes an earlier contribution to this unconsumed approval!
+    sqlx::query(
+        "INSERT INTO room_messages (
+             contribution_id, room_id, room_seq, message_order, revision,
+             author_principal_id, contribution_kind, title, body, summary, status,
+             stance, root_contribution_id, parent_contribution_id, addressing_mode,
+             audience_json, addressed_principal_ids_json, turn_id, bot_run_id,
+             handoff_id, starter_id, created_at
+         ) VALUES ('ctb_unrelated_prev', ?, 2, 2, 1, ?, 'dispatch', 'Earlier note',
+                   'Earlier progress update before approval.', 'Earlier note', 'filed',
+                   'neutral', ?, ?, 'default_policy', '[]', '[]', ?, ?, NULL, NULL, ?)",
+    )
+    .bind(ctx_a.room_id.as_str())
+    .bind(ctx_a.bot_principal_id.as_str())
+    .bind(&ctx_a.trigger_contribution_id)
+    .bind(&ctx_a.trigger_contribution_id)
+    .bind(ctx_a.turn_id.as_str())
+    .bind(ctx_a.run_id.as_str())
+    .bind(FIXED_NOW)
+    .execute(&db_a.pool)
+    .await
+    .expect("seed earlier dispatch on same turn/run");
+
+    let decision_path_a = format!("/api/v1/me/approvals/{}/decision", ctx_a.approval_id);
+    let payload_a = json!({
+        "decision": "approve",
+        "expected_policy_revision": 1,
+        "expected_canonical_args_digest": DIGEST_A,
+        "idempotency_key": "idem_flaky_retry_01"
+    });
+    let (st1, _, _) = send_json(
+        &app_a,
+        Method::POST,
+        &decision_path_a,
+        Some(&cookie_a),
+        Some(payload_a.clone()),
+    )
+    .await;
+    assert_eq!(
+        st1,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "attempt 1 must fail inline"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    // F-005: approval-scoped lookup must return None (NOT `ctb_unrelated_prev`).
+    let looked_up = ApprovalStore::new(db_a.pool.clone())
+        .find_published_followup_contribution(&ctx_a.room_id, ctx_a.approval_id.as_str())
+        .await
+        .unwrap();
+    assert_eq!(looked_up, None);
+
+    // Retry with the SAME idempotency_key recovers cleanly!
+    let (st2, _, body2) = send_json(
+        &app_a,
+        Method::POST,
+        &decision_path_a,
+        Some(&cookie_a),
+        Some(payload_a),
+    )
+    .await;
+    assert_eq!(
+        st2,
+        StatusCode::OK,
+        "idempotent retry must recover: {body2}"
+    );
+    assert_eq!(body2["idempotent_replay"], json!(true));
+    assert_eq!(body2["approval"]["status"], json!("consumed"));
+    assert_eq!(body2["approval"]["uses_consumed"], json!(1));
+    let recovered_ctb = body2["published_contribution_id"]
+        .as_str()
+        .expect("recovered published_contribution_id");
+    assert_ne!(recovered_ctb, "ctb_unrelated_prev");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    // Part B: Background failure after inline timeout settles approval/run/tool-call atomically.
+    let db_b = TempDb::new("bg-fail").await;
+    let auth_b = AuthState::from_bootstrap_secret(TEST_OWNER_SECRET, Mode::Synthetic);
+    let sse_b = SseService::new(EventStore::new(db_b.pool.clone()));
+    let app_b = terminalq_api::routes::router(auth_b.clone())
+        .merge(rooms_router(RoomsLifecycleState::new(
+            auth_b.clone(),
+            RoomLifecycleStore::new(db_b.pool.clone()),
+        )))
+        .merge(runtime_approval_router(
+            RuntimeApprovalRoutesState::new(auth_b, Some(db_b.pool.clone()))
+                .with_clock(fixed_clock(default_clock_dt()))
+                .with_inline_resume_wait(Duration::from_millis(25))
+                .with_continuation_executor(Arc::new(DelayedFailingExecutor {
+                    delay: Duration::from_millis(100),
+                }))
+                .with_sse_sink(sse_b.clone()),
+        ));
+
+    let cookie_b = bootstrap_owner_cookie(&app_b).await;
+    let ctx_b = seed_room_turn_and_pending_approval(
+        &db_b.pool,
+        &app_b,
+        &cookie_b,
+        "bgfail",
+        "res_aapl_bgfail",
+    )
+    .await;
+
+    let watermark_b = ApprovalStore::new(db_b.pool.clone())
+        .latest_room_event_sequence(&ctx_b.room_id)
+        .await
+        .unwrap()
+        .to_string();
+    let mut sse_stream_b = sse_b
+        .subscribe(&ctx_b.owner_id, &ctx_b.room_id, Some(&watermark_b))
+        .await
+        .expect("subscribe bg fail SSE");
+
+    let decision_path_b = format!("/api/v1/me/approvals/{}/decision", ctx_b.approval_id);
+    let (st_b, _, body_b) = send_json(
+        &app_b,
+        Method::POST,
+        &decision_path_b,
+        Some(&cookie_b),
+        Some(json!({
+            "decision": "approve",
+            "expected_policy_revision": 1,
+            "expected_canonical_args_digest": DIGEST_A,
+            "idempotency_key": "idem_bg_fail_01"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_b,
+        StatusCode::OK,
+        "slow path returns 200 in-progress: {body_b}"
+    );
+    assert_eq!(body_b["published_contribution_id"], Value::Null);
+
+    let mut saw_cancelled_resolved = false;
+    let mut saw_failed_botrun = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let maybe_frame = tokio::time::timeout(remaining, sse_stream_b.next_frame())
+            .await
+            .ok()
+            .flatten();
+        let Some(frame) = maybe_frame else {
+            break;
+        };
+        if frame.event() == "approval.resolved"
+            && frame.data()["payload"]["status"] == json!("cancelled")
+        {
+            assert_eq!(frame.data()["payload"]["uses_consumed"], json!(0));
+            saw_cancelled_resolved = true;
+        }
+        if frame.event() == "botrun.status" && frame.data()["payload"]["status"] == json!("failed")
+        {
+            assert_eq!(
+                frame.data()["payload"]["failure_code"],
+                json!("approval_resume_failed")
+            );
+            saw_failed_botrun = true;
+        }
+        if saw_cancelled_resolved && saw_failed_botrun {
+            break;
+        }
+    }
+    assert!(
+        saw_cancelled_resolved,
+        "background failure must emit approval.resolved(cancelled)"
+    );
+    assert!(
+        saw_failed_botrun,
+        "background failure must emit botrun.status(failed)"
+    );
+
+    let stored_b = ApprovalStore::new(db_b.pool.clone())
+        .get_approval(&ctx_b.approval_id)
+        .await
+        .unwrap();
+    assert_eq!(stored_b.status, "cancelled");
+    assert_eq!(stored_b.uses_consumed, 0);
+}
+
+/// F-003: A custom continuation executor is NEVER invoked when the owning run
+/// is not `awaiting_approval` or when the backing `ServiceBinding` is revoked.
+#[tokio::test]
+async fn custom_executor_not_invoked_when_run_not_awaiting_or_binding_revoked() {
+    let db = TempDb::new("preflight-guard").await;
+    let auth = AuthState::from_bootstrap_secret(TEST_OWNER_SECRET, Mode::Synthetic);
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let app = terminalq_api::routes::router(auth.clone())
+        .merge(rooms_router(RoomsLifecycleState::new(
+            auth.clone(),
+            RoomLifecycleStore::new(db.pool.clone()),
+        )))
+        .merge(runtime_approval_router(
+            RuntimeApprovalRoutesState::new(auth, Some(db.pool.clone()))
+                .with_clock(fixed_clock(default_clock_dt()))
+                .with_continuation_executor(Arc::new(CountingExecutor {
+                    invocations: Arc::clone(&invocations),
+                })),
+        ));
+
+    let cookie = bootstrap_owner_cookie(&app).await;
+    let ctx =
+        seed_room_turn_and_pending_approval(&db.pool, &app, &cookie, "noawait", "res_aapl_noawait")
+            .await;
+
+    // Move bot_runs and room_bot_runs out of `awaiting_approval` -> `running`.
+    BotRunStore::new(db.pool.clone())
+        .transition_run(TransitionBotRunCommand {
+            run_id: ctx.run_id.clone(),
+            target_state: BotRunState::Running,
+            expected_generation: ExecutionGeneration::initial(),
+            expected_revision: Some(Revision::new(3).unwrap()),
+            lease_owner: None,
+            budget_usage: BudgetUsage::default(),
+            actual_harness_id: None,
+            actual_model_id: None,
+            context_receipt_json: None,
+            contribution_id: None,
+            completion_outcome: None,
+            failure_code: None,
+            failure_detail: None,
+            has_uncertain_external_effect: None,
+            actor_principal_id: Some(ctx.owner_id.clone()),
+            cause_kind: EventCauseKind::System,
+            occurred_at: FIXED_NOW.to_owned(),
+        })
+        .await
+        .expect("awaiting_approval -> running");
+    sqlx::query(
+        "UPDATE room_bot_runs SET status = 'running', revision = revision + 1 WHERE run_id = ?",
+    )
+    .bind(ctx.run_id.as_str())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let decision_path = format!("/api/v1/me/approvals/{}/decision", ctx.approval_id);
+    let (st, _, body) = send_json(
+        &app,
+        Method::POST,
+        &decision_path,
+        Some(&cookie),
+        Some(json!({
+            "decision": "approve",
+            "expected_policy_revision": 1,
+            "expected_canonical_args_digest": DIGEST_A,
+            "idempotency_key": "idem_not_awaiting_01"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={body}");
+    assert_eq!(body["resumed_run_id"], Value::Null);
+    assert_eq!(body["published_contribution_id"], Value::Null);
+    assert_eq!(
+        invocations.load(Ordering::SeqCst),
+        0,
+        "custom executor must NOT be invoked when run is not awaiting_approval"
+    );
+
+    // Case B: Revoke ServiceBinding after approval and verify trigger_approval_resume
+    // fails closed before calling executor.
+    let service_store = ServiceBindingStore::new(db.pool.clone(), PolicyMode::Synthetic);
+    let owner_caller = {
+        let p = PolicyService::new(PolicyMode::Synthetic);
+        let pr = Principal::new(
+            PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).unwrap(),
+            PrincipalKind::Human,
+            "Demo Owner",
+        )
+        .unwrap();
+        p.resolve_caller(CallerResolutionInput {
+            authenticated_session: Some(
+                CallerIdentity::authenticated_human(pr, "ses_owner", PrincipalRole::Owner).unwrap(),
+            ),
+            client_supplied_principal_ids: &[],
+            surface: ProtectedSurface::Rest,
+            operation: OperationKind::Write,
+            policy_revision: Revision::new(1).unwrap(),
+            timestamp_epoch_ms: 1_780_315_200_000,
+        })
+        .unwrap()
+        .0
+    };
+    let connected = service_store
+        .connect(
+            &owner_caller,
+            ConnectServiceBindingRequest {
+                binding_id: "bnd_preflight_rev".to_owned(),
+                provider: ServiceProviderKind::Portfolio,
+                account_ref: "acct_pf_01".to_owned(),
+                account_label: "Preflight Brokerage".to_owned(),
+                granted_scopes: vec!["portfolio:positions:read".to_owned()],
+                vault_ref: "vlt_pf_01".to_owned(),
+                vault_status: VaultStatus::Available,
+                processing_policy: None,
+                expires_at: None,
+                now: FIXED_NOW.to_owned(),
+                timestamp_epoch_ms: 1_780_315_200_000,
+            },
+        )
+        .await
+        .expect("connect binding");
+    let ctx_rev = seed_room_turn_and_pending_approval(
+        &db.pool,
+        &app,
+        &cookie,
+        "pfrev",
+        &connected.binding_id,
+    )
+    .await;
+    let decided = ApprovalStore::new(db.pool.clone())
+        .decide_approval(terminalq_store::approvals::DecideApprovalCommand {
+            approval_id: ctx_rev.approval_id.clone(),
+            authorizer_principal_id: ctx_rev.owner_id.clone(),
+            decision: terminalq_domain::approval::ApprovalDecisionKind::Approve,
+            expected_policy_revision: Revision::new(1).unwrap(),
+            expected_canonical_args_digest: CanonicalArgsDigest::parse(DIGEST_A).unwrap(),
+            note: None,
+            idempotency_key: None,
+            decided_at: FIXED_NOW.to_owned(),
+        })
+        .await
+        .expect("approve before revocation");
+
+    service_store
+        .revoke(
+            &owner_caller,
+            &connected.binding_id,
+            RevokeServiceBindingRequest {
+                expected_revision: Revision::new(connected.revision).unwrap(),
+                reason: Some("Revoked before execution".to_owned()),
+                now: "2026-06-01T12:00:02Z".to_owned(),
+                timestamp_epoch_ms: 1_780_315_202_000,
+            },
+        )
+        .await
+        .expect("revoke binding");
+
+    let resumer = ApprovalAutoResumer::new(
+        ApprovalStore::new(db.pool.clone()),
+        EventStore::new(db.pool.clone()),
+    )
+    .with_clock(Arc::new(fixed_clock(default_clock_dt())))
+    .with_executor(Arc::new(CountingExecutor {
+        invocations: Arc::clone(&invocations),
+    }));
+    let err = resumer
+        .trigger_approval_resume(&decided.approval, &ctx_rev.owner_id)
+        .await
+        .expect_err("revoked service binding must fail closed before executor");
+    assert!(
+        matches!(err, ApprovalResumeError::ApprovalStore(_)),
+        "expected ApprovalStore conflict error, got {err:?}"
+    );
+    assert_eq!(
+        invocations.load(Ordering::SeqCst),
+        0,
+        "custom executor must NOT be invoked when backing service binding is revoked"
+    );
+}
+
+/// F-004: Disclosure `approve_once` without a blocked run emits `resumed_run_id: null`,
+/// and a failing disclosure continuation hook surfaces an HTTP 500 error cleanly.
+#[tokio::test]
+async fn disclosure_without_blocked_run_emits_null_resumed_run_id_and_failing_hook_surfaces_error()
+{
+    // Case A: No blocked run -> `resumed_run_id` on `disclosure.resolved` is null.
+    let db_a = TempDb::new("dsc-no-run").await;
+    let auth_a = AuthState::from_bootstrap_secret(TEST_OWNER_SECRET, Mode::Synthetic);
+    let state_a = ServicesDisclosureState::new(
+        auth_a.clone(),
+        ServiceBindingStore::new(db_a.pool.clone(), PolicyMode::Synthetic),
+        DisclosureStore::new(db_a.pool.clone(), PolicyMode::Synthetic),
+        RevocationBus::new(),
+    )
+    .with_clock(fixed_clock(default_clock_dt()));
+    let app_a = terminalq_api::routes::router(auth_a.clone())
+        .merge(rooms_router(RoomsLifecycleState::new(
+            auth_a,
+            RoomLifecycleStore::new(db_a.pool.clone()),
+        )))
+        .merge(services_disclosure_router(state_a.clone()));
+    let cookie_a = bootstrap_owner_cookie(&app_a).await;
+
+    let (st, _, created_room) = send_json(
+        &app_a,
+        Method::POST,
+        "/api/v1/rooms",
+        Some(&cookie_a),
+        Some(json!({
+            "title": "Standalone Disclosure Room",
+            "profile": "general",
+            "room_kind": "persistent",
+            "idempotency_key": "idem-room-dsc-norun-01"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id = RoomId::parse(created_room["room"]["room_id"].as_str().unwrap()).unwrap();
+    let owner_id = PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).unwrap();
+
+    let summary = "Standalone approved disclosure without a blocked BotRun.";
+    let sha = compute_content_sha256(summary);
+    let caller_a = vigil_bot_caller("bot_vigil", "bot_vigil", room_id.as_str(), "run_absent_01");
+    let prop_a = state_a
+        .disclosure_store()
+        .create_proposal(
+            &caller_a,
+            CreateDisclosureProposalRequest {
+                disclosure_id: "dsc_norun_01".to_owned(),
+                requester_bot_id: "bot_vigil".to_owned(),
+                requester_display_name: "Vigil".to_owned(),
+                source_binding_id: None,
+                source_run_id: "run_absent_01".to_owned(),
+                destination_room_id: room_id.clone(),
+                audience_scope: DisclosureAudienceScope::RoomMembers,
+                proposed_summary: summary.to_owned(),
+                non_recallable_notice: None,
+                processing_destination: None,
+                expires_at: FIXED_EXPIRES.to_owned(),
+                now: FIXED_NOW.to_owned(),
+                timestamp_epoch_ms: 1_780_315_200_000,
+            },
+        )
+        .await
+        .expect("create standalone proposal");
+
+    let wm_a = prop_a.event.room_sequence().to_string();
+    let mut sse_a = state_a
+        .sse()
+        .subscribe(&owner_id, &room_id, Some(&wm_a), FIXED_NOW)
+        .await
+        .expect("subscribe sse");
+
+    let (st, _, decided_a) = send_json(
+        &app_a,
+        Method::POST,
+        "/api/v1/me/disclosures/dsc_norun_01/decide",
+        Some(&cookie_a),
+        Some(json!({
+            "decision": "approve_once",
+            "expected_revision": 1,
+            "expected_content_sha256": sha,
+            "expected_destination_room_id": room_id.as_str(),
+            "expected_audience_scope": "room_members",
+            "expected_policy_version": prop_a.proposal.policy_version,
+            "acknowledge_non_recallable": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "decided_a={decided_a}");
+    let f1 = sse_a.next_frame().await.expect("contribution.created");
+    let f2 = sse_a.next_frame().await.expect("disclosure.resolved");
+    assert_eq!(f1.event, "contribution.created");
+    assert_eq!(f2.event, "disclosure.resolved");
+    assert_eq!(
+        f2.data["payload"]["resumed_run_id"],
+        Value::Null,
+        "resumed_run_id must be null when no blocked BotRun exists"
+    );
+
+    // Case B: Failing DisclosureContinuationHook must NOT be silently swallowed.
+    let db_b = TempDb::new("dsc-hook-fail").await;
+    let auth_b = AuthState::from_bootstrap_secret(TEST_OWNER_SECRET, Mode::Synthetic);
+    let state_b = ServicesDisclosureState::new(
+        auth_b.clone(),
+        ServiceBindingStore::new(db_b.pool.clone(), PolicyMode::Synthetic),
+        DisclosureStore::new(db_b.pool.clone(), PolicyMode::Synthetic),
+        RevocationBus::new(),
+    )
+    .with_clock(fixed_clock(default_clock_dt()))
+    .with_disclosure_continuation_hook(Arc::new(FailingDisclosureHook));
+    let app_b = terminalq_api::routes::router(auth_b.clone())
+        .merge(rooms_router(RoomsLifecycleState::new(
+            auth_b,
+            RoomLifecycleStore::new(db_b.pool.clone()),
+        )))
+        .merge(services_disclosure_router(state_b.clone()));
+    let cookie_b = bootstrap_owner_cookie(&app_b).await;
+
+    let (st, _, created_room_b) = send_json(
+        &app_b,
+        Method::POST,
+        "/api/v1/rooms",
+        Some(&cookie_b),
+        Some(json!({
+            "title": "Hook Fail Room",
+            "profile": "general",
+            "room_kind": "persistent",
+            "idempotency_key": "idem-room-dsc-hookfail-01"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let room_id_b = RoomId::parse(created_room_b["room"]["room_id"].as_str().unwrap()).unwrap();
+
+    let caller_b = vigil_bot_caller("bot_vigil", "bot_vigil", room_id_b.as_str(), "run_hook_01");
+    let prop_b = state_b
+        .disclosure_store()
+        .create_proposal(
+            &caller_b,
+            CreateDisclosureProposalRequest {
+                disclosure_id: "dsc_hookfail_01".to_owned(),
+                requester_bot_id: "bot_vigil".to_owned(),
+                requester_display_name: "Vigil".to_owned(),
+                source_binding_id: None,
+                source_run_id: "run_hook_01".to_owned(),
+                destination_room_id: room_id_b.clone(),
+                audience_scope: DisclosureAudienceScope::RoomMembers,
+                proposed_summary: summary.to_owned(),
+                non_recallable_notice: None,
+                processing_destination: None,
+                expires_at: FIXED_EXPIRES.to_owned(),
+                now: FIXED_NOW.to_owned(),
+                timestamp_epoch_ms: 1_780_315_200_000,
+            },
+        )
+        .await
+        .expect("create hook fail proposal");
+
+    let (st_fail, _, body_fail) = send_json(
+        &app_b,
+        Method::POST,
+        "/api/v1/me/disclosures/dsc_hookfail_01/decide",
+        Some(&cookie_b),
+        Some(json!({
+            "decision": "approve_once",
+            "expected_revision": 1,
+            "expected_content_sha256": sha,
+            "expected_destination_room_id": room_id_b.as_str(),
+            "expected_audience_scope": "room_members",
+            "expected_policy_version": prop_b.proposal.policy_version,
+            "acknowledge_non_recallable": true
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_fail,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "failing disclosure continuation hook must surface error, got {body_fail}"
+    );
+}
+
+/// F-006: Explicit `deny` succeeds even after the backing `ServiceBinding` is revoked,
+/// while `approve` still fails closed with HTTP 409 (`approval_revoked`).
+#[tokio::test]
+async fn explicit_deny_succeeds_after_service_binding_revocation() {
+    let db = TempDb::new("deny-after-revoke").await;
+    let auth = AuthState::from_bootstrap_secret(TEST_OWNER_SECRET, Mode::Synthetic);
+    let resumer = ApprovalAutoResumer::new(
+        ApprovalStore::new(db.pool.clone()),
+        EventStore::new(db.pool.clone()),
+    )
+    .with_executor(Arc::new(DefaultSyntheticApprovalExecutor));
+    let app = terminalq_api::routes::router(auth.clone())
+        .merge(rooms_router(RoomsLifecycleState::new(
+            auth.clone(),
+            RoomLifecycleStore::new(db.pool.clone()),
+        )))
+        .merge(runtime_approval_router(
+            RuntimeApprovalRoutesState::new(auth, Some(db.pool.clone()))
+                .with_clock(fixed_clock(default_clock_dt()))
+                .with_auto_resumer(resumer),
+        ));
+    let cookie = bootstrap_owner_cookie(&app).await;
+
+    let service_store = ServiceBindingStore::new(db.pool.clone(), PolicyMode::Synthetic);
+    let owner_caller = {
+        let p = PolicyService::new(PolicyMode::Synthetic);
+        let pr = Principal::new(
+            PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).unwrap(),
+            PrincipalKind::Human,
+            "Demo Owner",
+        )
+        .unwrap();
+        p.resolve_caller(CallerResolutionInput {
+            authenticated_session: Some(
+                CallerIdentity::authenticated_human(pr, "ses_owner", PrincipalRole::Owner).unwrap(),
+            ),
+            client_supplied_principal_ids: &[],
+            surface: ProtectedSurface::Rest,
+            operation: OperationKind::Write,
+            policy_revision: Revision::new(1).unwrap(),
+            timestamp_epoch_ms: 1_780_315_200_000,
+        })
+        .unwrap()
+        .0
+    };
+    let connected = service_store
+        .connect(
+            &owner_caller,
+            ConnectServiceBindingRequest {
+                binding_id: "bnd_deny_after_rev".to_owned(),
+                provider: ServiceProviderKind::Portfolio,
+                account_ref: "acct_deny_01".to_owned(),
+                account_label: "Deny Test Brokerage".to_owned(),
+                granted_scopes: vec!["portfolio:positions:read".to_owned()],
+                vault_ref: "vlt_deny_01".to_owned(),
+                vault_status: VaultStatus::Available,
+                processing_policy: None,
+                expires_at: None,
+                now: FIXED_NOW.to_owned(),
+                timestamp_epoch_ms: 1_780_315_200_000,
+            },
+        )
+        .await
+        .expect("connect binding");
+
+    let ctx = seed_room_turn_and_pending_approval(
+        &db.pool,
+        &app,
+        &cookie,
+        "denyrev",
+        &connected.binding_id,
+    )
+    .await;
+
+    service_store
+        .revoke(
+            &owner_caller,
+            &connected.binding_id,
+            RevokeServiceBindingRequest {
+                expected_revision: Revision::new(connected.revision).unwrap(),
+                reason: Some("Owner disconnected brokerage".to_owned()),
+                now: "2026-06-01T12:00:02Z".to_owned(),
+                timestamp_epoch_ms: 1_780_315_202_000,
+            },
+        )
+        .await
+        .expect("revoke binding");
+
+    let path = format!("/api/v1/me/approvals/{}/decision", ctx.approval_id);
+    // Approve fails closed with 409 approval_revoked.
+    let (st_appr, _, appr_body) = send_json(
+        &app,
+        Method::POST,
+        &path,
+        Some(&cookie),
+        Some(json!({
+            "decision": "approve",
+            "expected_policy_revision": 1,
+            "expected_canonical_args_digest": DIGEST_A,
+            "idempotency_key": "idem_approve_revoked_01"
+        })),
+    )
+    .await;
+    assert_eq!(st_appr, StatusCode::CONFLICT, "appr_body={appr_body}");
+    assert_eq!(appr_body["code"], json!("approval_revoked"));
+
+    // Explicit deny succeeds with 200 and publishes zero follow-up contributions.
+    let (st_deny, _, deny_body) = send_json(
+        &app,
+        Method::POST,
+        &path,
+        Some(&cookie),
+        Some(json!({
+            "decision": "deny",
+            "expected_policy_revision": 1,
+            "expected_canonical_args_digest": DIGEST_A,
+            "note": "Closing pending request after disconnect.",
+            "idempotency_key": "idem_deny_revoked_01"
+        })),
+    )
+    .await;
+    assert_eq!(st_deny, StatusCode::OK, "deny_body={deny_body}");
+    assert_eq!(deny_body["approval"]["status"], json!("denied"));
+    assert_eq!(deny_body["published_contribution_id"], Value::Null);
+    assert_eq!(deny_body["resumed_run_id"], Value::Null);
 }

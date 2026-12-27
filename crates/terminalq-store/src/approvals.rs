@@ -576,6 +576,27 @@ impl ConsumeApprovalCommand {
     }
 }
 
+/// Verified preflight snapshot captured before invoking an approval continuation
+/// executor (`F-003`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalResumePreflight {
+    pub approval_id: ApprovalId,
+    pub room_id: RoomId,
+    pub turn_id: String,
+    pub run_id: String,
+    pub execution_generation: ExecutionGeneration,
+    pub service_binding_id: Option<String>,
+}
+
+/// Committed durable event range recorded when a background continuation fails
+/// after the HTTP inline wait elapsed (`F-002`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundFailureReceipt {
+    pub room_id: RoomId,
+    pub first_event_sequence: i64,
+    pub last_event_sequence: i64,
+}
+
 /// Atomic single-use approval consumption plus reply-linked main-chat
 /// follow-up contribution publication command (`terminalq-09-runtime-live-wiring:T907`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -725,32 +746,14 @@ impl ApprovalStore {
         Ok(room_run_status.as_deref() == Some("awaiting_approval"))
     }
 
-    /// Looks up an already-published main-chat follow-up contribution for an
-    /// approval (used on idempotent replays), checking both `room_messages`
-    /// and committed `approval.resolved` durable events.
+    /// Looks up an already-published main-chat follow-up contribution strictly
+    /// scoped to `approval_id` from committed `approval.resolved` durable events
+    /// (`F-005`), never falling back to unscoped `room_messages` queries.
     pub async fn find_published_followup_contribution(
         &self,
         room_id: &RoomId,
         approval_id: &str,
-        turn_id: &str,
-        run_id: &str,
     ) -> Result<Option<String>, ApprovalStoreError> {
-        let contribution_id: Option<String> = sqlx::query_scalar(
-            "SELECT contribution_id
-             FROM room_messages
-             WHERE room_id = ? AND turn_id = ? AND bot_run_id = ?
-               AND contribution_kind IN ('dispatch', 'synthesis')
-             ORDER BY message_order DESC
-             LIMIT 1",
-        )
-        .bind(room_id.as_str())
-        .bind(turn_id)
-        .bind(run_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        if contribution_id.is_some() {
-            return Ok(contribution_id);
-        }
         let payload_json: Option<String> = sqlx::query_scalar(
             "SELECT payload_json
              FROM durable_events
@@ -773,6 +776,250 @@ impl ApprovalStore {
             }
         }
         Ok(None)
+    }
+
+    /// Re-verifies approval, run awaiting state, bot/tool/membership, and live
+    /// service-binding invariants BEFORE invoking any continuation executor,
+    /// returning the exact `execution_generation` and optional `service_binding_id`
+    /// to pin on atomic consumption (`F-003`). Returns `Ok(None)` when the owning
+    /// run is not awaiting approval.
+    pub async fn prepare_approval_resume_preflight(
+        &self,
+        approval_id: &ApprovalId,
+        expected_owner: &PrincipalId,
+        occurred_at: &str,
+    ) -> Result<Option<ApprovalResumePreflight>, ApprovalStoreError> {
+        let (occurred_dt, _) = parse_rfc3339_utc_epoch_ms(occurred_at, "occurred_at")
+            .map_err(|err| ApprovalStoreError::Validation(vec![err]))?;
+        let mut conn = self.pool.acquire().await?;
+
+        let Some(row) = load_approval_row_opt_tx(&mut conn, approval_id).await? else {
+            return Err(ApprovalStoreError::NotFound(format!(
+                "approval {approval_id} not found"
+            )));
+        };
+
+        match principal_kind_tx(&mut conn, expected_owner)
+            .await?
+            .as_deref()
+        {
+            Some("human") => {}
+            Some("bot") => {
+                return Err(ApprovalStoreError::Forbidden {
+                    reason: ApprovalRejectionReason::BotSelfApprovalForbidden,
+                    detail: "bot principals cannot own or authorize approvals".to_owned(),
+                });
+            }
+            Some(_) => return Err(ApprovalStoreError::CorruptData("unknown principal kind")),
+            None => {
+                return Err(ApprovalStoreError::NotFound(format!(
+                    "expected owner principal {expected_owner} not found"
+                )));
+            }
+        }
+
+        if row.owner_principal_id != expected_owner.as_str() {
+            return Err(ApprovalStoreError::Forbidden {
+                reason: ApprovalRejectionReason::AuthorizerNotHumanOwner,
+                detail: "expected owner does not match approval owner".to_owned(),
+            });
+        }
+
+        let status = parse_approval_status(&row.status)
+            .ok_or(ApprovalStoreError::CorruptData("unknown approval status"))?;
+        if status == ApprovalStatus::Consumed || row.uses_consumed >= row.max_uses {
+            return Err(ApprovalStoreError::Conflict {
+                code: RuntimeConflictCode::AllowanceExhausted,
+                reason: ApprovalRejectionReason::AllowanceExhausted,
+                detail: format!("single-use approval {approval_id} already consumed"),
+            });
+        }
+        if status != ApprovalStatus::Approved {
+            let reason = match status {
+                ApprovalStatus::Pending => ApprovalRejectionReason::NotPending,
+                ApprovalStatus::Denied => ApprovalRejectionReason::AlreadyDenied,
+                ApprovalStatus::Cancelled => ApprovalRejectionReason::Cancelled,
+                ApprovalStatus::Expired => ApprovalRejectionReason::Expired,
+                ApprovalStatus::Consumed | ApprovalStatus::Approved => unreachable!(),
+            };
+            return Err(ApprovalStoreError::Conflict {
+                code: reason.conflict_code(),
+                reason,
+                detail: format!("approval {approval_id} is not approved (status: {status})"),
+            });
+        }
+
+        let (expires_dt, _) = parse_rfc3339_utc_epoch_ms(&row.expires_at, "expires_at")
+            .map_err(|_| ApprovalStoreError::CorruptData("corrupt approval expires_at"))?;
+        if occurred_dt >= expires_dt {
+            return Err(ApprovalStoreError::Conflict {
+                code: RuntimeConflictCode::ApprovalExpired,
+                reason: ApprovalRejectionReason::Expired,
+                detail: format!("approval {approval_id} expired at {}", row.expires_at),
+            });
+        }
+
+        let room_id = RoomId::parse(&row.room_id)
+            .map_err(|_| ApprovalStoreError::CorruptData("corrupt approval room_id"))?;
+        let bot_id = BotId::parse(&row.requester_bot_id)
+            .map_err(|_| ApprovalStoreError::CorruptData("corrupt approval bot_id"))?;
+        let stored_policy_rev = Revision::from_i64(row.policy_revision)
+            .map_err(|_| ApprovalStoreError::CorruptData("corrupt approval policy_revision"))?;
+
+        let run_row: Option<(String, i64)> = sqlx::query_as(
+            "SELECT status, execution_generation
+             FROM bot_runs
+             WHERE run_id = ? AND turn_id = ? AND room_id = ?",
+        )
+        .bind(&row.run_id)
+        .bind(&row.turn_id)
+        .bind(&row.room_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((run_status, run_generation)) = run_row else {
+            return Ok(None);
+        };
+        let room_run_status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM room_bot_runs WHERE run_id = ? AND room_id = ?")
+                .bind(&row.run_id)
+                .bind(&row.room_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let is_awaiting = run_status == "awaiting_approval"
+            || room_run_status.as_deref() == Some("awaiting_approval");
+        if !is_awaiting {
+            return Ok(None);
+        }
+
+        let bot_status: String = sqlx::query_scalar("SELECT status FROM bots WHERE bot_id = ?")
+            .bind(&row.requester_bot_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        if bot_status != "active" {
+            return Err(ApprovalStoreError::Conflict {
+                code: RuntimeConflictCode::BotDisabled,
+                reason: ApprovalRejectionReason::BotDisabled,
+                detail: format!("bot {} is disabled", row.requester_bot_id),
+            });
+        }
+
+        let manifest_status: String = sqlx::query_scalar(
+            "SELECT status FROM tool_manifests WHERE tool_id = ? AND version = ?",
+        )
+        .bind(&row.tool_id)
+        .bind(&row.tool_version)
+        .fetch_one(&mut *conn)
+        .await?;
+        if manifest_status != "enabled" {
+            return Err(ApprovalStoreError::Conflict {
+                code: RuntimeConflictCode::ToolDisabled,
+                reason: ApprovalRejectionReason::ToolDisabled,
+                detail: format!("tool {}@{} is disabled", row.tool_id, row.tool_version),
+            });
+        }
+
+        if let Some(grant) = load_room_grant_tx(&mut conn, &room_id, &bot_id)
+            .await
+            .map_err(|_| ApprovalStoreError::CorruptData("failed to load room grant"))?
+        {
+            if grant.policy_revision != stored_policy_rev.get() {
+                return Err(ApprovalStoreError::Conflict {
+                    code: RuntimeConflictCode::StalePolicyRevision,
+                    reason: ApprovalRejectionReason::StalePolicyRevision,
+                    detail: "room grant policy_revision changed".to_owned(),
+                });
+            }
+        }
+
+        if !is_active_room_member_tx(&mut conn, &row.room_id, &row.acting_principal_id).await? {
+            return Err(ApprovalStoreError::Conflict {
+                code: RuntimeConflictCode::ApprovalRevoked,
+                reason: ApprovalRejectionReason::MembershipRevoked,
+                detail: "acting principal is no longer an active member of the room".to_owned(),
+            });
+        }
+
+        let binding_state: Option<(String, String)> = sqlx::query_as(
+            "SELECT status, vault_status FROM service_bindings WHERE binding_id = ?",
+        )
+        .bind(&row.target_resource_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let service_binding_id = match binding_state {
+            Some((sb_status, sb_vault_status)) => {
+                if sb_status != "connected" || sb_vault_status != "available" {
+                    return Err(ApprovalStoreError::Conflict {
+                        code: RuntimeConflictCode::ApprovalRevoked,
+                        reason: ApprovalRejectionReason::ServiceRevoked,
+                        detail: format!(
+                            "service binding {} is not connected/available (status={sb_status}, vault={sb_vault_status})",
+                            row.target_resource_id
+                        ),
+                    });
+                }
+                Some(row.target_resource_id.clone())
+            }
+            None => None,
+        };
+
+        let tc_row: Option<(String, i64, i64)> = sqlx::query_as(
+            "SELECT status, execution_generation, post_revocation_redacted
+             FROM tool_calls
+             WHERE tool_call_id = ? AND run_id = ? AND room_id = ?",
+        )
+        .bind(&row.tool_call_id)
+        .bind(&row.run_id)
+        .bind(&row.room_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((tc_status, tc_generation, tc_redacted)) = tc_row else {
+            return Err(ApprovalStoreError::NotFound(format!(
+                "tool call {} not found",
+                row.tool_call_id
+            )));
+        };
+        if tc_redacted != 0 {
+            return Err(ApprovalStoreError::Conflict {
+                code: RuntimeConflictCode::ApprovalRevoked,
+                reason: ApprovalRejectionReason::Revoked,
+                detail: "linked tool call has been redacted after revocation".to_owned(),
+            });
+        }
+        if tc_generation != run_generation {
+            return Err(ApprovalStoreError::Conflict {
+                code: RuntimeConflictCode::StaleExecutionGeneration,
+                reason: ApprovalRejectionReason::StaleExecutionGeneration,
+                detail: "linked tool call execution_generation does not match active bot run"
+                    .to_owned(),
+            });
+        }
+        if !matches!(
+            tc_status.as_str(),
+            "requested" | "awaiting_approval" | "authorized" | "running"
+        ) {
+            return Err(ApprovalStoreError::Conflict {
+                code: RuntimeConflictCode::ApprovalCancelled,
+                reason: ApprovalRejectionReason::ToolCallNotActive,
+                detail: format!(
+                    "linked tool call {} is in status {tc_status}",
+                    row.tool_call_id
+                ),
+            });
+        }
+
+        let generation_u64 = u64::try_from(run_generation)
+            .map_err(|_| ApprovalStoreError::CorruptData("negative execution_generation"))?;
+        let execution_generation = ExecutionGeneration::new(generation_u64)
+            .map_err(|_| ApprovalStoreError::CorruptData("invalid execution_generation"))?;
+
+        Ok(Some(ApprovalResumePreflight {
+            approval_id: approval_id.clone(),
+            room_id,
+            turn_id: row.turn_id,
+            run_id: row.run_id,
+            execution_generation,
+            service_binding_id,
+        }))
     }
 
     /// Returns the latest committed durable event sequence for `room_id`.
@@ -1782,41 +2029,39 @@ impl ApprovalStore {
             });
         }
 
-        // Fail closed with HTTP 409 if the referenced ServiceBinding was revoked
-        // or became unavailable while the approval was pending.
-        let binding_state: Option<(String, String)> = sqlx::query_as(
-            "SELECT status, vault_status FROM service_bindings WHERE binding_id = ?",
-        )
-        .bind(&row.target_resource_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some((sb_status, sb_vault_status)) = binding_state {
-            if sb_status != "connected" || sb_vault_status != "available" {
-                record_approval_rejection_audit_tx(
-                    &mut tx,
-                    &row,
-                    &cmd.authorizer_principal_id,
-                    Some(&cmd.authorizer_principal_id),
-                    RuntimePolicyDecision::Deny,
-                    ApprovalRejectionReason::ServiceRevoked,
-                    "Approval decision rejected because backing personal service binding was revoked or unavailable.",
-                    &cmd.decided_at,
-                )
-                .await?;
-                tx.commit().await?;
-                return Err(ApprovalStoreError::Conflict {
-                    code: RuntimeConflictCode::ApprovalRevoked,
-                    reason: ApprovalRejectionReason::ServiceRevoked,
-                    detail: format!(
-                        "service binding {} is not connected/available (status={sb_status}, vault={sb_vault_status})",
-                        row.target_resource_id
-                    ),
-                });
-            }
-        }
-
-        // Verify bot is active and tool manifest is enabled when approving.
+        // Verify backing service binding, active bot, and enabled tool manifest when approving
+        // (explicit `deny` remains allowed even after revoking a service binding, F-006).
         if cmd.decision == ApprovalDecisionKind::Approve {
+            let binding_state: Option<(String, String)> = sqlx::query_as(
+                "SELECT status, vault_status FROM service_bindings WHERE binding_id = ?",
+            )
+            .bind(&row.target_resource_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((sb_status, sb_vault_status)) = binding_state {
+                if sb_status != "connected" || sb_vault_status != "available" {
+                    record_approval_rejection_audit_tx(
+                        &mut tx,
+                        &row,
+                        &cmd.authorizer_principal_id,
+                        Some(&cmd.authorizer_principal_id),
+                        RuntimePolicyDecision::Deny,
+                        ApprovalRejectionReason::ServiceRevoked,
+                        "Approval decision rejected because backing personal service binding was revoked or unavailable.",
+                        &cmd.decided_at,
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    return Err(ApprovalStoreError::Conflict {
+                        code: RuntimeConflictCode::ApprovalRevoked,
+                        reason: ApprovalRejectionReason::ServiceRevoked,
+                        detail: format!(
+                            "service binding {} is not connected/available (status={sb_status}, vault={sb_vault_status})",
+                            row.target_resource_id
+                        ),
+                    });
+                }
+            }
             let bot_status: String = sqlx::query_scalar("SELECT status FROM bots WHERE bot_id = ?")
                 .bind(&row.requester_bot_id)
                 .fetch_one(&mut *tx)
@@ -2860,14 +3105,19 @@ impl ApprovalStore {
         let stored_policy_rev = Revision::from_i64(row.policy_revision)
             .map_err(|_| ApprovalStoreError::CorruptData("corrupt approval policy_revision"))?;
 
-        let (run_status, run_rev, run_generation, bot_principal_str, run_started_at): (
-            String,
-            i64,
-            i64,
-            String,
-            Option<String>,
-        ) = sqlx::query_as(
-            "SELECT status, revision, execution_generation, bot_principal_id, started_at
+        type ActiveBotRunRow = (String, i64, i64, i64, String, String, i64, Option<String>);
+        let (
+            run_status,
+            run_rev,
+            run_generation,
+            run_bot_version,
+            bot_principal_str,
+            run_execution_mode,
+            run_has_uncertain,
+            run_started_at,
+        ): ActiveBotRunRow = sqlx::query_as(
+            "SELECT status, revision, execution_generation, bot_version, bot_principal_id,
+                    execution_mode, has_uncertain_external_effect, started_at
              FROM bot_runs
              WHERE run_id = ? AND turn_id = ? AND room_id = ?",
         )
@@ -3426,15 +3676,16 @@ impl ApprovalStore {
         )
         .await?;
 
-        // 8. Transition owning bot_runs (stepping through `running` per monotonic trigger)
-        //    and optional room_bot_runs row to `completed`.
+        // 8. Transition owning bot_runs (stepping through `running` per monotonic trigger),
+        //    check `rows_affected() == 1` on every step, emit `botrun.status`, and update
+        //    optional `room_bot_runs` row to `completed` (`F-007`).
         let mut current_run_rev = run_rev;
         if run_status != "running" {
             let running_rev = current_run_rev
                 .checked_add(1)
                 .ok_or(ApprovalStoreError::CorruptData("bot run revision overflow"))?;
             let started_at_val = run_started_at.as_deref().unwrap_or(&cmd.occurred_at);
-            sqlx::query(
+            let run_step = sqlx::query(
                 "UPDATE bot_runs
                  SET status = 'running',
                      revision = ?,
@@ -3449,25 +3700,71 @@ impl ApprovalStore {
             .bind(current_run_rev)
             .execute(&mut *tx)
             .await?;
+            if run_step.rows_affected() != 1 {
+                return Err(ApprovalStoreError::Conflict {
+                    code: RuntimeConflictCode::StaleRevision,
+                    reason: ApprovalRejectionReason::StaleRevision,
+                    detail: "bot run changed concurrently while resuming from approval".to_owned(),
+                });
+            }
             current_run_rev = running_rev;
         }
         let completed_run_rev = current_run_rev
             .checked_add(1)
             .ok_or(ApprovalStoreError::CorruptData("bot run revision overflow"))?;
-        sqlx::query(
+        let completed_step = sqlx::query(
             "UPDATE bot_runs
              SET status = 'completed',
                  revision = ?,
+                 contribution_id = ?,
                  completed_at = ?,
                  updated_at = ?
              WHERE run_id = ? AND revision = ?",
         )
         .bind(completed_run_rev)
+        .bind(&contribution_id)
         .bind(&cmd.occurred_at)
         .bind(&cmd.occurred_at)
         .bind(&row.run_id)
         .bind(current_run_rev)
         .execute(&mut *tx)
+        .await?;
+        if completed_step.rows_affected() != 1 {
+            return Err(ApprovalStoreError::Conflict {
+                code: RuntimeConflictCode::StaleRevision,
+                reason: ApprovalRejectionReason::StaleRevision,
+                detail: "bot run changed concurrently while completing after approval".to_owned(),
+            });
+        }
+
+        let completed_run_rev_typed = Revision::from_i64(completed_run_rev)
+            .map_err(|_| ApprovalStoreError::CorruptData("invalid bot run revision"))?;
+        let botrun_payload = json!({
+            "run_id": &row.run_id,
+            "turn_id": &row.turn_id,
+            "bot_id": &row.requester_bot_id,
+            "bot_version": u64::try_from(run_bot_version)
+                .map_err(|_| ApprovalStoreError::CorruptData("invalid bot_version"))?,
+            "status": "completed",
+            "revision": completed_run_rev_typed.get(),
+            "execution_generation": u64::try_from(run_generation)
+                .map_err(|_| ApprovalStoreError::CorruptData("invalid execution_generation"))?,
+            "execution_mode": run_execution_mode,
+            "has_uncertain_external_effect": run_has_uncertain != 0,
+            "contribution_id": &contribution_id,
+            "failure_code": serde_json::Value::Null,
+        });
+        append_validated_runtime_event_tx(
+            &mut tx,
+            &room_id,
+            "botrun.status",
+            &row.run_id,
+            completed_run_rev_typed,
+            EventCauseKind::System,
+            Some(&bot_principal_id),
+            &cmd.occurred_at,
+            &botrun_payload,
+        )
         .await?;
 
         sqlx::query(
@@ -3545,6 +3842,304 @@ impl ApprovalStore {
             first_event_sequence,
             last_event_sequence,
         })
+    }
+
+    /// Records a redacted runtime audit record when an inline continuation
+    /// fails before consumption, preserving `status = 'approved'` (`uses_consumed = 0`)
+    /// so an idempotent retry can recover (`F-002`).
+    pub async fn record_inline_continuation_failure_audit(
+        &self,
+        approval_id: &ApprovalId,
+        expected_owner: &PrincipalId,
+        outcome_code: &str,
+        summary: &str,
+        occurred_at: &str,
+    ) -> Result<(), ApprovalStoreError> {
+        let _ = parse_rfc3339_utc_epoch_ms(occurred_at, "occurred_at")
+            .map_err(|err| ApprovalStoreError::Validation(vec![err]))?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(row) = load_approval_row_opt_tx(&mut tx, approval_id).await? else {
+            return Ok(());
+        };
+        let acting_pid = PrincipalId::parse(&row.acting_principal_id)
+            .map_err(|_| ApprovalStoreError::CorruptData("corrupt acting_principal_id"))?;
+        append_approval_audit_tx(
+            &mut tx,
+            &row,
+            &acting_pid,
+            Some(expected_owner),
+            RuntimeAuditActionKind::RunTransitioned,
+            RuntimePolicyDecision::FailClosed,
+            outcome_code,
+            summary,
+            occurred_at,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Atomically settles a failed background continuation (after the HTTP inline
+    /// wait has elapsed) so the approval is never stranded unconsumed and errors
+    /// never vanish silently (`F-002`, `F-007`):
+    /// - Transitions `approvals` `approved -> cancelled` (`uses_consumed = 0`) + emits `approval.resolved`
+    /// - Transitions active `tool_calls` -> `failed` + emits `toolcall.status`
+    /// - Transitions active `bot_runs` -> `failed` (with `rows_affected() == 1`) + emits `botrun.status`
+    /// - Transitions optional `room_bot_runs` -> `failed`
+    /// - Appends a redacted runtime audit entry.
+    pub async fn fail_approval_continuation_in_background(
+        &self,
+        approval_id: &ApprovalId,
+        expected_owner: &PrincipalId,
+        failure_code: &str,
+        failure_detail: &str,
+        occurred_at: &str,
+    ) -> Result<Option<BackgroundFailureReceipt>, ApprovalStoreError> {
+        let _ = parse_rfc3339_utc_epoch_ms(occurred_at, "occurred_at")
+            .map_err(|err| ApprovalStoreError::Validation(vec![err]))?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(row) = load_approval_row_opt_tx(&mut tx, approval_id).await? else {
+            return Ok(None);
+        };
+        if row.status != "approved" || row.uses_consumed != 0 {
+            return Ok(None);
+        }
+
+        let room_id = RoomId::parse(&row.room_id)
+            .map_err(|_| ApprovalStoreError::CorruptData("corrupt approval room_id"))?;
+        let acting_pid = PrincipalId::parse(&row.acting_principal_id)
+            .map_err(|_| ApprovalStoreError::CorruptData("corrupt acting_principal_id"))?;
+        let stored_policy_rev = Revision::from_i64(row.policy_revision)
+            .map_err(|_| ApprovalStoreError::CorruptData("corrupt approval policy_revision"))?;
+        let current_rev = Revision::from_i64(row.revision)
+            .map_err(|_| ApprovalStoreError::CorruptData("invalid approval revision"))?;
+        let next_rev = current_rev
+            .checked_next()
+            .map_err(|_| ApprovalStoreError::CorruptData("approval revision overflow"))?;
+
+        let updated = sqlx::query(
+            "UPDATE approvals
+             SET status = 'cancelled',
+                 revision = ?,
+                 updated_at = ?
+             WHERE approval_id = ?
+               AND status = 'approved'
+               AND uses_consumed = 0
+               AND revision = ?",
+        )
+        .bind(next_rev.as_i64())
+        .bind(occurred_at)
+        .bind(approval_id.as_str())
+        .bind(current_rev.as_i64())
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Ok(None);
+        }
+
+        let resolved_payload = json!({
+            "approval_id": &row.approval_id,
+            "run_id": &row.run_id,
+            "tool_call_id": &row.tool_call_id,
+            "status": "cancelled",
+            "revision": next_rev.get(),
+            "policy_revision": stored_policy_rev.get(),
+            "uses_consumed": 0,
+            "authorizer_principal_id": row.authorizer_principal_id.as_deref(),
+            "decision": row.decision.as_deref(),
+            "resolved_at": occurred_at,
+            "resumed_run_id": serde_json::Value::Null,
+            "published_contribution_id": serde_json::Value::Null,
+        });
+        let (_resolved_id, first_event_sequence) = append_validated_runtime_event_tx(
+            &mut tx,
+            &room_id,
+            "approval.resolved",
+            &row.approval_id,
+            next_rev,
+            EventCauseKind::System,
+            Some(&acting_pid),
+            occurred_at,
+            &resolved_payload,
+        )
+        .await?;
+        let mut last_event_sequence = first_event_sequence;
+
+        if let Some(tc_seq) = transition_linked_tool_call_terminal_tx(
+            &mut tx,
+            &room_id,
+            &row.tool_call_id,
+            "failed",
+            "Auto-resumed tool continuation failed in background.",
+            Some(&acting_pid),
+            occurred_at,
+        )
+        .await?
+        {
+            last_event_sequence = tc_seq;
+        }
+
+        type ActiveFailRunRow = (String, i64, i64, i64, String, String, i64, Option<String>);
+        let run_opt: Option<ActiveFailRunRow> = sqlx::query_as(
+            "SELECT status, revision, execution_generation, bot_version, bot_principal_id,
+                    execution_mode, has_uncertain_external_effect, started_at
+             FROM bot_runs
+             WHERE run_id = ? AND turn_id = ? AND room_id = ?",
+        )
+        .bind(&row.run_id)
+        .bind(&row.turn_id)
+        .bind(&row.room_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((
+            run_status,
+            run_rev,
+            run_generation,
+            run_bot_version,
+            bot_principal_str,
+            run_execution_mode,
+            run_has_uncertain,
+            run_started_at,
+        )) = run_opt
+        {
+            if matches!(
+                run_status.as_str(),
+                "queued" | "running" | "awaiting_approval"
+            ) {
+                let mut current_run_rev = run_rev;
+                if run_status != "running" {
+                    let running_rev = current_run_rev
+                        .checked_add(1)
+                        .ok_or(ApprovalStoreError::CorruptData("bot run revision overflow"))?;
+                    let started_val = run_started_at.as_deref().unwrap_or(occurred_at);
+                    let step = sqlx::query(
+                        "UPDATE bot_runs
+                         SET status = 'running',
+                             revision = ?,
+                             started_at = ?,
+                             updated_at = ?
+                         WHERE run_id = ? AND revision = ?",
+                    )
+                    .bind(running_rev)
+                    .bind(started_val)
+                    .bind(occurred_at)
+                    .bind(&row.run_id)
+                    .bind(current_run_rev)
+                    .execute(&mut *tx)
+                    .await?;
+                    if step.rows_affected() != 1 {
+                        return Err(ApprovalStoreError::Conflict {
+                            code: RuntimeConflictCode::StaleRevision,
+                            reason: ApprovalRejectionReason::StaleRevision,
+                            detail: "bot run changed concurrently during background failure"
+                                .to_owned(),
+                        });
+                    }
+                    current_run_rev = running_rev;
+                }
+                let failed_run_rev = current_run_rev
+                    .checked_add(1)
+                    .ok_or(ApprovalStoreError::CorruptData("bot run revision overflow"))?;
+                let bounded_detail: String = failure_detail.chars().take(240).collect();
+                let fail_step = sqlx::query(
+                    "UPDATE bot_runs
+                     SET status = 'failed',
+                         revision = ?,
+                         failure_code = ?,
+                         failure_detail = ?,
+                         completed_at = ?,
+                         updated_at = ?
+                     WHERE run_id = ? AND revision = ?",
+                )
+                .bind(failed_run_rev)
+                .bind(failure_code)
+                .bind(&bounded_detail)
+                .bind(occurred_at)
+                .bind(occurred_at)
+                .bind(&row.run_id)
+                .bind(current_run_rev)
+                .execute(&mut *tx)
+                .await?;
+                if fail_step.rows_affected() != 1 {
+                    return Err(ApprovalStoreError::Conflict {
+                        code: RuntimeConflictCode::StaleRevision,
+                        reason: ApprovalRejectionReason::StaleRevision,
+                        detail: "bot run changed concurrently while failing after approval"
+                            .to_owned(),
+                    });
+                }
+
+                let failed_run_rev_typed = Revision::from_i64(failed_run_rev)
+                    .map_err(|_| ApprovalStoreError::CorruptData("invalid bot run revision"))?;
+                let bot_pid = PrincipalId::parse(&bot_principal_str)
+                    .map_err(|_| ApprovalStoreError::CorruptData("corrupt bot_principal_id"))?;
+                let botrun_payload = json!({
+                    "run_id": &row.run_id,
+                    "turn_id": &row.turn_id,
+                    "bot_id": &row.requester_bot_id,
+                    "bot_version": u64::try_from(run_bot_version)
+                        .map_err(|_| ApprovalStoreError::CorruptData("invalid bot_version"))?,
+                    "status": "failed",
+                    "revision": failed_run_rev_typed.get(),
+                    "execution_generation": u64::try_from(run_generation)
+                        .map_err(|_| ApprovalStoreError::CorruptData("invalid execution_generation"))?,
+                    "execution_mode": run_execution_mode,
+                    "has_uncertain_external_effect": run_has_uncertain != 0,
+                    "contribution_id": serde_json::Value::Null,
+                    "failure_code": failure_code,
+                });
+                let (_run_evt_id, run_seq) = append_validated_runtime_event_tx(
+                    &mut tx,
+                    &room_id,
+                    "botrun.status",
+                    &row.run_id,
+                    failed_run_rev_typed,
+                    EventCauseKind::System,
+                    Some(&bot_pid),
+                    occurred_at,
+                    &botrun_payload,
+                )
+                .await?;
+                last_event_sequence = run_seq;
+
+                sqlx::query(
+                    "UPDATE room_bot_runs
+                     SET status = 'failed',
+                         revision = revision + 1,
+                         queue_position = NULL,
+                         failure_reason = ?,
+                         completed_at = ?
+                     WHERE run_id = ? AND room_id = ?
+                       AND status IN ('queued', 'running', 'awaiting_approval')",
+                )
+                .bind(&bounded_detail)
+                .bind(occurred_at)
+                .bind(&row.run_id)
+                .bind(&row.room_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        append_approval_audit_tx(
+            &mut tx,
+            &row,
+            &acting_pid,
+            Some(expected_owner),
+            RuntimeAuditActionKind::RunTransitioned,
+            RuntimePolicyDecision::FailClosed,
+            failure_code,
+            "Background auto-resume continuation failed; approval cancelled and run marked failed.",
+            occurred_at,
+        )
+        .await?;
+
+        tx.commit().await?;
+        Ok(Some(BackgroundFailureReceipt {
+            room_id,
+            first_event_sequence,
+            last_event_sequence,
+        }))
     }
 }
 

@@ -69,7 +69,9 @@ use terminalq_domain::policy::{
     PrincipalRole, ProtectedSurface, ResolvedCaller,
 };
 use terminalq_domain::room::RoomId;
-use terminalq_runtime::approval_resume::{ApprovalAutoResumer, DisclosureContinuationHook};
+use terminalq_runtime::approval_resume::{
+    ApprovalAutoResumer, ApprovalResumeError, DisclosureContinuationHook, DisclosureResumeDispatch,
+};
 use terminalq_runtime::revocation_bus::{
     AccountRef, RevocationBus, RevocationError, ServiceBindingRegistration,
 };
@@ -2679,18 +2681,35 @@ async fn decide_disclosure(
         }
         state.sse.publish_authorized(&outcome.event);
 
-        if decision == DisclosureDecisionKind::ApproveOnce {
-            if let Ok(dest_room_id) = RoomId::parse(&outcome.result.disclosure.destination_room_id)
+        if decision == DisclosureDecisionKind::ApproveOnce
+            && (outcome.blocked_run_present || state.auto_resumer.has_disclosure_hook())
+        {
+            let Ok(dest_room_id) = RoomId::parse(&outcome.result.disclosure.destination_room_id)
+            else {
+                return routes::internal_problem(&instance);
+            };
+            match state
+                .auto_resumer
+                .trigger_disclosure_resume(
+                    &state.disclosure_store,
+                    &dest_room_id,
+                    &outcome.result.disclosure.source_run_id,
+                    outcome.result.published_contribution_id.as_deref(),
+                )
+                .await
             {
-                let _ = state
-                    .auto_resumer
-                    .trigger_disclosure_resume(
-                        &state.disclosure_store,
-                        &dest_room_id,
-                        &outcome.result.disclosure.source_run_id,
-                        outcome.result.published_contribution_id.as_deref(),
-                    )
-                    .await;
+                Ok(DisclosureResumeDispatch::CompletedInline { botrun_event, .. }) => {
+                    if let Some(ref evt) = botrun_event {
+                        state.sse.publish_authorized(evt);
+                    }
+                }
+                Ok(DisclosureResumeDispatch::InProgress { .. }) => {}
+                Err(ApprovalResumeError::DisclosureStore(err)) => {
+                    return disclosure_error_response(&instance, err, true);
+                }
+                Err(_) => {
+                    return routes::internal_problem(&instance);
+                }
             }
         }
     }

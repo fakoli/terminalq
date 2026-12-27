@@ -18,19 +18,19 @@
 #![forbid(unsafe_code)]
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use terminalq_domain::approval::ApprovalId;
-use terminalq_domain::bot_run::BotRunId;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::room::RoomId;
 use terminalq_store::approvals::{
     ApprovalRecord, ApprovalStore, ApprovalStoreError, ConsumeAndPublishApprovalFollowupCommand,
 };
-use terminalq_store::disclosures::{DisclosureStore, DisclosureStoreError};
+use terminalq_store::disclosures::{DisclosureStore, DisclosureStoreError, PrivacyDurableEvent};
 use terminalq_store::events::{DurableEvent, EventStore, EventStoreError};
 use tokio::sync::oneshot;
 
@@ -83,6 +83,10 @@ pub trait DisclosureContinuationHook: Send + Sync {
 /// live SSE subscribers.
 pub trait ApprovalEventSink: Send + Sync {
     fn publish_committed(&self, events: Vec<DurableEvent>);
+
+    /// Signals live subscribers on `room_id` to resynchronize from snapshot
+    /// when a post-commit durable event range read fails (`F-008`).
+    fn on_publish_error(&self, _room_id: &RoomId) {}
 }
 
 /// Deterministic local/synthetic follow-up executor used by default when no
@@ -150,12 +154,13 @@ pub enum ApprovalResumeDispatch {
 }
 
 /// Outcome of dispatching a disclosure `approve_once` auto-resume request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum DisclosureResumeDispatch {
     /// Blocked run resumption settled within `inline_wait`.
     CompletedInline {
         resumed_run_id: String,
         run_resumed: bool,
+        botrun_event: Option<PrivacyDurableEvent>,
     },
     /// Continuation exceeded `inline_wait` and continues in the background.
     InProgress { resumed_run_id: String },
@@ -216,6 +221,21 @@ impl From<EventStoreError> for ApprovalResumeError {
     }
 }
 
+/// RAII guard removing an `approval_id` from the in-flight deduplication set
+/// when a continuation task finishes, fails, or aborts (`F-002`).
+struct InFlightGuard {
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    approval_id: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.in_flight.lock() {
+            guard.remove(&self.approval_id);
+        }
+    }
+}
+
 /// Bounded-wait auto-resumer for `APPROVE ONCE` tool approvals and disclosure
 /// proposals (`D-C3`, `D001`).
 #[derive(Clone)]
@@ -224,10 +244,10 @@ pub struct ApprovalAutoResumer {
     event_store: EventStore,
     inline_wait: Duration,
     executor: Arc<dyn ApprovalContinuationExecutor>,
-    custom_executor: bool,
     disclosure_hook: Option<Arc<dyn DisclosureContinuationHook>>,
     event_sink: Option<Arc<dyn ApprovalEventSink>>,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
 }
 
 impl ApprovalAutoResumer {
@@ -239,10 +259,10 @@ impl ApprovalAutoResumer {
             event_store,
             inline_wait: DEFAULT_APPROVAL_RESUME_WAIT,
             executor: Arc::new(DefaultSyntheticApprovalExecutor),
-            custom_executor: false,
             disclosure_hook: None,
             event_sink: None,
             clock: Arc::new(|| DateTime::<Utc>::from(SystemTime::now())),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -256,7 +276,6 @@ impl ApprovalAutoResumer {
     /// deterministic fast/slow test executor).
     pub fn with_executor(mut self, executor: Arc<dyn ApprovalContinuationExecutor>) -> Self {
         self.executor = executor;
-        self.custom_executor = true;
         self
     }
 
@@ -264,6 +283,11 @@ impl ApprovalAutoResumer {
     pub fn with_disclosure_hook(mut self, hook: Arc<dyn DisclosureContinuationHook>) -> Self {
         self.disclosure_hook = Some(hook);
         self
+    }
+
+    /// Returns `true` if a custom [`DisclosureContinuationHook`] is configured.
+    pub fn has_disclosure_hook(&self) -> bool {
+        self.disclosure_hook.is_some()
     }
 
     /// Bridges post-commit durable events into live SSE subscribers.
@@ -305,28 +329,50 @@ impl ApprovalAutoResumer {
 
     /// Triggers automatic resumption for a freshly `approved` single-use tool
     /// approval and waits up to [`Self::inline_wait`] for atomic settlement.
+    ///
+    /// Always enforces `awaiting_approval` and preflight invariants before
+    /// invoking any continuation executor (`F-003`), deduplicates concurrent
+    /// retries per `approval_id` (`F-002`), and atomically settles background
+    /// failures rather than discarding errors (`F-002`).
     pub async fn trigger_approval_resume(
         &self,
         approval: &ApprovalRecord,
         owner_principal_id: &PrincipalId,
     ) -> Result<ApprovalResumeDispatch, ApprovalResumeError> {
-        let room_id = RoomId::parse(&approval.room_id)
-            .map_err(|_| ApprovalResumeError::InvalidIdentifier("approval.room_id"))?;
-        let run_id = BotRunId::parse(&approval.run_id)
-            .map_err(|_| ApprovalResumeError::InvalidIdentifier("approval.run_id"))?;
         let approval_id = ApprovalId::parse(&approval.approval_id)
             .map_err(|_| ApprovalResumeError::InvalidIdentifier("approval.approval_id"))?;
+        let now = (self.clock)().to_rfc3339_opts(SecondsFormat::Secs, true);
 
-        let awaiting = self
+        // Enforce preflight invariants BEFORE spawning or invoking any executor (F-003).
+        let Some(_preflight) = self
             .approval_store
-            .is_run_awaiting_approval(&room_id, &run_id)
-            .await?;
-        if !awaiting && !self.custom_executor {
+            .prepare_approval_resume_preflight(&approval_id, owner_principal_id, &now)
+            .await?
+        else {
             return Ok(ApprovalResumeDispatch::NotApplicable);
-        }
+        };
 
         let resumed_turn_id = approval.turn_id.clone();
         let resumed_run_id = approval.run_id.clone();
+
+        // Deduplicate concurrent retries for the same approval_id (F-002).
+        {
+            let mut guard = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if !guard.insert(approval.approval_id.clone()) {
+                return Ok(ApprovalResumeDispatch::InProgress {
+                    resumed_turn_id,
+                    resumed_run_id,
+                });
+            }
+        }
+        let in_flight_guard = InFlightGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            approval_id: approval.approval_id.clone(),
+        };
+
         let ctx = ApprovalResumeContext {
             approval: approval.clone(),
             owner_principal_id: owner_principal_id.clone(),
@@ -338,21 +384,82 @@ impl ApprovalAutoResumer {
         let event_sink = self.event_sink.clone();
         let clock = Arc::clone(&self.clock);
         let owner_for_task = owner_principal_id.clone();
+        let approval_id_for_task = approval_id.clone();
 
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
             let outcome = run_approval_continuation(
-                approval_store,
-                event_store,
+                approval_store.clone(),
+                event_store.clone(),
                 executor,
-                event_sink,
-                clock,
-                approval_id,
-                owner_for_task,
+                event_sink.clone(),
+                Arc::clone(&clock),
+                approval_id_for_task.clone(),
+                owner_for_task.clone(),
                 ctx,
             )
             .await;
-            let _ = tx.send(outcome);
+            match outcome {
+                Ok(completed) => {
+                    drop(in_flight_guard);
+                    let _ = tx.send(Ok(completed));
+                }
+                Err(err) => {
+                    let is_executor_err = matches!(err, ApprovalResumeError::Executor(_));
+                    let err_detail = err.to_string();
+                    let occurred_at = (clock)().to_rfc3339_opts(SecondsFormat::Secs, true);
+                    if !tx.is_closed() && is_executor_err {
+                        let _ = approval_store
+                            .record_inline_continuation_failure_audit(
+                                &approval_id_for_task,
+                                &owner_for_task,
+                                "approval_resume_failed",
+                                "Inline approval auto-resume continuation failed; approval remains retryable.",
+                                &occurred_at,
+                            )
+                            .await;
+                    }
+                    if !tx.is_closed() {
+                        drop(in_flight_guard);
+                        if tx.send(Err(err)).is_ok() {
+                            return;
+                        }
+                    } else {
+                        drop(in_flight_guard);
+                    }
+                    // HTTP inline wait already elapsed; atomically settle background
+                    // failure so no approval is stranded and errors never vanish silently (F-002).
+                    if let Ok(Some(receipt)) = approval_store
+                        .fail_approval_continuation_in_background(
+                            &approval_id_for_task,
+                            &owner_for_task,
+                            "approval_resume_failed",
+                            &err_detail,
+                            &occurred_at,
+                        )
+                        .await
+                    {
+                        if let Some(ref sink) = event_sink {
+                            match event_store
+                                .committed_range(
+                                    &receipt.room_id,
+                                    receipt.first_event_sequence,
+                                    receipt.last_event_sequence,
+                                )
+                                .await
+                            {
+                                Ok(events) if !events.is_empty() => {
+                                    sink.publish_committed(events);
+                                }
+                                Ok(_) => {}
+                                Err(_) => {
+                                    sink.on_publish_error(&receipt.room_id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         });
 
         match tokio::time::timeout(self.inline_wait, rx).await {
@@ -385,7 +492,7 @@ impl ApprovalAutoResumer {
 
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
-            let outcome: Result<bool, ApprovalResumeError> = async {
+            let outcome: Result<(bool, Option<PrivacyDurableEvent>), ApprovalResumeError> = async {
                 if let Some(ref continuation) = hook {
                     continuation
                         .on_approved(
@@ -396,7 +503,7 @@ impl ApprovalAutoResumer {
                         .await?;
                 }
                 let now = (clock)().to_rfc3339_opts(SecondsFormat::Secs, true);
-                let resumed = store
+                let result = store
                     .complete_blocked_run_after_disclosure(
                         &room_id_owned,
                         &source_run_owned,
@@ -404,17 +511,20 @@ impl ApprovalAutoResumer {
                         &now,
                     )
                     .await?;
-                Ok(resumed)
+                Ok(result)
             }
             .await;
             let _ = tx.send(outcome);
         });
 
         match tokio::time::timeout(self.inline_wait, rx).await {
-            Ok(Ok(Ok(run_resumed))) => Ok(DisclosureResumeDispatch::CompletedInline {
-                resumed_run_id: source_run_id.to_owned(),
-                run_resumed,
-            }),
+            Ok(Ok(Ok((run_resumed, botrun_event)))) => {
+                Ok(DisclosureResumeDispatch::CompletedInline {
+                    resumed_run_id: source_run_id.to_owned(),
+                    run_resumed,
+                    botrun_event,
+                })
+            }
             Ok(Ok(Err(err))) => Err(err),
             Ok(Err(_)) => Err(ApprovalResumeError::BackgroundTaskAborted),
             Err(_elapsed) => Ok(DisclosureResumeDispatch::InProgress {
@@ -435,6 +545,18 @@ async fn run_approval_continuation(
     owner_principal_id: PrincipalId,
     ctx: ApprovalResumeContext,
 ) -> Result<ApprovalResumeCompleted, ApprovalResumeError> {
+    // Re-validate approval, awaiting run state, execution_generation, and live
+    // service_binding invariants immediately before invoking executor (F-003).
+    let preflight_at = (clock)().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let Some(preflight) = approval_store
+        .prepare_approval_resume_preflight(&approval_id, &owner_principal_id, &preflight_at)
+        .await?
+    else {
+        return Err(ApprovalResumeError::Executor(
+            "owning bot run is no longer awaiting approval".to_owned(),
+        ));
+    };
+
     let followup = executor.execute(ctx).await?;
     let occurred_at = (clock)().to_rfc3339_opts(SecondsFormat::Secs, true);
 
@@ -442,8 +564,8 @@ async fn run_approval_continuation(
         .consume_and_publish_followup(ConsumeAndPublishApprovalFollowupCommand {
             approval_id,
             expected_owner: owner_principal_id,
-            expected_execution_generation: None,
-            expected_service_binding_id: None,
+            expected_execution_generation: Some(preflight.execution_generation),
+            expected_service_binding_id: preflight.service_binding_id,
             contribution_kind: followup.contribution_kind,
             title: followup.title,
             summary: followup.summary,
@@ -453,17 +575,24 @@ async fn run_approval_continuation(
         })
         .await?;
 
-    // Publish committed durable events strictly AFTER SQLite commit.
+    // Publish committed durable events strictly AFTER SQLite commit; if reading
+    // committed_range fails, force subscriber resync instead of silently skipping (F-008).
     if let Some(ref sink) = event_sink {
-        let events = event_store
+        match event_store
             .committed_range(
                 &receipt.room_id,
                 receipt.first_event_sequence,
                 receipt.last_event_sequence,
             )
-            .await?;
-        if !events.is_empty() {
-            sink.publish_committed(events);
+            .await
+        {
+            Ok(events) if !events.is_empty() => {
+                sink.publish_committed(events);
+            }
+            Ok(_) => {}
+            Err(_) => {
+                sink.on_publish_error(&receipt.room_id);
+            }
         }
     }
 
@@ -494,7 +623,7 @@ mod tests {
         ToolVersion,
     };
     use terminalq_domain::bot_run::{
-        BotRunState, BudgetUsage, ExecutionGeneration, TurnBudget, TurnId,
+        BotRunId, BotRunState, BudgetUsage, ExecutionGeneration, TurnBudget, TurnId,
     };
     use terminalq_domain::ids::Revision;
     use terminalq_domain::room::ResourceId;
