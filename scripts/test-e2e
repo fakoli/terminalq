@@ -219,4 +219,19 @@ export TERMINALQ_E2E_MAIN_HOME="${tmp_root}/home-main"
 export TERMINALQ_E2E_RESTART_HOME="${restart_home}"
 export TERMINALQ_E2E_QUALIFICATION_HOME="${qual_home}"
 
-(cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test "$@")
+run_night_wire=1
+for arg in "$@"; do
+  case "${arg}" in
+    -c|--config|--config=*|*.spec.ts|*.spec.ts:*)
+      run_night_wire=0
+      break
+      ;;
+  esac
+done
+
+if [[ "${run_night_wire}" -eq 1 ]]; then
+  (cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test e2e/accessibility.spec.ts e2e/responsive-visual.spec.ts e2e/synthetic-journeys.spec.ts "$@")
+  (cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test -c e2e/night-wire.playwright.config.ts "$@")
+else
+  (cd "${repo_root}/apps/web" && ./node_modules/.bin/playwright test "$@")
+fi

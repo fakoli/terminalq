@@ -12,16 +12,16 @@ interception, and external network requests are strictly prohibited.
 
 ## Running the Qualification Suite
 
-Run the Night Wire typecheck, contrast-token verification, and browser parity
-and interaction suites from the repository root:
+Run the complete E2E qualification gate (both foundation qualification and the
+unmasked Night Wire v2 parity + live interactive suites) from the repository root:
 
 ```bash
 npm --prefix apps/web run typecheck
 npm --prefix apps/web test -- tests/nightwire/contrast-tokens.test.ts
-npm --prefix apps/web run test:e2e -- -c e2e/night-wire.playwright.config.ts e2e/night-wire-parity.spec.ts e2e/night-wire-interactions.spec.ts
+./scripts/test-e2e
 ```
 
-Or run Playwright directly from `apps/web/`:
+Or run the isolated Night Wire Playwright configuration directly:
 
 ```bash
 cd apps/web
@@ -43,9 +43,9 @@ with `apps/web/playwright.config.ts` or the foundation snapshots under
 | Surface | Path | Responsibility |
 | --- | --- | --- |
 | Playwright config & backend launcher | `apps/web/e2e/night-wire.playwright.config.ts` | Isolated config (`maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`, `trace: "off"`) plus real synthetic `tq` bootstrap helper. |
-| Visual parity, axe, reduced motion, reflow | `apps/web/e2e/night-wire-parity.spec.ts` | Computed token audit, local font verification, `1440×900` first-viewport checks, 4-viewport screenshot parity, `@axe-core/playwright` WCAG 2.2 AA, keyboard walkthrough, `prefers-reduced-motion: reduce`, and `320px` reflow. |
-| Live backend interactive journeys | `apps/web/e2e/night-wire-interactions.spec.ts` | Full `3×3` scenario × risk-band matrix, non-destructive re-briefing + history comparison, no-op mandate saves, book row prefill, presentation-only roster filter + `Escape`, `/` focus, `@agent` addressing, disclosures, full ledger toggle, and honest scope fallback. |
-| Committed baselines & manifest | `apps/web/e2e/night-wire-baselines/` | Four committed Chromium PNG baselines (`1440×900`, `1120×800`, `960×720`, `390×844`) and SHA-256 `manifest.json`. |
+| Visual parity, axe, reduced motion, reflow | `apps/web/e2e/night-wire-parity.spec.ts` | Unmasked fold-geometry and token audit (`masthead.y === 0`, hidden ready `#terminalq-runtime-status`, visible `PRIVACY [N]` drawer, collapsed `@desk` threads, 1-line mandate, 3 ledger rows `<= 900px`, mobile `<= 108px` composer & `>= 36px` touch targets), 5-state unmasked PNG baseline parity, `@axe-core/playwright` WCAG 2.2 AA, keyboard walkthrough, `prefers-reduced-motion: reduce`, and `320px` reflow. |
+| Live backend interactive journeys | `apps/web/e2e/night-wire-interactions.spec.ts` | Full `3×3` scenario × risk-band matrix, non-destructive re-briefing + row-aligned delta table, collapsed thread toggle preservation (`D001`), `D004` conditional auto-scroll jump pill, no-op mandate saves, book prefill, presentation-only roster filter + `Escape`, `/` focus, `@mention` autocomplete/preview, disclosures, full ledger toggle, honest scope fallback, and live multi-room creation + message send. |
+| Committed baselines & manifest | `apps/web/e2e/night-wire-baselines/` | Five unmasked Chromium PNG baselines (`1440×900` default, `1440×900` thread-expanded, `1440×900` privacy-drawer, `1120×800`, `390×844`) and SHA-256 `manifest.json` with zero masked selectors (`D003`). |
 | Token & contrast verification | `apps/web/tests/nightwire/contrast-tokens.test.ts` | Parses `docs/provenance/DESIGN.md` and `apps/web/src/nightwire/tokens.css`, verifies every foreground/background text pair meets `>= 4.5:1`, verifies flat geometry across all Night Wire CSS modules, and validates `manifest.json` against the PNGs on disk. |
 
 ## Visual Parity Viewports and Baseline Policy
@@ -54,30 +54,30 @@ All screenshot assertions pin `maxDiffPixelRatio: 0.005` (`<= 0.5%` perceptual
 pixel diff), `animations: "disabled"`, `caret: "hide"`, and
 `updateSnapshots: "none"`.
 
-| Viewport | Layout Contract | Committed Baseline |
+| State / Viewport | Layout Contract | Committed Unmasked Baseline |
 | --- | --- | --- |
-| `1440×900` | Three-column desktop (`236px \| minmax(0,1fr) \| 290px`), `46px` amber masthead (`#E89842`), `24px` Spectral lede, full first-viewport visibility (masthead, all 5 agents, question, lede, verdict strip, dissent line, start of first dispatch, ask zone, mandate, book + cap breach flag). | `apps/web/e2e/night-wire-baselines/night-wire-1440x900-chromium.png` |
+| `1440×900` (default) | Three-column desktop (`236px \| minmax(0,1fr) \| 290px`), flush `y = 0` `46px` `#E89842` masthead with visible `PRIVACY [N]`, hidden ready `#terminalq-runtime-status`, `DESK` / `ROOMS` / `+ NEW` rail, header `PINNED` jump pill, `24px` Spectral lede, default-collapsed `@desk` specialist thread bar above `askTop`, single-line mandate, book + cap flag, and all 3 ledger rows + toggle + disclaimer `<= 900px`. | `apps/web/e2e/night-wire-baselines/night-wire-1440x900-chromium.png` |
+| `1440×900` (thread-expanded) | Desktop `1440×900` with the `@desk` specialist thread expanded inline along the signature amber rail (`aria-expanded="true"`), exposing `MARA` source/query controls and `VIGIL` dissent. | `apps/web/e2e/night-wire-baselines/night-wire-1440x900-thread-expanded-chromium.png` |
+| `1440×900` (privacy-drawer) | Desktop `1440×900` with the room-scoped 4-tab `Privacy, Memory & Services` drawer (`SERVICES`, `MEMORY`, `ROOM PRIVACY`, `EXPORTS & PURGE`) open on `ROOM PRIVACY`. | `apps/web/e2e/night-wire-baselines/night-wire-1440x900-privacy-drawer-chromium.png` |
 | `1120×800` | Intermediate three-column (`204px \| minmax(0,1fr) \| 262px`), `21px` Spectral lede, zero horizontal overflow. | `apps/web/e2e/night-wire-baselines/night-wire-1120x800-chromium.png` |
-| `960×720` | Compact three-column (`204px \| minmax(0,1fr) \| 262px`), `21px` Spectral lede, zero horizontal overflow. | `apps/web/e2e/night-wire-baselines/night-wire-960x720-chromium.png` |
-| `390×844` | Conversation-first mobile stack (`wire → desk → side`), `40px` single-line masthead with subtitle and session ID hidden, sticky ask zone, zero horizontal overflow. | `apps/web/e2e/night-wire-baselines/night-wire-390x844-chromium.png` |
-| `320px` reflow | WCAG 1.4.10 reflow check across ready state, expanded source chip + `<pre>` query block + full ledger, and honest scope-sheet state (`documentElement.scrollWidth <= clientWidth`). | Verified programmatically in `night-wire-parity.spec.ts` |
+| `390×844` | Conversation-first mobile stack (`wire → desk → side`), flush `y = 0` `40px` single-line masthead with visible `PRIVACY [N]` (subtitle, session ID, and clock hidden), `<= 108px` (`96px` target) sticky composer, `>= 36px` touch targets, zero horizontal overflow. | `apps/web/e2e/night-wire-baselines/night-wire-390x844-chromium.png` |
+| `960×720` & `320×844` reflow | Compact three-column geometry check at `960×720` plus WCAG 1.4.10 reflow across ready, expanded thread + `<pre>` query block + full ledger, and honest scope-sheet states (`documentElement.scrollWidth <= clientWidth`). | Verified programmatically in `night-wire-parity.spec.ts` |
 
-### Ephemeral Session Masking
+### Unmasked Visual Parity (`D003`)
 
-Each real synthetic `tq` process mints a fresh cryptographic `session_id`
-(`ses_<hex>`). Before screenshot comparison, `night-wire-parity.spec.ts` asserts
-the live session identifier format on `.nightwire-thread-id` and
-`.nightwire-session-meta`, then passes Playwright's built-in `mask` option on
-the three ephemeral session text locators (`.nightwire-session`,
-`.nightwire-thread-id`, `.nightwire-session-meta`) so visual regression checks
-remain deterministic without mocking or mutating backend responses.
+All five committed PNG baselines are captured and compared **completely
+unmasked** (`masked_ephemeral_selectors: []` in `manifest.json`, zero `mask`
+locators passed to `toHaveScreenshot`). Real session IDs (`ses_<hex>`) are
+verified in the DOM and remain visible in the screenshots; ephemeral hex digits
+stay well below the strict `0.5%` perceptual pixel diff ceiling while real
+layout, typography, masthead, fold, and drawer regressions fail loudly.
 
 ### Updating Committed Baselines
 
 Never enable silent snapshot updates in `night-wire.playwright.config.ts`.
 After an intentional, reviewed visual change:
 
-1. Regenerate the four PNGs explicitly against the live synthetic backend:
+1. Regenerate the five unmasked PNGs explicitly against the live synthetic backend:
 
    ```bash
    cd apps/web

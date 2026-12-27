@@ -4,11 +4,7 @@
   "max_diff_pixel_ratio": 0.005,
   "update_snapshots": "none",
   "reflow_width_css_px": 320,
-  "masked_ephemeral_selectors": [
-    ".nightwire-session",
-    ".nightwire-thread-id",
-    ".nightwire-session-meta"
-  ],
+  "masked_ephemeral_selectors": [],
   "baselines": [
     {
       "id": "night-wire-1440x900",
@@ -18,8 +14,37 @@
         "height": 900
       },
       "layout": "desktop",
-      "bytes": 191308,
-      "sha256": "f7fe06ab5bb08cbda5041c1f2c8a04447f39ad2d2057e2b1f82957062cfdca1b",
+      "state": "default",
+      "bytes": 210352,
+      "sha256": "14942b6a2c0b78ee6c796a00123077bdc53ef9ef66487b72b479e59bba486399",
+      "scenario": "str_aapl_earnings",
+      "risk_band": "balanced"
+    },
+    {
+      "id": "night-wire-1440x900-thread-expanded",
+      "file": "night-wire-1440x900-thread-expanded-chromium.png",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "layout": "desktop",
+      "state": "thread-expanded",
+      "bytes": 224737,
+      "sha256": "4149ad247a6f0615f14c3f47c8efac19892f5cd4e9c8f2a65bd953f8ab884c99",
+      "scenario": "str_aapl_earnings",
+      "risk_band": "balanced"
+    },
+    {
+      "id": "night-wire-1440x900-privacy-drawer",
+      "file": "night-wire-1440x900-privacy-drawer-chromium.png",
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "layout": "desktop",
+      "state": "privacy-drawer",
+      "bytes": 159536,
+      "sha256": "380511ab5bda3f22687e00de71cf0444000e242bf26f495e4f07f124435bcff3",
       "scenario": "str_aapl_earnings",
       "risk_band": "balanced"
     },
@@ -31,21 +56,9 @@
         "height": 800
       },
       "layout": "medium",
-      "bytes": 166781,
-      "sha256": "5d4bed9868c29aeac8424a0e15f93d81b0527ae012e6f626eb32c1affce96b0b",
-      "scenario": "str_aapl_earnings",
-      "risk_band": "balanced"
-    },
-    {
-      "id": "night-wire-960x720",
-      "file": "night-wire-960x720-chromium.png",
-      "viewport": {
-        "width": 960,
-        "height": 720
-      },
-      "layout": "medium",
-      "bytes": 142788,
-      "sha256": "5648939d8aed691d736997c5d0cf0f769a56f49014e42dd8ba41b70b55f429bd",
+      "state": "default",
+      "bytes": 186134,
+      "sha256": "2325260fd76846678afc96b8719a1cb06672dba91ec6049c91359a00a05749ba",
       "scenario": "str_aapl_earnings",
       "risk_band": "balanced"
     },
@@ -57,8 +70,9 @@
         "height": 844
       },
       "layout": "mobile",
-      "bytes": 61538,
-      "sha256": "8d148fdc3b9b91cb49391940bb1c3ee25af147bc9d0d5e46f969dac8f4aa7daf",
+      "state": "default",
+      "bytes": 63613,
+      "sha256": "3dd7b48d8b81f41c2223dd1b751c748dd30a8cde84e158dc195ecbf7ef6a2b92",
       "scenario": "str_aapl_earnings",
       "risk_band": "balanced"
     }

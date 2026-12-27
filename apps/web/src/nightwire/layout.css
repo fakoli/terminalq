@@ -472,6 +472,17 @@
   .nightwire-panel {
     padding: 11px 12px 10px;
   }
+
+  .nightwire-rail-tab {
+    padding: 0 4px;
+    gap: 3px;
+    letter-spacing: 0.03em;
+  }
+
+  .nightwire-rail-new-btn {
+    padding: 0 6px;
+    letter-spacing: 0.03em;
+  }
 }
 
 /* Mobile stack breakpoint: <= 880px (wire -> desk -> side) */
@@ -732,7 +743,8 @@
   }
 
   .nightwire-masthead-sub,
-  .nightwire-session {
+  .nightwire-session,
+  .nightwire-clock {
     display: none;
   }
 

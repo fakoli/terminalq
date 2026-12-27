@@ -825,6 +825,8 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: 100%;
+  min-width: 0;
   border: 1px solid var(--nw-hairline-amber);
   background-color: var(--nw-amber-tint);
   padding: 2px 8px;
@@ -833,6 +835,8 @@
   color: var(--nw-amber);
   letter-spacing: 0.03em;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
 }
 
@@ -914,6 +918,12 @@
   font-family: var(--nw-font-mono);
   font-size: var(--nw-size-label);
   font-weight: 500;
+}
+
+.nightwire-sigil.is-dissent {
+  border-color: var(--nw-dissent-flag-border);
+  color: var(--nw-dissent-red);
+  background-color: var(--nw-dissent-tint);
 }
 
 .nightwire-msg-action-btn {
@@ -1279,6 +1289,24 @@
 }
 
 /* ---------- Responsive Wire Refinements ---------- */
+@media (max-width: 1120px) {
+  .nightwire-wire-top {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    padding: 7px 14px;
+  }
+
+  .nightwire-wire-top-left {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    column-gap: 8px;
+  }
+
+  .nightwire-pin-pill {
+    flex: 0 0 auto;
+  }
+}
+
 @media (max-width: 880px) {
   .nightwire-verdict-cell {
     border-right: 0;

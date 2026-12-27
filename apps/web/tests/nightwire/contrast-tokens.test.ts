@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import nightWireConfig, {
+  NIGHT_WIRE_BASELINE_STATES,
   NIGHT_WIRE_EPHEMERAL_MASK_SELECTORS,
   NIGHT_WIRE_MAX_DIFF_PIXEL_RATIO,
   NIGHT_WIRE_PARITY_VIEWPORTS,
@@ -33,6 +34,7 @@ interface BaselineEntry {
   readonly file: string;
   readonly viewport: { readonly width: number; readonly height: number };
   readonly layout: "desktop" | "medium" | "mobile";
+  readonly state?: string;
   readonly bytes: number;
   readonly sha256: string;
   readonly scenario: string;
@@ -327,7 +329,7 @@ describe("Night Wire Playwright visual baseline policy and committed manifest (R
     ]);
   });
 
-  it("verifies night-wire-baselines/manifest.json matches every committed PNG baseline on disk", () => {
+  it("verifies night-wire-baselines/manifest.json matches all 5 unmasked PNG baselines on disk with zero masked selectors (D003)", () => {
     expect(existsSync(BASELINES_MANIFEST_PATH), "Missing night-wire-baselines/manifest.json").toBe(
       true,
     );
@@ -338,21 +340,23 @@ describe("Night Wire Playwright visual baseline policy and committed manifest (R
     expect(manifest.max_diff_pixel_ratio).toBe(NIGHT_WIRE_MAX_DIFF_PIXEL_RATIO);
     expect(manifest.update_snapshots).toBe("none");
     expect(manifest.reflow_width_css_px).toBe(NIGHT_WIRE_REFLOW_WIDTH_PX);
-    expect([...manifest.masked_ephemeral_selectors]).toEqual([...NIGHT_WIRE_EPHEMERAL_MASK_SELECTORS]);
-    expect(manifest.baselines).toHaveLength(NIGHT_WIRE_PARITY_VIEWPORTS.length);
+    expect(NIGHT_WIRE_EPHEMERAL_MASK_SELECTORS).toEqual([]);
+    expect([...manifest.masked_ephemeral_selectors]).toEqual([]);
+    expect(manifest.baselines).toHaveLength(NIGHT_WIRE_BASELINE_STATES.length);
+    expect(manifest.baselines).toHaveLength(5);
 
-    for (const viewport of NIGHT_WIRE_PARITY_VIEWPORTS) {
-      const entry = manifest.baselines.find((b) => b.id === `night-wire-${viewport.name}`);
-      expect(entry, `Missing manifest baseline entry for ${viewport.name}`).toBeDefined();
-      expect(entry!.viewport).toEqual({ width: viewport.width, height: viewport.height });
-      expect(entry!.layout).toBe(viewport.layout);
+    for (const baseline of NIGHT_WIRE_BASELINE_STATES) {
+      const entry = manifest.baselines.find((b) => b.id === baseline.id);
+      expect(entry, `Missing manifest baseline entry for ${baseline.id}`).toBeDefined();
+      expect(entry!.viewport).toEqual({ width: baseline.width, height: baseline.height });
+      expect(entry!.layout).toBe(baseline.layout);
 
       const pngPath = resolve(BASELINES_DIR, entry!.file);
       expect(existsSync(pngPath), `Missing committed PNG baseline: ${pngPath}`).toBe(true);
       const png = readPngDimensions(pngPath);
-      expect(png.width, `${entry!.file} width must equal ${viewport.width}`).toBe(viewport.width);
-      expect(png.height, `${entry!.file} height must equal ${viewport.height}`).toBe(
-        viewport.height,
+      expect(png.width, `${entry!.file} width must equal ${baseline.width}`).toBe(baseline.width);
+      expect(png.height, `${entry!.file} height must equal ${baseline.height}`).toBe(
+        baseline.height,
       );
       expect(png.bytes, `${entry!.file} byte length must match manifest`).toBe(entry!.bytes);
       expect(png.sha256, `${entry!.file} SHA-256 digest must match manifest`).toBe(entry!.sha256);

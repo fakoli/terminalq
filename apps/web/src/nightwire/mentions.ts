@@ -101,6 +101,53 @@ export interface WireContribution {
   readonly latency_display?: string | null;
   readonly dissent?: boolean;
   readonly query?: string | null;
+  readonly in_collapsed_thread?: boolean;
+  readonly linked_briefing_artifact_id?: string | null;
+}
+
+export interface WireThreadParticipantMark {
+  readonly principal_id: string;
+  readonly callsign: string;
+  readonly mark: string;
+  readonly dissent: boolean;
+}
+
+export interface WireCollapsedThreadSummary {
+  readonly turn_id: string;
+  readonly trigger_contribution_id: string;
+  readonly synthesis_contribution_id?: string | null;
+  readonly briefing_artifact_id?: string | null;
+  readonly participant_marks: readonly WireThreadParticipantMark[];
+  readonly reply_count: number;
+  readonly handoff_count: number;
+  readonly dissent_count: number;
+  readonly wall_time_ms?: number | null;
+  readonly convened_display?: string | null;
+  readonly summary_label: string;
+  readonly status:
+    | "queued"
+    | "running"
+    | "awaiting_approval"
+    | "complete"
+    | "partial"
+    | "failed"
+    | "cancelled";
+  readonly default_collapsed: boolean;
+  readonly dispatch_contribution_ids: readonly string[];
+}
+
+export interface WireRoomPin {
+  readonly pin_id: string;
+  readonly room_id: string;
+  readonly scope: "personal" | "room";
+  readonly target_kind: "contribution" | "artifact";
+  readonly target_id: string;
+  readonly target_seq: number;
+  readonly revision: number;
+  readonly label?: string | null;
+  readonly summary_pill?: string | null;
+  readonly created_by_principal_id: string;
+  readonly created_at: string;
 }
 
 export type WireStarterActionMode = "submit" | "populate_draft";
