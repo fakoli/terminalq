@@ -71,8 +71,8 @@
       },
       "layout": "mobile",
       "state": "default",
-      "bytes": 63613,
-      "sha256": "3dd7b48d8b81f41c2223dd1b751c748dd30a8cde84e158dc195ecbf7ef6a2b92",
+      "bytes": 63932,
+      "sha256": "2938a5104b5c8414f16038dc7701d8273f3b8277c32134599137bc3e974ab7ec",
       "scenario": "str_aapl_earnings",
       "risk_band": "balanced"
     }

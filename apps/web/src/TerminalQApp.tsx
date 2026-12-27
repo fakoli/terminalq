@@ -934,11 +934,15 @@ function RoomsWorkspaceRoomView({
   const snapshotContributions = mapSnapshotContributions(deskSnapshot);
   const snapshotTurns = mapSnapshotTurns(deskSnapshot);
   const contributions =
-    feedLoaded && (feedContributions.length > 0 || snapshotContributions.length === 0)
+    activeRoomProfile === "general" &&
+    feedLoaded &&
+    (feedContributions.length > 0 || snapshotContributions.length === 0)
       ? mapFeedContributions(feedContributions)
       : snapshotContributions;
   const turns: readonly TurnActivityData[] =
-    feedLoaded && (feedTurns.length > 0 || snapshotTurns.length === 0)
+    activeRoomProfile === "general" &&
+    feedLoaded &&
+    (feedTurns.length > 0 || snapshotTurns.length === 0)
       ? feedTurns
       : snapshotTurns;
   const briefing = mapSnapshotBriefing(currentBriefing);
@@ -1009,9 +1013,11 @@ function RoomsWorkspaceRoomView({
       draftValue={activeDraftBody}
       onDraftChange={(roomId, body) => onUpdateDraftBody(roomId, { body })}
       onMessageSent={(result) => {
-        onRecordCreatedMessage(result);
+        if (activeRoomProfile === "general") {
+          onRecordCreatedMessage(result);
+          void onRefreshFeed().catch(() => undefined);
+        }
         void onClearDraft(activeRoomId).catch(() => undefined);
-        void onRefreshFeed().catch(() => undefined);
         void onRefreshDesk().catch(() => undefined);
       }}
       readingPosition={activeReadingPosition}

@@ -762,8 +762,8 @@ export function RoomComposerView({
                   data-mention-option={option.handle}
                   onMouseDown={(event) => {
                     event.preventDefault();
-                    onSelectMention(option);
                   }}
+                  onClick={() => onSelectMention(option)}
                 >
                   {option.principalId ? (
                     <BotAvatar

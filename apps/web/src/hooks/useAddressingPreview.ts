@@ -2574,6 +2574,7 @@ function formatRoomComposerHandle(member: RoomComposerMentionMember): string {
 
 function buildRoomComposerMentionOptions(
   activeBots: readonly RoomComposerMentionMember[],
+  idPrefix: string,
 ): readonly RoomComposerMentionOption[] {
   const options: RoomComposerMentionOption[] = activeBots.map((bot) => {
     const handle = formatRoomComposerHandle(bot);
@@ -2585,7 +2586,7 @@ function buildRoomComposerMentionOptions(
       ...description.toLowerCase().split(/[\s,/·-]+/).filter((word) => word.length > 1),
     ]);
     return {
-      id: `composer-mention-${bot.principal_id}`,
+      id: `${idPrefix}-opt-${bot.principal_id}`,
       handle,
       displayName: bot.display_name,
       description,
@@ -2597,7 +2598,7 @@ function buildRoomComposerMentionOptions(
 
   if (activeBots.length > 1) {
     options.push({
-      id: "composer-mention-desk",
+      id: `${idPrefix}-opt-desk`,
       handle: "@desk",
       displayName: "All room bots",
       description: `Address all ${activeBots.length} active bots in this room`,
@@ -2651,6 +2652,7 @@ export interface UseRoomComposerMentionsOptions {
     readonly key: string;
     readonly ctrlKey: boolean;
     readonly metaKey: boolean;
+    readonly nativeEvent?: { readonly isComposing?: boolean };
     preventDefault(): void;
     stopPropagation(): void;
   }) => void;
@@ -2670,11 +2672,26 @@ export function useRoomComposerMentions({
   const [mentionDismissedAtText, setMentionDismissedAtText] = useState<string | null>(null);
   const [activeMentionIndex, setActiveMentionIndex] = useState<number>(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const lastInternalDraftRef = useRef<string>(draft);
 
-  const allMentionOptions = useMemo(() => buildRoomComposerMentionOptions(activeBots), [activeBots]);
+  // Sync cursor position when draft is replaced externally (e.g. starter chip, room switch, or post-send clear).
+  useEffect(() => {
+    if (lastInternalDraftRef.current !== draft) {
+      lastInternalDraftRef.current = draft;
+      setCursorPosition(draft.length);
+      setMentionDismissedAtText(null);
+      setActiveMentionIndex(0);
+    }
+  }, [draft]);
+
+  const allMentionOptions = useMemo(
+    () => buildRoomComposerMentionOptions(activeBots, mentionListboxId),
+    [activeBots, mentionListboxId],
+  );
+  const effectiveCursor = Math.min(cursorPosition, draft.length);
   const activeMentionQuery = useMemo(
-    () => findActiveMentionQuery(draft, cursorPosition),
-    [draft, cursorPosition],
+    () => findActiveMentionQuery(draft, effectiveCursor),
+    [draft, effectiveCursor],
   );
   const mentionOptions = useMemo(
     () =>
@@ -2700,6 +2717,7 @@ export function useRoomComposerMentions({
 
   const handleDraftChange = useCallback(
     (nextBody: string, selectionStart?: number | null) => {
+      lastInternalDraftRef.current = nextBody;
       setMentionDismissedAtText(null);
       setActiveMentionIndex(0);
       setCursorPosition(selectionStart ?? nextBody.length);
@@ -2724,6 +2742,7 @@ export function useRoomComposerMentions({
         activeMentionQuery,
         option.handle,
       );
+      lastInternalDraftRef.current = nextText;
       setMentionDismissedAtText(null);
       setActiveMentionIndex(0);
       setCursorPosition(nextCursor);
@@ -2746,9 +2765,13 @@ export function useRoomComposerMentions({
       readonly key: string;
       readonly ctrlKey: boolean;
       readonly metaKey: boolean;
+      readonly nativeEvent?: { readonly isComposing?: boolean };
       preventDefault(): void;
       stopPropagation(): void;
     }) => {
+      if (event.nativeEvent?.isComposing) {
+        return;
+      }
       if (mentionMenuOpen) {
         if (event.key === "ArrowDown") {
           event.preventDefault();
@@ -2951,7 +2974,7 @@ export function useRoomConversationFeed({
 
   const recordCreatedMessage = useCallback(
     (result: { readonly contribution: RoomContribution; readonly turn?: unknown }) => {
-      if (!roomId || result.contribution.room_id !== roomId) {
+      if (!enabled || !roomId || result.contribution.room_id !== roomId) {
         return;
       }
       setContributions((current) => {
@@ -2960,7 +2983,6 @@ export function useRoomConversationFeed({
         }
         return [...current, result.contribution];
       });
-      setLoadedRoomId(roomId);
       if (isRoomTurnShape(result.turn) && result.turn.room_id === roomId) {
         const nextTurn = result.turn;
         setTurns((current) => {
@@ -2974,7 +2996,7 @@ export function useRoomConversationFeed({
         });
       }
     },
-    [roomId],
+    [enabled, roomId],
   );
 
   return {

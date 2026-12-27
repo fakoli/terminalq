@@ -1098,12 +1098,18 @@ export function RoomsWorkspaceLayoutView({
 
           {effectiveViewport === "mobile" ? (
             <button
-              ref={onMobileMenuTriggerElement}
+              ref={(node) => {
+                onMobileMenuTriggerElement(node);
+                privacyTrigger?.buttonRef(node);
+              }}
               type="button"
               className={`tq-rooms-mast-button tq-mobile-menu-btn${mobileMenuOpen ? " is-open" : ""}`}
               data-testid="mobile-menu-button"
-              aria-label="Open navigation menu"
-              aria-haspopup="menu"
+              aria-label={
+                privacyTrigger && privacyTrigger.pendingCount > 0
+                  ? `Open navigation menu (${privacyTrigger.pendingCount} pending privacy ${privacyTrigger.pendingCount === 1 ? "item" : "items"})`
+                  : "Open navigation menu"
+              }
               aria-expanded={mobileMenuOpen}
               aria-controls={`${baseId}-mobile-nav-menu`}
               onClick={onToggleMobileMenu}
@@ -1113,7 +1119,7 @@ export function RoomsWorkspaceLayoutView({
                 <span
                   className="tq-mobile-menu-dot"
                   data-testid="mobile-menu-pending-badge"
-                  aria-label={`${privacyTrigger.pendingCount} pending privacy items`}
+                  aria-hidden="true"
                 >
                   {privacyTrigger.pendingCount}
                 </span>
@@ -1184,7 +1190,6 @@ export function RoomsWorkspaceLayoutView({
             </button>
             {privacyTrigger ? (
               <button
-                ref={privacyTrigger.buttonRef}
                 type="button"
                 className="tq-mobile-nav-item"
                 data-testid="masthead-privacy-button"
@@ -1287,7 +1292,7 @@ export function RoomsWorkspaceLayoutView({
                   type="button"
                   className="tq-bots-cta-btn"
                   data-testid="header-add-bot-button"
-                  aria-label="Add bot"
+                  aria-label="Bots — add or manage"
                   title="Add or create a bot"
                   onClick={onOpenAddBot}
                 >

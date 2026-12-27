@@ -13,6 +13,7 @@ import {
 import { TurnActivityBar } from "../src/components/TurnActivityBar";
 import {
   useAddressingPreview,
+  useRoomConversationFeed,
   type AddressingPreviewTransport,
   type BotRunCancelResult,
   type HandoffSummary,
@@ -1266,8 +1267,26 @@ describe("TurnActivityBar", () => {
     ).toBeTruthy();
     expect(within(popover).queryByText("@vigil")).toBeNull();
 
-    fireEvent.mouseDown(within(popover).getByRole("option", { name: /@mara/i }));
+    fireEvent.click(within(popover).getByRole("option", { name: /@mara/i }));
     expect(textarea.value).toBe("Hello @mara ");
+  });
+
+  it("ignores recordCreatedMessage when useRoomConversationFeed is disabled (night_wire rooms)", () => {
+    const { result } = renderHook(() =>
+      useRoomConversationFeed({
+        roomId: "room_night_wire",
+        enabled: false,
+      }),
+    );
+
+    act(() => {
+      result.current.recordCreatedMessage({
+        contribution: buildCreateResult("Keep night wire history intact").contribution,
+      });
+    });
+
+    expect(result.current.loadedRoomId).toBeNull();
+    expect(result.current.contributions).toHaveLength(0);
   });
 
   it("lets operators choose bot characters in AddBotDialog library and custom creation", () => {

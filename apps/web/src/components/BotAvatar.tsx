@@ -184,6 +184,36 @@ export function BotAvatarPicker({
       role="radiogroup"
       aria-label="Choose bot character"
       data-testid="bot-character-picker"
+      onKeyDown={(event) => {
+        if (disabled) {
+          return;
+        }
+        const currentIndex = BOT_CHARACTER_CATALOG.findIndex(
+          (item) => item.id === selectedCharacterId,
+        );
+        const start = currentIndex >= 0 ? currentIndex : 0;
+        let nextIndex: number | null = null;
+        if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+          nextIndex = (start + 1) % BOT_CHARACTER_CATALOG.length;
+        } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+          nextIndex = (start - 1 + BOT_CHARACTER_CATALOG.length) % BOT_CHARACTER_CATALOG.length;
+        } else if (event.key === "Home") {
+          nextIndex = 0;
+        } else if (event.key === "End") {
+          nextIndex = BOT_CHARACTER_CATALOG.length - 1;
+        }
+        if (nextIndex !== null) {
+          event.preventDefault();
+          const chosen = BOT_CHARACTER_CATALOG[nextIndex];
+          if (chosen) {
+            onSelect(chosen.id);
+            const target = event.currentTarget.querySelector<HTMLButtonElement>(
+              `button[data-character-option="${chosen.id}"]`,
+            );
+            target?.focus();
+          }
+        }
+      }}
     >
       {BOT_CHARACTER_CATALOG.map((preset) => {
         const selected = selectedCharacterId === preset.id;
@@ -193,6 +223,7 @@ export function BotAvatarPicker({
             type="button"
             role="radio"
             aria-checked={selected}
+            tabIndex={selected ? 0 : -1}
             className={`tq-avatar-picker-card${selected ? " is-selected" : ""}`}
             data-character-option={preset.id}
             disabled={disabled}
