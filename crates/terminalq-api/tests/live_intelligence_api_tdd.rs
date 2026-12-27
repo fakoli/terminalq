@@ -424,6 +424,7 @@ fn sample_live_observations(now: DateTime<Utc>) -> LiveObservationBatch {
                 realtime_start: None,
                 realtime_end: None,
             }],
+            omitted_missing_observations: 0,
         }),
     });
     batch.sec_filings.push(EvidenceEnvelope {

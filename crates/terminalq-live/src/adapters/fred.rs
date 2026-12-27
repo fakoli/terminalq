@@ -7,8 +7,11 @@
 //! - Auth-partitioned revocation-aware caching via [`AuthPartitionedCache`].
 //! - Retrieves configured macro series (`DGS10`, `DFF`, `DTWEXBGS` by default).
 //! - Closed-schema JSON parsing (`#[serde(deny_unknown_fields)]`, duplicate JSON
-//!   key rejection, finite numeric validation rejecting `NaN`/`Infinity`/`"."`,
-//!   strictly increasing observation dates, series ID verification).
+//!   key rejection, finite numeric validation rejecting `NaN`/`Infinity`,
+//!   accepting standard St. Louis Fed FRED envelope metadata fields, skipping
+//!   `"."` bank-holiday missing-value observations while failing closed when
+//!   zero valid observations remain, strict monotonic observation dates, and
+//!   series ID verification).
 //! - Stamps verified `observation_time` and `retrieved_at`, flags observations
 //!   outside the configured freshness window as `stale`, and strips all
 //!   credentials (such as `api_key`) from locators, query metadata, and errors.
@@ -215,6 +218,14 @@ pub struct FredSeriesPayload {
     pub observation_time: DateTime<Utc>,
     pub latest_value: f64,
     pub observations: Vec<FredObservation>,
+    /// Number of `"value": "."` bank-holiday / missing-observation rows skipped
+    /// while preserving all valid finite numeric observations.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub omitted_missing_observations: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// Fail-closed schema parsing errors for FRED observation wire payloads.
@@ -281,12 +292,41 @@ struct RawFredObservation {
 }
 
 /// Closed-schema wire contract for a FRED series observation response (`deny_unknown_fields`).
+///
+/// Accepts both the verbatim St. Louis Fed `/fred/series/observations` JSON
+/// envelope (where `series_id` is omitted and standard metadata fields such as
+/// `realtime_start`, `realtime_end`, `observation_start`, `observation_end`,
+/// `output_type`, `file_type`, `order_by`, `sort_order`, `count`, `offset`,
+/// `limit` are present) and explicit-`series_id` test fixtures.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawFredPayload {
-    series_id: String,
+    #[serde(default)]
+    series_id: Option<String>,
+    #[serde(default)]
+    realtime_start: Option<String>,
+    #[serde(default)]
+    realtime_end: Option<String>,
+    #[serde(default)]
+    observation_start: Option<String>,
+    #[serde(default)]
+    observation_end: Option<String>,
     #[serde(default)]
     units: Option<String>,
+    #[serde(default)]
+    output_type: Option<u64>,
+    #[serde(default)]
+    file_type: Option<String>,
+    #[serde(default)]
+    order_by: Option<String>,
+    #[serde(default)]
+    sort_order: Option<String>,
+    #[serde(default)]
+    count: Option<u64>,
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    limit: Option<u64>,
     #[serde(default)]
     frequency: Option<String>,
     #[serde(default)]
@@ -330,19 +370,69 @@ pub fn parse_fred_series_json(
     let raw: RawFredPayload =
         serde_json::from_str(raw_json).map_err(|_| FredParseError::MalformedJson)?;
 
-    let series_id =
-        validate_fred_series_id(&raw.series_id).map_err(|_| FredParseError::SchemaDrift {
-            reason: "invalid FRED series_id in response",
-        })?;
     let expected =
         validate_fred_series_id(expected_series_id).map_err(|_| FredParseError::SchemaDrift {
             reason: "invalid expected FRED series_id",
         })?;
-    if series_id != expected {
-        return Err(FredParseError::SchemaDrift {
-            reason: "FRED response series_id does not match requested series_id",
-        });
+    let series_id = match raw.series_id {
+        Some(raw_id) => {
+            let parsed_id =
+                validate_fred_series_id(&raw_id).map_err(|_| FredParseError::SchemaDrift {
+                    reason: "invalid FRED series_id in response",
+                })?;
+            if parsed_id != expected {
+                return Err(FredParseError::SchemaDrift {
+                    reason: "FRED response series_id does not match requested series_id",
+                });
+            }
+            parsed_id
+        }
+        None => expected,
+    };
+
+    validate_optional_date_pair(
+        raw.realtime_start.as_deref(),
+        raw.realtime_end.as_deref(),
+        "invalid FRED envelope realtime_start date (expected YYYY-MM-DD)",
+        "invalid FRED envelope realtime_end date (expected YYYY-MM-DD)",
+        "FRED envelope realtime_start exceeds realtime_end",
+    )?;
+    validate_optional_date_pair(
+        raw.observation_start.as_deref(),
+        raw.observation_end.as_deref(),
+        "invalid FRED envelope observation_start date (expected YYYY-MM-DD)",
+        "invalid FRED envelope observation_end date (expected YYYY-MM-DD)",
+        "FRED envelope observation_start exceeds observation_end",
+    )?;
+    if let Some(output_type) = raw.output_type {
+        if !(1..=4).contains(&output_type) {
+            return Err(FredParseError::SchemaDrift {
+                reason: "FRED output_type must be in 1..=4",
+            });
+        }
     }
+    if let Some(file_type) = raw.file_type.as_deref() {
+        if !file_type.trim().eq_ignore_ascii_case("json") {
+            return Err(FredParseError::SchemaDrift {
+                reason: "FRED file_type must be json",
+            });
+        }
+    }
+    if let Some(order_by) = raw.order_by.as_deref() {
+        sanitize_bounded_label(order_by, 64, "order_by must be 1..=64 printable characters")
+            .map_err(|reason| FredParseError::SchemaDrift { reason })?;
+    }
+    let descending = match raw.sort_order.as_deref() {
+        None => false,
+        Some(order) if order.trim().eq_ignore_ascii_case("asc") => false,
+        Some(order) if order.trim().eq_ignore_ascii_case("desc") => true,
+        Some(_) => {
+            return Err(FredParseError::SchemaDrift {
+                reason: "FRED sort_order must be 'asc' or 'desc'",
+            });
+        }
+    };
+    let _ = (raw.count, raw.offset, raw.limit);
 
     let units = match raw.units {
         None => None,
@@ -372,6 +462,7 @@ pub fn parse_fred_series_json(
 
     let mut observations = Vec::with_capacity(raw.observations.len());
     let mut prev_date: Option<NaiveDate> = None;
+    let mut omitted_missing_observations: u64 = 0;
 
     for obs in raw.observations {
         let date = parse_fred_date(
@@ -384,14 +475,14 @@ pub fn parse_fred_series_json(
             });
         }
         if let Some(prev) = prev_date {
-            if date <= prev {
+            let ordering_ok = if descending { date < prev } else { date > prev };
+            if !ordering_ok {
                 return Err(FredParseError::SchemaDrift {
-                    reason: "FRED observation dates must be strictly increasing without duplicates",
+                    reason: "FRED observation dates must be strictly monotonic without duplicates",
                 });
             }
         }
 
-        let value = parse_finite_fred_value(obs.value)?;
         let realtime_start = match obs.realtime_start {
             None => None,
             Some(s) => Some(parse_fred_date(
@@ -415,17 +506,30 @@ pub fn parse_fred_series_json(
         }
 
         prev_date = Some(date);
-        observations.push(FredObservation {
-            date,
-            value,
-            realtime_start,
-            realtime_end,
-        });
+        match parse_finite_fred_value(obs.value)? {
+            Some(value) => {
+                observations.push(FredObservation {
+                    date,
+                    value,
+                    realtime_start,
+                    realtime_end,
+                });
+            }
+            None => {
+                omitted_missing_observations = omitted_missing_observations.saturating_add(1);
+            }
+        }
     }
 
-    let last = observations
-        .last()
-        .expect("observations verified non-empty above");
+    if descending {
+        observations.reverse();
+    }
+
+    let Some(last) = observations.last() else {
+        return Err(FredParseError::SchemaDrift {
+            reason: "FRED observations contain no valid finite numeric values",
+        });
+    };
     let latest_value = last.value;
     let observation_time = match raw.observation_time {
         Some(ts) => {
@@ -469,7 +573,33 @@ pub fn parse_fred_series_json(
         observation_time,
         latest_value,
         observations,
+        omitted_missing_observations,
     })
+}
+
+fn validate_optional_date_pair(
+    start: Option<&str>,
+    end: Option<&str>,
+    start_reason: &'static str,
+    end_reason: &'static str,
+    order_reason: &'static str,
+) -> Result<(), FredParseError> {
+    let parsed_start = match start {
+        None => None,
+        Some(raw) => Some(parse_fred_date(raw, start_reason)?),
+    };
+    let parsed_end = match end {
+        None => None,
+        Some(raw) => Some(parse_fred_date(raw, end_reason)?),
+    };
+    if let (Some(s), Some(e)) = (parsed_start, parsed_end) {
+        if s > e {
+            return Err(FredParseError::SchemaDrift {
+                reason: order_reason,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn parse_fred_date(raw: &str, reason: &'static str) -> Result<NaiveDate, FredParseError> {
@@ -477,14 +607,20 @@ fn parse_fred_date(raw: &str, reason: &'static str) -> Result<NaiveDate, FredPar
         .map_err(|_| FredParseError::SchemaDrift { reason })
 }
 
-fn parse_finite_fred_value(raw: RawFredValue) -> Result<f64, FredParseError> {
+/// Parses a FRED observation value, returning `Ok(None)` for FRED's standard
+/// `"."` missing-observation / bank-holiday sentinel and failing closed on
+/// empty strings, non-numeric text, or non-finite numbers (`NaN`/`Infinity`).
+fn parse_finite_fred_value(raw: RawFredValue) -> Result<Option<f64>, FredParseError> {
     let val = match raw {
         RawFredValue::Number(n) => n,
         RawFredValue::Text(s) => {
             let trimmed = s.trim();
-            if trimmed.is_empty() || trimmed == "." {
+            if trimmed == "." {
+                return Ok(None);
+            }
+            if trimmed.is_empty() {
                 return Err(FredParseError::SchemaDrift {
-                    reason: "FRED observation value is missing or non-numeric",
+                    reason: "FRED observation value is empty",
                 });
             }
             trimmed
@@ -499,7 +635,7 @@ fn parse_finite_fred_value(raw: RawFredValue) -> Result<f64, FredParseError> {
             reason: "FRED observation value must be finite (NaN/Infinity rejected)",
         });
     }
-    Ok(val)
+    Ok(Some(val))
 }
 
 /// Read-only Macro (FRED) adapter backed by [`BoundedHttpClient`] and

@@ -21,6 +21,7 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 
 use crate::http_client::{is_sensitive_param_name, looks_like_secret_value};
+use crate::revocation::{PersistedRevocationSnapshot, RevocationStoreError, SqliteRevocationStore};
 
 /// Default maximum number of cached entries retained per [`AuthPartitionedCache`].
 pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 1024;
@@ -123,6 +124,9 @@ pub enum RevocationReason {
         min_active_policy_version: u64,
         epoch: u64,
     },
+    RevocationStoreUnavailable {
+        detail: String,
+    },
 }
 
 /// Event emitted on [`RevocationBus`] whenever authorization state invalidates
@@ -182,12 +186,14 @@ struct RevocationState {
 pub struct RevocationBus {
     state: RwLock<RevocationState>,
     tx: broadcast::Sender<RevocationEvent>,
+    durable_store: Option<Arc<SqliteRevocationStore>>,
 }
 
 impl std::fmt::Debug for RevocationBus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RevocationBus")
             .field("epoch", &self.epoch())
+            .field("has_durable_store", &self.durable_store.is_some())
             .finish()
     }
 }
@@ -202,7 +208,300 @@ impl RevocationBus {
                 ..RevocationState::default()
             }),
             tx,
+            durable_store: None,
         })
+    }
+
+    /// Opens a revocation bus backed by `store` and pre-hydrated with all
+    /// persisted revocations and monotonic revocation epochs across restarts.
+    ///
+    /// Fails closed if SQLite cannot be read.
+    pub async fn open_with_store(
+        store: Arc<SqliteRevocationStore>,
+    ) -> Result<Arc<Self>, RevocationStoreError> {
+        let snapshot = store.load_snapshot().await?;
+        let (tx, _) = broadcast::channel(REVOCATION_BROADCAST_CAPACITY);
+        let bus = Arc::new(Self {
+            state: RwLock::new(RevocationState {
+                epoch: snapshot.epoch.max(1),
+                ..RevocationState::default()
+            }),
+            tx,
+            durable_store: Some(store),
+        });
+        bus.hydrate_from_snapshot(&snapshot);
+        Ok(bus)
+    }
+
+    /// Creates a revocation bus wired to `store` without running an initial load.
+    ///
+    /// Useful for fault-injection testing where the first durable check must
+    /// observe a broken or unreadable SQLite database and fail closed.
+    pub fn with_durable_store_unhydrated(store: Arc<SqliteRevocationStore>) -> Arc<Self> {
+        let (tx, _) = broadcast::channel(REVOCATION_BROADCAST_CAPACITY);
+        Arc::new(Self {
+            state: RwLock::new(RevocationState {
+                epoch: 1,
+                ..RevocationState::default()
+            }),
+            tx,
+            durable_store: Some(store),
+        })
+    }
+
+    /// Returns the optionally attached durable SQLite revocation store.
+    pub fn durable_store(&self) -> Option<&Arc<SqliteRevocationStore>> {
+        self.durable_store.as_ref()
+    }
+
+    /// Hydrates in-memory revocation maps and monotonic epoch from a persisted
+    /// SQLite snapshot and synchronously purges all attached caches.
+    pub(crate) fn hydrate_from_snapshot(&self, snapshot: &PersistedRevocationSnapshot) {
+        let (events, live_listeners) = {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.epoch = state.epoch.max(snapshot.epoch.max(1));
+            let mut events = Vec::with_capacity(
+                snapshot.revoked_bindings.len()
+                    + snapshot.revoked_principals.len()
+                    + snapshot.policy_version_floors.len(),
+            );
+            for binding in &snapshot.revoked_bindings {
+                let entry_epoch = binding.revocation_epoch.max(1);
+                state.epoch = state.epoch.max(entry_epoch);
+                state
+                    .revoked_bindings
+                    .entry(binding.binding_id.clone())
+                    .and_modify(|e| *e = (*e).max(entry_epoch))
+                    .or_insert(entry_epoch);
+                events.push(RevocationEvent::ServiceBindingRevoked {
+                    service_binding_id: binding.binding_id.clone(),
+                    epoch: entry_epoch,
+                    revoked_at: binding.revoked_at,
+                });
+            }
+            for principal in &snapshot.revoked_principals {
+                let entry_epoch = principal.revocation_epoch.max(1);
+                state.epoch = state.epoch.max(entry_epoch);
+                state
+                    .revoked_principals
+                    .entry(principal.principal_id.clone())
+                    .and_modify(|e| *e = (*e).max(entry_epoch))
+                    .or_insert(entry_epoch);
+                events.push(RevocationEvent::PrincipalRevoked {
+                    principal_id: principal.principal_id.clone(),
+                    epoch: entry_epoch,
+                    revoked_at: principal.revoked_at,
+                });
+            }
+            for floor in &snapshot.policy_version_floors {
+                let entry_epoch = floor.revocation_epoch.max(1);
+                state.epoch = state.epoch.max(entry_epoch);
+                let effective_min = state
+                    .min_policy_versions
+                    .get(&floor.principal_id)
+                    .copied()
+                    .unwrap_or(1)
+                    .max(floor.min_policy_version.max(1));
+                state
+                    .min_policy_versions
+                    .insert(floor.principal_id.clone(), effective_min);
+                events.push(RevocationEvent::PolicyVersionAdvanced {
+                    principal_id: floor.principal_id.clone(),
+                    min_policy_version: effective_min,
+                    epoch: entry_epoch,
+                    updated_at: floor.updated_at,
+                });
+            }
+            let listeners = collect_live_listeners(&mut state.listeners);
+            (events, listeners)
+        };
+        for event in events {
+            for listener in &live_listeners {
+                listener.on_revocation(&event);
+            }
+        }
+    }
+
+    /// Durably revokes a `ServiceBinding` in SQLite (when a durable store is
+    /// attached), synchronously purges all attached caches, and broadcasts the
+    /// revocation event with the persisted monotonic epoch.
+    pub async fn revoke_service_binding_durable(
+        &self,
+        owner_principal_id: &str,
+        service_binding_id: impl Into<String>,
+        revoked_at: DateTime<Utc>,
+    ) -> Result<RevocationEvent, RevocationStoreError> {
+        let binding_id = service_binding_id.into().trim().to_string();
+        if let Some(store) = &self.durable_store {
+            let persisted = store
+                .revoke_service_binding(owner_principal_id, &binding_id, revoked_at)
+                .await?;
+            let persisted_epoch = persisted.epoch();
+            let event = self.apply_revocation_at_min_epoch(persisted_epoch, |state, epoch| {
+                state.revoked_bindings.insert(binding_id.clone(), epoch);
+                RevocationEvent::ServiceBindingRevoked {
+                    service_binding_id: binding_id,
+                    epoch,
+                    revoked_at,
+                }
+            });
+            return Ok(event);
+        }
+        Ok(self.revoke_service_binding(binding_id, revoked_at))
+    }
+
+    /// Durably revokes a principal in SQLite (when attached) and purges caches.
+    pub async fn revoke_principal_durable(
+        &self,
+        principal_id: &PrincipalId,
+        revoked_at: DateTime<Utc>,
+    ) -> Result<RevocationEvent, RevocationStoreError> {
+        if let Some(store) = &self.durable_store {
+            let persisted = store.revoke_principal(principal_id, revoked_at).await?;
+            let persisted_epoch = persisted.epoch();
+            let principal_str = principal_id.as_str().to_string();
+            let event = self.apply_revocation_at_min_epoch(persisted_epoch, |state, epoch| {
+                state
+                    .revoked_principals
+                    .insert(principal_str.clone(), epoch);
+                RevocationEvent::PrincipalRevoked {
+                    principal_id: principal_str,
+                    epoch,
+                    revoked_at,
+                }
+            });
+            return Ok(event);
+        }
+        Ok(self.revoke_principal(principal_id, revoked_at))
+    }
+
+    /// Durably advances a principal's minimum active `policy_version` in SQLite
+    /// (when attached) and purges superseded cache entries.
+    pub async fn advance_policy_version_durable(
+        &self,
+        principal_id: &PrincipalId,
+        min_policy_version: u64,
+        updated_at: DateTime<Utc>,
+    ) -> Result<RevocationEvent, RevocationStoreError> {
+        if let Some(store) = &self.durable_store {
+            let persisted = store
+                .advance_policy_version(principal_id, min_policy_version, updated_at)
+                .await?;
+            let persisted_epoch = persisted.epoch();
+            let principal_str = principal_id.as_str().to_string();
+            let event = self.apply_revocation_at_min_epoch(persisted_epoch, |state, epoch| {
+                let effective_min = state
+                    .min_policy_versions
+                    .get(&principal_str)
+                    .copied()
+                    .unwrap_or(1)
+                    .max(min_policy_version.max(1));
+                state
+                    .min_policy_versions
+                    .insert(principal_str.clone(), effective_min);
+                RevocationEvent::PolicyVersionAdvanced {
+                    principal_id: principal_str,
+                    min_policy_version: effective_min,
+                    epoch,
+                    updated_at,
+                }
+            });
+            return Ok(event);
+        }
+        Ok(self.advance_policy_version(principal_id, min_policy_version, updated_at))
+    }
+
+    /// Performs a fail-closed revocation check combining in-memory state with an
+    /// authoritative live SQLite check when a durable store is attached.
+    ///
+    /// If SQLite returns ANY error, fails closed with
+    /// [`RevocationReason::RevocationStoreUnavailable`]. If SQLite reports a
+    /// revocation recorded out-of-band, synchronizes in-memory state and purges
+    /// attached caches immediately.
+    pub async fn verify_key_durable(
+        &self,
+        key: &AdapterCacheKey,
+        now: DateTime<Utc>,
+    ) -> Result<u64, RevocationReason> {
+        let local_epoch = self.authorize_key(key)?;
+        if let Some(store) = &self.durable_store {
+            match store.verify_key_active(key).await {
+                Ok(store_epoch) => {
+                    let mut state = self
+                        .state
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.epoch = state.epoch.max(store_epoch);
+                    return Ok(state.epoch);
+                }
+                Err(reason) => {
+                    self.record_observed_revocation(&reason, now);
+                    return Err(reason);
+                }
+            }
+        }
+        Ok(local_epoch)
+    }
+
+    fn record_observed_revocation(&self, reason: &RevocationReason, observed_at: DateTime<Utc>) {
+        match reason {
+            RevocationReason::ServiceBindingRevoked {
+                service_binding_id,
+                epoch,
+            } => {
+                let binding_id = service_binding_id.clone();
+                let _ = self.apply_revocation_at_min_epoch(*epoch, |state, eff_epoch| {
+                    state.revoked_bindings.insert(binding_id.clone(), eff_epoch);
+                    RevocationEvent::ServiceBindingRevoked {
+                        service_binding_id: binding_id,
+                        epoch: eff_epoch,
+                        revoked_at: observed_at,
+                    }
+                });
+            }
+            RevocationReason::PrincipalRevoked {
+                principal_id,
+                epoch,
+            } => {
+                let p = principal_id.clone();
+                let _ = self.apply_revocation_at_min_epoch(*epoch, |state, eff_epoch| {
+                    state.revoked_principals.insert(p.clone(), eff_epoch);
+                    RevocationEvent::PrincipalRevoked {
+                        principal_id: p,
+                        epoch: eff_epoch,
+                        revoked_at: observed_at,
+                    }
+                });
+            }
+            RevocationReason::PolicyVersionSuperseded {
+                principal_id,
+                min_active_policy_version,
+                epoch,
+                ..
+            } => {
+                let p = principal_id.clone();
+                let min_pv = *min_active_policy_version;
+                let _ = self.apply_revocation_at_min_epoch(*epoch, |state, eff_epoch| {
+                    let eff_min = state
+                        .min_policy_versions
+                        .get(&p)
+                        .copied()
+                        .unwrap_or(1)
+                        .max(min_pv.max(1));
+                    state.min_policy_versions.insert(p.clone(), eff_min);
+                    RevocationEvent::PolicyVersionAdvanced {
+                        principal_id: p,
+                        min_policy_version: eff_min,
+                        epoch: eff_epoch,
+                        updated_at: observed_at,
+                    }
+                });
+            }
+            RevocationReason::RevocationStoreUnavailable { .. } => {}
+        }
     }
 
     /// Returns the current monotonic revocation epoch.
@@ -296,6 +595,29 @@ impl RevocationBus {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.epoch = state.epoch.saturating_add(1);
+            let epoch = state.epoch;
+            let event = mutate(&mut state, epoch);
+            let listeners = collect_live_listeners(&mut state.listeners);
+            (event, listeners)
+        };
+        for listener in live_listeners {
+            listener.on_revocation(&event);
+        }
+        let _ = self.tx.send(event.clone());
+        event
+    }
+
+    fn apply_revocation_at_min_epoch(
+        &self,
+        min_epoch: u64,
+        mutate: impl FnOnce(&mut RevocationState, u64) -> RevocationEvent,
+    ) -> RevocationEvent {
+        let (event, live_listeners) = {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.epoch = state.epoch.max(min_epoch.max(1));
             let epoch = state.epoch;
             let event = mutate(&mut state, epoch);
             let listeners = collect_live_listeners(&mut state.listeners);

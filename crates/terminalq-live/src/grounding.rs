@@ -78,6 +78,10 @@ pub struct AuthorizedNumericFact {
     pub unit: NumericUnit,
     pub label: String,
     pub source_evidence_id: String,
+    /// Optional uppercase ticker or macro series identifier binding this fact
+    /// to a specific entity (preventing cross-ticker price/weight swaps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
 }
 
 /// Verified numeric token matched during grounding validation.
@@ -210,6 +214,11 @@ pub struct ExtractedNumericToken {
     pub raw_token: String,
     pub value: f64,
     pub unit: NumericUnit,
+    /// Optional uppercase ticker/series subject inferred from the local clause.
+    pub subject: Option<String>,
+    /// True when the token carried a partial, ambiguous, or conflicting suffix
+    /// (e.g., `50usdx`, `250pcts`, `$200pct`) that must fail closed as ungrounded.
+    pub unrecognized_suffix: bool,
 }
 
 /// Server-computed grounding authority containing every authorized citation and
@@ -219,6 +228,7 @@ pub struct GroundingAuthority {
     pub authorized_evidence_ids: BTreeSet<String>,
     pub private_evidence_ids: BTreeSet<String>,
     pub numeric_facts: Vec<AuthorizedNumericFact>,
+    pub known_subjects: BTreeSet<String>,
     pub known_accession_numbers: BTreeSet<String>,
     pub known_ciks: BTreeSet<String>,
     pub allow_private_portfolio: bool,
@@ -296,81 +306,90 @@ impl GroundingAuthority {
             authorized_evidence_ids.insert(env.evidence_id.clone());
             register_staleness_facts(&mut numeric_facts, &env.evidence_id, env.staleness_seconds);
             if let Some(q) = &env.payload {
-                push_fact(
+                push_subject_fact(
                     &mut numeric_facts,
                     q.price,
                     NumericUnit::Currency,
                     format!("{} quote price (${:.2})", q.symbol, q.price),
                     &env.evidence_id,
+                    &q.symbol,
                 );
                 if let Some(prev) = q.previous_close {
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         prev,
                         NumericUnit::Currency,
                         format!("{} previous close (${:.2})", q.symbol, prev),
                         &env.evidence_id,
+                        &q.symbol,
                     );
                     let delta = q.price - prev;
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         delta,
                         NumericUnit::Currency,
                         format!("{} price delta (${:.2})", q.symbol, delta),
                         &env.evidence_id,
+                        &q.symbol,
                     );
                     if prev.abs() > f64::EPSILON {
                         let pct = (delta / prev) * 100.0;
-                        push_fact(
+                        push_subject_fact(
                             &mut numeric_facts,
                             pct,
                             NumericUnit::Percent,
                             format!("{} daily change ({:.2}%)", q.symbol, pct),
                             &env.evidence_id,
+                            &q.symbol,
                         );
-                        push_fact(
+                        push_subject_fact(
                             &mut numeric_facts,
                             pct * 100.0,
                             NumericUnit::BasisPoints,
                             format!("{} daily change ({:.0} bps)", q.symbol, pct * 100.0),
                             &env.evidence_id,
+                            &q.symbol,
                         );
                     }
                 }
                 if let Some(open) = q.day_open {
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         open,
                         NumericUnit::Currency,
                         format!("{} day open (${:.2})", q.symbol, open),
                         &env.evidence_id,
+                        &q.symbol,
                     );
                 }
                 if let Some(high) = q.day_high {
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         high,
                         NumericUnit::Currency,
                         format!("{} day high (${:.2})", q.symbol, high),
                         &env.evidence_id,
+                        &q.symbol,
                     );
                 }
                 if let Some(low) = q.day_low {
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         low,
                         NumericUnit::Currency,
                         format!("{} day low (${:.2})", q.symbol, low),
                         &env.evidence_id,
+                        &q.symbol,
                     );
                 }
                 if let Some(vol) = q.volume {
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         vol as f64,
                         NumericUnit::Scalar,
                         format!("{} volume ({vol})", q.symbol),
                         &env.evidence_id,
+                        &q.symbol,
                     );
                 }
             }
@@ -381,36 +400,40 @@ impl GroundingAuthority {
             authorized_evidence_ids.insert(env.evidence_id.clone());
             register_staleness_facts(&mut numeric_facts, &env.evidence_id, env.staleness_seconds);
             if let Some(series) = &env.payload {
-                push_fact(
+                push_subject_fact(
                     &mut numeric_facts,
                     series.bars.len() as f64,
                     NumericUnit::Scalar,
                     format!("{} OHLCV bar count ({})", series.symbol, series.bars.len()),
                     &env.evidence_id,
+                    &series.symbol,
                 );
                 if let (Some(first), Some(last)) = (series.bars.first(), series.bars.last()) {
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         first.close,
                         NumericUnit::Currency,
                         format!("{} range start close (${:.2})", series.symbol, first.close),
                         &env.evidence_id,
+                        &series.symbol,
                     );
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         last.close,
                         NumericUnit::Currency,
                         format!("{} latest close (${:.2})", series.symbol, last.close),
                         &env.evidence_id,
+                        &series.symbol,
                     );
                     if first.close.abs() > f64::EPSILON {
                         let ret_pct = ((last.close - first.close) / first.close) * 100.0;
-                        push_fact(
+                        push_subject_fact(
                             &mut numeric_facts,
                             ret_pct,
                             NumericUnit::Percent,
                             format!("{} period return ({:.2}%)", series.symbol, ret_pct),
                             &env.evidence_id,
+                            &series.symbol,
                         );
                     }
                 }
@@ -421,21 +444,23 @@ impl GroundingAuthority {
                     period_low = Some(period_low.map_or(bar.low, |cur| cur.min(bar.low)));
                 }
                 if let Some(hi) = period_high {
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         hi,
                         NumericUnit::Currency,
                         format!("{} period high (${:.2})", series.symbol, hi),
                         &env.evidence_id,
+                        &series.symbol,
                     );
                 }
                 if let Some(lo) = period_low {
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         lo,
                         NumericUnit::Currency,
                         format!("{} period low (${:.2})", series.symbol, lo),
                         &env.evidence_id,
+                        &series.symbol,
                     );
                 }
             }
@@ -449,7 +474,7 @@ impl GroundingAuthority {
                 let is_pct_series =
                     is_fred_percent_series(&macro_s.series_id, macro_s.units.as_deref());
                 if is_pct_series {
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         macro_s.latest_value,
                         NumericUnit::Percent,
@@ -458,31 +483,35 @@ impl GroundingAuthority {
                             macro_s.series_id, macro_s.latest_value
                         ),
                         &env.evidence_id,
+                        &macro_s.series_id,
                     );
                 }
-                push_fact(
+                push_subject_fact(
                     &mut numeric_facts,
                     macro_s.latest_value,
                     NumericUnit::Scalar,
                     format!("{} latest ({:.2})", macro_s.series_id, macro_s.latest_value),
                     &env.evidence_id,
+                    &macro_s.series_id,
                 );
                 for obs in &macro_s.observations {
                     if is_pct_series {
-                        push_fact(
+                        push_subject_fact(
                             &mut numeric_facts,
                             obs.value,
                             NumericUnit::Percent,
                             format!("{} observation ({:.2}%)", macro_s.series_id, obs.value),
                             &env.evidence_id,
+                            &macro_s.series_id,
                         );
                     }
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         obs.value,
                         NumericUnit::Scalar,
                         format!("{} observation ({:.2})", macro_s.series_id, obs.value),
                         &env.evidence_id,
+                        &macro_s.series_id,
                     );
                 }
             }
@@ -494,12 +523,13 @@ impl GroundingAuthority {
             register_staleness_facts(&mut numeric_facts, &env.evidence_id, env.staleness_seconds);
             if let Some(sec) = &env.payload {
                 known_ciks.insert(sec.cik.clone());
-                push_fact(
+                push_subject_fact(
                     &mut numeric_facts,
                     sec.filings.len() as f64,
                     NumericUnit::Scalar,
                     format!("{} filing count ({})", sec.symbol, sec.filings.len()),
                     &env.evidence_id,
+                    &sec.symbol,
                 );
                 for filing in &sec.filings {
                     known_accession_numbers.insert(filing.accession_number.clone());
@@ -512,36 +542,40 @@ impl GroundingAuthority {
             authorized_evidence_ids.insert(env.evidence_id.clone());
             register_staleness_facts(&mut numeric_facts, &env.evidence_id, env.staleness_seconds);
             if let Some(est) = &env.payload {
-                push_fact(
+                push_subject_fact(
                     &mut numeric_facts,
                     est.eps_estimate,
                     NumericUnit::Currency,
                     format!("{} EPS estimate (${:.2})", est.symbol, est.eps_estimate),
                     &env.evidence_id,
+                    &est.symbol,
                 );
-                push_fact(
+                push_subject_fact(
                     &mut numeric_facts,
                     est.eps_estimate,
                     NumericUnit::Scalar,
                     format!("{} EPS estimate ({:.2})", est.symbol, est.eps_estimate),
                     &env.evidence_id,
+                    &est.symbol,
                 );
                 if let Some(rev) = est.revenue_estimate {
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         rev,
                         NumericUnit::Currency,
                         format!("{} revenue estimate (${:.2})", est.symbol, rev),
                         &env.evidence_id,
+                        &est.symbol,
                     );
                 }
                 if let Some(analysts) = est.analyst_count {
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         f64::from(analysts),
                         NumericUnit::Scalar,
                         format!("{} analyst count ({analysts})", est.symbol),
                         &env.evidence_id,
+                        &est.symbol,
                     );
                 }
             }
@@ -577,43 +611,54 @@ impl GroundingAuthority {
                 .first()
                 .map(String::as_str)
                 .unwrap_or("conflict_ledger");
+            let conflict_subj = conflict
+                .subject
+                .split(':')
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             if let Some(spread) = conflict.spread {
-                push_fact(
+                push_optional_subject_fact(
                     &mut numeric_facts,
                     spread,
                     NumericUnit::Currency,
                     format!("{} conflict spread (${:.2})", conflict.subject, spread),
                     src,
+                    conflict_subj,
                 );
-                push_fact(
+                push_optional_subject_fact(
                     &mut numeric_facts,
                     spread,
                     NumericUnit::Scalar,
                     format!("{} conflict spread ({:.2})", conflict.subject, spread),
                     src,
+                    conflict_subj,
                 );
-                push_fact(
+                push_optional_subject_fact(
                     &mut numeric_facts,
                     spread,
                     NumericUnit::PercentagePoints,
                     format!("{} conflict spread ({:.2} pts)", conflict.subject, spread),
                     src,
+                    conflict_subj,
                 );
             }
             if let Some(bps) = conflict.relative_bps {
-                push_fact(
+                push_optional_subject_fact(
                     &mut numeric_facts,
                     bps,
                     NumericUnit::BasisPoints,
                     format!("{} conflict spread ({:.1} bps)", conflict.subject, bps),
                     src,
+                    conflict_subj,
                 );
-                push_fact(
+                push_optional_subject_fact(
                     &mut numeric_facts,
                     bps / 100.0,
                     NumericUnit::Percent,
                     format!("{} conflict spread ({:.2}%)", conflict.subject, bps / 100.0),
                     src,
+                    conflict_subj,
                 );
             }
         }
@@ -656,7 +701,7 @@ impl GroundingAuthority {
             );
 
             for holding in &vp.holdings {
-                push_fact(
+                push_subject_fact(
                     &mut numeric_facts,
                     holding.market_value,
                     NumericUnit::Currency,
@@ -665,39 +710,44 @@ impl GroundingAuthority {
                         holding.symbol, holding.market_value_display
                     ),
                     portfolio_evidence_id,
+                    &holding.symbol,
                 );
-                push_fact(
+                push_subject_fact(
                     &mut numeric_facts,
                     holding.weight_pct,
                     NumericUnit::Percent,
                     format!("{} weight ({})", holding.symbol, holding.weight_display),
                     portfolio_evidence_id,
+                    &holding.symbol,
                 );
                 if let Some(lp) = holding.last_price {
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         lp,
                         NumericUnit::Currency,
                         format!("{} last price (${:.2})", holding.symbol, lp),
                         portfolio_evidence_id,
+                        &holding.symbol,
                     );
                 }
                 if let Some(ch_pct) = holding.change_pct {
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         ch_pct,
                         NumericUnit::Percent,
                         format!("{} book change ({:.2}%)", holding.symbol, ch_pct),
                         portfolio_evidence_id,
+                        &holding.symbol,
                     );
                 }
                 if let Some(ch_bps) = holding.change_bps {
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         ch_bps as f64,
                         NumericUnit::BasisPoints,
                         format!("{} book change ({ch_bps} bps)", holding.symbol),
                         portfolio_evidence_id,
+                        &holding.symbol,
                     );
                 }
             }
@@ -707,7 +757,7 @@ impl GroundingAuthority {
                 .iter()
                 .chain(cap_eval.secondary_breaches.iter())
             {
-                push_fact(
+                push_subject_fact(
                     &mut numeric_facts,
                     breach.weight_pct,
                     NumericUnit::Percent,
@@ -716,22 +766,25 @@ impl GroundingAuthority {
                         breach.symbol, breach.weight_pct
                     ),
                     portfolio_evidence_id,
+                    &breach.symbol,
                 );
-                push_fact(
+                push_subject_fact(
                     &mut numeric_facts,
                     breach.over_pts,
                     NumericUnit::PercentagePoints,
                     format!("{} over cap ({})", breach.symbol, breach.over_pts_display),
                     portfolio_evidence_id,
+                    &breach.symbol,
                 );
-                push_fact(
+                push_subject_fact(
                     &mut numeric_facts,
                     breach.over_pts,
                     NumericUnit::Percent,
                     format!("{} over cap ({:.1}%)", breach.symbol, breach.over_pts),
                     portfolio_evidence_id,
+                    &breach.symbol,
                 );
-                push_fact(
+                push_subject_fact(
                     &mut numeric_facts,
                     breach.approx_trim_dollars as f64,
                     NumericUnit::Currency,
@@ -740,8 +793,9 @@ impl GroundingAuthority {
                         breach.symbol, breach.approx_trim_display
                     ),
                     portfolio_evidence_id,
+                    &breach.symbol,
                 );
-                push_fact(
+                push_subject_fact(
                     &mut numeric_facts,
                     -(breach.approx_trim_dollars as f64),
                     NumericUnit::Currency,
@@ -750,6 +804,7 @@ impl GroundingAuthority {
                         breach.symbol, breach.approx_trim_display
                     ),
                     portfolio_evidence_id,
+                    &breach.symbol,
                 );
             }
 
@@ -838,21 +893,28 @@ impl GroundingAuthority {
                     portfolio_evidence_id,
                 );
                 for (sym, wt) in &megacap.component_weights_pct {
-                    push_fact(
+                    push_subject_fact(
                         &mut numeric_facts,
                         *wt,
                         NumericUnit::Percent,
                         format!("{sym} megacap component ({wt:.1}%)"),
                         portfolio_evidence_id,
+                        sym,
                     );
                 }
             }
         }
 
+        let known_subjects: BTreeSet<String> = numeric_facts
+            .iter()
+            .filter_map(|f| f.subject.clone())
+            .collect();
+
         Self {
             authorized_evidence_ids,
             private_evidence_ids,
             numeric_facts,
+            known_subjects,
             known_accession_numbers,
             known_ciks,
             allow_private_portfolio,
@@ -870,6 +932,39 @@ impl GroundingAuthority {
         self.numeric_facts.iter().find(|fact| {
             units_compatible(unit, fact.unit)
                 && (fact.value - value).abs() <= NUMERIC_MATCH_TOLERANCE + 1e-9
+        })
+    }
+
+    /// Checks whether a quantitative claim matches an authorized fact honoring
+    /// both strict unit compatibility and optional entity/subject binding.
+    ///
+    /// When `subject` is `Some(sym)`, only facts bound to `sym` or global
+    /// (subject-agnostic) facts may satisfy the claim, preventing cross-ticker
+    /// swaps such as attributing `AAPL`'s price to `NVDA`.
+    pub fn find_matching_fact_for_subject(
+        &self,
+        value: f64,
+        unit: NumericUnit,
+        subject: Option<&str>,
+    ) -> Option<&AuthorizedNumericFact> {
+        let Some(raw_subject) = subject else {
+            return self.find_matching_fact(value, unit);
+        };
+        let normalized = raw_subject.trim().to_ascii_uppercase();
+        if normalized.is_empty() {
+            return self.find_matching_fact(value, unit);
+        }
+        if let Some(exact) = self.numeric_facts.iter().find(|fact| {
+            units_compatible(unit, fact.unit)
+                && (fact.value - value).abs() <= NUMERIC_MATCH_TOLERANCE + 1e-9
+                && fact.subject.as_deref() == Some(normalized.as_str())
+        }) {
+            return Some(exact);
+        }
+        self.numeric_facts.iter().find(|fact| {
+            units_compatible(unit, fact.unit)
+                && (fact.value - value).abs() <= NUMERIC_MATCH_TOLERANCE + 1e-9
+                && fact.subject.is_none()
         })
     }
 
@@ -1109,7 +1204,21 @@ fn validate_text_fields(
                 });
                 continue;
             }
-            if let Some(matched) = authority.find_matching_fact(token.value, token.unit) {
+            if token.unrecognized_suffix {
+                discrepancies.push(GroundingDiscrepancy::UngroundedNumber {
+                    raw_token: token.raw_token,
+                    parsed_value: token.value,
+                    unit: token.unit,
+                    field: field.clone(),
+                    nearest_authorized: authority.nearest_fact_hint(token.value, token.unit),
+                });
+                continue;
+            }
+            if let Some(matched) = authority.find_matching_fact_for_subject(
+                token.value,
+                token.unit,
+                token.subject.as_deref(),
+            ) {
                 verified_numbers.push(VerifiedNumericClaim {
                     raw_token: token.raw_token,
                     value: token.value,
@@ -1139,6 +1248,12 @@ pub fn extract_numeric_tokens(
 ) -> Vec<ExtractedNumericToken> {
     let masked = mask_non_quantitative_tokens(text, authority);
     let chars: Vec<char> = masked.chars().collect();
+    let orig_chars: Vec<char> = text.chars().collect();
+    let subject_source = if orig_chars.len() == chars.len() {
+        &orig_chars
+    } else {
+        &chars
+    };
     let len = chars.len();
     let mut i = 0;
     let mut out = Vec::new();
@@ -1180,16 +1295,21 @@ pub fn extract_numeric_tokens(
         }
 
         // Skip numbers embedded directly inside alphanumeric identifiers (e.g., "v1", "DGS10").
-        // Hyphenated tokens like "cap-29.9%" are NOT skipped because '-' is not alphanumeric/'_'.
-        if !saw_currency
-            && !saw_sign
-            && start > 0
-            && (chars[start - 1].is_ascii_alphanumeric() || chars[start - 1] == '_')
-        {
-            while i < len && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                i += 1;
+        // Underscore-prefixed quantitative values (e.g., "risk_88.8%", "target_50usd")
+        // are NEVER skipped; only pure identifier integers (e.g., "room_12") are skipped.
+        if !saw_currency && !saw_sign && start > 0 {
+            if chars[start - 1].is_ascii_alphanumeric() {
+                while i < len && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                continue;
             }
-            continue;
+            if chars[start - 1] == '_' && !looks_like_quantitative_after_underscore(&chars, i) {
+                while i < len && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                continue;
+            }
         }
 
         let num_start = i;
@@ -1243,33 +1363,63 @@ pub fn extract_numeric_tokens(
             NumericUnit::Scalar
         };
         let mut saw_explicit_unit = saw_currency || saw_scale;
+        let mut unrecognized_suffix = false;
 
         if i < len && chars[i] == '%' {
-            unit = NumericUnit::Percent;
-            saw_explicit_unit = true;
             i += 1;
-        } else {
-            let after_ws = skip_spaces(&chars, i);
-            if let Some(consumed) = match_word_ci(&chars, after_ws, "bps")
-                .or_else(|| match_word_ci(&chars, after_ws, "bp"))
-            {
-                unit = NumericUnit::BasisPoints;
-                saw_explicit_unit = true;
-                i = consumed;
-            } else if let Some(consumed) = match_word_ci(&chars, after_ws, "pts")
-                .or_else(|| match_word_ci(&chars, after_ws, "pt"))
-            {
-                unit = NumericUnit::PercentagePoints;
-                saw_explicit_unit = true;
-                i = consumed;
-            } else if !saw_explicit_unit
-                && i < len
-                && (chars[i].is_ascii_alphabetic() || chars[i] == '_')
-            {
+            if i < len && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
                 while i < len && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
                     i += 1;
                 }
-                continue;
+                unrecognized_suffix = true;
+            } else if saw_currency {
+                unrecognized_suffix = true;
+            }
+            unit = NumericUnit::Percent;
+            saw_explicit_unit = true;
+        } else {
+            let after_ws = skip_spaces(&chars, i);
+            if let Some(matched) = match_unit_suffix(&chars, i, after_ws) {
+                if saw_currency
+                    && (matched.unit != NumericUnit::Currency || matched.is_non_usd_currency)
+                {
+                    unrecognized_suffix = true;
+                }
+                unit = matched.unit;
+                saw_explicit_unit = true;
+                i = matched.consumed;
+            } else if i < len && (chars[i].is_ascii_alphabetic() || chars[i] == '_') {
+                let suffix_start = i;
+                while i < len && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let suffix_lower: String = chars[suffix_start..i]
+                    .iter()
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                let benign_non_quantitative = !saw_currency
+                    && !saw_sign
+                    && !saw_decimal
+                    && !saw_scale
+                    && matches!(
+                        suffix_lower.as_str(),
+                        "st" | "nd"
+                            | "rd"
+                            | "th"
+                            | "s"
+                            | "ms"
+                            | "h"
+                            | "d"
+                            | "w"
+                            | "mo"
+                            | "yr"
+                            | "yrs"
+                    );
+                if benign_non_quantitative {
+                    continue;
+                }
+                saw_explicit_unit = true;
+                unrecognized_suffix = true;
             }
         }
 
@@ -1285,18 +1435,569 @@ pub fn extract_numeric_tokens(
         }
 
         let final_val = sign * base_val * scale;
-        let is_quantitative = saw_explicit_unit || saw_decimal || saw_comma || base_val >= 10.0;
+        let is_quantitative = unrecognized_suffix
+            || saw_explicit_unit
+            || saw_decimal
+            || saw_comma
+            || base_val >= 10.0;
         if is_quantitative {
             let raw_token: String = chars[start..i].iter().collect();
+            let subject = infer_clause_subject(subject_source, start, i, authority);
             out.push(ExtractedNumericToken {
                 raw_token,
                 value: final_val,
                 unit,
+                subject,
+                unrecognized_suffix,
             });
         }
     }
 
     out
+}
+
+fn looks_like_quantitative_after_underscore(chars: &[char], start: usize) -> bool {
+    let len = chars.len();
+    let mut i = start;
+    let mut saw_decimal = false;
+    let mut saw_comma = false;
+    while i < len {
+        let ch = chars[i];
+        if ch.is_ascii_digit() {
+            i += 1;
+        } else if ch == ','
+            && i + 3 < len
+            && chars[i + 1].is_ascii_digit()
+            && chars[i + 2].is_ascii_digit()
+            && chars[i + 3].is_ascii_digit()
+        {
+            saw_comma = true;
+            i += 1;
+        } else if ch == '.' && !saw_decimal && i + 1 < len && chars[i + 1].is_ascii_digit() {
+            saw_decimal = true;
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if saw_decimal || saw_comma {
+        return true;
+    }
+    if i < len && chars[i] == '%' {
+        return true;
+    }
+    let after_ws = skip_spaces(chars, i);
+    if match_unit_suffix(chars, i, after_ws).is_some() {
+        return true;
+    }
+    if i < len && chars[i].is_ascii_alphabetic() {
+        let mut suffix_end = i;
+        while suffix_end < len
+            && (chars[suffix_end].is_ascii_alphanumeric() || chars[suffix_end] == '_')
+        {
+            suffix_end += 1;
+        }
+        let suffix_lower: String = chars[i..suffix_end]
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if starts_with_unit_prefix(&suffix_lower) {
+            return true;
+        }
+    }
+    false
+}
+
+fn starts_with_unit_prefix(suffix_lower: &str) -> bool {
+    const UNIT_PREFIXES: &[&str] = &[
+        "usd", "eur", "gbp", "dollar", "pct", "percent", "bps", "bp", "pts", "pt", "basis",
+    ];
+    UNIT_PREFIXES.iter().any(|p| suffix_lower.starts_with(p))
+}
+
+struct MatchedUnitSuffix {
+    unit: NumericUnit,
+    consumed: usize,
+    is_non_usd_currency: bool,
+}
+
+fn match_unit_suffix(
+    chars: &[char],
+    attached_start: usize,
+    after_ws: usize,
+) -> Option<MatchedUnitSuffix> {
+    // Multi-word and single-word basis-point suffixes.
+    if let Some(consumed) = match_two_words_ci(chars, after_ws, "basis", "points")
+        .or_else(|| match_two_words_ci(chars, after_ws, "basis", "point"))
+        .or_else(|| match_word_ci(chars, after_ws, "bps"))
+        .or_else(|| match_word_ci(chars, after_ws, "bp"))
+        .or_else(|| match_word_ci(chars, after_ws, "basis"))
+    {
+        return Some(MatchedUnitSuffix {
+            unit: NumericUnit::BasisPoints,
+            consumed,
+            is_non_usd_currency: false,
+        });
+    }
+    // Percentage-point suffixes.
+    if let Some(consumed) = match_two_words_ci(chars, after_ws, "percentage", "points")
+        .or_else(|| match_two_words_ci(chars, after_ws, "percentage", "point"))
+        .or_else(|| match_word_ci(chars, after_ws, "pts"))
+        .or_else(|| match_word_ci(chars, after_ws, "pt"))
+    {
+        return Some(MatchedUnitSuffix {
+            unit: NumericUnit::PercentagePoints,
+            consumed,
+            is_non_usd_currency: false,
+        });
+    }
+    // Percent suffixes (`percent`, `pct`).
+    if let Some(consumed) =
+        match_word_ci(chars, after_ws, "percent").or_else(|| match_word_ci(chars, after_ws, "pct"))
+    {
+        return Some(MatchedUnitSuffix {
+            unit: NumericUnit::Percent,
+            consumed,
+            is_non_usd_currency: false,
+        });
+    }
+    // USD currency suffixes (`usd`, `dollars`, `dollar`).
+    if let Some(consumed) = match_word_ci(chars, after_ws, "usd")
+        .or_else(|| match_word_ci(chars, after_ws, "dollars"))
+        .or_else(|| match_word_ci(chars, after_ws, "dollar"))
+    {
+        return Some(MatchedUnitSuffix {
+            unit: NumericUnit::Currency,
+            consumed,
+            is_non_usd_currency: false,
+        });
+    }
+    // Non-USD currency suffixes (`eur`, `gbp` — conflict with `$` prefix).
+    if let Some(consumed) =
+        match_word_ci(chars, after_ws, "eur").or_else(|| match_word_ci(chars, after_ws, "gbp"))
+    {
+        return Some(MatchedUnitSuffix {
+            unit: NumericUnit::Currency,
+            consumed,
+            is_non_usd_currency: true,
+        });
+    }
+    // Valuation multiple suffix (`15x`, `25.5x` — attached only).
+    if after_ws == attached_start {
+        if let Some(consumed) = match_word_ci(chars, attached_start, "x") {
+            return Some(MatchedUnitSuffix {
+                unit: NumericUnit::Scalar,
+                consumed,
+                is_non_usd_currency: false,
+            });
+        }
+    }
+    None
+}
+
+fn match_two_words_ci(chars: &[char], start: usize, first: &str, second: &str) -> Option<usize> {
+    let mid = match_word_ci(chars, start, first)?;
+    let next_start = skip_spaces(chars, mid);
+    if next_start == mid {
+        return None;
+    }
+    match_word_ci(chars, next_start, second)
+}
+
+fn infer_clause_subject(
+    chars: &[char],
+    token_start: usize,
+    token_end: usize,
+    authority: &GroundingAuthority,
+) -> Option<String> {
+    // 1. Scan backwards within the current clause to find the nearest subject.
+    let mut clause_start = token_start;
+    while clause_start > 0 {
+        if is_clause_boundary(chars, clause_start - 1, token_start, true) {
+            break;
+        }
+        clause_start -= 1;
+    }
+
+    let before_str: String = chars[clause_start..token_start].iter().collect();
+    if let Some(subj) = extract_nearest_subject_before(&before_str, authority) {
+        return Some(subj);
+    }
+
+    // 2. If no subject preceded the token in this clause, check immediately
+    // following tokens in the same clause (e.g., "$224.18 for NVDA").
+    let mut clause_end = token_end;
+    while clause_end < chars.len() {
+        if is_clause_boundary(chars, clause_end, token_start, false) {
+            break;
+        }
+        clause_end += 1;
+    }
+
+    let after_str: String = chars[token_end..clause_end].iter().collect();
+    extract_first_subject_after(&after_str, authority)
+}
+
+fn is_clause_boundary(
+    chars: &[char],
+    idx: usize,
+    token_start: usize,
+    scanning_backward: bool,
+) -> bool {
+    let ch = chars[idx];
+    if matches!(ch, ';' | '!' | '?' | '\n') {
+        return true;
+    }
+    if matches!(ch, '—' | '–') {
+        if scanning_backward {
+            // An appositive dash directly bridging a subject to its numeric claim
+            // (e.g. `"NVDA — $224.18."`) has only whitespace/punctuation between
+            // the dash and the token; keep scanning across it. Break when words
+            // intervene (e.g. `"AAPL rose — 10-year yield is 4.24%."`).
+            let has_intervening_word = chars[idx + 1..token_start]
+                .iter()
+                .any(|c| c.is_ascii_alphanumeric());
+            return has_intervening_word;
+        }
+        return true;
+    }
+    if ch == ',' {
+        let is_thousands_sep = idx > 0
+            && chars[idx - 1].is_ascii_digit()
+            && idx + 1 < chars.len()
+            && chars[idx + 1].is_ascii_digit();
+        return !is_thousands_sep;
+    }
+    if ch == '.' {
+        let is_decimal = idx > 0
+            && chars[idx - 1].is_ascii_digit()
+            && idx + 1 < chars.len()
+            && chars[idx + 1].is_ascii_digit();
+        let is_dotted_ticker = idx > 0
+            && chars[idx - 1].is_ascii_uppercase()
+            && idx + 1 < chars.len()
+            && chars[idx + 1].is_ascii_uppercase();
+        if is_decimal
+            || is_dotted_ticker
+            || is_interior_abbreviation_dot(chars, idx)
+            || is_non_breaking_abbreviation_dot(chars, idx)
+        {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when `chars[dot_idx] == '.'` is an interior dot inside a
+/// case-insensitive dotted abbreviation (such as `p.m.`, `a.m.`, `e.g.`, `i.e.`,
+/// `u.s.`, `u.k.`, `e.u.`, or `u.s.a.`).
+fn is_interior_abbreviation_dot(chars: &[char], dot_idx: usize) -> bool {
+    if dot_idx == 0 || dot_idx + 1 >= chars.len() || chars[dot_idx] != '.' {
+        return false;
+    }
+    if !chars[dot_idx - 1].is_ascii_alphabetic() || !chars[dot_idx + 1].is_ascii_alphabetic() {
+        return false;
+    }
+    // Find the trailing dot of the surrounding dotted abbreviation (1..=3 dots).
+    let mut end = dot_idx + 1;
+    while end < chars.len() && (chars[end].is_ascii_alphabetic() || chars[end] == '.') {
+        end += 1;
+    }
+    if end > dot_idx + 1 && chars[end - 1] == '.' {
+        return is_non_breaking_abbreviation_dot(chars, end - 1);
+    }
+    false
+}
+
+/// Returns `true` when `chars[dot_idx] == '.'` is the trailing dot of a
+/// non-sentence-ending abbreviation (`a.m.`, `p.m.`, `e.g.`, `i.e.`, `vs.`,
+/// `no.`, `est.`, `approx.`, or a noun/corporate abbreviation `u.s.`, `u.k.`,
+/// `e.u.`, `u.s.a.`, `inc.`, `corp.`, `co.`, `ltd.` NOT immediately followed
+/// by a numeric/currency sentence start).
+fn is_non_breaking_abbreviation_dot(chars: &[char], dot_idx: usize) -> bool {
+    if dot_idx == 0 || chars[dot_idx] != '.' {
+        return false;
+    }
+    let mut start = dot_idx;
+    while start > 0
+        && (chars[start - 1].is_ascii_alphabetic() || chars[start - 1] == '.')
+        && dot_idx - start < 10
+    {
+        start -= 1;
+    }
+    if start == dot_idx {
+        return false;
+    }
+    let abbr: String = chars[start..=dot_idx]
+        .iter()
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+
+    let is_time_meridiem = matches!(abbr.as_str(), "a.m." | "p.m.");
+    let is_qualifier = is_time_meridiem
+        || matches!(
+            abbr.as_str(),
+            "e.g." | "i.e." | "vs." | "no." | "est." | "approx."
+        );
+    let is_noun_abbr = matches!(
+        abbr.as_str(),
+        "u.s." | "u.k." | "e.u." | "u.s.a." | "inc." | "corp." | "co." | "ltd."
+    );
+    if !is_qualifier && !is_noun_abbr {
+        return false;
+    }
+
+    // Left boundary check: allow a preceding digit for `a.m.`/`p.m.` (e.g. `4:00P.M.`),
+    // and require a non-alphanumeric/non-underscore boundary for all others.
+    let left_ok = if start == 0 {
+        true
+    } else if is_time_meridiem {
+        !chars[start - 1].is_ascii_alphabetic() && chars[start - 1] != '_'
+    } else {
+        !chars[start - 1].is_ascii_alphanumeric() && chars[start - 1] != '_'
+    };
+    if !left_ok {
+        return false;
+    }
+
+    if is_qualifier {
+        return true;
+    }
+
+    // Sentence-ending noun/corporate abbreviations: if the next non-whitespace
+    // character starts a numeric or currency claim (e.g. `"AAPL rose in the U.S. $224.18 for NVDA."`),
+    // treat the dot as a sentence boundary to prevent cross-sentence merges.
+    let mut next = dot_idx + 1;
+    while next < chars.len() && chars[next].is_whitespace() {
+        next += 1;
+    }
+    let Some(&next_ch) = chars.get(next) else {
+        return false;
+    };
+    let starts_numeric_claim = next_ch.is_ascii_digit() || matches!(next_ch, '$' | '€' | '£' | '¥');
+    !starts_numeric_claim
+}
+
+fn is_clause_conjunction(lower: &str) -> bool {
+    matches!(
+        lower,
+        "while" | "whereas" | "although" | "but" | "versus" | "vs" | "and" | "or"
+    )
+}
+
+fn scan_clause_tokens(clause: &str) -> Vec<&str> {
+    let bytes = clause.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut tokens = Vec::new();
+
+    while i < len {
+        let ch = bytes[i];
+        if ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'.' | b'-') {
+            let start = i;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'-'))
+            {
+                i += 1;
+            }
+            let trimmed = clause[start..i].trim_matches(|c: char| matches!(c, '.' | '-'));
+            if !trimmed.is_empty() {
+                tokens.push(trimmed);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    tokens
+}
+
+fn extract_nearest_subject_before(
+    before_clause: &str,
+    authority: &GroundingAuthority,
+) -> Option<String> {
+    let mut nearest_subject: Option<String> = None;
+
+    for tok in scan_clause_tokens(before_clause) {
+        let lower = tok.to_ascii_lowercase();
+        if is_clause_conjunction(&lower) {
+            nearest_subject = None;
+            continue;
+        }
+        if let Some(subj) = classify_subject_token(tok, authority) {
+            nearest_subject = Some(subj);
+        }
+    }
+    nearest_subject
+}
+
+fn extract_first_subject_after(
+    after_clause: &str,
+    authority: &GroundingAuthority,
+) -> Option<String> {
+    let mut words_seen = 0_usize;
+    for tok in scan_clause_tokens(after_clause) {
+        let lower = tok.to_ascii_lowercase();
+        if is_clause_conjunction(&lower) {
+            break;
+        }
+        words_seen += 1;
+        if words_seen > 4 {
+            break;
+        }
+        if let Some(subj) = classify_subject_token(tok, authority) {
+            return Some(subj);
+        }
+    }
+    None
+}
+
+fn classify_subject_token(raw: &str, authority: &GroundingAuthority) -> Option<String> {
+    if raw.is_empty() || raw.len() > 16 {
+        return None;
+    }
+    // Only consider strictly uppercase ASCII tokens (tickers including 1-letter
+    // symbols like `V`/`F`, dotted/hyphenated class shares like `BRK.B`/`BF-B`,
+    // and FRED series IDs like `DGS10`/`DTWEXBGS`).
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+    {
+        return None;
+    }
+    if !raw.bytes().next().is_some_and(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    // 1. Check authoritative known_subjects FIRST so 1-letter (`V`, `F`, `C`, `T`)
+    //    and dotted (`BRK.B`) symbols always resolve with highest priority.
+    if authority.known_subjects.contains(raw) {
+        return Some(raw.to_string());
+    }
+    // 2. Detect unknown dotted/hyphenated equity class-share tickers (e.g. `BRK.B`, `BF-B`).
+    //    Requiring a 2..=5 char root automatically excludes 1-letter dotted abbreviations (`U.S`, `P.M`, `U.S.A`).
+    if let Some((prefix, suffix)) = raw.split_once('.').or_else(|| raw.split_once('-')) {
+        let valid_class_share = (2..=5).contains(&prefix.len())
+            && (1..=2).contains(&suffix.len())
+            && prefix.bytes().all(|b| b.is_ascii_uppercase())
+            && suffix.bytes().all(|b| b.is_ascii_uppercase());
+        if valid_class_share {
+            return Some(raw.to_string());
+        }
+        return None;
+    }
+    // 3. Detect unknown uppercase equity tickers (2..=5 pure uppercase letters)
+    //    excluding unambiguous financial/domain acronyms and Night Wire callsigns
+    //    (never excluding real public NYSE/NASDAQ tickers like `NET` or `SPOT`).
+    if (2..=5).contains(&raw.len())
+        && raw.bytes().all(|b| b.is_ascii_uppercase())
+        && !is_non_ticker_acronym(raw)
+    {
+        return Some(raw.to_string());
+    }
+    None
+}
+
+fn is_non_ticker_acronym(token: &str) -> bool {
+    matches!(
+        token,
+        "EPS"
+            | "SEC"
+            | "FRED"
+            | "USD"
+            | "EUR"
+            | "GBP"
+            | "JPY"
+            | "CHF"
+            | "CAD"
+            | "AUD"
+            | "OHLCV"
+            | "ETF"
+            | "ETFS"
+            | "CAP"
+            | "MARA"
+            | "VIGIL"
+            | "QUILL"
+            | "LEDGER"
+            | "ATLAS"
+            | "US"
+            | "DM"
+            | "EM"
+            | "UK"
+            | "EU"
+            | "YOY"
+            | "QOQ"
+            | "MOM"
+            | "GDP"
+            | "CPI"
+            | "PCE"
+            | "PPI"
+            | "ROE"
+            | "ROA"
+            | "FCF"
+            | "FOMC"
+            | "FED"
+            | "CEO"
+            | "CFO"
+            | "CTO"
+            | "COO"
+            | "IPO"
+            | "OK"
+            | "WARN"
+            | "FLAG"
+            | "NA"
+            | "UTC"
+            | "GMT"
+            | "CIK"
+            | "FY"
+            | "CY"
+            | "Q1"
+            | "Q2"
+            | "Q3"
+            | "Q4"
+            | "BPS"
+            | "PTS"
+            | "PCT"
+            | "YTD"
+            | "MTD"
+            | "QTD"
+            | "TTM"
+            | "NTM"
+            | "LTM"
+            | "NAV"
+            | "AUM"
+            | "JSON"
+            | "HTTP"
+            | "API"
+            | "VS"
+            | "PRICE"
+            | "YIELD"
+            | "CLOSE"
+            | "TRIM"
+            | "DELTA"
+            | "STALE"
+            | "FRESH"
+            | "MACRO"
+            | "INDEX"
+            | "RATES"
+            | "BONDS"
+            | "DEBT"
+            | "RISK"
+            | "LIMIT"
+            | "RANGE"
+            | "DAILY"
+            | "TOTAL"
+            | "VALUE"
+            | "GROSS"
+            | "FLOOR"
+            | "BRIEF"
+            | "ALERT"
+            | "LEVEL"
+            | "GRADE"
+            | "SCORE"
+            | "FEEDS"
+            | "FILED"
+            | "STOCK"
+    )
 }
 
 fn mask_non_quantitative_tokens(text: &str, authority: &GroundingAuthority) -> String {
@@ -1361,12 +2062,27 @@ fn is_non_quantitative_label(token: &str, prev_lower: &str) -> bool {
     ) {
         return true;
     }
-    // Fiscal years: FY2025, FY26, CY2026.
-    if (upper.starts_with("FY") || upper.starts_with("CY"))
-        && upper[2..].len() >= 2
-        && upper[2..].bytes().all(|b| b.is_ascii_digit())
-    {
-        return true;
+    // Fiscal years and fiscal quarters: FY2025, FY26, CY2026, FY2026Q4, CY2026Q1, 2026Q4.
+    if (upper.starts_with("FY") || upper.starts_with("CY")) && upper.len() >= 4 {
+        let rest = &upper[2..];
+        let body = rest
+            .strip_suffix("Q1")
+            .or_else(|| rest.strip_suffix("Q2"))
+            .or_else(|| rest.strip_suffix("Q3"))
+            .or_else(|| rest.strip_suffix("Q4"))
+            .unwrap_or(rest);
+        if body.len() >= 2 && body.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    if upper.len() == 6 {
+        let bytes = upper.as_bytes();
+        if bytes[..4].iter().all(u8::is_ascii_digit)
+            && bytes[4] == b'Q'
+            && matches!(bytes[5], b'1'..=b'4')
+        {
+            return true;
+        }
     }
     // Bare 4-digit calendar years ONLY when preceded by calendar/period cue words.
     if token.len() == 4
@@ -1402,13 +2118,35 @@ fn is_non_quantitative_label(token: &str, prev_lower: &str) -> bool {
     {
         return true;
     }
-    // Tenor / horizon tags: 1Y, 2Y, 5Y, 10Y, 30Y, 1D, 30D.
+    // Tenor / horizon tags: 1Y, 2Y, 5Y, 10Y, 30Y, 1D, 30D, and hyphenated tenors
+    // such as 10-year, 2-year, 30-day, 10-yr, 6-month.
     if upper.len() >= 2
         && upper.len() <= 4
         && matches!(upper.as_bytes().last(), Some(b'Y' | b'D'))
         && upper[..upper.len() - 1].bytes().all(|b| b.is_ascii_digit())
     {
         return true;
+    }
+    if let Some((num_part, unit_part)) = upper.split_once('-') {
+        if (1..=3).contains(&num_part.len())
+            && num_part.bytes().all(|b| b.is_ascii_digit())
+            && matches!(
+                unit_part,
+                "YEAR"
+                    | "YEARS"
+                    | "YR"
+                    | "YRS"
+                    | "MONTH"
+                    | "MONTHS"
+                    | "MO"
+                    | "WEEK"
+                    | "WEEKS"
+                    | "DAY"
+                    | "DAYS"
+            )
+        {
+            return true;
+        }
     }
     // Strict uppercase FRED / series identifier codes (e.g., DGS10, DGS2, DFF, CPIAUCSL)
     // without hyphens so hyphenated numeric expressions like "cap-29.9%" or "AAPL-999" are never masked.
@@ -1537,15 +2275,21 @@ fn units_compatible(claimed: NumericUnit, fact: NumericUnit) -> bool {
 }
 
 fn is_fred_percent_series(series_id: &str, units: Option<&str>) -> bool {
+    let upper = series_id.to_ascii_uppercase();
+    let known_rate_series = upper.starts_with("DGS") || upper == "DFF" || upper == "FEDFUNDS";
     match units {
         Some(raw) => {
             let lower = raw.to_ascii_lowercase();
-            lower.contains("percent") || lower.contains('%') || lower.contains("rate")
+            if lower == "lin" {
+                known_rate_series
+            } else {
+                lower.contains("percent")
+                    || lower.contains('%')
+                    || lower.contains("rate")
+                    || matches!(lower.as_str(), "pch" | "pc1" | "pca")
+            }
         }
-        None => {
-            let upper = series_id.to_ascii_uppercase();
-            upper.starts_with("DGS") || upper == "DFF" || upper == "FEDFUNDS"
-        }
+        None => known_rate_series,
     }
 }
 
@@ -1618,12 +2362,39 @@ fn push_fact(
     label: String,
     source_evidence_id: &str,
 ) {
+    push_optional_subject_fact(facts, value, unit, label, source_evidence_id, None);
+}
+
+fn push_subject_fact(
+    facts: &mut Vec<AuthorizedNumericFact>,
+    value: f64,
+    unit: NumericUnit,
+    label: String,
+    source_evidence_id: &str,
+    subject: &str,
+) {
+    push_optional_subject_fact(facts, value, unit, label, source_evidence_id, Some(subject));
+}
+
+fn push_optional_subject_fact(
+    facts: &mut Vec<AuthorizedNumericFact>,
+    value: f64,
+    unit: NumericUnit,
+    label: String,
+    source_evidence_id: &str,
+    subject: Option<&str>,
+) {
     if value.is_finite() {
+        let normalized_subject = subject
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase);
         facts.push(AuthorizedNumericFact {
             value,
             unit,
             label,
             source_evidence_id: source_evidence_id.to_string(),
+            subject: normalized_subject,
         });
     }
 }

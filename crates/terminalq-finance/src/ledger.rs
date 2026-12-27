@@ -6,7 +6,7 @@
 //! within the first three rows of `provenance_entries` and matching `conflict_count`
 //! strictly to the count of flagged entries.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -81,7 +81,8 @@ impl ProvenanceLedger {
     /// - every `entry_id`, `tag`, and `text` is non-empty with unique `entry_id`s
     /// - `provenance_entries` is strictly ordered `Flag -> Warn -> Ok`
     /// - all `status == Flag` rows form a contiguous prefix within the first 3 rows
-    /// - `conflict_count` equals the exact count of `status == Flag` rows
+    /// - when fewer than 3 `Flag` rows exist, `conflict_count` equals `flag_count`;
+    ///   when 3 `Flag` rows exist (including a rolled-up overflow row), `conflict_count >= 3`
     pub fn invariants_hold(&self) -> bool {
         if !self.entries.is_empty()
             || self.note.trim().is_empty()
@@ -121,7 +122,11 @@ impl ProvenanceLedger {
                 }
             }
         }
-        flag_count == self.conflict_count as usize
+        if flag_count < TOP_LEDGER_VISIBLE_ROWS {
+            flag_count == self.conflict_count as usize
+        } else {
+            (self.conflict_count as usize) >= flag_count
+        }
     }
 }
 
@@ -170,11 +175,13 @@ pub fn secondary_cap_breach_entries(
 ///
 /// Ordering rule:
 /// 1. All `status: "flag"` entries first (in stable input order, including secondary cap breaches).
+///    When more than `TOP_LEDGER_VISIBLE_ROWS` (3) flagged entries exist, rows `0..2` remain
+///    individual conflicts and rows `2..` roll up into row 3 while preserving 100% of
+///    `evidence_ids` and recording the exact pre-rollup `conflict_count`.
 /// 2. All `status: "warn"` entries next (in stable input order).
 /// 3. All `status: "ok"` entries last (in stable input order).
 ///
-/// Fails closed if more than `TOP_LEDGER_VISIBLE_ROWS` (3) flagged conflicts are present
-/// or if any entry has an empty `entry_id`, `tag`, or `text`.
+/// Fails closed if any entry has an empty `entry_id`, `tag`, or `text`, or duplicate `entry_id`.
 pub fn build_provenance_ledger(
     base_entries: Vec<ProvenanceLedgerEntry>,
     cap_eval: Option<&CapEvaluation>,
@@ -229,17 +236,61 @@ pub fn build_provenance_ledger(
         }
     }
 
-    if flagged.len() > TOP_LEDGER_VISIBLE_ROWS {
-        return Err(FinanceError::TooManyFlaggedLedgerEntries {
-            count: flagged.len(),
-            max: TOP_LEDGER_VISIBLE_ROWS,
-        });
-    }
-
+    // Record the exact pre-rollup conflict count before compacting overflow
+    // flagged rows into the 3rd visible top-rail slot.
     let conflict_count =
         u32::try_from(flagged.len()).map_err(|_| FinanceError::ArithmeticOverflow {
             context: "ledger conflict count",
         })?;
+
+    if flagged.len() > TOP_LEDGER_VISIBLE_ROWS {
+        let overflow = flagged.split_off(TOP_LEDGER_VISIBLE_ROWS - 1);
+        let overflow_count = overflow.len();
+        let mut merged_evidence_ids = BTreeSet::new();
+        let mut summary_parts = Vec::with_capacity(overflow_count);
+        let mut fallback_recorded_at: Option<String> = None;
+
+        for row in overflow {
+            for ev_id in row.evidence_ids {
+                merged_evidence_ids.insert(ev_id);
+            }
+            if fallback_recorded_at.is_none() {
+                fallback_recorded_at = row.recorded_at;
+            }
+            summary_parts.push(row.text);
+        }
+
+        let mut rollup_id = "prov_conflict_overflow".to_string();
+        let mut suffix = 2_u32;
+        while !seen_ids.insert(rollup_id.clone()) {
+            rollup_id = format!("prov_conflict_overflow_{suffix}");
+            suffix = suffix.saturating_add(1);
+        }
+
+        let preview = summary_parts
+            .into_iter()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("; ");
+        let rollup_text: String = format!("+{overflow_count} conflicts: {preview}")
+            .chars()
+            .take(220)
+            .collect();
+        let rollup_recorded_at = if !recorded_at.trim().is_empty() {
+            Some(recorded_at.to_string())
+        } else {
+            fallback_recorded_at
+        };
+
+        flagged.push(ProvenanceLedgerEntry {
+            entry_id: rollup_id,
+            tag: "CONFLICT".to_string(),
+            text: rollup_text,
+            status: ProvenanceStatus::Flag,
+            recorded_at: rollup_recorded_at,
+            evidence_ids: merged_evidence_ids.into_iter().collect(),
+        });
+    }
 
     let mut ordered = Vec::with_capacity(flagged.len() + warned.len() + ok_rows.len());
     ordered.extend(flagged);

@@ -580,7 +580,8 @@ fn provenance_ledger_enforces_empty_entries_conflict_first_order_and_max_three_f
     assert_eq!(json_val["entries"], serde_json::json!([]));
     assert_eq!(json_val["conflict_count"], serde_json::json!(1));
 
-    // More than 3 flagged entries fails closed so top-3 visibility can never silently break.
+    // More than 3 flagged entries roll up into row 3 while preserving the exact
+    // pre-rollup conflict_count and top-3 visibility invariant.
     let four_flags: Vec<ProvenanceLedgerEntry> = (1..=4)
         .map(|i| ProvenanceLedgerEntry {
             entry_id: format!("prov_flag_{i}"),
@@ -588,12 +589,23 @@ fn provenance_ledger_enforces_empty_entries_conflict_first_order_and_max_three_f
             text: format!("conflict {i}"),
             status: ProvenanceStatus::Flag,
             recorded_at: None,
-            evidence_ids: vec![],
+            evidence_ids: vec![format!("ev_flag_{i}")],
         })
         .collect();
+    let rolled_up =
+        build_provenance_ledger(four_flags, None, "2026-12-22T22:42:03Z", 10, "note").unwrap();
+    assert!(rolled_up.invariants_hold());
+    assert_eq!(rolled_up.conflict_count, 4);
+    assert_eq!(rolled_up.provenance_entries.len(), 3);
+    assert!(
+        rolled_up
+            .provenance_entries
+            .iter()
+            .all(|row| row.status == ProvenanceStatus::Flag)
+    );
     assert_eq!(
-        build_provenance_ledger(four_flags, None, "2026-12-22T22:42:03Z", 10, "note"),
-        Err(FinanceError::TooManyFlaggedLedgerEntries { count: 4, max: 3 })
+        rolled_up.provenance_entries[2].evidence_ids,
+        vec!["ev_flag_3".to_string(), "ev_flag_4".to_string()]
     );
 
     // Duplicate entry_id fails closed.

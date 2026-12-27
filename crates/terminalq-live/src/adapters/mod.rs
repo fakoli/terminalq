@@ -246,6 +246,14 @@ where
     )
     .map_err(CachedFetchError::Cache)?;
 
+    // Enforce fail-closed durable revocation check BEFORE reading cache or
+    // performing any external HTTP call.
+    let _pre_epoch = cache
+        .revocation_bus()
+        .verify_key_durable(&cache_key, ctx.now)
+        .await
+        .map_err(CachedFetchError::Revoked)?;
+
     let stale_fallback = match cache.get(&cache_key, ctx.now) {
         CacheLookup::Revoked(reason) => return Err(CachedFetchError::Revoked(reason)),
         CacheLookup::Fresh(value) => {
@@ -264,16 +272,13 @@ where
         CacheLookup::Miss => None,
     };
 
-    let _epoch = cache
-        .authorize_fetch(&cache_key)
-        .map_err(CachedFetchError::Revoked)?;
-
     let response = match http.execute(&request).await {
         Ok(resp) => resp,
         Err(http_err) => {
             cache
                 .revocation_bus()
-                .check_key(&cache_key)
+                .verify_key_durable(&cache_key, ctx.now)
+                .await
                 .map_err(CachedFetchError::Revoked)?;
 
             if http_err.is_transient_outage() {
@@ -302,7 +307,8 @@ where
 
     cache
         .revocation_bus()
-        .check_key(&cache_key)
+        .verify_key_durable(&cache_key, ctx.now)
+        .await
         .map_err(CachedFetchError::Revoked)?;
 
     let parsed = match parse(&response.body) {
