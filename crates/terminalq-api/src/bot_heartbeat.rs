@@ -153,12 +153,12 @@ async fn find_primary_active_room_for_bot(
         "SELECT rmd.room_id \
          FROM room_member_details rmd \
          JOIN bots b ON b.principal_id = rmd.principal_id \
-         JOIN rooms r ON r.id = rmd.room_id \
+         JOIN room_settings rs ON rs.room_id = rmd.room_id \
          WHERE b.bot_id = ? \
            AND b.status = 'active' \
            AND rmd.status = 'active' \
-           AND r.status = 'active' \
-         ORDER BY r.updated_at DESC \
+           AND rs.room_status = 'active' \
+         ORDER BY rs.updated_at DESC \
          LIMIT 1",
     )
     .bind(bot_id)
@@ -180,9 +180,10 @@ async fn is_room_idle_for_heartbeat(pool: &SqlitePool, room_id: &str, now: DateT
         return false;
     }
 
-    // 2. Yield if a human posted within the last HUMAN_IDLE_GRACE_SECONDS.
-    let last_human_at: Option<String> = sqlx::query_scalar(
-        "SELECT m.created_at FROM messages m \
+    // 2. Yield if a human posted within the last HUMAN_IDLE_GRACE_SECONDS
+    // (fail closed if the query errors so a schema/DB issue never spams chat).
+    let last_human_at: Option<String> = match sqlx::query_scalar(
+        "SELECT m.created_at FROM room_messages m \
          JOIN principals p ON p.id = m.author_principal_id \
          WHERE m.room_id = ? AND p.kind = 'human' \
          ORDER BY m.room_seq DESC LIMIT 1",
@@ -190,8 +191,10 @@ async fn is_room_idle_for_heartbeat(pool: &SqlitePool, room_id: &str, now: DateT
     .bind(room_id)
     .fetch_optional(pool)
     .await
-    .ok()
-    .flatten();
+    {
+        Ok(val) => val,
+        Err(_) => return false,
+    };
     if let Some(ts) = last_human_at {
         if let Ok(dt) = DateTime::parse_from_rfc3339(&ts) {
             if now
@@ -250,7 +253,7 @@ pub async fn execute_bot_heartbeat_pulse(
     // Gather last 8 messages from the room so the bot has context on open threads.
     let recent_rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT p.display_name, m.body, m.created_at \
-         FROM messages m \
+         FROM room_messages m \
          JOIN principals p ON p.id = m.author_principal_id \
          WHERE m.room_id = ? \
          ORDER BY m.room_seq DESC \
@@ -463,7 +466,7 @@ pub async fn execute_bot_heartbeat_pulse(
 }
 
 /// Verifies fail-closed that `room_id` is active, that the bot is an active
-/// room member, and that its persisted `room_bot_grants` row allows both
+/// room member, and that its persisted `bot_room_grants` row allows both
 /// `read_room_context` and `publish_contribution`.
 async fn verify_bot_heartbeat_room_authorization(
     pool: &SqlitePool,
@@ -472,7 +475,7 @@ async fn verify_bot_heartbeat_room_authorization(
     bot_principal_id: &str,
 ) -> Result<(), String> {
     let room_status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM rooms WHERE id = ?")
+        sqlx::query_scalar("SELECT room_status FROM room_settings WHERE room_id = ?")
             .bind(room_id)
             .fetch_optional(pool)
             .await
@@ -494,7 +497,7 @@ async fn verify_bot_heartbeat_room_authorization(
     }
 
     let grant_caps_json: Option<String> = sqlx::query_scalar(
-        "SELECT allowed_capabilities_json FROM room_bot_grants \
+        "SELECT granted_capabilities_json FROM bot_room_grants \
          WHERE room_id = ? AND bot_id = ?",
     )
     .bind(room_id)
@@ -522,6 +525,13 @@ async fn verify_bot_heartbeat_room_authorization(
 mod tests {
     use super::*;
     use crate::bot_extensions_store::BotLoadoutRecord;
+    use crate::live_starter_seed::{
+        GENERAL_ASSISTANT_BOT_ID, GENERAL_ASSISTANT_PRINCIPAL_ID, ensure_live_starter_workspace,
+    };
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
 
     #[test]
     fn heartbeat_due_respects_floor_status_and_coalescing() {
@@ -542,5 +552,172 @@ mod tests {
 
         loadout.heartbeat.status = "paused".to_owned();
         assert!(!is_heartbeat_due(&loadout, now), "paused must not fire");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_queries_authorization_idle_guard_and_live_pulse_against_real_sqlite_schema()
+    {
+        let root = std::env::temp_dir().join(format!(
+            "terminalq-heartbeat-schema-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create root");
+        let db_path = root.join("store.sqlite3");
+        let pool = terminalq_store::startup::open_local(&db_path, false)
+            .await
+            .expect("open migrated store");
+        let extensions = BotExtensionsStore::open_in_memory()
+            .await
+            .expect("open extensions");
+        ensure_live_starter_workspace(&pool, Some("test-local-model"), "2026-12-27T10:00:00Z")
+            .await
+            .expect("seed live starter workspace");
+
+        // 1. Primary active room lookup works against `room_settings`.
+        let room_id = find_primary_active_room_for_bot(&pool, GENERAL_ASSISTANT_BOT_ID)
+            .await
+            .expect("query succeeds")
+            .expect("general assistant attached to Private Desk");
+
+        // 2. Authorization succeeds for General Assistant, fails for non-member Mara.
+        verify_bot_heartbeat_room_authorization(
+            &pool,
+            &room_id,
+            GENERAL_ASSISTANT_BOT_ID,
+            GENERAL_ASSISTANT_PRINCIPAL_ID,
+        )
+        .await
+        .expect("authorized bot must pass");
+
+        let non_member_err = verify_bot_heartbeat_room_authorization(
+            &pool,
+            &room_id,
+            "bot_mara",
+            "prn_mara_bot",
+        )
+        .await
+        .expect_err("non-member bot must fail closed");
+        assert!(non_member_err.contains("not an active member"));
+
+        // 3. Idle check queries `room_messages` cleanly and respects 30s human grace window.
+        let now = DateTime::parse_from_rfc3339("2026-12-27T11:00:00Z")
+            .expect("ts")
+            .with_timezone(&Utc);
+        assert!(is_room_idle_for_heartbeat(&pool, &room_id, now).await);
+
+        sqlx::query(
+            "INSERT INTO room_messages (
+                contribution_id, room_id, room_seq, message_order, revision,
+                author_principal_id, contribution_kind, title, body, summary,
+                status, created_at
+             ) VALUES ('ctb_human_hb_1', ?, 1, 1, 1, 'prn_owner_human', 'message', '', ?, '', 'filed', ?)",
+        )
+        .bind(&room_id)
+        .bind("Can you track the open NVDA follow-up?")
+        .bind("2026-12-27T10:59:45Z")
+        .execute(&pool)
+        .await
+        .expect("insert human message");
+        assert!(
+            !is_room_idle_for_heartbeat(&pool, &room_id, now).await,
+            "15s after human message must NOT be idle"
+        );
+        let later = DateTime::parse_from_rfc3339("2026-12-27T11:01:00Z")
+            .expect("ts")
+            .with_timezone(&Utc);
+        assert!(
+            is_room_idle_for_heartbeat(&pool, &room_id, later).await,
+            "75s after human message must be idle"
+        );
+
+        // 4. End-to-end manual pulse against loopback mock OpenAI server posts to `room_messages`.
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "choices": [{
+                        "message": {
+                            "content": "{\"actionable\":true,\"summary\":\"NVDA follow-up reminder\",\"message\":\"Reminder: NVDA follow-up is still open in this room.\"}"
+                        }
+                    }]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mock_srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let dispatcher_service = terminalq_store::dispatch::EventDispatcher::start(
+            pool.clone(),
+            Arc::new(crate::sse::SseService::new(
+                terminalq_store::events::EventStore::new(pool.clone()),
+            )),
+            Duration::from_secs(60),
+        );
+        let dispatcher = dispatcher_service.handle();
+        let pulse = execute_bot_heartbeat_pulse(
+            &pool,
+            &extensions,
+            &dispatcher,
+            &format!("http://{addr}"),
+            GENERAL_ASSISTANT_BOT_ID,
+            Some(&room_id),
+            true,
+        )
+        .await
+        .expect("authorized live heartbeat pulse must succeed");
+        assert!(pulse.actionable);
+        assert!(pulse.posted);
+        assert!(pulse.message_id.is_some());
+
+        let updated_loadout = extensions
+            .get_bot_loadout(GENERAL_ASSISTANT_BOT_ID)
+            .await
+            .expect("reload loadout");
+        assert_eq!(updated_loadout.heartbeat.fire_count, 1);
+
+        // 5. Missing `publish_contribution` grant or archived room fails closed.
+        sqlx::query(
+            "UPDATE bot_room_grants SET granted_capabilities_json = '[\"read_room_context\"]' \
+             WHERE room_id = ? AND bot_id = ?",
+        )
+        .bind(&room_id)
+        .bind(GENERAL_ASSISTANT_BOT_ID)
+        .execute(&pool)
+        .await
+        .expect("narrow grant");
+        let grant_err = verify_bot_heartbeat_room_authorization(
+            &pool,
+            &room_id,
+            GENERAL_ASSISTANT_BOT_ID,
+            GENERAL_ASSISTANT_PRINCIPAL_ID,
+        )
+        .await
+        .expect_err("missing publish_contribution grant must fail closed");
+        assert!(grant_err.contains("publish_contribution"));
+
+        sqlx::query(
+            "UPDATE room_settings SET room_status = 'archived', archived_at = '2026-12-27T11:05:00Z' \
+             WHERE room_id = ?",
+        )
+        .bind(&room_id)
+        .execute(&pool)
+        .await
+        .expect("archive room");
+        let archived_err = verify_bot_heartbeat_room_authorization(
+            &pool,
+            &room_id,
+            GENERAL_ASSISTANT_BOT_ID,
+            GENERAL_ASSISTANT_PRINCIPAL_ID,
+        )
+        .await
+        .expect_err("archived room must fail closed");
+        assert!(archived_err.contains("not active"));
+
+        mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
