@@ -2806,7 +2806,7 @@ async fn recheck_bot_execution_authority_tx(
     };
     if !effective_permissions
         .iter()
-        .any(|perm| perm == BOT_DISPATCH_PERMISSION)
+        .any(|perm| perm == BOT_DISPATCH_PERMISSION || perm == "publish_contribution")
     {
         return Err(TurnStoreError::AuthorizationDenied {
             reason: MissingContributionReason::ApprovalDenied,

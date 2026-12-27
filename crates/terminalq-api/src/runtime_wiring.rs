@@ -585,10 +585,11 @@ impl LinkedCancelHarnessAdapter {
     }
 }
 
-/// Adapts `LocalAnvilAdapter`'s strict OpenAI JSON schema (`observations`,
-/// `interpretations`, `citations` as `array<string> | null`) to the
-/// `StructuredBotDraft` wire shape expected by `OutputValidator` without
-/// fabricating any observations or tool evidence.
+/// Normalizes `LocalAnvilAdapter`'s strict OpenAI JSON schema (`observations`,
+/// `interpretations`, `citations` as `array<string> | null`) while preserving
+/// the compact shape parsed natively by `OutputValidator::parse_structured_draft`.
+/// Converts `null` arrays to empty arrays and strips blank string entries so
+/// mixed object/string shapes never trigger spurious `MalformedOutput` errors.
 fn normalize_local_anvil_contribution_payload(payload: &mut serde_json::Value) {
     let Some(obj) = payload.as_object_mut() else {
         return;
@@ -597,16 +598,10 @@ fn normalize_local_anvil_contribution_payload(payload: &mut serde_json::Value) {
         if let Some(val) = obj.get_mut(field) {
             if val.is_null() {
                 *val = serde_json::Value::Array(Vec::new());
-            }
-        }
-    }
-    if let Some(serde_json::Value::Array(items)) = obj.get_mut("interpretations") {
-        for item in items.iter_mut() {
-            if let Some(text) = item.as_str() {
-                *item = json!({
-                    "text": text,
-                    "supporting_evidence_ids": [],
-                    "based_on_observations": []
+            } else if let serde_json::Value::Array(items) = val {
+                items.retain(|item| match item.as_str() {
+                    Some(text) => !text.trim().is_empty(),
+                    None => true,
                 });
             }
         }
@@ -909,10 +904,11 @@ impl ServerRuntimeExecutor {
                                 ));
                             // Live mode never fabricates synthetic `document_retrieve`/`CacheHit`
                             // tool evidence for plain room-context turns (`F5`), while still
-                            // strictly enforcing grounding for any observations, numerical claims,
-                            // conflicts, and dissent links.
+                            // enforcing safety, non-fabrication of `ev_*` citations, and full
+                            // strict grounding whenever brokered tool evidence is present.
                             let live_validator = OutputValidator::new(ValidationPolicy {
                                 require_observation_interpretation_separation: false,
+                                allow_conversational_without_tool_evidence: true,
                                 ..ValidationPolicy::default()
                             });
                             let executor = RunExecutor::new(
@@ -2114,5 +2110,41 @@ async fn run_maintenance_loop(
         if let Ok(mut guard) = last_report.lock() {
             *guard = Some(report);
         }
+    }
+}
+
+#[cfg(test)]
+mod normalize_payload_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_local_anvil_contribution_preserves_compact_shape_and_strips_blanks() {
+        let mut payload = json!({
+            "summary": "Pinterest trades on the NYSE as PINS.",
+            "observations": ["Asked about Pinterest ticker.", "  "],
+            "interpretations": ["NYSE: PINS", ""],
+            "citations": null
+        });
+        normalize_local_anvil_contribution_payload(&mut payload);
+
+        let validator = OutputValidator::new(ValidationPolicy {
+            require_observation_interpretation_separation: false,
+            allow_conversational_without_tool_evidence: true,
+            ..ValidationPolicy::default()
+        });
+        let ctx = terminalq_runtime::execution::GroundingContext::new(
+            RoomId::parse("room_live_norm").expect("valid room id"),
+            BotRunId::parse("run_live_norm_1").expect("valid run id"),
+            BotId::parse("bot_general_assistant").expect("valid bot id"),
+            BotVersion::new(1).expect("valid version"),
+            ExecutionGeneration::new(1).expect("valid generation"),
+            DisclosureAudience::Room(RoomId::parse("room_live_norm").expect("valid room id")),
+        );
+        let validated = validator
+            .validate_value(BotOutputType::Contribution, &payload, &ctx, None)
+            .expect("normalized compact payload must pass OutputValidator without MalformedOutput");
+        assert_eq!(validated.summary, "Pinterest trades on the NYSE as PINS.");
+        assert!(validated.observations.is_empty());
+        assert_eq!(validated.interpretations.len(), 2);
     }
 }

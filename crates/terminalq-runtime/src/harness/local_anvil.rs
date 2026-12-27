@@ -1072,9 +1072,14 @@ async fn finish_cancelled(
 }
 
 fn format_system_prompt(bot_instructions: &str, output_type: BotOutputType) -> String {
-    format!(
-        "{bot_instructions}\nReturn strictly valid JSON matching the required schema for {output_type}. Native tool calls are disabled."
-    )
+    match output_type {
+        BotOutputType::Contribution => format!(
+            "{bot_instructions}\nReturn strictly valid JSON matching the required schema for {output_type}: put your complete, direct, concise answer in `summary`. Only populate `observations` and `citations` when citing explicit `ev_*` evidence IDs present in the prompt context; otherwise set `observations` and `citations` to `null` (you may include optional analytical notes in `interpretations`). Native tool calls are disabled."
+        ),
+        _ => format!(
+            "{bot_instructions}\nReturn strictly valid JSON matching the required schema for {output_type}. Native tool calls are disabled."
+        ),
+    }
 }
 
 /// Estimates the conservative prompt token budget consumed by the system and

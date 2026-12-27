@@ -1940,9 +1940,25 @@ impl MembershipStore {
             invitee_display_name.clone(),
         )
         .map_err(|_| MembershipStoreError::CorruptData("invalid admitted principal"))?;
+        let base_handle =
+            derive_friendly_handle(&invitee_display_name, invitee_principal_id.as_str());
+        let handle_taken: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM room_member_details \
+             WHERE room_id = ? AND principal_id != ? AND LOWER(handle) = LOWER(?)",
+        )
+        .bind(room_id.as_str())
+        .bind(invitee_principal_id.as_str())
+        .bind(format!("@{base_handle}"))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let chosen_handle_slug = if handle_taken.is_some() {
+            derive_member_handle(invitee_principal_id.as_str())
+        } else {
+            base_handle
+        };
         let _validated_member = RoomMember::new(
             &admitted_principal,
-            derive_member_handle(invitee_principal_id.as_str()),
+            chosen_handle_slug.clone(),
             role,
             RoomMemberStatus::Active,
             effective_boundary,
@@ -1986,10 +2002,7 @@ impl MembershipStore {
         .execute(&mut *tx)
         .await?;
 
-        let handle = format!(
-            "@{}",
-            derive_member_handle(invitee_principal_id.as_str())
-        );
+        let handle = format!("@{chosen_handle_slug}");
         if invitee_kind == PrincipalKind::Bot {
             let disc = bot_disclosure_record
                 .as_ref()
@@ -3200,7 +3213,7 @@ async fn resolve_bot_disclosure_tx(
                 .map(|s| (*s).to_owned())
                 .collect()
         } else {
-            declared
+            augment_room_capability_aliases(declared)
         };
 
         let grant_row: Option<(String, String)> = sqlx::query_as(
@@ -3225,10 +3238,11 @@ async fn resolve_bot_disclosure_tx(
                     })?
                     .into_iter()
                     .collect();
-                granted
+                let filtered: Vec<String> = granted
                     .into_iter()
                     .filter(|cap| !denied.contains(cap))
-                    .collect()
+                    .collect();
+                augment_room_capability_aliases(filtered)
             }
             None => requested_capabilities.clone(),
         };
@@ -3290,6 +3304,21 @@ fn extract_processing_destination(
     }
     let fallback = format!("{default_destination_kind}:{model_provider_alias}");
     fallback.chars().take(160).collect()
+}
+
+/// Bridges runtime `BotCapability` tokens (`read_room_context`, `publish_contribution`)
+/// to room-level permission tokens (`room.read`, `room.dispatch`) without ever expanding
+/// an empty or denied grant set.
+fn augment_room_capability_aliases(mut caps: Vec<String>) -> Vec<String> {
+    let has_read = caps.iter().any(|c| c == "read_room_context");
+    let has_publish = caps.iter().any(|c| c == "publish_contribution");
+    if has_read && !caps.iter().any(|c| c == "room.read") {
+        caps.push("room.read".to_owned());
+    }
+    if has_publish && !caps.iter().any(|c| c == "room.dispatch") {
+        caps.push("room.dispatch".to_owned());
+    }
+    caps
 }
 
 /// Narrows a bot's effective permissions for `role` without ever expanding empty
@@ -4319,8 +4348,38 @@ fn derive_receipt_id(
     format!("{prefix}_{}", encode_hex(&digest[..12]))
 }
 
+fn derive_friendly_handle(display_name: &str, principal_id: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_sep = false;
+    for ch in display_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if matches!(ch, ' ' | '_' | '-' | '.') && !slug.is_empty() && !prev_sep {
+            slug.push('_');
+            prev_sep = true;
+        }
+        if slug.len() >= 32 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_end_matches(['_', '.', '-']);
+    if trimmed.len() >= 2 && trimmed.as_bytes()[0].is_ascii_alphanumeric() {
+        trimmed.to_owned()
+    } else {
+        derive_member_handle(principal_id)
+    }
+}
+
 fn derive_member_handle(principal_id: &str) -> String {
-    let cleaned: String = principal_id
+    let base = principal_id
+        .strip_prefix("prn_")
+        .unwrap_or(principal_id);
+    let base = base
+        .strip_suffix("_bot")
+        .or_else(|| base.strip_suffix("_human"))
+        .unwrap_or(base);
+    let cleaned: String = base
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
         .take(60)

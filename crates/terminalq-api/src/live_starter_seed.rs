@@ -268,6 +268,7 @@ pub async fn ensure_live_starter_workspace(
         .map_err(|err| format!("failed to inspect existing live rooms: {err}"))?;
 
     if existing_room_count > 0 {
+        repair_existing_live_bot_room_grants(pool, &owner_id, &policy, now_utc).await?;
         return Ok(LiveStarterSeedReport {
             bots_seeded,
             default_room_id: None,
@@ -333,6 +334,145 @@ pub async fn ensure_live_starter_workspace(
         bots_seeded,
         default_room_id: Some(created.room.room_id),
     })
+}
+
+/// Idempotently repairs pre-existing active owner-operated bot memberships in
+/// owner rooms so bots added before `room.dispatch` / automatic local-only room
+/// grant provisioning have both a bounded `bot_room_grants` row (when missing)
+/// and `"room.dispatch"` synced into `room_member_details.effective_permissions_json`
+/// (never expanding viewer roles or explicitly denied capabilities).
+async fn repair_existing_live_bot_room_grants(
+    pool: &SqlitePool,
+    owner_id: &PrincipalId,
+    policy: &ProcessingPolicyRecord,
+    now_utc: &str,
+) -> Result<(), String> {
+    let bot_store = RuntimeBotStore::new(pool.clone());
+    let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT rmd.room_id, rmd.principal_id, b.bot_id, rmd.effective_permissions_json \
+         FROM room_member_details rmd \
+         JOIN rooms r ON r.id = rmd.room_id \
+         JOIN bots b ON b.principal_id = rmd.principal_id \
+         WHERE r.owner_principal_id = ? \
+           AND b.operator_principal_id = ? \
+           AND b.status = 'active' \
+           AND rmd.status = 'active' \
+           AND rmd.room_role = 'member'",
+    )
+    .bind(owner_id.as_str())
+    .bind(owner_id.as_str())
+    .fetch_all(pool)
+    .await
+    .map_err(|err| format!("failed to inspect existing bot memberships for grant repair: {err}"))?;
+
+    for (room_id_raw, principal_id_raw, bot_id_raw, effective_perms_raw) in rows {
+        let Ok(room_id) = RoomId::parse(&room_id_raw) else {
+            continue;
+        };
+        let Ok(bot_id) = BotId::parse(&bot_id_raw) else {
+            continue;
+        };
+
+        let existing_grant = bot_store
+            .get_room_grant(&room_id, &bot_id)
+            .await
+            .map_err(|err| format!("failed to read room grant during repair: {err}"))?;
+
+        let (has_publish_grant, publish_denied) = if let Some(grant) = existing_grant {
+            let denied = grant
+                .denied_capabilities
+                .iter()
+                .any(|c| c == "publish_contribution");
+            let granted = grant
+                .granted_capabilities
+                .iter()
+                .any(|c| c == "publish_contribution");
+            (granted && !denied, denied)
+        } else {
+            let detail = bot_store
+                .get_bot_detail(&bot_id, None)
+                .await
+                .map_err(|err| format!("failed to load bot detail during grant repair: {err}"))?;
+            let Some(ver) = detail
+                .versions
+                .iter()
+                .find(|v| v.version == detail.bot.current_version)
+                .or_else(|| detail.versions.last())
+            else {
+                continue;
+            };
+            let allowed_capabilities: BTreeSet<BotCapability> = ver
+                .declared_capabilities
+                .iter()
+                .filter_map(|raw| match raw.as_str() {
+                    "read_room_context" => Some(BotCapability::ReadRoomContext),
+                    "read_memory" => Some(BotCapability::ReadMemory),
+                    "read_documents" => Some(BotCapability::ReadDocuments),
+                    "inspect_portfolio" => Some(BotCapability::InspectPortfolio),
+                    "deterministic_calculation" => Some(BotCapability::DeterministicCalculation),
+                    "delegate_handoff" => Some(BotCapability::DelegateHandoff),
+                    "publish_contribution" => Some(BotCapability::PublishContribution),
+                    _ => None,
+                })
+                .collect();
+            let allowed_tool_ids: BTreeSet<ToolId> = ver
+                .required_tools
+                .iter()
+                .filter_map(|raw| ToolId::parse(raw).ok())
+                .collect();
+            let has_publish = allowed_capabilities.contains(&BotCapability::PublishContribution);
+            bot_store
+                .upsert_room_grant(UpsertBotRoomGrantCommand {
+                    room_id: room_id.clone(),
+                    bot_id: bot_id.clone(),
+                    granted_by_principal_id: owner_id.clone(),
+                    policy_revision: Revision::new(1).map_err(|err| err.to_string())?,
+                    expected_policy_revision: None,
+                    allowed_capabilities,
+                    allowed_tool_ids,
+                    room_processing_policy: policy.clone(),
+                    personal_resource_access_granted: false,
+                    private_publish_permission_granted: false,
+                    updated_at: now_utc.to_owned(),
+                })
+                .await
+                .map_err(|err| format!("failed to repair missing bot room grant: {err}"))?;
+            (has_publish, false)
+        };
+
+        if !has_publish_grant || publish_denied {
+            continue;
+        }
+        let mut perms: Vec<String> = effective_perms_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        let mut changed = false;
+        if !perms.iter().any(|p| p == "room.read") {
+            perms.push("room.read".to_owned());
+            changed = true;
+        }
+        if !perms.iter().any(|p| p == "room.dispatch") {
+            perms.push("room.dispatch".to_owned());
+            changed = true;
+        }
+        if changed {
+            let encoded = serde_json::to_string(&perms)
+                .map_err(|err| format!("failed to encode repaired permissions: {err}"))?;
+            sqlx::query(
+                "UPDATE room_member_details SET effective_permissions_json = ? \
+                 WHERE room_id = ? AND principal_id = ?",
+            )
+            .bind(encoded)
+            .bind(&room_id_raw)
+            .bind(&principal_id_raw)
+            .execute(pool)
+            .await
+            .map_err(|err| format!("failed to persist repaired bot permissions: {err}"))?;
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -461,6 +601,94 @@ mod tests {
             .find(|v| v.version == detail.bot.current_version)
             .expect("active v2 version");
         assert_eq!(active_ver.model_selection.model_id, "real-local-model");
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[tokio::test]
+    async fn repairs_missing_room_grants_and_dispatch_permission_on_existing_live_rooms() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let db = std::env::temp_dir().join(format!(
+            "tq_live_seed_repair_{}_{nonce}.sqlite3",
+            std::process::id()
+        ));
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&db)
+            .create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .expect("open pool");
+        terminalq_store::migrations::migrate(&pool)
+            .await
+            .expect("migrate test store");
+
+        let seeded = ensure_live_starter_workspace(
+            &pool,
+            Some("test-local-model"),
+            "2026-12-27T00:00:00Z",
+        )
+        .await
+        .expect("initial seed");
+        let room_id_str = seeded.default_room_id.expect("default room");
+
+        // Simulate legacy Mara attachment: active member with runtime capability names only,
+        // missing both `"room.dispatch"` and a `bot_room_grants` row.
+        sqlx::query(
+            "INSERT INTO room_members (room_id, principal_id, role) VALUES (?, 'prn_mara_bot', 'member')",
+        )
+        .bind(&room_id_str)
+        .execute(&pool)
+        .await
+        .expect("insert room_members");
+        sqlx::query(
+            "UPDATE room_member_details \
+             SET handle = '@mara', room_role = 'member', status = 'active', \
+                 requested_capabilities_json = '[\"read_room_context\",\"publish_contribution\"]', \
+                 effective_permissions_json = '[\"read_room_context\",\"publish_contribution\"]' \
+             WHERE room_id = ? AND principal_id = 'prn_mara_bot'",
+        )
+        .bind(&room_id_str)
+        .execute(&pool)
+        .await
+        .expect("insert room_member_details");
+
+        // Re-running startup seeding must repair Mara's grant & `"room.dispatch"` permission.
+        ensure_live_starter_workspace(
+            &pool,
+            Some("test-local-model"),
+            "2026-12-27T00:02:00Z",
+        )
+        .await
+        .expect("repair seed");
+
+        let bot_store = RuntimeBotStore::new(pool.clone());
+        let room_id = RoomId::parse(&room_id_str).expect("valid room id");
+        let mara_bot_id = BotId::parse("bot_mara").expect("valid bot id");
+        let grant = bot_store
+            .get_room_grant(&room_id, &mara_bot_id)
+            .await
+            .expect("read mara grant")
+            .expect("mara room grant must be repaired");
+        assert!(!grant.personal_resource_access_granted);
+        assert!(!grant.private_publish_permission_granted);
+
+        let eff_json: String = sqlx::query_scalar(
+            "SELECT effective_permissions_json FROM room_member_details \
+             WHERE room_id = ? AND principal_id = 'prn_mara_bot'",
+        )
+        .bind(&room_id_str)
+        .fetch_one(&pool)
+        .await
+        .expect("read repaired perms");
+        let perms: Vec<String> = serde_json::from_str(&eff_json).expect("parse perms");
+        assert!(perms.iter().any(|p| p == "room.dispatch"));
+        assert!(perms.iter().any(|p| p == "room.read"));
 
         pool.close().await;
         let _ = std::fs::remove_file(&db);

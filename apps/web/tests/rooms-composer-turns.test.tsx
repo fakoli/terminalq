@@ -1339,4 +1339,111 @@ describe("TurnActivityBar", () => {
       }),
     );
   });
+
+  it("renders direct 1-on-1 bot replies flush inline like Slack without collapsing or showing completed telemetry chrome", () => {
+    const humanPrompt = {
+      contribution_id: "ctb_direct_q",
+      room_id: ROOM_ID,
+      order: 1,
+      author: PARTICIPANTS_BY_ID.prn_owner_human!,
+      kind: "message" as const,
+      title: "",
+      summary: "",
+      body: "What is the ticker for Pinterest?",
+      status: "filed" as const,
+      stance: null,
+      revision: 1,
+      created_at: "2026-01-15T15:00:00Z",
+      evidence_ids: [],
+      root_contribution_id: "ctb_direct_q",
+      parent_contribution_id: null,
+      turn_id: "trn_direct_1",
+      bot_run_id: null,
+    };
+
+    const botReply = {
+      contribution_id: "ctb_direct_a",
+      room_id: ROOM_ID,
+      order: 2,
+      author: PARTICIPANTS_BY_ID.prn_quill_bot!,
+      kind: "dispatch" as const,
+      title: "Quill Research Dispatch",
+      summary: "Pinterest trades under PINS.",
+      body: "Pinterest trades under PINS.",
+      status: "filed" as const,
+      stance: null,
+      revision: 1,
+      created_at: "2026-01-15T15:00:04Z",
+      evidence_ids: [],
+      root_contribution_id: "ctb_direct_q",
+      parent_contribution_id: "ctb_direct_q",
+      turn_id: "trn_direct_1",
+      bot_run_id: "run_direct_1",
+    };
+
+    const runningTurn: RoomTurn = {
+      ...buildTurn("running", {
+        turn_id: "trn_direct_1",
+        trigger_contribution_id: "ctb_direct_q",
+        root_contribution_id: "ctb_direct_q",
+        planned_bot_principal_ids: ["prn_quill_bot"],
+        runs: [
+          {
+            run_id: "run_direct_1",
+            turn_id: "trn_direct_1",
+            room_id: ROOM_ID,
+            bot_principal_id: "prn_quill_bot",
+            bot_display_name: "Quill Research",
+            status: "running",
+            revision: 1,
+            execution_generation: 1,
+            hop_depth: 0,
+            input_cutoff_seq: 1,
+            tool_calls_used: 0,
+            tokens_used: 0,
+            created_at: "2026-01-15T15:00:00Z",
+          },
+        ],
+        handoffs: [],
+      }),
+    };
+
+    const { rerender } = render(
+      <MessageThreadList
+        contributions={[humanPrompt]}
+        turns={[runningTurn]}
+        participantsById={PARTICIPANTS_BY_ID}
+      />,
+    );
+
+    // While running, shows compact Slack-style thinking indicator (not a collapsed thread).
+    expect(document.querySelector('[data-collapsed-thread="true"]')).toBeNull();
+    expect(screen.getByText(/is thinking…/i)).toBeTruthy();
+
+    // Once completed and inline reply is visible, hides redundant completed turn chrome and generic "Dispatch" heading.
+    const completedTurn: RoomTurn = {
+      ...runningTurn,
+      status: "complete",
+      runs: [
+        {
+          ...runningTurn.runs[0]!,
+          status: "completed",
+          contribution_id: "ctb_direct_a",
+        },
+      ],
+    };
+
+    rerender(
+      <MessageThreadList
+        contributions={[humanPrompt, botReply]}
+        turns={[completedTurn]}
+        participantsById={PARTICIPANTS_BY_ID}
+      />,
+    );
+
+    expect(document.querySelector('[data-collapsed-thread="true"]')).toBeNull();
+    expect(document.querySelector('[data-turn-id="trn_direct_1"]')).toBeNull();
+    expect(screen.getByText("Pinterest trades under PINS.")).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Quill Research Dispatch" })).toBeNull();
+  });
 });

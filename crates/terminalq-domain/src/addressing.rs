@@ -643,7 +643,6 @@ pub fn resolve_addressing_preview(
                         });
                     }
                     responder_reasons.insert(coord_id.clone(), RecipientReason::CoordinatorPolicy);
-                    convened_via_desk = true;
                 }
             }
         }

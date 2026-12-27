@@ -44,7 +44,9 @@ use std::sync::Arc;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::policy::PolicyMode;
 use terminalq_runtime::revocation_bus::RevocationBus;
-use terminalq_runtime::scheduler::{ScheduledBotExecutor, SchedulerConfig, TurnScheduler};
+use terminalq_runtime::scheduler::{
+    CoordinatorSynthesisPolicy, ScheduledBotExecutor, SchedulerConfig, TurnScheduler,
+};
 use terminalq_runtime::submission::{
     NightWireSubmissionService, ProgressSchedule, SyntheticSubmissionStore,
 };
@@ -670,7 +672,10 @@ pub async fn initialize_services_with_ownership_and_preferences(
         privacy_journal: Some(privacy_journal),
         recovery_report,
         custom_executor: None,
-        scheduler_config: SchedulerConfig::default(),
+        scheduler_config: SchedulerConfig {
+            coordinator_synthesis_policy: CoordinatorSynthesisPolicy::OnlyWhenCoordinatorPlanned,
+            ..SchedulerConfig::default()
+        },
         maintenance_config: LifecycleMaintenanceConfig::default(),
         auto_scheduler_enabled: true,
         local_anvil_endpoint_url: None,

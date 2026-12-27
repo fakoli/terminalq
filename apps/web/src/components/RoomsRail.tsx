@@ -379,8 +379,8 @@ export function RoomsRailView({
 
   const rosterSection = (
       <section aria-labelledby="nw-roster-rail-heading">
-        <div style={SECTION_HEADER_STYLE}>
-          <div>
+        <div style={{ ...SECTION_HEADER_STYLE, flexWrap: "wrap", gap: "6px" }}>
+          <div style={{ minWidth: 0 }}>
             <h2 id="nw-roster-rail-heading" className="nw-micro nw-rail-heading">
               DESK &amp; ROSTER
             </h2>
@@ -461,6 +461,14 @@ export function RoomsRailView({
                       cursor: "pointer",
                     }}
                   >
+                    <span className="nw-agent-mark" aria-hidden="true">
+                      {member.display_name
+                        .trim()
+                        .split(/\s+/)
+                        .slice(0, 2)
+                        .map((part) => part.slice(0, 1).toUpperCase())
+                        .join("") || "?"}
+                    </span>
                     <span className="nw-agent-body">
                       <span className="nw-agent-callsign">
                         {member.display_name}{" "}
@@ -542,56 +550,46 @@ export function RoomsRailView({
                       cursor: "pointer",
                     }}
                   >
-                    <span
-                      style={{
-                        display: "flex",
-                        alignItems: "flex-start",
-                        gap: "8px",
-                        minWidth: 0,
-                      }}
-                    >
-                      <BotAvatar
-                        principalId={member.principal_id}
-                        displayName={member.display_name}
-                        characterId={botAvatarByPrincipalId?.[member.principal_id]}
-                        size={24}
-                        style={{ marginTop: "1px" }}
-                      />
-                      <span className="nw-agent-body">
-                        <span className="nw-agent-callsign">
-                          {member.display_name}
-                          {member.handle ? (
-                            <span className="nw-micro" style={{ color: "var(--nw-dim)" }}>
-                              {" "}
-                              {member.handle}
-                            </span>
-                          ) : null}
-                        </span>
-                        {member.specialty ? (
-                          <span className="nw-agent-role" style={{ color: "var(--nw-dim)" }}>
-                            {member.specialty}
-                          </span>
-                        ) : null}
-                        <span className="nw-agent-status" style={{ color: "var(--nw-bone-2)" }}>
-                          <span className={botDotClass(availability.status)} aria-hidden="true" />
-                          <span data-testid={`bot-availability-${member.principal_id}`}>
-                            Availability: {availability.text}
-                          </span>
-                        </span>
-                        {dissentNotes.length > 0 ? (
-                          <span
-                            data-testid={`bot-dissent-note-${member.principal_id}`}
-                            className="nw-micro"
-                            style={{
-                              color: "var(--nw-dissent-red)",
-                              marginTop: "2px",
-                              display: "block",
-                            }}
-                          >
-                            DISSENT on {pluralWord(dissentNotes.length, "contribution", "contributions")} (does not affect availability)
+                    <BotAvatar
+                      principalId={member.principal_id}
+                      displayName={member.display_name}
+                      characterId={botAvatarByPrincipalId?.[member.principal_id]}
+                      size={28}
+                    />
+                    <span className="nw-agent-body">
+                      <span className="nw-agent-callsign">
+                        {member.display_name}
+                        {member.handle ? (
+                          <span className="nw-micro" style={{ color: "var(--nw-dim)" }}>
+                            {" "}
+                            {member.handle}
                           </span>
                         ) : null}
                       </span>
+                      {member.specialty ? (
+                        <span className="nw-agent-role" style={{ color: "var(--nw-dim)" }}>
+                          {member.specialty}
+                        </span>
+                      ) : null}
+                      <span className="nw-agent-status" style={{ color: "var(--nw-bone-2)" }}>
+                        <span className={botDotClass(availability.status)} aria-hidden="true" />
+                        <span data-testid={`bot-availability-${member.principal_id}`}>
+                          Availability: {availability.text}
+                        </span>
+                      </span>
+                      {dissentNotes.length > 0 ? (
+                        <span
+                          data-testid={`bot-dissent-note-${member.principal_id}`}
+                          className="nw-micro"
+                          style={{
+                            color: "var(--nw-dissent-red)",
+                            marginTop: "2px",
+                            display: "block",
+                          }}
+                        >
+                          DISSENT on {pluralWord(dissentNotes.length, "contribution", "contributions")} (does not affect availability)
+                        </span>
+                      ) : null}
                     </span>
                   </button>
                   {onInspectBotSpec ? (

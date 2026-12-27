@@ -976,7 +976,10 @@ function RoomsWorkspaceRoomView({
       activeRoomProfile={activeRoomProfile}
       activeRoomKind={activeRoomKind}
       activeRoomStatus={activeRoomStatus}
-      activeRoomMode={deskSnapshot?.mode ?? "synthetic"}
+      activeRoomMode={
+        deskSnapshot?.mode ??
+        (bots.some((entry) => entry.definition.harness_id === "local_anvil") ? "live" : "synthetic")
+      }
       historyVisibleFromSeq={feedHistoryVisibleFromSeq}
       unreadByRoomId={unreadByRoomId}
       hasUnsentDraftByRoomId={hasUnsentDraftByRoomId}
@@ -1323,6 +1326,9 @@ function MultiRoomWorkspaceView({
         );
       }
       await onRefreshRuntimeState();
+      if (payload.add_to_room) {
+        setAddBotDialogOpen(false);
+      }
     } catch (error) {
       setDialogError(error instanceof Error ? error.message : "Could not create bot.");
       throw error;

@@ -1379,6 +1379,9 @@
   }
 
   .tq-rooms-masthead {
+    position: sticky;
+    top: 0;
+    z-index: 40;
     height: auto;
     min-height: var(--nw-masthead-height);
     padding: max(6px, env(safe-area-inset-top)) 12px 6px;
@@ -2153,4 +2156,70 @@
   text-transform: none;
   letter-spacing: 0.02em;
   text-align: center;
+}
+
+/* Slack / Discord / Telegram-inspired flat chat rows & compact typing/error strips */
+.tq-chat-row {
+  transition: background-color 120ms ease;
+}
+
+.tq-chat-row:hover {
+  background-color: rgba(255, 255, 255, 0.03) !important;
+}
+
+.tq-chat-reply-btn:hover,
+.tq-chat-reply-btn:focus-visible {
+  color: var(--nw-amber) !important;
+  border-color: var(--nw-hairline-amber) !important;
+  opacity: 1 !important;
+}
+
+.tq-compact-turn {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-left: 48px;
+  padding: 6px 10px;
+  background-color: rgba(255, 255, 255, 0.02);
+  border-left: 2px solid var(--nw-amber);
+  font-family: var(--nw-font-ui);
+  font-size: var(--nw-size-note);
+  color: var(--nw-bone-2);
+}
+
+.tq-compact-turn.is-error {
+  border-left-color: var(--nw-dissent-red);
+  background-color: var(--nw-dissent-card-tint);
+}
+
+.tq-compact-turn-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.tq-compact-turn-text {
+  color: var(--nw-bone-2);
+  overflow-wrap: anywhere;
+}
+
+.tq-compact-turn-badge {
+  font-family: var(--nw-font-mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  border: 1px solid currentColor;
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+
+@media (max-width: 768px) {
+  .tq-compact-turn {
+    margin-left: 12px;
+  }
 }

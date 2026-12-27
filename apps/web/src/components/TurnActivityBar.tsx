@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 
+import { BotAvatar, type BotCharacterId } from "./BotAvatar";
 import {
   HandoffCard,
   type HandoffCardData,
@@ -153,6 +154,9 @@ export interface TurnActivityBarProps {
   readonly threadDissentCount?: number;
   /** When a presentation display filter is active, show filtered summary counts instead of unfiltered server counts. */
   readonly displayFilterActive?: boolean;
+  /** Compact Slack/Discord/Telegram inline status row for direct 1-on-1 bot turns. */
+  readonly compactChat?: boolean;
+  readonly botAvatarByPrincipalId?: Readonly<Record<string, BotCharacterId>>;
 }
 
 const CONTAINER_STYLE: CSSProperties = {
@@ -585,6 +589,8 @@ export function TurnActivityBarView({
   threadHandoffCount,
   threadDissentCount = 0,
   displayFilterActive = false,
+  compactChat = false,
+  botAvatarByPrincipalId,
   panelId,
   manualExpanded,
   onToggle,
@@ -931,6 +937,80 @@ export function TurnActivityBarView({
             {threadContent}
             {renderHandoffs()}
           </div>
+        ) : null}
+      </section>
+    );
+  }
+
+  if (compactChat && !isCollapsible) {
+    const primaryRun = turn.runs[0];
+    const botId = primaryRun?.bot_principal_id ?? turn.planned_bot_principal_ids[0];
+    const botName =
+      primaryRun?.bot_display_name ??
+      (botId && participantsById && Object.hasOwn(participantsById, botId)
+        ? participantsById[botId]?.display_name
+        : undefined) ??
+      "Bot";
+    const missing = turn.missing_contributions[0];
+    const failureText = missing?.detail ?? primaryRun?.failure_reason ?? null;
+    const isError =
+      turn.status === "failed" ||
+      turn.status === "partial" ||
+      turn.status === "cancelled";
+
+    return (
+      <section
+        role="region"
+        aria-label={`Turn activity ${turn.turn_id} (${statusLabel})`}
+        data-turn-id={turn.turn_id}
+        data-turn-status={turn.status}
+        data-compact-chat-turn="true"
+        className={`tq-compact-turn${isError ? " is-error" : ""}`}
+      >
+        <div className="tq-compact-turn-main">
+          {botId ? (
+            <BotAvatar
+              principalId={botId}
+              displayName={botName}
+              characterId={botAvatarByPrincipalId?.[botId]}
+              size={24}
+            />
+          ) : null}
+          {turnActive ? (
+            <span className="tq-compact-turn-text" aria-live="polite">
+              <strong>{botName}</strong>{" "}
+              {turn.status === "awaiting_approval"
+                ? "is awaiting approval…"
+                : turn.status === "queued"
+                  ? "is queued…"
+                  : "is thinking…"}
+            </span>
+          ) : (
+            <span className="tq-compact-turn-text">
+              <strong>{botName}</strong>
+              {failureText ? ` — ${failureText}` : ` (${statusLabel.toLowerCase()})`}
+            </span>
+          )}
+          <span
+            className="tq-compact-turn-badge"
+            style={{ color: statusColor, borderColor: statusColor }}
+            data-turn-status-label={turn.status}
+          >
+            {statusLabel}
+          </span>
+        </div>
+
+        {canCancel && turnActive && onCancelTurn ? (
+          <button
+            type="button"
+            style={CANCEL_TURN_BUTTON_STYLE}
+            disabled={isCancellingTurn}
+            aria-busy={isCancellingTurn || undefined}
+            aria-label={`Cancel turn ${turn.turn_id}`}
+            onClick={() => onCancelTurn(turn.turn_id)}
+          >
+            {isCancellingTurn ? "Cancelling…" : "Stop"}
+          </button>
         ) : null}
       </section>
     );

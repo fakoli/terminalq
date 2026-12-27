@@ -125,7 +125,7 @@ const MENTION_SPLIT_RE = /(@[A-Za-z0-9_-]+)/g;
 const LIST_CONTAINER_STYLE: CSSProperties = {
   display: "flex",
   flexDirection: "column",
-  gap: "var(--nw-space-lg)",
+  gap: "6px",
   color: "var(--nw-bone)",
   fontFamily: "var(--nw-font-ui)",
 };
@@ -133,33 +133,34 @@ const LIST_CONTAINER_STYLE: CSSProperties = {
 const GROUP_STYLE: CSSProperties = {
   display: "flex",
   flexDirection: "column",
-  gap: "var(--nw-space-sm)",
+  gap: "4px",
 };
 
 const HUMAN_ROW_STYLE: CSSProperties = {
-  display: "flex",
-  flexDirection: "column",
-  gap: "6px",
-  padding: "8px 12px",
-  backgroundColor: "var(--nw-rail-bg)",
-  border: "1px solid var(--nw-hairline)",
-  borderLeft: "2px solid var(--nw-dim-strong)",
+  display: "grid",
+  gridTemplateColumns: "36px minmax(0, 1fr)",
+  gap: "12px",
+  alignItems: "start",
+  padding: "10px 12px",
+  backgroundColor: "transparent",
+  border: "1px solid transparent",
   borderRadius: "var(--nw-radius)",
 };
 
 const DISPATCH_CARD_STYLE: CSSProperties = {
-  display: "flex",
-  flexDirection: "column",
-  gap: "8px",
-  padding: "var(--nw-space-md)",
-  backgroundColor: "var(--nw-card-bg)",
-  border: "1px solid var(--nw-hairline)",
-  borderLeft: "3px solid var(--nw-amber)",
+  display: "grid",
+  gridTemplateColumns: "36px minmax(0, 1fr)",
+  gap: "12px",
+  alignItems: "start",
+  padding: "10px 12px",
+  backgroundColor: "rgba(255, 255, 255, 0.018)",
+  border: "1px solid transparent",
   borderRadius: "var(--nw-radius)",
 };
 
 const DISSENT_CARD_STYLE: CSSProperties = {
   ...DISPATCH_CARD_STYLE,
+  border: "1px solid var(--nw-hairline)",
   borderLeft: "3px solid var(--nw-dissent-red)",
   backgroundColor: "var(--nw-dissent-card-tint)",
 };
@@ -180,14 +181,23 @@ const HIGHLIGHT_OUTLINE_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-agent-selected-bg)",
 };
 
-const REPLY_LIST_STYLE: CSSProperties = {
+const FLUSH_REPLY_LIST_STYLE: CSSProperties = {
   listStyle: "none",
   margin: 0,
-  paddingLeft: "var(--nw-space-lg)",
-  borderLeft: "1px solid var(--nw-hairline)",
+  padding: 0,
   display: "flex",
   flexDirection: "column",
-  gap: "var(--nw-space-sm)",
+  gap: "4px",
+};
+
+const REPLY_LIST_STYLE: CSSProperties = {
+  listStyle: "none",
+  margin: "2px 0 6px 18px",
+  paddingLeft: "14px",
+  borderLeft: "2px solid var(--nw-hairline)",
+  display: "flex",
+  flexDirection: "column",
+  gap: "4px",
 };
 
 const PARENT_LINK_STYLE: CSSProperties = {
@@ -211,6 +221,21 @@ const RESTRICTED_PARENT_STYLE: CSSProperties = {
 
 const ACTION_BUTTON_STYLE: CSSProperties = {
   backgroundColor: "transparent",
+  color: "var(--nw-dim)",
+  border: "1px solid transparent",
+  borderRadius: "var(--nw-radius)",
+  padding: "2px 7px",
+  minHeight: "24px",
+  fontFamily: "var(--nw-font-mono)",
+  fontSize: "var(--nw-size-label)",
+  textTransform: "uppercase",
+  letterSpacing: "0.05em",
+  cursor: "pointer",
+  opacity: 0.9,
+};
+
+const EVIDENCE_BUTTON_STYLE: CSSProperties = {
+  backgroundColor: "transparent",
   color: "var(--nw-amber)",
   border: "1px solid var(--nw-hairline-amber)",
   borderRadius: "var(--nw-radius)",
@@ -225,8 +250,8 @@ const ACTION_BUTTON_STYLE: CSSProperties = {
 };
 
 const SIGIL_STYLE: CSSProperties = {
-  width: "24px",
-  height: "24px",
+  width: "36px",
+  height: "36px",
   flexShrink: 0,
   display: "inline-flex",
   alignItems: "center",
@@ -236,9 +261,31 @@ const SIGIL_STYLE: CSSProperties = {
   border: "1px solid var(--nw-hairline)",
   borderRadius: "var(--nw-radius)",
   fontFamily: "var(--nw-font-mono)",
-  fontSize: "var(--nw-size-label)",
+  fontSize: "var(--nw-size-note)",
   fontWeight: 600,
   lineHeight: 1,
+};
+
+const CHAT_ROW_CONTENT_STYLE: CSSProperties = {
+  display: "flex",
+  flexDirection: "column",
+  gap: "4px",
+  minWidth: 0,
+};
+
+const CHAT_BOT_TAG_STYLE: CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  padding: "1px 5px",
+  backgroundColor: "var(--nw-amber-tint)",
+  color: "var(--nw-amber)",
+  border: "1px solid var(--nw-hairline-amber)",
+  fontFamily: "var(--nw-font-mono)",
+  fontSize: "10px",
+  fontWeight: 600,
+  letterSpacing: "0.06em",
+  textTransform: "uppercase",
+  lineHeight: 1.2,
 };
 
 const RECEIPT_BUTTON_STYLE: CSSProperties = {
@@ -284,6 +331,20 @@ function formatUtcTimestamp(iso: string): string {
   }
   const date = new Date(parsed);
   return `${pad2(date.getUTCHours())}:${pad2(date.getUTCMinutes())} UTC`;
+}
+
+function isGenericAutoTitle(title: string, authorName: string): boolean {
+  const trimmed = title.trim();
+  if (!trimmed) {
+    return true;
+  }
+  const normalized = trimmed.toLowerCase();
+  const normalizedAuthor = authorName.trim().toLowerCase();
+  return (
+    normalized === `${normalizedAuthor} dispatch` ||
+    normalized === `${normalizedAuthor} synthesis` ||
+    normalized === "dispatch"
+  );
 }
 
 function isHumanMessageRow(contribution: ThreadContribution): boolean {
@@ -1023,12 +1084,21 @@ export function MessageThreadListView({
   const renderContributionItem = (
     item: ThreadContribution,
     level: 0 | 1,
-    options?: { readonly insideCollapsedThread?: boolean },
+    options?: {
+      readonly insideCollapsedThread?: boolean;
+      readonly immediateRootId?: string;
+    },
   ) => {
     const isHuman = isHumanMessageRow(item);
     const isDissent = Boolean(item.dissent || item.stance === "challenges");
     const headingId = `thread-item-${item.contribution_id}`;
     const isHighlighted = highlightedContributionId === item.contribution_id;
+    const immediateRootId = options?.immediateRootId;
+    const hideImmediateParentRef =
+      Boolean(immediateRootId) &&
+      item.kind === "dispatch" &&
+      item.parent_contribution_id === immediateRootId &&
+      visibleById.has(immediateRootId!);
 
     if (
       item.linked_briefing_artifact_id &&
@@ -1044,6 +1114,7 @@ export function MessageThreadListView({
           ref={registerItemRef(item.contribution_id)}
           tabIndex={0}
           aria-labelledby={headingId}
+          className="tq-chat-row tq-chat-row--human"
           data-contribution-id={item.contribution_id}
           data-row-kind="human-message"
           data-reply-level={level}
@@ -1055,77 +1126,85 @@ export function MessageThreadListView({
           }
           onKeyDown={handleItemKeyDown(item.contribution_id)}
         >
-          {renderParentReference(item)}
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: "8px",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-              <span style={SIGIL_STYLE} aria-hidden="true">
-                {authorSigilText(item.author)}
-              </span>
-              <span
-                id={headingId}
-                style={{ fontWeight: 600, fontSize: "var(--nw-size-compact)", color: "var(--nw-bone)" }}
-              >
-                {item.author.display_name}
-              </span>
-              {item.author.handle ? (
+          <span style={SIGIL_STYLE} aria-hidden="true">
+            {authorSigilText(item.author)}
+          </span>
+          <div style={CHAT_ROW_CONTENT_STYLE}>
+            {renderParentReference(item)}
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "nowrap",
+                alignItems: "flex-start",
+                justifyContent: "space-between",
+                gap: "8px",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "baseline", gap: "7px", flexWrap: "wrap", minWidth: 0, flex: "1 1 auto" }}>
+                <span
+                  id={headingId}
+                  style={{ fontWeight: 600, fontSize: "var(--nw-size-ui-base)", color: "var(--nw-bone)" }}
+                >
+                  {item.author.display_name}
+                </span>
+                {item.author.handle ? (
+                  <span
+                    style={{
+                      fontFamily: "var(--nw-font-mono)",
+                      fontSize: "var(--nw-size-label)",
+                      color: "var(--nw-dim)",
+                    }}
+                  >
+                    {item.author.handle}
+                  </span>
+                ) : null}
                 <span
                   style={{
                     fontFamily: "var(--nw-font-mono)",
                     fontSize: "var(--nw-size-label)",
-                    color: "var(--nw-dim)",
+                    color: "var(--nw-micro)",
                   }}
                 >
-                  {item.author.handle}
+                  {formatUtcTimestamp(item.created_at)}
                 </span>
+              </div>
+              {onReply ? (
+                <button
+                  type="button"
+                  className="tq-chat-reply-btn"
+                  style={ACTION_BUTTON_STYLE}
+                  onClick={() => onReply(item)}
+                >
+                  Reply
+                </button>
               ) : null}
-              <span
-                style={{
-                  fontFamily: "var(--nw-font-mono)",
-                  fontSize: "var(--nw-size-label)",
-                  color: "var(--nw-micro)",
-                }}
-              >
-                {formatUtcTimestamp(item.created_at)}
-              </span>
             </div>
-            {onReply ? (
-              <button
-                type="button"
-                style={ACTION_BUTTON_STYLE}
-                onClick={() => onReply(item)}
-              >
-                Reply
-              </button>
-            ) : null}
+            <p
+              style={{
+                margin: 0,
+                fontSize: "var(--nw-size-ui-base)",
+                lineHeight: 1.55,
+                color: "var(--nw-bone-2)",
+                whiteSpace: "pre-wrap",
+                overflowWrap: "anywhere",
+              }}
+            >
+              {renderFormattedText(item.body)}
+            </p>
           </div>
-          <p
-            style={{
-              margin: 0,
-              fontSize: "var(--nw-size-body)",
-              color: "var(--nw-bone-2)",
-            }}
-          >
-            {renderFormattedText(item.body)}
-          </p>
         </article>
       );
     }
 
     const baseCardStyle = isDissent ? DISSENT_CARD_STYLE : DISPATCH_CARD_STYLE;
+    const showCustomHeading = !isGenericAutoTitle(item.title, item.author.display_name);
 
     return (
       <article
         ref={registerItemRef(item.contribution_id)}
         tabIndex={0}
         aria-labelledby={headingId}
+        className={`tq-chat-row tq-chat-row--bot${isDissent ? " tq-chat-row--dissent" : ""}`}
         data-contribution-id={item.contribution_id}
         data-row-kind="bot-dispatch"
         data-contribution-kind={item.kind}
@@ -1140,106 +1219,109 @@ export function MessageThreadListView({
         }
         onKeyDown={handleItemKeyDown(item.contribution_id)}
       >
-        {renderParentReference(item)}
-        <div
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: "8px",
-            borderBottom: "1px solid var(--nw-hairline)",
-            paddingBottom: "6px",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-            {item.author.kind === "bot" ? (
-              <BotAvatar
-                principalId={item.author.principal_id}
-                displayName={item.author.display_name}
-                characterId={botAvatarByPrincipalId?.[item.author.principal_id]}
-                size={24}
-                style={
-                  isDissent
-                    ? { borderColor: "var(--nw-dissent-border, var(--nw-dissent-red, #F07A64))" }
-                    : undefined
-                }
-              />
-            ) : (
-              <span
-                style={
-                  isDissent
-                    ? {
-                        ...SIGIL_STYLE,
-                        color: "var(--nw-dissent-red)",
-                        borderColor: "var(--nw-dissent-border, var(--nw-dissent-red, #F07A64))",
-                      }
-                    : SIGIL_STYLE
-                }
-                aria-hidden="true"
-              >
-                {authorSigilText(item.author)}
-              </span>
-            )}
-            <span
-              style={{
-                fontWeight: 600,
-                color: "var(--nw-bone)",
-                fontSize: "var(--nw-size-compact)",
-              }}
-            >
-              {item.author.display_name}
-            </span>
-            {item.author.handle ? (
-              <span
-                style={{
-                  fontFamily: "var(--nw-font-mono)",
-                  fontSize: "var(--nw-size-label)",
-                  color: "var(--nw-amber)",
-                }}
-              >
-                {item.author.handle}
-              </span>
-            ) : null}
-            <span
-              style={{
-                fontFamily: "var(--nw-font-mono)",
-                fontSize: "var(--nw-size-label)",
-                textTransform: "uppercase",
-                color: "var(--nw-dim)",
-              }}
-            >
-              {item.kind}
-            </span>
-            {isDissent ? (
-              <span
-                style={{
-                  fontFamily: "var(--nw-font-mono)",
-                  fontSize: "var(--nw-size-label)",
-                  textTransform: "uppercase",
-                  color: "var(--nw-dissent-red)",
-                  border: "1px solid var(--nw-dissent-red)",
-                  padding: "1px 6px",
-                }}
-              >
-                DISSENT
-              </span>
-            ) : null}
-            {item.stance ? (
-              <span
-                style={{
-                  fontFamily: "var(--nw-font-mono)",
-                  fontSize: "var(--nw-size-label)",
-                  color: "var(--nw-micro)",
-                }}
-              >
-                {item.stance}
-              </span>
-            ) : null}
-          </div>
+        {item.author.kind === "bot" ? (
+          <BotAvatar
+            principalId={item.author.principal_id}
+            displayName={item.author.display_name}
+            characterId={botAvatarByPrincipalId?.[item.author.principal_id]}
+            size={36}
+            style={
+              isDissent
+                ? { borderColor: "var(--nw-dissent-border, var(--nw-dissent-red, #F07A64))" }
+                : undefined
+            }
+          />
+        ) : (
+          <span
+            style={
+              isDissent
+                ? {
+                    ...SIGIL_STYLE,
+                    color: "var(--nw-dissent-red)",
+                    borderColor: "var(--nw-dissent-border, var(--nw-dissent-red, #F07A64))",
+                  }
+                : SIGIL_STYLE
+            }
+            aria-hidden="true"
+          >
+            {authorSigilText(item.author)}
+          </span>
+        )}
 
-          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-            {item.latency_display ? (
+        <div style={CHAT_ROW_CONTENT_STYLE}>
+          {hideImmediateParentRef ? null : renderParentReference(item)}
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "nowrap",
+              alignItems: "flex-start",
+              justifyContent: "space-between",
+              gap: "8px",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: "7px", flexWrap: "wrap", minWidth: 0, flex: "1 1 auto" }}>
+              <span
+                id={showCustomHeading ? undefined : headingId}
+                style={{
+                  fontWeight: 600,
+                  color: "var(--nw-bone)",
+                  fontSize: "var(--nw-size-ui-base)",
+                }}
+              >
+                {item.author.display_name}
+              </span>
+              {item.author.kind === "bot" ? (
+                <span style={CHAT_BOT_TAG_STYLE}>
+                  {item.kind === "synthesis" ? "SYNTHESIS" : "BOT"}
+                </span>
+              ) : null}
+              {item.author.handle ? (
+                <span
+                  style={{
+                    fontFamily: "var(--nw-font-mono)",
+                    fontSize: "var(--nw-size-label)",
+                    color: "var(--nw-dim)",
+                  }}
+                >
+                  {item.author.handle}
+                </span>
+              ) : null}
+              {isDissent ? (
+                <span
+                  style={{
+                    fontFamily: "var(--nw-font-mono)",
+                    fontSize: "var(--nw-size-label)",
+                    textTransform: "uppercase",
+                    color: "var(--nw-dissent-red)",
+                    border: "1px solid var(--nw-dissent-red)",
+                    padding: "1px 6px",
+                  }}
+                >
+                  DISSENT
+                </span>
+              ) : null}
+              {item.stance ? (
+                <span
+                  style={{
+                    fontFamily: "var(--nw-font-mono)",
+                    fontSize: "var(--nw-size-label)",
+                    color: "var(--nw-micro)",
+                  }}
+                >
+                  {item.stance}
+                </span>
+              ) : null}
+              {item.latency_display ? (
+                <span
+                  style={{
+                    fontFamily: "var(--nw-font-mono)",
+                    fontSize: "var(--nw-size-label)",
+                    color: "var(--nw-micro)",
+                  }}
+                >
+                  {item.latency_display}
+                </span>
+              ) : null}
               <span
                 style={{
                   fontFamily: "var(--nw-font-mono)",
@@ -1247,21 +1329,14 @@ export function MessageThreadListView({
                   color: "var(--nw-micro)",
                 }}
               >
-                {item.latency_display}
+                {formatUtcTimestamp(item.created_at)}
               </span>
-            ) : null}
-            <span
-              style={{
-                fontFamily: "var(--nw-font-mono)",
-                fontSize: "var(--nw-size-label)",
-                color: "var(--nw-dim)",
-              }}
-            >
-              {formatUtcTimestamp(item.created_at)}
-            </span>
+            </div>
+
             {onReply ? (
               <button
                 type="button"
+                className="tq-chat-reply-btn"
                 style={ACTION_BUTTON_STYLE}
                 onClick={() => onReply(item)}
               >
@@ -1269,86 +1344,91 @@ export function MessageThreadListView({
               </button>
             ) : null}
           </div>
-        </div>
 
-        <h3
-          id={headingId}
-          style={{
-            margin: 0,
-            fontFamily: "var(--nw-font-editorial)",
-            fontSize: "var(--nw-size-dispatch-head)",
-            color: "var(--nw-bone)",
-          }}
-        >
-          {item.title}
-        </h3>
+          {showCustomHeading ? (
+            <h3
+              id={headingId}
+              style={{
+                margin: "2px 0 0",
+                fontFamily: "var(--nw-font-editorial)",
+                fontSize: "var(--nw-size-dispatch-head)",
+                color: "var(--nw-bone)",
+              }}
+            >
+              {item.title}
+            </h3>
+          ) : null}
 
-        {item.summary && item.summary !== item.body ? (
+          {item.summary && item.summary !== item.body ? (
+            <p
+              style={{
+                margin: 0,
+                fontSize: "var(--nw-size-note)",
+                color: "var(--nw-dim)",
+              }}
+            >
+              {item.summary}
+            </p>
+          ) : null}
+
           <p
             style={{
               margin: 0,
-              fontSize: "var(--nw-size-note)",
-              color: "var(--nw-dim)",
+              fontFamily: "var(--nw-font-ui)",
+              fontSize: "var(--nw-size-ui-base)",
+              lineHeight: 1.55,
+              color: "var(--nw-bone-2)",
+              whiteSpace: "pre-wrap",
+              overflowWrap: "anywhere",
             }}
           >
-            {item.summary}
+            {renderFormattedText(item.body)}
           </p>
-        ) : null}
 
-        <p
-          style={{
-            margin: 0,
-            fontFamily: "var(--nw-font-editorial)",
-            fontSize: "var(--nw-size-body)",
-            color: "var(--nw-bone-2)",
-          }}
-        >
-          {renderFormattedText(item.body)}
-        </p>
+          {renderInlineApprovalsAndDisclosures(item)}
+          {renderInlineReceipts(item)}
 
-        {renderInlineApprovalsAndDisclosures(item)}
-        {renderInlineReceipts(item)}
+          {item.evidence_ids.length > 0 ? (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "4px" }}>
+              {item.evidence_ids.map((evidenceId) =>
+                onSelectEvidence ? (
+                  <button
+                    key={evidenceId}
+                    type="button"
+                    style={EVIDENCE_BUTTON_STYLE}
+                    onClick={() => onSelectEvidence(evidenceId, item.contribution_id)}
+                  >
+                    Evidence: {evidenceId}
+                  </button>
+                ) : (
+                  <span
+                    key={evidenceId}
+                    style={{
+                      fontFamily: "var(--nw-font-mono)",
+                      fontSize: "var(--nw-size-label)",
+                      color: "var(--nw-amber-dim)",
+                    }}
+                  >
+                    Evidence: {evidenceId}
+                  </span>
+                ),
+              )}
+            </div>
+          ) : null}
 
-        {item.evidence_ids.length > 0 ? (
-          <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-            {item.evidence_ids.map((evidenceId) =>
-              onSelectEvidence ? (
-                <button
-                  key={evidenceId}
-                  type="button"
-                  style={ACTION_BUTTON_STYLE}
-                  onClick={() => onSelectEvidence(evidenceId, item.contribution_id)}
-                >
-                  Evidence: {evidenceId}
-                </button>
-              ) : (
-                <span
-                  key={evidenceId}
-                  style={{
-                    fontFamily: "var(--nw-font-mono)",
-                    fontSize: "var(--nw-size-label)",
-                    color: "var(--nw-amber-dim)",
-                  }}
-                >
-                  Evidence: {evidenceId}
-                </span>
-              ),
-            )}
-          </div>
-        ) : null}
-
-        {item.handoff ? (
-          <HandoffCard
-            handoff={item.handoff}
-            maxHandoffHops={
-              item.turn_id ? (turnById.get(item.turn_id)?.budget_usage.max_handoff_hops ?? null) : null
-            }
-            idPrefix={`contrib-${item.contribution_id}`}
-            participantsById={participantsById}
-            onSelectMessage={focusContribution}
-            onSelectResult={focusContribution}
-          />
-        ) : null}
+          {item.handoff ? (
+            <HandoffCard
+              handoff={item.handoff}
+              maxHandoffHops={
+                item.turn_id ? (turnById.get(item.turn_id)?.budget_usage.max_handoff_hops ?? null) : null
+              }
+              idPrefix={`contrib-${item.contribution_id}`}
+              participantsById={participantsById}
+              onSelectMessage={focusContribution}
+              onSelectResult={focusContribution}
+            />
+          ) : null}
+        </div>
       </article>
     );
   };
@@ -1359,16 +1439,45 @@ export function MessageThreadListView({
     const visibleTuckedItems = displayFilterActive
       ? tuckedItems.filter((entry) => filterSet.has(entry.author.principal_id))
       : tuckedItems;
+    const isSingleBotDirectTurn =
+      !isDeskPrompt(triggerContribution) &&
+      turn.planned_bot_principal_ids.length <= 1 &&
+      turn.runs.length <= 1 &&
+      turn.handoffs.length === 0 &&
+      tuckedItems.length === 0;
     const isCollapsible =
-      Boolean(turn.thread_summary) ||
-      tuckedItems.length > 0 ||
-      isDeskPrompt(triggerContribution);
+      !isSingleBotDirectTurn &&
+      (Boolean(turn.thread_summary) || tuckedItems.length > 0 || isDeskPrompt(triggerContribution));
 
     if (!isCollapsible) {
+      // Slack / Discord / Telegram feel: once a direct 1-on-1 bot reply has landed
+      // cleanly with zero missing voices or handoffs, hide the completed turn chrome
+      // so the conversation reads naturally from message to reply.
+      const hasPublishedInlineReply =
+        turn.runs.some(
+          (run) => Boolean(run.contribution_id) && visibleById.has(run.contribution_id!),
+        ) ||
+        contributions.some(
+          (c) =>
+            c.turn_id === turn.turn_id &&
+            c.contribution_id !== triggerContribution.contribution_id &&
+            visibleById.has(c.contribution_id),
+        );
+      if (
+        isSingleBotDirectTurn &&
+        turn.status === "complete" &&
+        turn.missing_contributions.length === 0 &&
+        hasPublishedInlineReply
+      ) {
+        return null;
+      }
+
       return (
         <TurnActivityBar
           key={turn.turn_id}
           turn={turn}
+          compactChat={isSingleBotDirectTurn}
+          botAvatarByPrincipalId={botAvatarByPrincipalId}
           canCancel={canCancelTurns}
           cancellingTurnId={cancellingTurnId}
           cancellingRunIds={cancellingRunIds}
@@ -1526,7 +1635,13 @@ export function MessageThreadListView({
 
               {visibleReplies.length > 0 ? (
                 <ol
-                  style={REPLY_LIST_STYLE}
+                  style={
+                    visibleReplies.length === 1 &&
+                    visibleReplies[0]!.kind === "dispatch" &&
+                    visibleReplies[0]!.parent_contribution_id === group.root.contribution_id
+                      ? FLUSH_REPLY_LIST_STYLE
+                      : REPLY_LIST_STYLE
+                  }
                   aria-label={`Replies to ${group.root.author.display_name}`}
                   data-reply-list-level="1"
                 >
@@ -1535,9 +1650,11 @@ export function MessageThreadListView({
                     return (
                       <li
                         key={reply.contribution_id}
-                        style={{ display: "flex", flexDirection: "column", gap: "var(--nw-space-sm)" }}
+                        style={{ display: "flex", flexDirection: "column", gap: "4px" }}
                       >
-                        {renderContributionItem(reply, 1)}
+                        {renderContributionItem(reply, 1, {
+                          immediateRootId: group.root.contribution_id,
+                        })}
                         {replyTurns.map((turn) => renderTurnBar(turn, reply))}
                       </li>
                     );

@@ -4506,7 +4506,14 @@ fn derive_receipt_id(
 }
 
 fn derive_member_handle(principal_id: &str) -> String {
-    let cleaned: String = principal_id
+    let base = principal_id
+        .strip_prefix("prn_")
+        .unwrap_or(principal_id);
+    let base = base
+        .strip_suffix("_bot")
+        .or_else(|| base.strip_suffix("_human"))
+        .unwrap_or(base);
+    let cleaned: String = base
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
         .take(60)

@@ -68,6 +68,14 @@ pub struct ValidationPolicy {
     pub require_numerical_grounding: bool,
     pub require_conflict_preservation: bool,
     pub require_dissent_linkage: bool,
+    /// When `true` and `context.evidence` is empty (plain conversational chat
+    /// turns without brokered tool envelopes), validates conversational
+    /// `Contribution` drafts for safety (`ForbiddenContent`, bounded non-blank
+    /// `summary`, no fabricated `ev_*` citations, conflict/dissent rules)
+    /// without rejecting prose numbers or un-cited observations as tool-grounding
+    /// errors. Whenever any `ev_*` evidence envelope is present in `context`,
+    /// full strict grounding applies unchanged.
+    pub allow_conversational_without_tool_evidence: bool,
 }
 
 impl Default for ValidationPolicy {
@@ -78,6 +86,7 @@ impl Default for ValidationPolicy {
             require_numerical_grounding: true,
             require_conflict_preservation: true,
             require_dissent_linkage: true,
+            allow_conversational_without_tool_evidence: false,
         }
     }
 }
@@ -102,6 +111,7 @@ impl ValidationPolicy {
             require_numerical_grounding: true,
             require_conflict_preservation: true,
             require_dissent_linkage: true,
+            allow_conversational_without_tool_evidence: false,
         }
     }
 }
@@ -774,11 +784,23 @@ impl OutputValidator {
         // 1. Validate summary text safety and non-blankness.
         validate_safe_claim_text("summary", &draft.summary, &mut issues);
 
+        let conversational_no_tool_evidence = self.policy.allow_conversational_without_tool_evidence
+            && context.evidence.is_empty()
+            && output_type == BotOutputType::Contribution;
+
         // 2. Validate top-level citations and build cited authorized evidence set.
         let mut cited_evidence_ids = BTreeSet::new();
         let mut verified_lineages: BTreeMap<CalculationId, CalculationLineage> = BTreeMap::new();
 
         for (idx, raw_id) in draft.citations.iter().enumerate() {
+            let trimmed_id = raw_id.trim();
+            if conversational_no_tool_evidence && !trimmed_id.starts_with("ev_") {
+                // In plain conversational turns with zero tool evidence envelopes,
+                // ignore non-`ev_*` message/conversational pointers without
+                // promoting them into tool citations; fabricated `ev_*` IDs still
+                // fail closed below.
+                continue;
+            }
             if let Some(ev_id) = verify_citation(
                 raw_id,
                 &format!("citations[{idx}]"),
@@ -792,6 +814,7 @@ impl OutputValidator {
 
         // 3. Enforce observation vs. interpretation separation.
         let mut validated_observations = Vec::with_capacity(draft.observations.len());
+        let mut demoted_conversational_interpretations: Vec<ValidatedInterpretation> = Vec::new();
         let mut validated_numerical_values = Vec::new();
         let mut inline_dissent_drafts: Vec<DissentLinkDraft> = Vec::new();
 
@@ -849,6 +872,24 @@ impl OutputValidator {
             } else {
                 obs.evidence_ids.iter().collect()
             };
+            let cites_tool_evidence_id = effective_raw_ids
+                .iter()
+                .any(|raw| raw.trim().starts_with("ev_"));
+            if conversational_no_tool_evidence
+                && !cites_tool_evidence_id
+                && obs.calculation_id.is_none()
+                && obs.numerical_claims.is_empty()
+            {
+                // Preserve honesty: without brokered tool envelopes, never promote
+                // un-cited prose into `validated_observations`; keep it as an
+                // interpretation note after text-safety checks.
+                demoted_conversational_interpretations.push(ValidatedInterpretation {
+                    text: obs.text.trim().to_owned(),
+                    supporting_evidence_ids: Vec::new(),
+                    based_on_observations: Vec::new(),
+                });
+                continue;
+            }
             if effective_raw_ids.is_empty() {
                 issues.push(ValidationIssue::new(
                     ValidationIssueCode::UngroundedClaim,
@@ -945,7 +986,10 @@ impl OutputValidator {
         }
 
         // 5. Validate interpretations separately from observations.
-        let mut validated_interpretations = Vec::with_capacity(draft.interpretations.len());
+        let mut validated_interpretations = Vec::with_capacity(
+            demoted_conversational_interpretations.len() + draft.interpretations.len(),
+        );
+        validated_interpretations.extend(demoted_conversational_interpretations);
         for (idx, interp) in draft.interpretations.iter().enumerate() {
             let field_prefix = format!("interpretations[{idx}]");
             validate_safe_claim_text(&format!("{field_prefix}.text"), &interp.text, &mut issues);
@@ -1007,8 +1051,9 @@ impl OutputValidator {
             }
 
             // If an interpretation states concrete numbers, they must also be grounded in
-            // cited authorized evidence or server calculations.
-            if self.policy.require_numerical_grounding {
+            // cited authorized evidence or server calculations (except in plain
+            // conversational turns where zero tool evidence envelopes exist).
+            if self.policy.require_numerical_grounding && !conversational_no_tool_evidence {
                 let interp_numbers = extract_numeric_tokens(&interp.text);
                 if !interp_numbers.is_empty() {
                     let scope_ids: Vec<EvidenceId> = if !supporting_ids.is_empty() {
@@ -1034,7 +1079,7 @@ impl OutputValidator {
         }
 
         // Verify numeric tokens in summary against the combined authorized cited evidence set.
-        if self.policy.require_numerical_grounding {
+        if self.policy.require_numerical_grounding && !conversational_no_tool_evidence {
             let summary_numbers = extract_numeric_tokens(&draft.summary);
             if !summary_numbers.is_empty() {
                 let all_cited: Vec<EvidenceId> = cited_evidence_ids.iter().cloned().collect();
@@ -1413,9 +1458,21 @@ fn parse_compact_contribution(
         ],
     )?;
     let summary = require_string_field(obj, "summary")?;
-    let citations = optional_citation_array(obj, "citations")?;
-    let obs_strings = optional_string_array(obj, "observations")?;
-    let interp_strings = optional_string_array(obj, "interpretations")?;
+    let citations: Vec<String> = optional_citation_array(obj, "citations")?
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let obs_strings: Vec<String> = optional_string_array(obj, "observations")?
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let interp_strings: Vec<String> = optional_string_array(obj, "interpretations")?
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
     let receipt_id = optional_receipt_id(obj)?;
 
     let observations = obs_strings
@@ -2480,4 +2537,98 @@ fn parse_numeric_word(word: &str) -> Option<ExtractedNumber> {
         raw: word.to_owned(),
         value,
     })
+}
+
+#[cfg(test)]
+mod conversational_live_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn empty_grounding_context() -> GroundingContext {
+        GroundingContext::new(
+            RoomId::parse("room_live_chat").expect("valid room id"),
+            BotRunId::parse("run_live_chat_1").expect("valid run id"),
+            BotId::parse("bot_general_assistant").expect("valid bot id"),
+            BotVersion::new(1).expect("valid version"),
+            ExecutionGeneration::new(1).expect("valid generation"),
+            DisclosureAudience::Room(RoomId::parse("room_live_chat").expect("valid room id")),
+        )
+    }
+
+    #[test]
+    fn conversational_live_policy_accepts_compact_model_reply_without_tool_evidence() {
+        let validator = OutputValidator::new(ValidationPolicy {
+            require_observation_interpretation_separation: false,
+            allow_conversational_without_tool_evidence: true,
+            ..ValidationPolicy::default()
+        });
+        let payload = json!({
+            "summary": "Pinterest, Inc. trades on the NYSE under the ticker PINS (founded 2010).",
+            "observations": [
+                "Room message seq 32 asks for the Pinterest stock ticker.",
+                "   "
+            ],
+            "interpretations": [
+                "Higher 10-year Treasury yields around 4.5% typically compress growth multiples."
+            ],
+            "citations": [
+                "msg:ctb_46cb403594ae81db9ad5c4c3, seq 32"
+            ]
+        });
+
+        let validated = validator
+            .validate_value(
+                BotOutputType::Contribution,
+                &payload,
+                &empty_grounding_context(),
+                None,
+            )
+            .expect("conversational live output should validate cleanly");
+        assert!(validated.summary.contains("PINS"));
+        // Never fabricates tool observations or tool citations when no tool evidence exists.
+        assert!(validated.observations.is_empty());
+        assert!(validated.cited_evidence_ids.is_empty());
+        assert_eq!(validated.interpretations.len(), 2);
+    }
+
+    #[test]
+    fn conversational_live_policy_still_rejects_fabricated_ev_citations_and_forbidden_content() {
+        let validator = OutputValidator::new(ValidationPolicy {
+            require_observation_interpretation_separation: false,
+            allow_conversational_without_tool_evidence: true,
+            ..ValidationPolicy::default()
+        });
+
+        let fabricated = json!({
+            "summary": "Ticker is PINS.",
+            "observations": [],
+            "interpretations": [],
+            "citations": ["ev_fabricated_001"]
+        });
+        let err = validator
+            .validate_value(
+                BotOutputType::Contribution,
+                &fabricated,
+                &empty_grounding_context(),
+                None,
+            )
+            .expect_err("fabricated ev_* citation must fail closed");
+        assert!(err.has_code(ValidationIssueCode::InventedCitation));
+
+        let forbidden = json!({
+            "summary": "Bearer sk-1234567890abcdef1234567890abcdef leaked",
+            "observations": [],
+            "interpretations": [],
+            "citations": []
+        });
+        let err = validator
+            .validate_value(
+                BotOutputType::Contribution,
+                &forbidden,
+                &empty_grounding_context(),
+                None,
+            )
+            .expect_err("forbidden credentials must fail closed");
+        assert!(err.has_code(ValidationIssueCode::ForbiddenContent));
+    }
 }
