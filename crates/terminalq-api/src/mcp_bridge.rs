@@ -197,7 +197,7 @@ pub async fn call_mcp_tool(
         && !config
             .allowed_tools
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(clean_name))
+            .any(|allowed| allowed == clean_name)
     {
         return Err(McpBridgeError::new(
             "mcp_tool_not_allowed",
@@ -229,7 +229,8 @@ pub async fn call_mcp_tool(
             });
             let (_, session_id) = http_jsonrpc_call(config, egress_policy, &init_req, None).await?;
 
-            // When read_only is enforced, verify tools/list annotations before calling.
+            // When read_only is enforced, fail closed: tools/list must succeed,
+            // include the exact tool, and declare readOnlyHint == true (non-destructive).
             if config.read_only {
                 let list_req = json!({
                     "jsonrpc": "2.0",
@@ -237,11 +238,19 @@ pub async fn call_mcp_tool(
                     "method": "tools/list",
                     "params": {}
                 });
-                if let Ok((list_resp, _)) =
-                    http_jsonrpc_call(config, egress_policy, &list_req, session_id.as_deref()).await
-                {
-                    verify_tool_readonly_annotations(&list_resp, clean_name)?;
-                }
+                let (list_resp, _) =
+                    http_jsonrpc_call(config, egress_policy, &list_req, session_id.as_deref())
+                        .await
+                        .map_err(|err| {
+                            McpBridgeError::new(
+                                "mcp_readonly_verification_failed",
+                                format!(
+                                    "Read-only policy requires successful tools/list verification before calling '{clean_name}': {}",
+                                    err.message
+                                ),
+                            )
+                        })?;
+                verify_tool_readonly_annotations(&list_resp, clean_name)?;
             }
 
             let call_req = json!({
@@ -322,14 +331,18 @@ async fn http_jsonrpc_call(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let bytes = response.bytes().await.map_err(|_| {
+    let mut response = response;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
         McpBridgeError::new("mcp_read_error", "Failed to read MCP HTTP response body.")
-    })?;
-    if bytes.len() > MAX_MCP_RESPONSE_BYTES {
-        return Err(McpBridgeError::new(
-            "mcp_response_too_large",
-            "MCP response exceeded 512 KiB size limit.",
-        ));
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_MCP_RESPONSE_BYTES {
+            return Err(McpBridgeError::new(
+                "mcp_response_too_large",
+                "MCP response exceeded 512 KiB size limit.",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
     }
     if !status.is_success() {
         return Err(McpBridgeError::new(
@@ -388,13 +401,73 @@ fn parse_sse_jsonrpc_message(raw: &str) -> Result<Value, McpBridgeError> {
     })
 }
 
-fn sanitized_stdio_command(config: &McpServerConfig) -> Result<Command, McpBridgeError> {
-    let exe = config.endpoint_or_command.trim();
-    if exe.is_empty() || exe.contains('\0') || exe.contains('\n') || exe.contains('\r') {
+/// Environment variable containing a comma-separated operator allowlist of
+/// approved stdio MCP executables (exact binary names like `uvx` or absolute
+/// paths like `/usr/local/bin/my-mcp`). Empty/unset fails closed so browser
+/// clients cannot execute arbitrary host binaries.
+pub const ENV_MCP_STDIO_ALLOWLIST: &str = "TERMINALQ_MCP_STDIO_ALLOWLIST";
+
+/// Validates that a stdio MCP executable is syntactically safe and explicitly
+/// permitted by the operator's `TERMINALQ_MCP_STDIO_ALLOWLIST`.
+pub fn validate_stdio_executable_allowed(exe: &str) -> Result<(), McpBridgeError> {
+    let raw_allowlist = std::env::var(ENV_MCP_STDIO_ALLOWLIST).unwrap_or_default();
+    let allowlist: Vec<&str> = raw_allowlist
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    validate_stdio_executable_against(exe, &allowlist)
+}
+
+fn validate_stdio_executable_against(exe: &str, allowlist: &[&str]) -> Result<(), McpBridgeError> {
+    let trimmed = exe.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains("..")
+    {
         return Err(McpBridgeError::new(
             "invalid_command",
-            "MCP stdio command is empty or invalid.",
+            "MCP stdio command is empty or contains disallowed characters.",
         ));
+    }
+
+    if allowlist.is_empty() {
+        return Err(McpBridgeError::new(
+            "mcp_stdio_not_allowed",
+            "Stdio MCP execution is disabled until executables are explicitly allowlisted via TERMINALQ_MCP_STDIO_ALLOWLIST.",
+        ));
+    }
+
+    let is_path = trimmed.contains('/') || trimmed.contains('\\');
+    let allowed = allowlist.iter().any(|entry| {
+        if entry.contains('/') || entry.contains('\\') {
+            *entry == trimmed
+        } else {
+            !is_path && *entry == trimmed
+        }
+    });
+    if !allowed {
+        return Err(McpBridgeError::new(
+            "mcp_stdio_not_allowed",
+            format!(
+                "Stdio executable '{trimmed}' is not in TERMINALQ_MCP_STDIO_ALLOWLIST."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn sanitized_stdio_command_with_allowlist(
+    config: &McpServerConfig,
+    allowlist: Option<&[&str]>,
+) -> Result<Command, McpBridgeError> {
+    let exe = config.endpoint_or_command.trim();
+    match allowlist {
+        Some(list) => validate_stdio_executable_against(exe, list)?,
+        None => validate_stdio_executable_allowed(exe)?,
     }
     let mut cmd = Command::new(exe);
     cmd.args(&config.args)
@@ -417,7 +490,18 @@ fn stdio_exchange(
     messages: &[Value],
     expect_id: i64,
 ) -> Result<Value, McpBridgeError> {
-    let mut child = sanitized_stdio_command(config)?.spawn().map_err(|err| {
+    stdio_exchange_with_allowlist(config, messages, expect_id, None)
+}
+
+fn stdio_exchange_with_allowlist(
+    config: &McpServerConfig,
+    messages: &[Value],
+    expect_id: i64,
+    allowlist: Option<&[&str]>,
+) -> Result<Value, McpBridgeError> {
+    let mut child = sanitized_stdio_command_with_allowlist(config, allowlist)?
+        .spawn()
+        .map_err(|err| {
         McpBridgeError::new(
             "mcp_spawn_failed",
             format!("Could not launch stdio MCP command: {err}"),
@@ -557,9 +641,16 @@ fn stdio_call_blocking(
     arguments: &Value,
 ) -> Result<Value, McpBridgeError> {
     if config.read_only {
-        if let Ok(list_res) = stdio_discover_blocking(config) {
-            verify_tool_readonly_annotations(&list_res, tool_name)?;
-        }
+        let list_res = stdio_discover_blocking(config).map_err(|err| {
+            McpBridgeError::new(
+                "mcp_readonly_verification_failed",
+                format!(
+                    "Read-only policy requires successful tools/list verification before calling '{tool_name}': {}",
+                    err.message
+                ),
+            )
+        })?;
+        verify_tool_readonly_annotations(&list_res, tool_name)?;
     }
     let msgs = [
         json!({
@@ -609,10 +700,7 @@ fn parse_tools_list_result(
             continue;
         };
         if !config.allowed_tools.is_empty()
-            && !config
-                .allowed_tools
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(name))
+            && !config.allowed_tools.iter().any(|allowed| allowed == name)
         {
             continue;
         }
@@ -623,7 +711,7 @@ fn parse_tools_list_result(
         let destructive_hint = annotations
             .and_then(|a| a.get("destructiveHint"))
             .and_then(Value::as_bool);
-        if config.read_only && (destructive_hint == Some(true) || read_only_hint == Some(false)) {
+        if config.read_only && (destructive_hint == Some(true) || read_only_hint != Some(true)) {
             continue;
         }
         out.push(McpToolInfo {
@@ -650,24 +738,40 @@ fn verify_tool_readonly_annotations(
     list_result: &Value,
     tool_name: &str,
 ) -> Result<(), McpBridgeError> {
-    if let Some(tools) = list_result.get("tools").and_then(Value::as_array) {
-        for item in tools {
-            if item.get("name").and_then(Value::as_str) == Some(tool_name) {
-                let annotations = item.get("annotations");
-                let destructive = annotations
-                    .and_then(|a| a.get("destructiveHint"))
-                    .and_then(Value::as_bool);
-                let read_only = annotations
-                    .and_then(|a| a.get("readOnlyHint"))
-                    .and_then(Value::as_bool);
-                if destructive == Some(true) || read_only == Some(false) {
-                    return Err(McpBridgeError::new(
-                        "mcp_write_tool_blocked",
-                        format!("MCP tool '{tool_name}' is blocked by read-only policy."),
-                    ));
-                }
-            }
-        }
+    let tools = list_result
+        .get("tools")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            McpBridgeError::new(
+                "mcp_readonly_verification_failed",
+                "MCP tools/list response missing 'tools' array during read-only check.",
+            )
+        })?;
+    let Some(item) = tools
+        .iter()
+        .find(|item| item.get("name").and_then(Value::as_str) == Some(tool_name))
+    else {
+        return Err(McpBridgeError::new(
+            "mcp_write_tool_blocked",
+            format!(
+                "MCP tool '{tool_name}' was not declared in tools/list and is blocked by read-only policy."
+            ),
+        ));
+    };
+    let annotations = item.get("annotations");
+    let destructive = annotations
+        .and_then(|a| a.get("destructiveHint"))
+        .and_then(Value::as_bool);
+    let read_only = annotations
+        .and_then(|a| a.get("readOnlyHint"))
+        .and_then(Value::as_bool);
+    if destructive == Some(true) || read_only != Some(true) {
+        return Err(McpBridgeError::new(
+            "mcp_write_tool_blocked",
+            format!(
+                "MCP tool '{tool_name}' does not declare readOnlyHint=true (non-destructive) and is blocked by read-only policy."
+            ),
+        ));
     }
     Ok(())
 }
@@ -694,6 +798,92 @@ fn extract_mcp_call_text(result: &Value) -> (String, bool) {
     };
     let truncated: String = combined.chars().take(MAX_MCP_TOOL_OUTPUT_CHARS).collect();
     (truncated, is_error)
+}
+
+#[cfg(test)]
+fn stdio_discover_with_allowlist(
+    config: &McpServerConfig,
+    allowlist: &[&str],
+) -> Result<Vec<McpToolInfo>, McpBridgeError> {
+    let msgs = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": { "name": "terminalq", "version": "0.1.0" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+    ];
+    let raw_list = stdio_exchange_with_allowlist(config, &msgs, 2, Some(allowlist))?;
+    parse_tools_list_result(&raw_list, config)
+}
+
+#[cfg(test)]
+fn stdio_call_with_allowlist(
+    config: &McpServerConfig,
+    tool_name: &str,
+    arguments: &Value,
+    allowlist: &[&str],
+) -> Result<McpToolCallOutput, McpBridgeError> {
+    if config.read_only {
+        let list_msgs = [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": { "name": "terminalq", "version": "0.1.0" }
+                }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+        ];
+        let list_res = stdio_exchange_with_allowlist(config, &list_msgs, 2, Some(allowlist))?;
+        verify_tool_readonly_annotations(&list_res, tool_name)?;
+    }
+    let call_msgs = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": { "name": "terminalq", "version": "0.1.0" }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": tool_name, "arguments": arguments }
+        }),
+    ];
+    let raw = stdio_exchange_with_allowlist(config, &call_msgs, 3, Some(allowlist))?;
+    let (text, is_error) = extract_mcp_call_text(&raw);
+    Ok(McpToolCallOutput {
+        mcp_id: config.id.clone(),
+        tool_name: tool_name.to_owned(),
+        text,
+        is_error,
+        elapsed_ms: 0,
+    })
 }
 
 #[cfg(test)]
@@ -796,11 +986,25 @@ mod tests {
             .expect_err("destructive tool must be blocked");
         assert_eq!(blocked.code, "mcp_write_tool_blocked");
 
+        // Undeclared / differently-cased tool must fail closed under read_only = true.
+        let undeclared = call_mcp_tool(&cfg, "PING_PRICE", json!({}), &policy)
+            .await
+            .expect_err("case-mismatched/undeclared tool must fail closed");
+        assert_eq!(undeclared.code, "mcp_write_tool_blocked");
+
+        // Tool with omitted annotations must also fail closed under read_only = true.
+        let unannotated_list = json!({
+            "tools": [{ "name": "mystery_tool", "description": "no annotations" }]
+        });
+        let unannotated_err = verify_tool_readonly_annotations(&unannotated_list, "mystery_tool")
+            .expect_err("omitted readOnlyHint must fail closed");
+        assert_eq!(unannotated_err.code, "mcp_write_tool_blocked");
+
         server.abort();
     }
 
     #[tokio::test]
-    async fn stdio_mcp_discovers_and_calls_safely() {
+    async fn stdio_mcp_requires_allowlist_and_discovers_safely_when_allowlisted() {
         let script = r#"
 import json, sys
 for line in sys.stdin:
@@ -826,21 +1030,19 @@ for line in sys.stdin:
             allow_loopback: true,
             timeout_ms: 5_000,
         };
-        let policy = BotEgressPolicy::local_only();
-        let tools = discover_mcp_tools(&cfg, &policy)
-            .await
-            .expect("stdio discover");
+        // Without TERMINALQ_MCP_STDIO_ALLOWLIST, stdio execution must fail closed.
+        let unallowed_err = validate_stdio_executable_allowed("sh")
+            .expect_err("unallowlisted shell must be rejected");
+        assert_eq!(unallowed_err.code, "mcp_stdio_not_allowed");
+
+        // Test discovery & call using explicit allowlist helper (safe under #![forbid(unsafe_code)]).
+        let tools = stdio_discover_with_allowlist(&cfg, &["python3"])
+            .expect("allowlisted stdio discover");
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "echo_note");
 
-        let out = call_mcp_tool(&cfg, "echo_note", json!({"note": "rates"}), &policy)
-            .await
-            .expect("stdio call");
+        let out = stdio_call_with_allowlist(&cfg, "echo_note", &json!({"note": "rates"}), &["python3"])
+            .expect("allowlisted stdio call");
         assert_eq!(out.text, "ECHO:rates");
-
-        let denied = call_mcp_tool(&cfg, "other_tool", json!({}), &policy)
-            .await
-            .expect_err("allowlist must reject");
-        assert_eq!(denied.code, "mcp_tool_not_allowed");
     }
 }

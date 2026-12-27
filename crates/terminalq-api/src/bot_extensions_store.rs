@@ -1219,7 +1219,9 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
         self.get_bot_loadout(&loadout.bot_id).await
     }
 
-    /// Updates only heartbeat runtime telemetry fields (claim-before-run, noop, or posted outcome).
+    /// Atomically updates only heartbeat runtime telemetry columns without
+    /// touching user-editable loadout fields (attributes, egress, tools, skills,
+    /// heartbeat config), preventing concurrent `PUT /loadout` clobbering.
     pub async fn record_heartbeat_tick(
         &self,
         bot_id: &str,
@@ -1229,21 +1231,60 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
         increment_fire: bool,
         increment_noop: bool,
     ) -> Result<(), String> {
-        let current = self.get_bot_loadout(bot_id).await?;
-        let mut updated = current;
-        updated.heartbeat.last_checked_at = Some(checked_at.to_owned());
-        if let Some(f) = fired_at {
-            updated.heartbeat.last_fired_at = Some(f.to_owned());
-        }
-        updated.heartbeat.last_outcome = Some(outcome.chars().take(240).collect());
-        if increment_fire {
-            updated.heartbeat.fire_count = updated.heartbeat.fire_count.saturating_add(1);
-        }
-        if increment_noop {
-            updated.heartbeat.noop_count = updated.heartbeat.noop_count.saturating_add(1);
-        }
-        updated.updated_at = checked_at.to_owned();
-        let _ = self.upsert_bot_loadout(&updated).await?;
+        let default_row = BotLoadoutRecord::default_for_bot(bot_id, checked_at);
+        let _ = sqlx::query(
+            "INSERT OR IGNORE INTO bot_loadouts (
+                bot_id, avatar_character, attributes_json, internet_enabled, egress_mode,
+                egress_domains_json, tool_ids_json, skill_ids_json, plugin_ids_json, mcp_ids_json,
+                heartbeat_enabled, heartbeat_interval_seconds, heartbeat_prompt,
+                heartbeat_suppress_noop, heartbeat_status, heartbeat_last_checked_at,
+                heartbeat_last_fired_at, heartbeat_last_outcome, heartbeat_fire_count,
+                heartbeat_noop_count, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, 0, ?)",
+        )
+        .bind(&default_row.bot_id)
+        .bind(&default_row.avatar_character)
+        .bind(serde_json::to_string(&default_row.attributes.clamped()).unwrap_or_else(|_| "{}".to_owned()))
+        .bind(i64::from(default_row.internet_enabled))
+        .bind(default_row.egress_mode.as_str())
+        .bind("[]")
+        .bind(serde_json::to_string(&default_row.tool_ids).unwrap_or_else(|_| "[]".to_owned()))
+        .bind("[]")
+        .bind("[]")
+        .bind("[]")
+        .bind(i64::from(default_row.heartbeat.enabled))
+        .bind(i64::try_from(default_row.heartbeat.interval_seconds).unwrap_or(900))
+        .bind(&default_row.heartbeat.prompt)
+        .bind(i64::from(default_row.heartbeat.suppress_noop))
+        .bind(&default_row.heartbeat.status)
+        .bind(checked_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("failed to ensure bot loadout row for heartbeat: {e}"))?;
+
+        let clipped_outcome: String = outcome.chars().take(240).collect();
+        let fire_delta: i64 = if increment_fire { 1 } else { 0 };
+        let noop_delta: i64 = if increment_noop { 1 } else { 0 };
+        sqlx::query(
+            "UPDATE bot_loadouts SET
+                heartbeat_last_checked_at = ?,
+                heartbeat_last_fired_at = COALESCE(?, heartbeat_last_fired_at),
+                heartbeat_last_outcome = ?,
+                heartbeat_fire_count = heartbeat_fire_count + ?,
+                heartbeat_noop_count = heartbeat_noop_count + ?,
+                updated_at = ?
+             WHERE bot_id = ?",
+        )
+        .bind(checked_at)
+        .bind(fired_at)
+        .bind(&clipped_outcome)
+        .bind(fire_delta)
+        .bind(noop_delta)
+        .bind(checked_at)
+        .bind(bot_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("failed to update heartbeat telemetry: {e}"))?;
         Ok(())
     }
 
@@ -1415,5 +1456,34 @@ mod tests {
         assert!(quill.loadout.internet_enabled);
         assert_eq!(quill.loadout.egress_mode, EgressMode::Allowlist);
         assert!(quill.loadout.egress_domains.contains(&"sec.gov".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn record_heartbeat_tick_preserves_concurrent_user_loadout_edits() {
+        let store = BotExtensionsStore::open_in_memory().await.expect("open");
+        let mut mara = store.get_bot_loadout("bot_mara").await.expect("mara");
+        mara.egress_mode = EgressMode::Allowlist;
+        mara.egress_domains = vec!["fred.stlouisfed.org".to_owned()];
+        mara.attributes.rigor = 99;
+        store.upsert_bot_loadout(&mara).await.expect("upsert");
+
+        store
+            .record_heartbeat_tick(
+                "bot_mara",
+                "2026-12-27T11:00:00Z",
+                Some("2026-12-27T11:00:00Z"),
+                "noop: calm",
+                false,
+                true,
+            )
+            .await
+            .expect("record tick");
+
+        let reloaded = store.get_bot_loadout("bot_mara").await.expect("reload");
+        assert_eq!(reloaded.egress_mode, EgressMode::Allowlist);
+        assert_eq!(reloaded.egress_domains, vec!["fred.stlouisfed.org".to_owned()]);
+        assert_eq!(reloaded.attributes.rigor, 99);
+        assert_eq!(reloaded.heartbeat.noop_count, 1);
+        assert_eq!(reloaded.heartbeat.last_outcome.as_deref(), Some("noop: calm"));
     }
 }

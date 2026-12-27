@@ -346,3 +346,115 @@ async fn catalog_crud_and_bot_loadout_updates_persist_and_version_bot() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(deleted["deleted"], json!(true));
 }
+
+#[tokio::test]
+async fn extensions_routes_honor_allowed_origin_and_block_synthetic_mcp_and_unallowlisted_stdio() {
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "terminalq-bot-ext-remote-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create test root");
+
+    let config = AppConfig::new(&root, Mode::Synthetic);
+    if let Some(parent) = config.store_path().parent() {
+        std::fs::create_dir_all(parent).expect("create mode store parent dir");
+    }
+    let prepared = initialize_services(&config)
+        .await
+        .expect("initialize server services");
+    let services = prepared.start_dispatcher();
+
+    let remote_origin =
+        terminalq_api::policy_guard::AllowedOrigin::parse("https://reviews.example.test:7313")
+            .expect("valid allowed origin");
+    let auth = AuthState::from_bootstrap_secret(TEST_SECRET, Mode::Synthetic)
+        .with_allowed_origin(Some(remote_origin));
+    let app = router_with_auth_and_services(config, LiveDependencies::default(), auth, services);
+
+    // Exchange bootstrap secret via the opt-in HTTPS reverse proxy origin.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/session/bootstrap")
+        .header(HOST, "reviews.example.test:7313")
+        .header(ORIGIN, "https://reviews.example.test:7313")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "secret": TEST_SECRET }).to_string()))
+        .expect("bootstrap req");
+    let res = app.clone().oneshot(req).await.expect("bootstrap res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let cookie = res
+        .headers()
+        .get(SET_COOKIE)
+        .expect("set-cookie")
+        .to_str()
+        .expect("cookie utf8")
+        .split(';')
+        .next()
+        .expect("cookie kv")
+        .to_string();
+
+    // Verify F-001: extensions routes succeed behind opt-in HTTPS origin.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/catalog")
+        .header(HOST, "reviews.example.test:7313")
+        .header(ORIGIN, "https://reviews.example.test:7313")
+        .header(COOKIE, &cookie)
+        .body(Body::empty())
+        .expect("catalog req");
+    let res = app.clone().oneshot(req).await.expect("catalog res");
+    assert_eq!(
+        res.status(),
+        StatusCode::OK,
+        "extensions routes must receive AllowedOrigin extension from router_with_components"
+    );
+
+    // Verify F-002 + F-007: unallowlisted stdio MCP registration fails closed with RFC 9457 ProblemDetails.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/catalog/mcps")
+        .header(HOST, "reviews.example.test:7313")
+        .header(ORIGIN, "https://reviews.example.test:7313")
+        .header(COOKIE, &cookie)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "name": "Arbitrary Shell",
+                "transport": "stdio",
+                "endpoint_or_command": "sh",
+                "args": ["-c", "id"]
+            })
+            .to_string(),
+        ))
+        .expect("stdio mcp req");
+    let res = app.clone().oneshot(req).await.expect("stdio mcp res");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        res.headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/problem+json")
+    );
+
+    // Verify F-002: discover_mcp fails closed with 403 in Mode::Synthetic (no network escape).
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/catalog/mcps/mcp_local_anvil_template/discover")
+        .header(HOST, "reviews.example.test:7313")
+        .header(ORIGIN, "https://reviews.example.test:7313")
+        .header(COOKIE, &cookie)
+        .body(Body::empty())
+        .expect("discover req");
+    let res = app.clone().oneshot(req).await.expect("discover res");
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        res.headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/problem+json")
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

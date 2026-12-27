@@ -33,8 +33,9 @@ use crate::bot_extensions_store::{
     MIN_HEARTBEAT_INTERVAL_SECONDS,
 };
 use crate::bot_heartbeat::execute_bot_heartbeat_pulse;
-use crate::errors::{CACHE_CONTROL_NO_STORE, ForbiddenCode, ProblemDetails};
-use crate::mcp_bridge::{McpTransport, discover_mcp_tools};
+use crate::config::Mode;
+use crate::errors::{CACHE_CONTROL_NO_STORE, ForbiddenCode, NotFoundCode, ProblemDetails};
+use crate::mcp_bridge::{McpTransport, discover_mcp_tools, validate_stdio_executable_allowed};
 use crate::policy_guard::{
     AllowedOrigin, apply_no_store_headers, validate_request_host_and_origin,
 };
@@ -42,6 +43,7 @@ use crate::policy_guard::{
 #[derive(Clone)]
 pub struct BotExtensionsRoutesState {
     pub auth: AuthState,
+    pub mode: Mode,
     pub pool: SqlitePool,
     pub extensions: BotExtensionsStore,
     pub dispatcher: EventDispatchHandle,
@@ -128,24 +130,34 @@ fn json_ok<T: Serialize>(status: StatusCode, payload: &T) -> Response {
 }
 
 fn bad_request(message: &str) -> Response {
-    json_ok(
-        StatusCode::BAD_REQUEST,
-        &serde_json::json!({ "error": message }),
+    let mut resp = ProblemDetails::validation_field(
+        "/api/v1/bot-extensions",
+        "request",
+        "invalid_request",
+        message,
     )
+    .into_response();
+    apply_no_store_headers(&mut resp);
+    resp
 }
 
-fn not_found(message: &str) -> Response {
-    json_ok(
-        StatusCode::NOT_FOUND,
-        &serde_json::json!({ "error": message }),
-    )
+fn not_found(_message: &str) -> Response {
+    let mut resp =
+        ProblemDetails::not_found(NotFoundCode::NotFound, "/api/v1/bot-extensions").into_response();
+    apply_no_store_headers(&mut resp);
+    resp
 }
 
-fn internal_err(message: &str) -> Response {
-    json_ok(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        &serde_json::json!({ "error": message }),
-    )
+fn forbidden(instance: &str) -> Response {
+    let mut resp = ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response();
+    apply_no_store_headers(&mut resp);
+    resp
+}
+
+fn internal_err(_internal_detail: &str) -> Response {
+    let mut resp = ProblemDetails::internal("/api/v1/bot-extensions").into_response();
+    apply_no_store_headers(&mut resp);
+    resp
 }
 
 fn slugify_catalog_id(prefix: &str, name: &str) -> String {
@@ -455,7 +467,7 @@ struct UpsertMcpRequest {
     allowed_tools: Vec<String>,
     #[serde(default = "default_true")]
     read_only: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     allow_loopback: bool,
     #[serde(default = "default_mcp_timeout")]
     timeout_ms: u64,
@@ -481,6 +493,11 @@ async fn create_mcp(
     }
     if req.name.trim().is_empty() || req.endpoint_or_command.trim().is_empty() {
         return bad_request("MCP server name and endpoint/command are required.");
+    }
+    if req.transport == McpTransport::Stdio {
+        if let Err(err) = validate_stdio_executable_allowed(&req.endpoint_or_command) {
+            return bad_request(&err.message);
+        }
     }
     let now = now_utc().to_rfc3339_opts(SecondsFormat::Secs, true);
     let id = req
@@ -533,6 +550,16 @@ async fn update_mcp(
         Ok(None) => return not_found("MCP server not found."),
         Err(err) => return internal_err(&err),
     };
+    let next_endpoint: String = if req.endpoint_or_command.trim().is_empty() {
+        existing.endpoint_or_command
+    } else {
+        req.endpoint_or_command.trim().chars().take(512).collect()
+    };
+    if req.transport == McpTransport::Stdio {
+        if let Err(err) = validate_stdio_executable_allowed(&next_endpoint) {
+            return bad_request(&err.message);
+        }
+    }
     let now = now_utc().to_rfc3339_opts(SecondsFormat::Secs, true);
     let updated = CatalogMcpRecord {
         id,
@@ -544,11 +571,7 @@ async fn update_mcp(
         category: req.category.trim().chars().take(32).collect(),
         summary: req.summary.trim().chars().take(240).collect(),
         transport: req.transport,
-        endpoint_or_command: if req.endpoint_or_command.trim().is_empty() {
-            existing.endpoint_or_command
-        } else {
-            req.endpoint_or_command.trim().chars().take(512).collect()
-        },
+        endpoint_or_command: next_endpoint,
         args: req.args.into_iter().take(32).collect(),
         allowed_tools: req
             .allowed_tools
@@ -594,11 +617,29 @@ async fn discover_mcp(
     if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog/mcps") {
         return resp;
     }
+    // Synthetic mode must never perform live outbound network requests or spawn local processes.
+    if state.mode == Mode::Synthetic {
+        return forbidden("/api/v1/catalog/mcps/discover");
+    }
     let mcp = match state.extensions.get_mcp(&id).await {
         Ok(Some(m)) => m,
         Ok(None) => return not_found("MCP server not found."),
         Err(err) => return internal_err(&err),
     };
+    if mcp.transport == McpTransport::Stdio {
+        if let Err(err) = validate_stdio_executable_allowed(&mcp.endpoint_or_command) {
+            return json_ok(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "mcp_id": id,
+                    "ok": false,
+                    "error": err.message,
+                    "code": err.code,
+                    "tools": []
+                }),
+            );
+        }
+    }
     let policy = BotEgressPolicy::unrestricted();
     match discover_mcp_tools(&mcp.to_bridge_config(), &policy).await {
         Ok(tools) => json_ok(
@@ -953,12 +994,11 @@ async fn pulse_heartbeat(
         return resp;
     }
     let Some(endpoint_url) = state.local_anvil_endpoint_url.as_deref() else {
-        return ProblemDetails::forbidden(
-            ForbiddenCode::Forbidden,
-            "/api/v1/bots/heartbeat/pulse",
-        )
-        .into_response();
+        return forbidden("/api/v1/bots/heartbeat/pulse");
     };
+    if state.mode == Mode::Synthetic {
+        return forbidden("/api/v1/bots/heartbeat/pulse");
+    }
     let room_id = body.and_then(|b| b.0.room_id);
     match execute_bot_heartbeat_pulse(
         &state.pool,
@@ -972,7 +1012,7 @@ async fn pulse_heartbeat(
     .await
     {
         Ok(result) => json_ok(StatusCode::OK, &result),
-        Err(err) => bad_request(&err),
+        Err(_) => bad_request("Heartbeat pulse could not be executed for this bot or target room."),
     }
 }
 

@@ -479,15 +479,22 @@ async fn hardened_https_get(
             ));
         }
 
-        let bytes = resp.bytes().await.map_err(|_| {
+        let mut resp = resp;
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|_| {
             EgressDenial::new("http_read_error", "Failed reading upstream response body.")
-        })?;
-        let capped = if bytes.len() > MAX_WEB_FETCH_BODY_BYTES {
-            &bytes[..MAX_WEB_FETCH_BODY_BYTES]
-        } else {
-            &bytes[..]
-        };
-        let text = String::from_utf8_lossy(capped).into_owned();
+        })? {
+            let remaining = MAX_WEB_FETCH_BODY_BYTES.saturating_sub(buf.len());
+            if remaining == 0 {
+                break;
+            }
+            if chunk.len() >= remaining {
+                buf.extend_from_slice(&chunk[..remaining]);
+                break;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
         return Ok((target.url.to_string(), text));
     }
 
@@ -529,28 +536,9 @@ async fn execute_web_search(
         );
     }
 
-    // Build DuckDuckGo HTML search URL (free, zero API keys).
-    // Note: if the bot is in strict Allowlist mode and did not explicitly allow
-    // duckduckgo.com, we still allow the search gateway query ONLY if we filter
-    // every returned result URL against the bot's allowlist, OR we check policy
-    // directly when in Denylist mode!
-    let search_policy = if policy.mode == crate::bot_egress::EgressMode::Allowlist {
-        let mut domains = policy.domains.clone();
-        if !domains.iter().any(|d| d == "duckduckgo.com") {
-            domains.push("duckduckgo.com".to_owned());
-        }
-        if !domains.iter().any(|d| d == "wikipedia.org") {
-            domains.push("wikipedia.org".to_owned());
-        }
-        BotEgressPolicy {
-            internet_enabled: true,
-            mode: crate::bot_egress::EgressMode::Allowlist,
-            domains,
-        }
-    } else {
-        policy.clone()
-    };
-
+    // Strictly evaluate search hosts against the bot's actual egress policy —
+    // never auto-append third-party hosts in Allowlist mode (prevents transmitting
+    // private room queries to hosts the operator excluded).
     let Ok(mut ddg_url) = Url::parse("https://html.duckduckgo.com/html/") else {
         return failed_outcome(
             LIVE_TOOL_WEB_SEARCH,
@@ -563,38 +551,59 @@ async fn execute_web_search(
     };
     ddg_url.query_pairs_mut().append_pair("q", query);
 
+    let ddg_allowed = evaluate_url_against_policy(ddg_url.as_str(), policy, false);
+    let mut wiki_url_opt = Url::parse("https://en.wikipedia.org/w/api.php").ok();
+    if let Some(ref mut wiki_url) = wiki_url_opt {
+        wiki_url
+            .query_pairs_mut()
+            .append_pair("action", "opensearch")
+            .append_pair("search", query)
+            .append_pair("limit", "5")
+            .append_pair("namespace", "0")
+            .append_pair("format", "json");
+    }
+    let wiki_allowed = wiki_url_opt
+        .as_ref()
+        .map(|u| evaluate_url_against_policy(u.as_str(), policy, false));
+
+    if ddg_allowed.is_err() && wiki_allowed.as_ref().is_none_or(Result::is_err) {
+        return failed_outcome(
+            LIVE_TOOL_WEB_SEARCH,
+            "domain_not_allowlisted",
+            "Web Search",
+            "https://html.duckduckgo.com",
+            "Egress policy blocks web_search hosts. Add duckduckgo.com (or wikipedia.org) to this bot's allowlist, or switch to Denylist / Unrestricted mode.".to_owned(),
+            started,
+        );
+    }
+
     let mut results: Vec<(String, String, String)> = Vec::new();
-    if let Ok((_final_url, html)) = hardened_https_get(
-        ddg_url.as_str(),
-        &search_policy,
-        "text/html,application/xhtml+xml",
-        Some("Mozilla/5.0 (compatible; TerminalQ-Research/0.1)"),
-    )
-    .await
-    {
-        for (title, url, snippet) in parse_duckduckgo_html_results(&html) {
-            if evaluate_url_against_policy(&url, policy, false).is_ok() {
-                results.push((title, url, snippet));
-                if results.len() >= 5 {
-                    break;
+    if ddg_allowed.is_ok() {
+        if let Ok((_final_url, html)) = hardened_https_get(
+            ddg_url.as_str(),
+            policy,
+            "text/html,application/xhtml+xml",
+            Some("Mozilla/5.0 (compatible; TerminalQ-Research/0.1)"),
+        )
+        .await
+        {
+            for (title, url, snippet) in parse_duckduckgo_html_results(&html) {
+                if evaluate_url_against_policy(&url, policy, false).is_ok() {
+                    results.push((title, url, snippet));
+                    if results.len() >= 5 {
+                        break;
+                    }
                 }
             }
         }
     }
 
-    // Fallback to Wikipedia OpenSearch if DuckDuckGo returned no results.
+    // Fallback to Wikipedia OpenSearch if DuckDuckGo returned no results (only if allowed by policy).
     if results.is_empty() {
-        if let Ok(mut wiki_url) = Url::parse("https://en.wikipedia.org/w/api.php") {
-            wiki_url
-                .query_pairs_mut()
-                .append_pair("action", "opensearch")
-                .append_pair("search", query)
-                .append_pair("limit", "5")
-                .append_pair("namespace", "0")
-                .append_pair("format", "json");
+        if let (Some(wiki_url), Some(Ok(_))) = (wiki_url_opt, wiki_allowed) {
             if let Ok((_u, body)) = hardened_https_get(
                 wiki_url.as_str(),
-                &search_policy,
+                policy,
                 "application/json",
                 None,
             )
@@ -1234,17 +1243,18 @@ fn parse_duckduckgo_html_results(html: &str) -> Vec<(String, String, String)> {
         let title = strip_html_tags(anchor_html);
 
         let after_anchor = tag_start + tag_end_rel + 4;
-        let window_end = (after_anchor + 1200).min(html.len());
+        let window_end = floor_char_boundary(html, (after_anchor + 1200).min(html.len()));
         let snippet_window = &html[after_anchor..window_end];
         let snippet = if let Some(s_idx) = snippet_window.find("result__snippet") {
             let s_slice = &snippet_window[s_idx..];
             if let Some(gt) = s_slice.find('>') {
                 let rest = &s_slice[gt + 1..];
-                let end = rest
+                let raw_end = rest
                     .find("</a>")
                     .or_else(|| rest.find("</div>"))
                     .or_else(|| rest.find("</span>"))
-                    .unwrap_or(rest.len().min(300));
+                    .unwrap_or_else(|| rest.len().min(300));
+                let end = floor_char_boundary(rest, raw_end);
                 strip_html_tags(&rest[..end])
             } else {
                 String::new()
@@ -1367,6 +1377,14 @@ fn decode_basic_entities(s: &str) -> String {
         .replace("&nbsp;", " ")
 }
 
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1394,5 +1412,37 @@ mod tests {
         assert_eq!(parsed[0].0, "Reuters Markets");
         assert_eq!(parsed[0].1, "https://www.reuters.com/markets/us");
         assert!(parsed[0].2.contains("Treasury yields"));
+    }
+
+    #[test]
+    fn ddg_result_parser_handles_multibyte_utf8_at_slice_boundaries_without_panicking() {
+        // Place multi-byte UTF-8 characters (`—` = 3 bytes, `€` = 3 bytes) directly across
+        // both the 300-byte snippet fallback boundary and the 1200-byte window boundary.
+        let snippet_pad = "a".repeat(299) + "—€🚀" + &"b".repeat(50);
+        let tail_pad = "x".repeat(900) + "—€🚀" + &"y".repeat(400);
+        let html = format!(
+            r#"<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fsec.gov%2Ftest">Macro — Note</a><div class="result__snippet">{snippet_pad} {tail_pad}"#
+        );
+        let parsed = parse_duckduckgo_html_results(&html);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].1, "https://sec.gov/test");
+        assert!(!parsed[0].2.is_empty());
+    }
+
+    #[tokio::test]
+    async fn web_search_fails_closed_under_strict_allowlist_without_search_host() {
+        let policy = BotEgressPolicy {
+            internet_enabled: true,
+            mode: crate::bot_egress::EgressMode::Allowlist,
+            domains: vec!["sec.gov".to_owned()],
+        };
+        let outcome = execute_web_search(
+            &serde_json::json!({ "query": "private room ticker question" }),
+            &policy,
+            Instant::now(),
+        )
+        .await;
+        assert!(!outcome.ok);
+        assert_eq!(outcome.status_code, "domain_not_allowlisted");
     }
 }

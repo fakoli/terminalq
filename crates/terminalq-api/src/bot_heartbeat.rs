@@ -235,6 +235,12 @@ pub async fn execute_bot_heartbeat_pulse(
             .ok_or_else(|| "Bot is not attached to any active room.".to_owned())?,
     };
 
+    // Enforce room status, active membership, and persisted room_bot_grants
+    // (`read_room_context` + `publish_contribution`) before reading room context
+    // or publishing any heartbeat dispatch.
+    verify_bot_heartbeat_room_authorization(pool, &room_id, bot_id, &detail.bot.principal_id)
+        .await?;
+
     // Claim-before-run: anchor `last_fired_at = now` immediately so concurrent
     // ticks or slow inference never double-fire.
     extensions
@@ -454,6 +460,62 @@ pub async fn execute_bot_heartbeat_pulse(
         message_id: Some(published.contribution_id),
         checked_at: now_str,
     })
+}
+
+/// Verifies fail-closed that `room_id` is active, that the bot is an active
+/// room member, and that its persisted `room_bot_grants` row allows both
+/// `read_room_context` and `publish_contribution`.
+async fn verify_bot_heartbeat_room_authorization(
+    pool: &SqlitePool,
+    room_id: &str,
+    bot_id: &str,
+    bot_principal_id: &str,
+) -> Result<(), String> {
+    let room_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM rooms WHERE id = ?")
+            .bind(room_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| "Failed to verify target room status.".to_owned())?;
+    if room_status.as_deref() != Some("active") {
+        return Err("Target room is not active.".to_owned());
+    }
+
+    let member_status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM room_member_details WHERE room_id = ? AND principal_id = ?",
+    )
+    .bind(room_id)
+    .bind(bot_principal_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| "Failed to verify bot room membership.".to_owned())?;
+    if member_status.as_deref() != Some("active") {
+        return Err("Bot is not an active member of the target room.".to_owned());
+    }
+
+    let grant_caps_json: Option<String> = sqlx::query_scalar(
+        "SELECT allowed_capabilities_json FROM room_bot_grants \
+         WHERE room_id = ? AND bot_id = ?",
+    )
+    .bind(room_id)
+    .bind(bot_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| "Failed to verify bot room grants.".to_owned())?;
+    let Some(raw_caps) = grant_caps_json else {
+        return Err("Bot lacks persisted room grants for the target room.".to_owned());
+    };
+    let caps: Vec<String> = serde_json::from_str(&raw_caps)
+        .map_err(|_| "Corrupt room grant capabilities for target room.".to_owned())?;
+    let has_read = caps.iter().any(|c| c == "read_room_context");
+    let has_publish = caps.iter().any(|c| c == "publish_contribution");
+    if !has_read || !has_publish {
+        return Err(
+            "Bot room grant must allow both read_room_context and publish_contribution for heartbeat."
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

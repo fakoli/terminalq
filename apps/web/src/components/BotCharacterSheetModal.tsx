@@ -1743,7 +1743,7 @@ export function BotCharacterSheetModal({
   const [newMcpArgs, setNewMcpArgs] = useState("");
   const [newMcpAllowedTools, setNewMcpAllowedTools] = useState("");
   const [newMcpReadOnly, setNewMcpReadOnly] = useState(true);
-  const [newMcpAllowLoopback, setNewMcpAllowLoopback] = useState(true);
+  const [newMcpAllowLoopback, setNewMcpAllowLoopback] = useState(false);
   const [catalogBusy, setCatalogBusy] = useState(false);
 
   // Hydrate modal whenever opened or initialBot changes

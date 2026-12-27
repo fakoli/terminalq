@@ -868,6 +868,7 @@ pub fn router_with_auth(config: AppConfig, live: LiveDependencies, auth: AuthSta
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -888,6 +889,7 @@ pub fn router_with_auth_and_preferences(
         None,
         None,
         RuntimeCancellationRegistry::new(),
+        None,
         None,
         None,
         None,
@@ -919,6 +921,7 @@ pub fn router_with_auth_and_runtime(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -939,6 +942,7 @@ pub fn router_with_auth_and_sse(
         None,
         None,
         RuntimeCancellationRegistry::new(),
+        None,
         None,
         None,
         None,
@@ -966,6 +970,7 @@ pub fn router_with_auth_and_live(
         live_portfolio,
         live_night_wire,
         RuntimeCancellationRegistry::new(),
+        None,
         None,
         None,
         None,
@@ -1003,6 +1008,7 @@ pub fn router_with_auth_and_services(
     let extensions_pool = preferences.pool().clone();
     let extensions_router = crate::bot_extensions_routes::router(BotExtensionsRoutesState {
         auth: auth.clone(),
+        mode: config.mode,
         pool: extensions_pool,
         extensions: bot_extensions,
         dispatcher: submission_dispatcher.clone(),
@@ -1023,8 +1029,8 @@ pub fn router_with_auth_and_services(
         Some(revocation_bus),
         privacy_journal,
         Some(scheduler_wakeup),
+        Some(extensions_router),
     )
-    .merge(extensions_router)
     .layer(Extension(mutations))
     .layer(Extension(dispatcher))
     .layer(Extension(ownership))
@@ -1046,6 +1052,7 @@ fn router_with_optional_services(
     revocation_bus: Option<Arc<RevocationBus>>,
     privacy_journal: Option<PrivacyJournal>,
     scheduler_wakeup: Option<Arc<Notify>>,
+    extensions_router: Option<Router>,
 ) -> Router {
     let event_dispatcher = submission_dispatcher.clone();
     let submission = match config.mode {
@@ -1110,6 +1117,7 @@ fn router_with_optional_services(
         revocation_bus,
         privacy_journal,
         scheduler_wakeup,
+        extensions_router,
     )
 }
 
@@ -1143,6 +1151,7 @@ fn router_with_components(
     revocation_bus: Option<Arc<RevocationBus>>,
     privacy_journal: Option<PrivacyJournal>,
     scheduler_wakeup: Option<Arc<Notify>>,
+    extensions_router: Option<Router>,
 ) -> Router {
     let policy_mode = match config.mode {
         crate::config::Mode::Synthetic => PolicyMode::Synthetic,
@@ -1409,6 +1418,9 @@ fn router_with_components(
         if let Some(sse) = sse {
             app = app.merge(crate::sse::router(auth, sse));
         }
+    }
+    if let Some(ext_router) = extensions_router {
+        app = app.merge(ext_router);
     }
     if let Some(cancel_router) = run_cancel_fallback {
         app = app.fallback_service(cancel_router);

@@ -1201,6 +1201,13 @@ function buildBotLoadoutBadges(
   return badges;
 }
 
+function formatCharacterSheetKey(
+  mode: "create" | "edit",
+  initialBot: BotLoadoutFullResponse | null,
+): string {
+  return `${mode}-${initialBot?.bot_id ?? "new"}`;
+}
+
 function toCreateCharacterLocalInput(payload: CreateCharacterBotPayload): CreateCustomBotPayload {
   return {
     display_name: payload.display_name,
@@ -1730,7 +1737,7 @@ function MultiRoomWorkspaceView({
       />
 
       <BotCharacterSheetModal
-        key={`${characterSheetMode}-${editingBotDetail?.bot_id ?? "new"}`}
+        key={formatCharacterSheetKey(characterSheetMode, editingBotDetail)}
         open={characterSheetOpen}
         mode={characterSheetMode}
         roomTitle={

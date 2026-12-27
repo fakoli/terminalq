@@ -59,13 +59,24 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
     parsed = null;
   }
   if (!response.ok) {
-    const errMsg =
-      parsed &&
-      typeof parsed === "object" &&
-      "error" in parsed &&
-      typeof (parsed as { error?: unknown }).error === "string"
-        ? (parsed as { error: string }).error
-        : `Request failed (HTTP ${response.status})`;
+    let errMsg = `Request failed (HTTP ${response.status})`;
+    if (parsed && typeof parsed === "object") {
+      const obj = parsed as {
+        detail?: unknown;
+        title?: unknown;
+        error?: unknown;
+        errors?: Array<{ message?: unknown }>;
+      };
+      if (Array.isArray(obj.errors) && typeof obj.errors[0]?.message === "string") {
+        errMsg = obj.errors[0].message;
+      } else if (typeof obj.detail === "string" && obj.detail.trim()) {
+        errMsg = obj.detail;
+      } else if (typeof obj.error === "string" && obj.error.trim()) {
+        errMsg = obj.error;
+      } else if (typeof obj.title === "string" && obj.title.trim()) {
+        errMsg = obj.title;
+      }
+    }
     throw new Error(errMsg);
   }
   return parsed as T;
