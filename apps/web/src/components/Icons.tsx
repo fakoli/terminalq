@@ -227,3 +227,63 @@ export function MenuIcon({ size = 16, className, style }: IconProps) {
     </svg>
   );
 }
+
+/** Settings gear icon for per-bot loadout & character sheet configuration. */
+export function SettingsGearIcon({ size = 14, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <circle cx="8" cy="8" r="2.25" />
+      <path d="M8 2.25V3.75M8 12.25V13.75M2.25 8H3.75M12.25 8H13.75M3.9 3.9L5 5M11 11L12.1 12.1M12.1 3.9L11 5M5 11L3.9 12.1" />
+    </svg>
+  );
+}
+
+/** Globe icon indicating live internet egress access. */
+export function GlobeIcon({ size = 13, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <circle cx="8" cy="8" r="5.5" />
+      <path d="M2.75 8H13.25" />
+      <path d="M8 2.5C9.6 4.1 10.4 6 10.4 8C10.4 10 9.6 11.9 8 13.5C6.4 11.9 5.6 10 5.6 8C5.6 6 6.4 4.1 8 2.5Z" />
+    </svg>
+  );
+}
+
+/** Heartbeat pulse icon indicating autonomous periodic check loop. */
+export function HeartbeatIcon({ size = 13, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <path d="M1.75 8.5H4.25L5.75 4.25L8.25 11.75L10.25 6.75L11.5 8.5H14.25" />
+    </svg>
+  );
+}
+
+/** Wrench icon for tools. */
+export function WrenchIcon({ size = 13, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <path d="M10.75 2.75A3 3 0 0 0 7.2 6.8L3.1 10.9A1.4 1.4 0 0 0 5.1 12.9L9.2 8.8A3 3 0 0 0 13.25 5.25L11.35 7.15L8.85 4.65L10.75 2.75Z" />
+    </svg>
+  );
+}
+
+/** Sparkles icon for skills. */
+export function SparklesIcon({ size = 13, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <path d="M8 2.25L9.2 6.1L13 7.25L9.2 8.4L8 12.25L6.8 8.4L3 7.25L6.8 6.1L8 2.25Z" />
+      <path d="M12.5 10.75L13 12.25L14.5 12.75L13 13.25L12.5 14.75L12 13.25L10.5 12.75L12 12.25L12.5 10.75Z" />
+    </svg>
+  );
+}
+
+/** Plug / connector icon for plugins and MCP servers. */
+export function PlugIcon({ size = 13, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <path d="M6 2.5V5.5M10 2.5V5.5" />
+      <path d="M4.25 5.5H11.75V7.75A3.75 3.75 0 0 1 8 11.5A3.75 3.75 0 0 1 4.25 7.75V5.5Z" />
+      <path d="M8 11.5V14" />
+    </svg>
+  );
+}

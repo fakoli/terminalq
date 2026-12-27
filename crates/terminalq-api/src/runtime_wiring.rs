@@ -17,6 +17,9 @@
 #![forbid(unsafe_code)]
 
 use crate::auth::{LOCAL_OWNER_DISPLAY_NAME, LOCAL_OWNER_PRINCIPAL_ID};
+use crate::bot_extensions_store::BotExtensionsStore;
+use crate::bot_heartbeat::spawn_bot_heartbeat_supervisor;
+use crate::bot_tools_live::{execute_live_tool, plan_live_tool_calls};
 use crate::config::Mode;
 use crate::runtime_routes::{ActiveHarnessEntry, ActiveWorkerEntry, RuntimeCancellationRegistry};
 use crate::server::ServerError;
@@ -710,6 +713,8 @@ pub struct ServerRuntimeExecutor {
     harness_id: HarnessId,
     default_model: ModelSelection,
     local_endpoint_id: String,
+    local_anvil_endpoint_url: Option<String>,
+    bot_extensions: Option<BotExtensionsStore>,
     unavailable_reason: Option<&'static str>,
 }
 
@@ -760,6 +765,29 @@ impl ServerRuntimeExecutor {
         cancellation_registry: RuntimeCancellationRegistry,
         local_anvil_endpoint_url: Option<String>,
         local_anvil_model_id: Option<String>,
+    ) -> Self {
+        Self::build_with_model_and_extensions(
+            pool,
+            mode,
+            revocation_bus,
+            cancellation_registry,
+            local_anvil_endpoint_url,
+            local_anvil_model_id,
+            None,
+        )
+    }
+
+    /// Builds the mode-appropriate runtime executor with optional live model
+    /// and [`BotExtensionsStore`] for RPG attributes, skills, live web/finance
+    /// tools, and MCP bridge execution.
+    pub fn build_with_model_and_extensions(
+        pool: SqlitePool,
+        mode: Mode,
+        revocation_bus: Arc<RevocationBus>,
+        cancellation_registry: RuntimeCancellationRegistry,
+        local_anvil_endpoint_url: Option<String>,
+        local_anvil_model_id: Option<String>,
+        bot_extensions: Option<BotExtensionsStore>,
     ) -> Self {
         let operator = Principal::new(
             PrincipalId::parse(LOCAL_OWNER_PRINCIPAL_ID).expect("valid local owner principal"),
@@ -874,6 +902,8 @@ impl ServerRuntimeExecutor {
                         .expect("valid synthetic harness id"),
                     default_model: default_synthetic_model(),
                     local_endpoint_id: DEFAULT_SYNTHETIC_ENDPOINT_ID.to_owned(),
+                    local_anvil_endpoint_url: None,
+                    bot_extensions: None,
                     unavailable_reason: None,
                 }
             }
@@ -892,7 +922,7 @@ impl ServerRuntimeExecutor {
                                 .expect("valid default live model selection")
                         });
                 if let Some(endpoint_url) = local_anvil_endpoint_url {
-                    let config = LocalAnvilConfig::loopback(endpoint_url);
+                    let config = LocalAnvilConfig::loopback(endpoint_url.clone());
                     match LocalAnvilAdapter::new(config) {
                         Ok(adapter) => {
                             let inner_harness: Arc<dyn HarnessAdapter> = Arc::new(adapter);
@@ -930,6 +960,8 @@ impl ServerRuntimeExecutor {
                                 harness_id,
                                 default_model,
                                 local_endpoint_id: DEFAULT_LOCAL_ENDPOINT_ID.to_owned(),
+                                local_anvil_endpoint_url: Some(endpoint_url),
+                                bot_extensions,
                                 unavailable_reason: None,
                             }
                         }
@@ -943,6 +975,8 @@ impl ServerRuntimeExecutor {
                             harness_id,
                             default_model,
                             local_endpoint_id: DEFAULT_LOCAL_ENDPOINT_ID.to_owned(),
+                            local_anvil_endpoint_url: None,
+                            bot_extensions,
                             unavailable_reason: Some(SAFE_ERR_LIVE_NOT_CONFIGURED),
                         },
                     }
@@ -957,6 +991,8 @@ impl ServerRuntimeExecutor {
                         harness_id,
                         default_model,
                         local_endpoint_id: DEFAULT_LOCAL_ENDPOINT_ID.to_owned(),
+                        local_anvil_endpoint_url: None,
+                        bot_extensions,
                         unavailable_reason: Some(SAFE_ERR_LIVE_NOT_CONFIGURED),
                     }
                 }
@@ -1313,6 +1349,94 @@ impl ServerRuntimeExecutor {
             }
             Mode::Live => Vec::new(),
         };
+
+        // In Mode::Live, plan & execute up to 3 equipped live tools / web / MCP calls
+        // strictly gated by:
+        // 1. Both the bot's declared capabilities and the room grant allowing `ReadRoomContext`
+        //    (never send room message text to the tool planner when room context is restricted);
+        // 2. The bot's loadout and SSRF-hardened egress policy;
+        // 3. Skipping the extra planner LLM round-trip when the bot only has local
+        //    `deterministic_calculate` and the prompt has no calculation cue.
+        let can_read_room_context = room_bot_grants
+            .allowed_capabilities()
+            .contains(&BotCapability::ReadRoomContext)
+            && bot_definition
+                .declared_capabilities()
+                .contains(&BotCapability::ReadRoomContext);
+        let mut supplemental_evidence = Vec::new();
+        if matches!(self.mode, Mode::Live) && can_read_room_context {
+            if let (Some(ext), Some(endpoint_url)) = (
+                self.bot_extensions.as_ref(),
+                self.local_anvil_endpoint_url.as_deref(),
+            ) {
+                if let Ok(resolved) = ext.resolve_bot_loadout(bot_definition.bot_id().as_str()).await
+                {
+                    let trigger_body = messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.is_triggering_message)
+                        .or_else(|| messages.last())
+                        .map(|m| m.body.as_str())
+                        .unwrap_or("");
+                    let has_live_web_tool = resolved.effective_egress_policy.internet_enabled
+                        && resolved.effective_tool_ids.iter().any(|t| {
+                            matches!(
+                                t.as_str(),
+                                "web_search"
+                                    | "web_fetch"
+                                    | "market_quotes"
+                                    | "fred_macro"
+                                    | "sec_edgar"
+                            )
+                        });
+                    let has_mcp_tools = !resolved.effective_mcps.is_empty();
+                    let has_calc_tool = resolved
+                        .effective_tool_ids
+                        .iter()
+                        .any(|t| t == "deterministic_calculate");
+                    let should_plan_tools = has_live_web_tool
+                        || has_mcp_tools
+                        || (has_calc_tool && prompt_has_calculation_cue(trigger_body));
+                    if should_plan_tools && !trigger_body.trim().is_empty() && !lifecycle.is_cancelled() {
+                        let mcp_configs: Vec<_> = resolved
+                            .effective_mcps
+                            .iter()
+                            .map(|m| m.to_bridge_config())
+                            .collect();
+                        let planned = plan_live_tool_calls(
+                            endpoint_url,
+                            bot_definition.model_selection().model_id(),
+                            &ctx.bot_display_name,
+                            bot_definition.role(),
+                            resolved.loadout.attributes.tool_initiative,
+                            trigger_body,
+                            &resolved.effective_tool_ids,
+                            &resolved.effective_egress_policy,
+                            &mcp_configs,
+                        )
+                        .await;
+                        for (idx, call) in planned.iter().enumerate() {
+                            if lifecycle.is_cancelled() {
+                                break;
+                            }
+                            let outcome = execute_live_tool(
+                                call,
+                                &resolved.effective_tool_ids,
+                                &resolved.effective_egress_policy,
+                                &mcp_configs,
+                            )
+                            .await;
+                            supplemental_evidence.push(outcome.to_supplemental_evidence(
+                                idx,
+                                ctx.input_cutoff_seq,
+                                ctx.room_id.clone(),
+                                owner_pid.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         let contribution_id = ResourceId::parse(format!("cnt_{}", run_id.as_str()))
             .unwrap_or_else(|_| ResourceId::parse("cnt_run_output").expect("valid resource id"));
 
@@ -1367,7 +1491,7 @@ impl ServerRuntimeExecutor {
             messages,
             artifacts,
             preloaded_tool_evidence: Vec::new(),
-            supplemental_evidence: Vec::new(),
+            supplemental_evidence,
             planned_tools: Vec::new(),
             pre_observed_sources: Default::default(),
             pre_authorized_evidence,
@@ -1465,7 +1589,7 @@ impl ServerRuntimeExecutor {
             .or_else(|| detail.versions.last())
             .ok_or_else(safe_bot_config_failure)?;
 
-        let instructions: String = sqlx::query_scalar(
+        let raw_instructions: String = sqlx::query_scalar(
             "SELECT instructions FROM bot_versions WHERE bot_id = ? AND version = ?",
         )
         .bind(bot_id.as_str())
@@ -1474,6 +1598,19 @@ impl ServerRuntimeExecutor {
         .await
         .map_err(|_| safe_storage_failure())?
         .ok_or_else(safe_bot_config_failure)?;
+
+        let instructions = if matches!(self.mode, Mode::Live) {
+            if let Some(ref ext) = self.bot_extensions {
+                match ext.resolve_bot_loadout(bot_id.as_str()).await {
+                    Ok(resolved) => resolved.compose_effective_instructions(&raw_instructions),
+                    Err(_) => raw_instructions,
+                }
+            } else {
+                raw_instructions
+            }
+        } else {
+            raw_instructions
+        };
 
         let definition = current_ver
             .to_domain_definition(owner, instructions)
@@ -1551,6 +1688,8 @@ impl ScheduledBotExecutor for ServerRuntimeExecutor {
         let harness_id = self.harness_id.clone();
         let default_model = self.default_model.clone();
         let local_endpoint_id = self.local_endpoint_id.clone();
+        let local_anvil_endpoint_url = self.local_anvil_endpoint_url.clone();
+        let bot_extensions = self.bot_extensions.clone();
         let unavailable_reason = self.unavailable_reason;
 
         Box::pin(async move {
@@ -1564,6 +1703,8 @@ impl ScheduledBotExecutor for ServerRuntimeExecutor {
                 harness_id,
                 default_model,
                 local_endpoint_id,
+                local_anvil_endpoint_url,
+                bot_extensions,
                 unavailable_reason,
             };
             runner.execute_inner(ctx, lifecycle).await
@@ -1869,14 +2010,52 @@ impl BackgroundRuntimeSupervisor {
         local_anvil_endpoint_url: Option<String>,
         local_anvil_model_id: Option<String>,
     ) -> Self {
+        Self::start_with_model_and_extensions(
+            pool,
+            mode,
+            policy_mode,
+            revocation_bus,
+            cancellation_registry,
+            dispatcher,
+            privacy_journal,
+            custom_executor,
+            scheduler_config,
+            maintenance_config,
+            auto_scheduler_enabled,
+            local_anvil_endpoint_url,
+            local_anvil_model_id,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_model_and_extensions(
+        pool: SqlitePool,
+        mode: Mode,
+        policy_mode: PolicyMode,
+        revocation_bus: Arc<RevocationBus>,
+        cancellation_registry: RuntimeCancellationRegistry,
+        dispatcher: EventDispatchHandle,
+        privacy_journal: Option<PrivacyJournal>,
+        custom_executor: Option<Arc<dyn ScheduledBotExecutor>>,
+        scheduler_config: SchedulerConfig,
+        maintenance_config: LifecycleMaintenanceConfig,
+        auto_scheduler_enabled: bool,
+        local_anvil_endpoint_url: Option<String>,
+        local_anvil_model_id: Option<String>,
+        bot_extensions: Option<BotExtensionsStore>,
+    ) -> Self {
+        let heartbeat_endpoint = local_anvil_endpoint_url.clone();
+        let heartbeat_extensions = bot_extensions.clone();
         let executor: Arc<dyn ScheduledBotExecutor> = custom_executor.unwrap_or_else(|| {
-            Arc::new(ServerRuntimeExecutor::build_with_model(
+            Arc::new(ServerRuntimeExecutor::build_with_model_and_extensions(
                 pool.clone(),
                 mode,
                 Arc::clone(&revocation_bus),
                 cancellation_registry.clone(),
                 local_anvil_endpoint_url,
                 local_anvil_model_id,
+                bot_extensions,
             ))
         });
 
@@ -1902,6 +2081,17 @@ impl BackgroundRuntimeSupervisor {
                 loop_shutdown,
                 DEFAULT_SCHEDULER_POLL_INTERVAL,
             )));
+            if matches!(mode, Mode::Live) {
+                if let Some(ext) = heartbeat_extensions {
+                    tasks.push(spawn_bot_heartbeat_supervisor(
+                        pool.clone(),
+                        ext,
+                        dispatcher.clone(),
+                        heartbeat_endpoint,
+                        shutdown_rx.clone(),
+                    ));
+                }
+            }
         }
 
         let maint_wakeup = Arc::clone(&maintenance_wakeup);
@@ -2111,6 +2301,39 @@ async fn run_maintenance_loop(
             *guard = Some(report);
         }
     }
+}
+
+fn prompt_has_calculation_cue(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    let has_digit = lower.chars().any(|c| c.is_ascii_digit());
+    if !has_digit {
+        return false;
+    }
+    if lower.contains('+')
+        || lower.contains('*')
+        || lower.contains('/')
+        || lower.contains('^')
+        || lower.contains('%')
+        || lower.contains('=')
+    {
+        return true;
+    }
+    const CALC_KEYWORDS: &[&str] = &[
+        "calculate",
+        "compute",
+        "cagr",
+        "bps",
+        "basis point",
+        "ratio",
+        "percent",
+        "margin",
+        "compound",
+        "return on",
+        "spread",
+        "divide",
+        "multiply",
+    ];
+    CALC_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
 #[cfg(test)]

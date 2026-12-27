@@ -7,7 +7,15 @@ import {
   BotAvatarStrip,
   type BotCharacterId,
 } from "./BotAvatar";
-import { BotPlusIcon, CloseIcon, CpuSpecIcon } from "./Icons";
+import {
+  BotPlusIcon,
+  CloseIcon,
+  CpuSpecIcon,
+  GlobeIcon,
+  HeartbeatIcon,
+  SettingsGearIcon,
+} from "./Icons";
+import type { BotLoadoutRecord } from "../api/botExtensionsTypes";
 
 export interface AddBotLibraryEntry {
   readonly bot_id: string;
@@ -62,6 +70,9 @@ export interface AddBotDialogProps {
   readonly onAddBotToRoom: (bot: AddBotLibraryEntry) => Promise<void> | void;
   readonly onCreateBot: (payload: CreateCustomBotPayload) => Promise<void> | void;
   readonly onInspectBotSpec?: (principalId: string) => void;
+  readonly onConfigureBot?: (botId: string) => void;
+  readonly onOpenCharacterCreator?: () => void;
+  readonly botLoadoutsByBotId?: Readonly<Record<string, BotLoadoutRecord>>;
 }
 
 export interface AddBotDialogViewProps {
@@ -93,6 +104,9 @@ export interface AddBotDialogViewProps {
   readonly onAddClick: (bot: AddBotLibraryEntry) => void;
   readonly onCreateSubmit: () => void;
   readonly onInspectBotSpec?: (principalId: string) => void;
+  readonly onConfigureBot?: (botId: string) => void;
+  readonly onOpenCharacterCreator?: () => void;
+  readonly botLoadoutsByBotId?: Readonly<Record<string, BotLoadoutRecord>>;
   readonly onClose: () => void;
 }
 
@@ -125,6 +139,9 @@ export function AddBotDialogView({
   onAddClick,
   onCreateSubmit,
   onInspectBotSpec,
+  onConfigureBot,
+  onOpenCharacterCreator,
+  botLoadoutsByBotId,
   onClose,
 }: AddBotDialogViewProps) {
   if (!open) {
@@ -183,7 +200,15 @@ export function AddBotDialogView({
             role="tab"
             className={`tq-modal-tab${tab === "create" ? " is-active" : ""}`}
             aria-selected={tab === "create"}
-            onClick={() => onSelectTab("create")}
+            data-testid="open-character-creator-tab"
+            onClick={() => {
+              if (onOpenCharacterCreator) {
+                onClose();
+                onOpenCharacterCreator();
+              } else {
+                onSelectTab("create");
+              }
+            }}
           >
             Create custom bot
           </button>
@@ -213,6 +238,7 @@ export function AddBotDialogView({
                   const isInRoom = activeMemberPrincipalIds.includes(bot.principal_id);
                   const isBusy = busyBotId === bot.bot_id;
                   const currentCharacter = botAvatarByPrincipalId?.[bot.principal_id] ?? null;
+                  const loadout = botLoadoutsByBotId?.[bot.bot_id];
                   return (
                     <li
                       key={bot.bot_id}
@@ -229,12 +255,36 @@ export function AddBotDialogView({
                         <div className="tq-bot-library-head">
                           <strong>{bot.display_name}</strong>
                           <span className="tq-bot-library-role">{bot.role}</span>
+                          {loadout?.internet_enabled ? (
+                            <span
+                              className="tq-rpg-mini-badge is-web"
+                              title={`Internet enabled (${loadout.egress_mode})`}
+                            >
+                              <GlobeIcon size={10} /> WEB
+                            </span>
+                          ) : null}
+                          {loadout?.heartbeat.enabled ? (
+                            <span
+                              className="tq-rpg-mini-badge is-heartbeat"
+                              title="Proactive heartbeat enabled"
+                            >
+                              <HeartbeatIcon size={10} /> HEARTBEAT
+                            </span>
+                          ) : null}
                         </div>
                         <p className="tq-bot-library-summary">{bot.instructions_summary}</p>
                         <div className="tq-bot-library-meta">
                           <span>{bot.provider_alias}</span>
                           <span>·</span>
                           <span>{bot.model_id}</span>
+                          {loadout ? (
+                            <>
+                              <span>·</span>
+                              <span>
+                                {loadout.tool_ids.length} tools · {loadout.skill_ids.length} skills
+                              </span>
+                            </>
+                          ) : null}
                         </div>
                         {onSelectBotAvatar ? (
                           <BotAvatarStrip
@@ -248,6 +298,21 @@ export function AddBotDialogView({
                         ) : null}
                       </div>
                       <div className="tq-bot-library-actions">
+                        {onConfigureBot ? (
+                          <button
+                            type="button"
+                            className="tq-icon-btn"
+                            data-testid={`configure-library-bot-${bot.bot_id}`}
+                            aria-label={`Configure ${bot.display_name} settings`}
+                            title={`Configure ${bot.display_name} (prompt, tools, internet, skills, MCPs, heartbeat)`}
+                            onClick={() => {
+                              onClose();
+                              onConfigureBot(bot.bot_id);
+                            }}
+                          >
+                            <SettingsGearIcon size={14} />
+                          </button>
+                        ) : null}
                         {onInspectBotSpec ? (
                           <button
                             type="button"
@@ -392,6 +457,9 @@ export function AddBotDialog({
   onAddBotToRoom,
   onCreateBot,
   onInspectBotSpec,
+  onConfigureBot,
+  onOpenCharacterCreator,
+  botLoadoutsByBotId,
 }: AddBotDialogProps) {
   const titleId = useId();
   const [tab, setTab] = useState<"library" | "create">("library");
@@ -511,6 +579,9 @@ export function AddBotDialog({
       onAddClick={handleAddClick}
       onCreateSubmit={handleCreateSubmit}
       onInspectBotSpec={onInspectBotSpec}
+      onConfigureBot={onConfigureBot}
+      onOpenCharacterCreator={onOpenCharacterCreator}
+      botLoadoutsByBotId={botLoadoutsByBotId}
       onClose={onClose}
     />
   );

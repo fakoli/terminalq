@@ -179,6 +179,10 @@ export interface RoomsWorkspaceLayoutProps {
   readonly dualModeRail?: boolean;
   readonly bots?: readonly BadgeBotSummary[];
   readonly botAvatarByPrincipalId?: Readonly<Record<string, BotCharacterId>>;
+  readonly botLoadoutBadgesByPrincipalId?: Readonly<
+    Record<string, { readonly internet: boolean; readonly heartbeat: boolean }>
+  >;
+  readonly onConfigureBot?: (principalId: string) => void;
   readonly activeRuns?: readonly BadgeRuntimeBotRun[];
   readonly busyRunIds?: ReadonlySet<string>;
   readonly cancelConflictByRunId?: Readonly<Record<string, BadgeCancelConflictNotice>>;
@@ -756,6 +760,8 @@ export function RoomsWorkspaceLayoutView({
   dualModeRail = false,
   bots,
   botAvatarByPrincipalId,
+  botLoadoutBadgesByPrincipalId,
+  onConfigureBot,
   activeRuns,
   busyRunIds,
   cancelConflictByRunId,
@@ -1001,6 +1007,8 @@ export function RoomsWorkspaceLayoutView({
       selectedPrincipalId={selectedPrincipalId}
       onSelectPrincipal={onSelectPrincipal}
       onInspectBotSpec={bots !== undefined || dualModeRail ? onInspectBotSpec : undefined}
+      onConfigureBot={onConfigureBot}
+      botLoadoutBadgesByPrincipalId={botLoadoutBadgesByPrincipalId}
       inspectedBotPrincipalId={inspectedBotPrincipalId}
       dualModeTabs={dualModeRail}
       botDissentNotes={botDissentNotes}

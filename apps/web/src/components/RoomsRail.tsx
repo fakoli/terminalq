@@ -2,7 +2,16 @@ import { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, FocusEvent, FocusEventHandler, KeyboardEvent, KeyboardEventHandler } from "react";
 
 import { BotAvatar, type BotCharacterId } from "./BotAvatar";
-import { BotPlusIcon, ChevronIcon, CpuSpecIcon, PlusIcon, UserPlusIcon } from "./Icons";
+import {
+  BotPlusIcon,
+  ChevronIcon,
+  CpuSpecIcon,
+  GlobeIcon,
+  HeartbeatIcon,
+  PlusIcon,
+  SettingsGearIcon,
+  UserPlusIcon,
+} from "./Icons";
 
 export type RailUnreadCounts = {
   readonly unread_replies: number;
@@ -83,6 +92,10 @@ export interface RoomsRailProps {
   readonly selectedPrincipalId?: string | null;
   readonly onSelectPrincipal?: (principalId: string | null) => void;
   readonly onInspectBotSpec?: (principalId: string) => void;
+  readonly onConfigureBot?: (principalId: string) => void;
+  readonly botLoadoutBadgesByPrincipalId?: Readonly<
+    Record<string, { readonly internet: boolean; readonly heartbeat: boolean }>
+  >;
   readonly inspectedBotPrincipalId?: string | null;
   readonly dualModeTabs?: boolean;
   readonly activeRailTab?: "desk" | "rooms";
@@ -285,6 +298,8 @@ export function RoomsRailView({
   selectedPrincipalId = null,
   onSelectPrincipal,
   onInspectBotSpec,
+  onConfigureBot,
+  botLoadoutBadgesByPrincipalId,
   inspectedBotPrincipalId = null,
   dualModeTabs = false,
   activeRailTab,
@@ -513,12 +528,15 @@ export function RoomsRailView({
               const isSelected = selectedPrincipalId === member.principal_id;
               const isSpecSelected = inspectedBotPrincipalId === member.principal_id;
 
+              const loadoutBadges = botLoadoutBadgesByPrincipalId?.[member.principal_id];
+              const hasRightActions = Boolean(onInspectBotSpec || onConfigureBot);
+
               return (
                 <li
                   key={member.principal_id}
                   data-principal-id={member.principal_id}
                   style={
-                    onInspectBotSpec
+                    hasRightActions
                       ? {
                           display: "grid",
                           gridTemplateColumns: "minmax(0, 1fr) auto",
@@ -559,6 +577,24 @@ export function RoomsRailView({
                     <span className="nw-agent-body">
                       <span className="nw-agent-callsign">
                         {member.display_name}
+                        {loadoutBadges?.internet ? (
+                          <span
+                            className="tq-rail-mini-flag"
+                            title="Internet access enabled"
+                            aria-label="Internet access enabled"
+                          >
+                            <GlobeIcon size={11} />
+                          </span>
+                        ) : null}
+                        {loadoutBadges?.heartbeat ? (
+                          <span
+                            className="tq-rail-mini-flag is-heartbeat"
+                            title="Proactive heartbeat active"
+                            aria-label="Proactive heartbeat active"
+                          >
+                            <HeartbeatIcon size={11} />
+                          </span>
+                        ) : null}
                         {member.handle ? (
                           <span className="nw-micro" style={{ color: "var(--nw-dim)" }}>
                             {" "}
@@ -592,19 +628,36 @@ export function RoomsRailView({
                       ) : null}
                     </span>
                   </button>
-                  {onInspectBotSpec ? (
-                    <button
-                      type="button"
-                      className="nightwire-agent-spec-btn tq-icon-btn"
-                      data-spec-principal-id={member.principal_id}
-                      aria-label={`Inspect ${member.display_name} bot spec`}
-                      title={`Inspect ${member.display_name} bot spec`}
-                      data-tooltip="Bot spec"
-                      aria-pressed={isSpecSelected}
-                      onClick={() => onInspectBotSpec(member.principal_id)}
-                    >
-                      <CpuSpecIcon size={13} />
-                    </button>
+                  {hasRightActions ? (
+                    <div className="tq-rail-bot-actions">
+                      {onConfigureBot ? (
+                        <button
+                          type="button"
+                          className="nightwire-agent-spec-btn tq-icon-btn"
+                          data-testid={`configure-bot-${member.principal_id}`}
+                          aria-label={`Configure ${member.display_name} settings`}
+                          title={`Configure ${member.display_name} (prompt, tools, internet, heartbeat)`}
+                          data-tooltip="Bot settings"
+                          onClick={() => onConfigureBot(member.principal_id)}
+                        >
+                          <SettingsGearIcon size={13} />
+                        </button>
+                      ) : null}
+                      {onInspectBotSpec ? (
+                        <button
+                          type="button"
+                          className="nightwire-agent-spec-btn tq-icon-btn"
+                          data-spec-principal-id={member.principal_id}
+                          aria-label={`Inspect ${member.display_name} bot spec`}
+                          title={`Inspect ${member.display_name} bot spec`}
+                          data-tooltip="Bot spec"
+                          aria-pressed={isSpecSelected}
+                          onClick={() => onInspectBotSpec(member.principal_id)}
+                        >
+                          <CpuSpecIcon size={13} />
+                        </button>
+                      ) : null}
+                    </div>
                   ) : null}
                 </li>
               );

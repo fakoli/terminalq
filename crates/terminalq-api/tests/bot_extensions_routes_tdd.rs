@@ -1,0 +1,348 @@
+//! Authenticated HTTP contract tests for `/api/v1/catalog`, `/api/v1/bot-loadouts`,
+//! `/api/v1/bots/{bot_id}/loadout`, and `/api/v1/bots/{bot_id}/heartbeat/pulse`.
+
+#![forbid(unsafe_code)]
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
+use axum::http::{Method, Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use terminalq_api::auth::AuthState;
+use terminalq_api::config::{AppConfig, Mode};
+use terminalq_api::health::LiveDependencies;
+use terminalq_api::server::{initialize_services, router_with_auth_and_services};
+use tower::ServiceExt;
+
+const TEST_SECRET: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const LOOPBACK_HOST: &str = "127.0.0.1:7313";
+const LOOPBACK_ORIGIN: &str = "http://127.0.0.1:7313";
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TestApp {
+    app: Router,
+    cookie: String,
+    root: PathBuf,
+}
+
+impl Drop for TestApp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+async fn boot_app(label: &str) -> TestApp {
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "terminalq-bot-ext-{label}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create test root");
+
+    let config = AppConfig::new(&root, Mode::Synthetic);
+    if let Some(parent) = config.store_path().parent() {
+        std::fs::create_dir_all(parent).expect("create mode store parent dir");
+    }
+    let prepared = initialize_services(&config)
+        .await
+        .expect("initialize server services");
+    let services = prepared.start_dispatcher();
+
+    let auth = AuthState::from_bootstrap_secret(TEST_SECRET, Mode::Synthetic);
+    let app = router_with_auth_and_services(config, LiveDependencies::default(), auth, services);
+
+    // Exchange bootstrap secret for a session cookie.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/session/bootstrap")
+        .header(HOST, LOOPBACK_HOST)
+        .header(ORIGIN, LOOPBACK_ORIGIN)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "secret": TEST_SECRET }).to_string()))
+        .expect("bootstrap request");
+    let res = app.clone().oneshot(req).await.expect("bootstrap response");
+    assert_eq!(res.status(), StatusCode::OK);
+    let cookie = res
+        .headers()
+        .get(SET_COOKIE)
+        .expect("set-cookie")
+        .to_str()
+        .expect("cookie utf8")
+        .split(';')
+        .next()
+        .expect("cookie kv")
+        .to_string();
+
+    TestApp { app, cookie, root }
+}
+
+async fn send_json(
+    app: &Router,
+    cookie: Option<&str>,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Option<String>, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(HOST, LOOPBACK_HOST)
+        .header(ORIGIN, LOOPBACK_ORIGIN);
+    if let Some(c) = cookie {
+        builder = builder.header(COOKIE, c);
+    }
+    let req = if let Some(b) = body {
+        builder
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(b.to_string()))
+            .expect("json body req")
+    } else {
+        builder.body(Body::empty()).expect("empty body req")
+    };
+    let res = app.clone().oneshot(req).await.expect("oneshot");
+    let status = res.status();
+    let cache_control = res
+        .headers()
+        .get(CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = res
+        .into_body()
+        .collect()
+        .await
+        .expect("read body")
+        .to_bytes();
+    let payload = if bytes.is_empty() {
+        json!(null)
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }))
+    };
+    (status, cache_control, payload)
+}
+
+#[tokio::test]
+async fn catalog_and_loadouts_require_auth_and_seed_starter_defaults() {
+    let harness = boot_app("auth-and-seed").await;
+
+    // Unauthenticated requests are rejected fail-closed.
+    let (status, _, _) = send_json(&harness.app, None, Method::GET, "/api/v1/catalog", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) =
+        send_json(&harness.app, None, Method::GET, "/api/v1/bot-loadouts", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Authenticated catalog returns seeded tools, skills, plugins, and MCPs with no-store.
+    let (status, cc, catalog) = send_json(
+        &harness.app,
+        Some(&harness.cookie),
+        Method::GET,
+        "/api/v1/catalog",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cc.as_deref(), Some("no-store"));
+    let tools = catalog["tools"].as_array().expect("tools array");
+    assert!(tools.iter().any(|t| t["id"] == "web_search"));
+    assert!(tools.iter().any(|t| t["id"] == "fred_macro"));
+    assert!(!catalog["skills"].as_array().expect("skills").is_empty());
+    assert!(!catalog["plugins"].as_array().expect("plugins").is_empty());
+    assert!(!catalog["mcps"].as_array().expect("mcps").is_empty());
+
+    // Mara defaults to internet ON + live web/FRED tools; General Assistant defaults to heartbeat ON.
+    let (status, _, loadouts) = send_json(
+        &harness.app,
+        Some(&harness.cookie),
+        Method::GET,
+        "/api/v1/bot-loadouts",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = loadouts["items"].as_array().expect("items");
+    let mara = items
+        .iter()
+        .find(|item| item["bot_id"] == "bot_mara")
+        .expect("mara loadout");
+    assert_eq!(mara["internet_enabled"], json!(true));
+    assert_eq!(mara["egress_mode"], json!("denylist"));
+
+    let ga = items
+        .iter()
+        .find(|item| item["bot_id"] == "bot_general_assistant")
+        .expect("general assistant loadout");
+    assert_eq!(ga["internet_enabled"], json!(false));
+    assert_eq!(ga["heartbeat"]["enabled"], json!(true));
+    assert!(ga["heartbeat"]["interval_seconds"].as_i64().unwrap_or(0) >= 60);
+}
+
+#[tokio::test]
+async fn catalog_crud_and_bot_loadout_updates_persist_and_version_bot() {
+    let harness = boot_app("crud-and-put").await;
+
+    // Create a custom bot first (synthetic store doesn't run live_starter_seed).
+    let (status, _, created_bot) = send_json(
+        &harness.app,
+        Some(&harness.cookie),
+        Method::POST,
+        "/api/v1/bots",
+        Some(json!({
+            "display_name": "Mara Test",
+            "role": "Macro researcher",
+            "instructions": "Verify macro data carefully.",
+            "instructions_summary": "Verify macro data carefully.",
+            "harness_id": "synthetic_harness",
+            "model_selection": {
+                "provider_alias": "synthetic_local",
+                "model_id": "synthetic-default"
+            },
+            "declared_capabilities": [
+                "read_room_context",
+                "read_documents",
+                "inspect_portfolio",
+                "deterministic_calculation",
+                "publish_contribution"
+            ],
+            "required_tools": ["document_retrieve", "deterministic_calculate"],
+            "supported_output_types": ["contribution", "evidence_summary", "calculation_report"],
+            "processing_policy": {
+                "default_destination": { "kind": "local", "endpoint_id": "synthetic_local" },
+                "allowed_local_endpoints": ["synthetic_local"],
+                "selected_external_destinations": [],
+                "paid_api_opt_in": false,
+                "paid_api_disabled_in_v1": true
+            },
+            "idempotency_key": "test_create_mara_loadout_1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create bot response: {created_bot}");
+    let bot_id = created_bot["bot"]["bot_id"]
+        .as_str()
+        .expect("created bot_id")
+        .to_string();
+
+    // Create, update, and delete a custom skill.
+    let (status, _, created_skill) = send_json(
+        &harness.app,
+        Some(&harness.cookie),
+        Method::POST,
+        "/api/v1/catalog/skills",
+        Some(json!({
+            "name": "Earnings Call Sceptic",
+            "category": "filings",
+            "summary": "Check management guidance against cash-flow conversion.",
+            "prompt_markdown": "Always compare adjusted EBITDA claims to operating cash flow.",
+            "tags": ["earnings", "cashflow"],
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let skill_id = created_skill["id"].as_str().expect("skill id").to_string();
+
+    let (status, _, updated_skill) = send_json(
+        &harness.app,
+        Some(&harness.cookie),
+        Method::PATCH,
+        &format!("/api/v1/catalog/skills/{skill_id}"),
+        Some(json!({
+            "name": "Earnings Call Sceptic v2",
+            "category": "filings",
+            "summary": "Compare guidance to cash flow and working capital.",
+            "prompt_markdown": "Always verify guidance claims against 10-Q cash flows.",
+            "tags": ["earnings"],
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated_skill["name"], json!("Earnings Call Sceptic v2"));
+
+    // Read initial loadout & version, then update with custom skill, allowlist, RPG attributes, and heartbeat.
+    let (status, _, before) = send_json(
+        &harness.app,
+        Some(&harness.cookie),
+        Method::GET,
+        &format!("/api/v1/bots/{bot_id}/loadout"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let before_version = before["current_version"].as_u64().unwrap_or(1);
+
+    let (status, _, after) = send_json(
+        &harness.app,
+        Some(&harness.cookie),
+        Method::PUT,
+        &format!("/api/v1/bots/{bot_id}/loadout"),
+        Some(json!({
+            "display_name": "Mara Live",
+            "role": "Macro & Rates Scout",
+            "instructions": "Verify live FRED yields and cite exact release dates.",
+            "avatar_character": "mara",
+            "attributes": {
+                "rigor": 90,
+                "depth": 85,
+                "skepticism": 80,
+                "tool_initiative": 95
+            },
+            "internet_enabled": true,
+            "egress_mode": "allowlist",
+            "egress_domains": ["fred.stlouisfed.org", "sec.gov"],
+            "tool_ids": ["web_search", "web_fetch", "fred_macro"],
+            "skill_ids": [skill_id],
+            "plugin_ids": [],
+            "mcp_ids": [],
+            "heartbeat": {
+                "enabled": true,
+                "interval_seconds": 300,
+                "prompt": "Check for major rate moves.",
+                "suppress_noop": true,
+                "status": "active"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after["display_name"], json!("Mara Live"));
+    assert_eq!(after["loadout"]["egress_mode"], json!("allowlist"));
+    assert_eq!(
+        after["loadout"]["egress_domains"],
+        json!(["fred.stlouisfed.org", "sec.gov"])
+    );
+    assert_eq!(after["loadout"]["attributes"]["tool_initiative"], json!(95));
+    assert_eq!(after["loadout"]["heartbeat"]["enabled"], json!(true));
+    assert_eq!(after["loadout"]["heartbeat"]["interval_seconds"], json!(300));
+    assert!(
+        after["current_version"].as_u64().unwrap_or(0) > before_version,
+        "editing instructions/name must publish a new immutable bot version"
+    );
+
+    // Manual heartbeat pulse fails closed with 403 in synthetic mode (no live LLM endpoint).
+    let (status, _, _) = send_json(
+        &harness.app,
+        Some(&harness.cookie),
+        Method::POST,
+        &format!("/api/v1/bots/{bot_id}/heartbeat/pulse"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Delete custom skill cleans up cleanly.
+    let (status, _, deleted) = send_json(
+        &harness.app,
+        Some(&harness.cookie),
+        Method::DELETE,
+        &format!("/api/v1/catalog/skills/{skill_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(deleted["deleted"], json!(true));
+}

@@ -10,6 +10,10 @@ import {
   type CreateCustomBotPayload,
 } from "./components/AddBotDialog";
 import type { BotCharacterId } from "./components/BotAvatar";
+import {
+  BotCharacterSheetModal,
+  type CreateCharacterBotPayload,
+} from "./components/BotCharacterSheetModal";
 import type {
   BadgeBotSummary,
   BadgeCancelConflictNotice,
@@ -59,6 +63,21 @@ import type {
 import type { TurnActivityData } from "./components/TurnActivityBar";
 import { useRoomConversationFeed } from "./hooks/useAddressingPreview";
 import { useBotAvatars } from "./hooks/useBotAvatars";
+import { useBotExtensions } from "./hooks/useBotExtensions";
+import type {
+  BotLoadoutFullResponse,
+  BotLoadoutRecord,
+  CatalogMcpRecord,
+  CatalogPluginRecord,
+  CatalogSkillRecord,
+  ExtensionsCatalogSnapshot,
+  HeartbeatPulseResponse,
+  McpDiscoverResponse,
+  PutBotLoadoutPayload,
+  UpsertMcpInput,
+  UpsertPluginInput,
+  UpsertSkillInput,
+} from "./api/botExtensionsTypes";
 import {
   useLastRoom,
   type LastRoomAuthorizationLossReason,
@@ -825,6 +844,10 @@ interface RoomsWorkspaceRoomViewProps extends SharedRoomsBridgeProps, SharedRunt
   readonly privacyTrigger?: MastheadPrivacyTriggerProps;
   readonly onOpenCreateRoom: () => void;
   readonly onOpenAddBot: () => void;
+  readonly onConfigureBot?: (principalOrBotId: string) => void;
+  readonly botLoadoutBadgesByPrincipalId?: Readonly<
+    Record<string, { readonly internet: boolean; readonly heartbeat: boolean }>
+  >;
   readonly onOpenPromoteRoom: (roomId: string) => void;
   readonly onOpenInvite: () => void;
   readonly onActiveRoomChange?: (context: ActiveRoomContext) => void;
@@ -878,6 +901,8 @@ function RoomsWorkspaceRoomView({
   privacyTrigger,
   onOpenCreateRoom,
   onOpenAddBot,
+  onConfigureBot,
+  botLoadoutBadgesByPrincipalId,
   onOpenPromoteRoom,
   onOpenInvite,
   onActiveRoomChange,
@@ -1031,6 +1056,8 @@ function RoomsWorkspaceRoomView({
       onSelectRoom={onSelectRoom}
       onOpenCreateRoom={onOpenCreateRoom}
       onOpenAddBot={onOpenAddBot}
+      onConfigureBot={onConfigureBot}
+      botLoadoutBadgesByPrincipalId={botLoadoutBadgesByPrincipalId}
       onOpenPromoteRoom={onOpenPromoteRoom}
       onOpenInvite={onOpenInvite}
     />
@@ -1047,6 +1074,10 @@ interface RoomsWorkspaceRoomHostProps extends SharedRoomsBridgeProps, SharedRunt
   readonly privacyTrigger?: MastheadPrivacyTriggerProps;
   readonly onOpenCreateRoom: () => void;
   readonly onOpenAddBot: () => void;
+  readonly onConfigureBot?: (principalOrBotId: string) => void;
+  readonly botLoadoutBadgesByPrincipalId?: Readonly<
+    Record<string, { readonly internet: boolean; readonly heartbeat: boolean }>
+  >;
   readonly onOpenPromoteRoom: (roomId: string) => void;
   readonly onOpenInvite: () => void;
   readonly onActiveRoomChange?: (context: ActiveRoomContext) => void;
@@ -1118,6 +1149,67 @@ interface MultiRoomWorkspaceViewProps extends SharedRoomsBridgeProps, SharedRunt
   readonly onActiveRoomChange?: (context: ActiveRoomContext) => void;
   readonly onPendingApprovalCountChange?: (count: number) => void;
   readonly onAuthorizationLost?: (reason: AppAuthorizationLossReason) => void;
+  readonly botCatalog: ExtensionsCatalogSnapshot;
+  readonly botLoadoutsByBotId: Readonly<Record<string, BotLoadoutRecord>>;
+  readonly onFetchBotLoadout: (botId: string) => Promise<BotLoadoutFullResponse>;
+  readonly onSaveBotLoadout: (
+    botId: string,
+    payload: PutBotLoadoutPayload,
+  ) => Promise<BotLoadoutFullResponse>;
+  readonly onPulseBotHeartbeat: (
+    botId: string,
+    roomId?: string | null,
+  ) => Promise<HeartbeatPulseResponse>;
+  readonly onCreateSkill: (input: UpsertSkillInput) => Promise<CatalogSkillRecord>;
+  readonly onDeleteSkill: (id: string) => Promise<void>;
+  readonly onCreatePlugin: (input: UpsertPluginInput) => Promise<CatalogPluginRecord>;
+  readonly onDeletePlugin: (id: string) => Promise<void>;
+  readonly onCreateMcp: (input: UpsertMcpInput) => Promise<CatalogMcpRecord>;
+  readonly onDeleteMcp: (id: string) => Promise<void>;
+  readonly onDiscoverMcpTools: (id: string) => Promise<McpDiscoverResponse>;
+}
+
+function mergeBotAvatarsWithLoadouts(
+  localAvatars: Readonly<Record<string, BotCharacterId>>,
+  bots: readonly BadgeBotSummary[],
+  loadoutsByBotId: Readonly<Record<string, BotLoadoutRecord>>,
+): Record<string, BotCharacterId> {
+  const merged: Record<string, BotCharacterId> = { ...localAvatars };
+  for (const bot of bots) {
+    const loadout = loadoutsByBotId[bot.bot_id];
+    if (loadout && !merged[bot.principal_id]) {
+      merged[bot.principal_id] = loadout.avatar_character;
+    }
+  }
+  return merged;
+}
+
+function buildBotLoadoutBadges(
+  bots: readonly BadgeBotSummary[],
+  loadoutsByBotId: Readonly<Record<string, BotLoadoutRecord>>,
+): Record<string, { readonly internet: boolean; readonly heartbeat: boolean }> {
+  const badges: Record<string, { readonly internet: boolean; readonly heartbeat: boolean }> = {};
+  for (const bot of bots) {
+    const loadout = loadoutsByBotId[bot.bot_id];
+    if (loadout) {
+      badges[bot.principal_id] = {
+        internet: loadout.internet_enabled,
+        heartbeat: loadout.heartbeat.enabled && loadout.heartbeat.status === "active",
+      };
+    }
+  }
+  return badges;
+}
+
+function toCreateCharacterLocalInput(payload: CreateCharacterBotPayload): CreateCustomBotPayload {
+  return {
+    display_name: payload.display_name,
+    role: payload.role,
+    instructions: payload.instructions,
+    model_id: payload.model_id,
+    add_to_room: payload.add_to_room,
+    avatar_character: payload.avatar_character,
+  };
 }
 
 function MultiRoomWorkspaceView({
@@ -1165,12 +1257,28 @@ function MultiRoomWorkspaceView({
   onActiveRoomChange,
   onPendingApprovalCountChange,
   onAuthorizationLost,
+  botCatalog,
+  botLoadoutsByBotId,
+  onFetchBotLoadout,
+  onSaveBotLoadout,
+  onPulseBotHeartbeat,
+  onCreateSkill,
+  onDeleteSkill,
+  onCreatePlugin,
+  onDeletePlugin,
+  onCreateMcp,
+  onDeleteMcp,
+  onDiscoverMcpTools,
 }: MultiRoomWorkspaceViewProps) {
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [createDialogMode, setCreateDialogMode] = useState<"create" | "promote">("create");
   const [promotionTarget, setPromotionTarget] = useState<RoomPromotionTarget | null>(null);
   const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
   const [addBotDialogOpen, setAddBotDialogOpen] = useState(false);
+  const [characterSheetOpen, setCharacterSheetOpen] = useState(false);
+  const [characterSheetMode, setCharacterSheetMode] = useState<"create" | "edit">("create");
+  const [editingBotDetail, setEditingBotDetail] = useState<BotLoadoutFullResponse | null>(null);
+  const [loadingBotDetail, setLoadingBotDetail] = useState(false);
   const [dialogSubmitting, setDialogSubmitting] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
 
@@ -1334,6 +1442,93 @@ function MultiRoomWorkspaceView({
     }
   };
 
+  const handleOpenConfigureBot = async (principalOrBotId: string) => {
+    const matched = bots.find(
+      (b) => b.bot_id === principalOrBotId || b.principal_id === principalOrBotId,
+    );
+    const targetBotId = matched?.bot_id ?? principalOrBotId;
+    setDialogError(null);
+    setCharacterSheetMode("edit");
+    setEditingBotDetail(null);
+    setLoadingBotDetail(true);
+    setCharacterSheetOpen(true);
+    try {
+      const full = await onFetchBotLoadout(targetBotId);
+      setEditingBotDetail(full);
+    } catch (error) {
+      setDialogError(error instanceof Error ? error.message : "Could not load bot settings.");
+    } finally {
+      setLoadingBotDetail(false);
+    }
+  };
+
+  const handleOpenCharacterCreator = () => {
+    setDialogError(null);
+    setEditingBotDetail(null);
+    setLoadingBotDetail(false);
+    setCharacterSheetMode("create");
+    setCharacterSheetOpen(true);
+  };
+
+  const handleSaveCharacterBot = async (botId: string, payload: PutBotLoadoutPayload) => {
+    setDialogSubmitting(true);
+    setDialogError(null);
+    try {
+      const saved = await onSaveBotLoadout(botId, payload);
+      if (payload.avatar_character) {
+        onSelectBotAvatar(saved.principal_id, payload.avatar_character);
+      }
+      await onRefreshRuntimeState();
+      setCharacterSheetOpen(false);
+    } catch (error) {
+      setDialogError(error instanceof Error ? error.message : "Could not save bot settings.");
+      throw error;
+    } finally {
+      setDialogSubmitting(false);
+    }
+  };
+
+  const handleCreateCharacterBot = async (payload: CreateCharacterBotPayload) => {
+    setDialogSubmitting(true);
+    setDialogError(null);
+    try {
+      const created = await onCreateBot(toCreateLocalBotInput(toCreateCharacterLocalInput(payload)));
+      await onSaveBotLoadout(created.bot_id, payload.loadout);
+      onSelectBotAvatar(created.principal_id, payload.avatar_character);
+      if (payload.add_to_room && effectiveActiveRoomId) {
+        await onAttachBotToRoom(
+          effectiveActiveRoomId,
+          created.principal_id,
+          activeDetail?.policy.roster_revision,
+        );
+      }
+      await onRefreshRuntimeState();
+      setCharacterSheetOpen(false);
+    } catch (error) {
+      setDialogError(error instanceof Error ? error.message : "Could not create bot.");
+      throw error;
+    } finally {
+      setDialogSubmitting(false);
+    }
+  };
+
+  const mergedBotAvatarByPrincipalId = mergeBotAvatarsWithLoadouts(
+    botAvatarByPrincipalId,
+    bots,
+    botLoadoutsByBotId,
+  );
+  const botLoadoutBadgesByPrincipalId = buildBotLoadoutBadges(bots, botLoadoutsByBotId);
+
+  const handleSelectAvatarAndPersist = (principalId: string, characterId: BotCharacterId) => {
+    onSelectBotAvatar(principalId, characterId);
+    const matched = bots.find((b) => b.principal_id === principalId);
+    if (matched) {
+      void onSaveBotLoadout(matched.bot_id, { avatar_character: characterId }).catch(
+        () => undefined,
+      );
+    }
+  };
+
   const addBotLibraryEntries: AddBotLibraryEntry[] = bots.map(mapBotSummaryToLibraryEntry);
   const activeMemberPrincipalIds = activeMembers
     .filter((m) => m.status === "active")
@@ -1481,8 +1676,8 @@ function MultiRoomWorkspaceView({
           onCancelRun={onCancelRun}
           onCreateBot={onCreateBot}
           onRefreshRuntimeState={onRefreshRuntimeState}
-          botAvatarByPrincipalId={botAvatarByPrincipalId}
-          onSelectBotAvatar={onSelectBotAvatar}
+          botAvatarByPrincipalId={mergedBotAvatarByPrincipalId}
+          onSelectBotAvatar={handleSelectAvatarAndPersist}
           fallbackRoom={
             resolvedFallbackRoom ??
             createSummaryFallbackRoomDescriptor(
@@ -1499,6 +1694,8 @@ function MultiRoomWorkspaceView({
             setDialogError(null);
             setAddBotDialogOpen(true);
           }}
+          onConfigureBot={(id) => void handleOpenConfigureBot(id)}
+          botLoadoutBadgesByPrincipalId={botLoadoutBadgesByPrincipalId}
           onOpenPromoteRoom={handleOpenPromoteRoom}
           onOpenInvite={() => {
             setDialogError(null);
@@ -1519,14 +1716,47 @@ function MultiRoomWorkspaceView({
         }
         bots={addBotLibraryEntries}
         activeMemberPrincipalIds={activeMemberPrincipalIds}
-        botAvatarByPrincipalId={botAvatarByPrincipalId}
-        onSelectBotAvatar={onSelectBotAvatar}
+        botAvatarByPrincipalId={mergedBotAvatarByPrincipalId}
+        onSelectBotAvatar={handleSelectAvatarAndPersist}
+        botLoadoutsByBotId={botLoadoutsByBotId}
         defaultModelId={defaultBotModelId}
         submitting={dialogSubmitting}
         error={dialogError}
         onClose={() => setAddBotDialogOpen(false)}
         onAddBotToRoom={handleAddBotToRoom}
         onCreateBot={handleCreateCustomBot}
+        onConfigureBot={(botId) => void handleOpenConfigureBot(botId)}
+        onOpenCharacterCreator={handleOpenCharacterCreator}
+      />
+
+      <BotCharacterSheetModal
+        key={`${characterSheetMode}-${editingBotDetail?.bot_id ?? "new"}`}
+        open={characterSheetOpen}
+        mode={characterSheetMode}
+        roomTitle={
+          activeDetail?.room.title ??
+          activeSummary?.title ??
+          resolvedFallbackRoom?.title ??
+          "Room"
+        }
+        activeRoomId={effectiveActiveRoomId}
+        defaultModelId={defaultBotModelId}
+        initialBot={editingBotDetail}
+        catalog={botCatalog}
+        loadingInitial={loadingBotDetail}
+        submitting={dialogSubmitting}
+        error={dialogError}
+        onClose={() => setCharacterSheetOpen(false)}
+        onCreateBot={handleCreateCharacterBot}
+        onSaveBot={handleSaveCharacterBot}
+        onPulseHeartbeat={onPulseBotHeartbeat}
+        onCreateSkill={onCreateSkill}
+        onDeleteSkill={onDeleteSkill}
+        onCreatePlugin={onCreatePlugin}
+        onDeletePlugin={onDeletePlugin}
+        onCreateMcp={onCreateMcp}
+        onDeleteMcp={onDeleteMcp}
+        onDiscoverMcp={onDiscoverMcpTools}
       />
 
       <RoomCreateDialog
@@ -1593,6 +1823,7 @@ function MultiRoomRuntimeHost(props: MultiRoomRuntimeHostProps) {
     onAuthorizationLost: props.onAuthorizationLost,
   });
   const botAvatars = useBotAvatars();
+  const botExtensions = useBotExtensions(true);
 
   return (
     <MultiRoomWorkspaceView
@@ -1611,6 +1842,18 @@ function MultiRoomRuntimeHost(props: MultiRoomRuntimeHostProps) {
       onRefreshRuntimeState={runtimeState.refresh}
       botAvatarByPrincipalId={botAvatars.avatarByPrincipalId}
       onSelectBotAvatar={botAvatars.setBotAvatar}
+      botCatalog={botExtensions.catalog}
+      botLoadoutsByBotId={botExtensions.loadoutsByBotId}
+      onFetchBotLoadout={botExtensions.fetchBotLoadout}
+      onSaveBotLoadout={botExtensions.saveBotLoadout}
+      onPulseBotHeartbeat={botExtensions.pulseBotHeartbeat}
+      onCreateSkill={botExtensions.createSkill}
+      onDeleteSkill={botExtensions.deleteSkill}
+      onCreatePlugin={botExtensions.createPlugin}
+      onDeletePlugin={botExtensions.deletePlugin}
+      onCreateMcp={botExtensions.createMcp}
+      onDeleteMcp={botExtensions.deleteMcp}
+      onDiscoverMcpTools={botExtensions.discoverMcpTools}
     />
   );
 }

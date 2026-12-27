@@ -203,26 +203,33 @@ pub async fn ensure_live_starter_workspace(
         {
             Ok(_) => bots_seeded += 1,
             Err(RuntimeBotStoreError::Conflict { .. }) => {
-                // Already registered: preserve user edits, but if an untouched v1 starter
-                // bot is still pinned to the `"local-configured"` placeholder and a concrete
-                // live model_id is now configured, publish immutable v2 with the live model_id.
+                // Already registered: preserve user edits (name, role, prompt), but if a
+                // concrete live model_id is configured in `live/config.toml` and differs
+                // from this starter bot's current `local_anvil` model_id, publish the next
+                // immutable version pointing at the active local model so swapping local
+                // models works seamlessly on restart.
                 if model_selection.model_id() != "local-configured" {
                     let existing_bot_id =
                         BotId::parse(spec.bot_id).map_err(|err| err.to_string())?;
                     if let Ok(detail) = bot_store.get_bot_detail(&existing_bot_id, None).await {
-                        let is_untouched_placeholder = detail.bot.current_version == 1
-                            && detail
-                                .versions
-                                .iter()
-                                .find(|v| v.version == 1)
-                                .is_some_and(|v| {
-                                    v.model_selection.model_id == "local-configured"
-                                });
-                        if is_untouched_placeholder {
+                        let current_ver = detail
+                            .versions
+                            .iter()
+                            .find(|v| v.version == detail.bot.current_version);
+                        let needs_model_sync = current_ver.is_some_and(|v| {
+                            v.model_selection.provider_alias == DEFAULT_LOCAL_ENDPOINT_ID
+                                && v.model_selection.model_id != model_selection.model_id()
+                        });
+                        if needs_model_sync {
                             let expected_version = BotVersion::new(detail.bot.current_version)
                                 .map_err(|err| err.to_string())?;
                             let expected_revision = Revision::new(detail.bot.revision)
                                 .map_err(|err| err.to_string())?;
+                            let preserved_instructions = bot_store
+                                .get_bot_version_instructions(&existing_bot_id, expected_version)
+                                .await
+                                .unwrap_or_else(|_| spec.instructions.to_owned());
+                            let def = detail.bot.definition;
                             bot_store
                                 .publish_bot_version(PublishBotVersionCommand {
                                     bot_id: existing_bot_id,
@@ -230,10 +237,10 @@ pub async fn ensure_live_starter_workspace(
                                     expected_version,
                                     expected_revision,
                                     target_version: None,
-                                    display_name: spec.display_name.to_owned(),
-                                    role: spec.role.to_owned(),
-                                    instructions: spec.instructions.to_owned(),
-                                    instructions_summary: spec.instructions_summary.to_owned(),
+                                    display_name: def.display_name,
+                                    role: def.role,
+                                    instructions: preserved_instructions,
+                                    instructions_summary: def.instructions_summary,
                                     harness_id: harness_id.clone(),
                                     model_selection: model_selection.clone(),
                                     declared_capabilities: starter_capabilities(),

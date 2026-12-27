@@ -1,6 +1,8 @@
 //! Local Axum HTTP server for the TerminalQ browser application.
 
 use crate::auth::{AuthState, LOCAL_OWNER_DISPLAY_NAME, LOCAL_OWNER_PRINCIPAL_ID};
+use crate::bot_extensions_routes::BotExtensionsRoutesState;
+use crate::bot_extensions_store::BotExtensionsStore;
 use crate::config::{AppConfig, Mode};
 use crate::health::{
     APPLICATION_VERSION, HealthReport, HealthStartupStage, HealthStatus, LiveDependencies,
@@ -243,6 +245,7 @@ pub struct PreparedServerServices {
     auto_scheduler_enabled: bool,
     local_anvil_endpoint_url: Option<String>,
     local_anvil_model_id: Option<String>,
+    bot_extensions: BotExtensionsStore,
 }
 
 impl std::fmt::Debug for PreparedServerServices {
@@ -372,21 +375,25 @@ impl PreparedServerServices {
             Mode::Synthetic => PolicyMode::Synthetic,
             Mode::Live => PolicyMode::Live,
         };
-        let runtime_supervisor = Arc::new(BackgroundRuntimeSupervisor::start_with_model(
-            self.pool.clone(),
-            self.mode,
-            policy_mode,
-            Arc::clone(&self.revocation_bus),
-            self.runtime_cancellation.clone(),
-            dispatcher.handle(),
-            self.privacy_journal.clone(),
-            self.custom_executor,
-            self.scheduler_config,
-            self.maintenance_config,
-            self.auto_scheduler_enabled,
-            self.local_anvil_endpoint_url,
-            self.local_anvil_model_id,
-        ));
+        let heartbeat_endpoint_for_routes = self.local_anvil_endpoint_url.clone();
+        let runtime_supervisor = Arc::new(
+            BackgroundRuntimeSupervisor::start_with_model_and_extensions(
+                self.pool.clone(),
+                self.mode,
+                policy_mode,
+                Arc::clone(&self.revocation_bus),
+                self.runtime_cancellation.clone(),
+                dispatcher.handle(),
+                self.privacy_journal.clone(),
+                self.custom_executor,
+                self.scheduler_config,
+                self.maintenance_config,
+                self.auto_scheduler_enabled,
+                self.local_anvil_endpoint_url,
+                self.local_anvil_model_id,
+                Some(self.bot_extensions.clone()),
+            ),
+        );
         let mutations = AtomicMutationStore::with_dispatcher(self.pool, dispatcher.handle());
         ServerServices {
             sse: self.sse,
@@ -401,6 +408,8 @@ impl PreparedServerServices {
             privacy_journal: self.privacy_journal,
             recovery_report: self.recovery_report,
             runtime_supervisor,
+            bot_extensions: self.bot_extensions,
+            local_anvil_endpoint_url: heartbeat_endpoint_for_routes,
         }
     }
 }
@@ -420,6 +429,8 @@ pub struct ServerServices {
     privacy_journal: Option<PrivacyJournal>,
     recovery_report: Arc<RestartRecoveryReport>,
     runtime_supervisor: Arc<BackgroundRuntimeSupervisor>,
+    bot_extensions: BotExtensionsStore,
+    local_anvil_endpoint_url: Option<String>,
 }
 
 impl std::fmt::Debug for ServerServices {
@@ -660,6 +671,14 @@ pub async fn initialize_services_with_ownership_and_preferences(
     };
     let sse = crate::sse::SseService::new(EventStore::new(pool.clone()))
         .with_disclosure_store(DisclosureStore::new(pool.clone(), policy_mode));
+    let bot_extensions = match config.store_path().parent() {
+        Some(dir) => BotExtensionsStore::open_in_dir(dir)
+            .await
+            .map_err(|message| ServerError::Store { message })?,
+        None => BotExtensionsStore::open_in_memory()
+            .await
+            .map_err(|message| ServerError::Store { message })?,
+    };
     Ok(PreparedServerServices {
         mode: config.mode,
         sse,
@@ -683,6 +702,7 @@ pub async fn initialize_services_with_ownership_and_preferences(
         auto_scheduler_enabled: true,
         local_anvil_endpoint_url: None,
         local_anvil_model_id: None,
+        bot_extensions,
     })
 }
 
@@ -976,8 +996,18 @@ pub fn router_with_auth_and_services(
         privacy_journal,
         recovery_report: _,
         runtime_supervisor,
+        bot_extensions,
+        local_anvil_endpoint_url,
     } = services;
     let submission_dispatcher = dispatcher.handle();
+    let extensions_pool = preferences.pool().clone();
+    let extensions_router = crate::bot_extensions_routes::router(BotExtensionsRoutesState {
+        auth: auth.clone(),
+        pool: extensions_pool,
+        extensions: bot_extensions,
+        dispatcher: submission_dispatcher.clone(),
+        local_anvil_endpoint_url,
+    });
     let scheduler_wakeup = runtime_supervisor.scheduler_wakeup();
     router_with_optional_services(
         config,
@@ -994,6 +1024,7 @@ pub fn router_with_auth_and_services(
         privacy_journal,
         Some(scheduler_wakeup),
     )
+    .merge(extensions_router)
     .layer(Extension(mutations))
     .layer(Extension(dispatcher))
     .layer(Extension(ownership))
