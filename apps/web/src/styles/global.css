@@ -197,6 +197,58 @@ main#night-wire-main:focus-visible {
   white-space: nowrap;
 }
 
+.nw-masthead-privacy {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--nw-mast-rule);
+  border-radius: var(--nw-radius);
+  background-color: rgba(24, 17, 10, 0.08);
+  color: var(--nw-masthead-ink);
+  font-family: var(--nw-font-mono);
+  font-size: var(--nw-size-label);
+  font-weight: 500;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.nw-masthead-privacy:hover,
+.nw-masthead-privacy[aria-expanded="true"] {
+  background-color: var(--nw-masthead-ink);
+  color: var(--nw-amber);
+  border-color: var(--nw-masthead-ink);
+}
+
+.nw-masthead-privacy-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  background-color: var(--nw-masthead-ink);
+  color: var(--nw-amber);
+  font-size: var(--nw-size-label);
+  line-height: 1;
+}
+
+.nw-masthead-privacy:hover .nw-masthead-privacy-count,
+.nw-masthead-privacy[aria-expanded="true"] .nw-masthead-privacy-count {
+  background-color: var(--nw-amber);
+  color: var(--nw-masthead-ink);
+}
+
+.nw-masthead-privacy-count.is-zero {
+  background-color: transparent;
+  border: 1px solid var(--nw-mast-rule);
+  color: var(--nw-mast-ink-dim);
+}
+
 .nw-mast-session {
   color: var(--nw-mast-ink-soft);
   letter-spacing: 0.05em;

@@ -1161,38 +1161,43 @@ describe("App mounted privacy drawer, visual parity, and WCAG 2.2 AA", () => {
     expect(calledUrlsBeforeOpen.some((u) => u.includes("/me/services"))).toBe(false);
     expect(calledUrlsBeforeOpen.some((u) => u.includes("/me/deletions"))).toBe(false);
 
-    // Open drawer via accessible toggle button
-    const toggleBtn = screen.getByRole("button", { name: "Privacy & Memory" });
+    // Open drawer via visible masthead PRIVACY button (zero off-screen hiding)
+    const toggleBtn = screen.getByTestId("masthead-privacy-button");
+    expect(toggleBtn.closest("header")).not.toBeNull();
+    expect(toggleBtn.textContent).toContain("PRIVACY");
     fireEvent.click(toggleBtn);
 
     const drawer = await screen.findByTestId("privacy-drawer");
     expect(drawer.getAttribute("role")).toBe("dialog");
+    expect(screen.getByTestId("privacy-scope-banner").textContent).toContain("room_temp_01");
+
+    // Keyboard tab navigation across SERVICES -> MEMORY -> ROOM PRIVACY -> EXPORTS & PURGE
+    const servicesTab = screen.getByRole("tab", { name: /^SERVICES/i });
+    await waitFor(() => {
+      expect(screen.getByTestId("services-panel")).toBeTruthy();
+    });
+    servicesTab.focus();
+    fireEvent.keyDown(servicesTab, { key: "ArrowRight" });
     await waitFor(() => {
       expect(screen.getByTestId("memory-panel")).toBeTruthy();
       expect(screen.getByTestId("active-memory-citations")).toBeTruthy();
     });
 
-    // Keyboard tab navigation across Memory -> Services -> Disclosures -> Deletions & Rooms
-    const memoryTab = screen.getByRole("tab", { name: /^Memory/i });
-    memoryTab.focus();
+    const memoryTab = screen.getByRole("tab", { name: /^MEMORY/i });
     fireEvent.keyDown(memoryTab, { key: "ArrowRight" });
     await waitFor(() => {
-      expect(screen.getByTestId("services-panel")).toBeTruthy();
-    });
-
-    const servicesTab = screen.getByRole("tab", { name: /^Services/i });
-    fireEvent.keyDown(servicesTab, { key: "ArrowRight" });
-    await waitFor(() => {
+      expect(screen.getByTestId("room-privacy-section")).toBeTruthy();
       expect(screen.getByTestId("disclosures-section")).toBeTruthy();
     });
 
-    const disclosuresTab = screen.getByRole("tab", { name: /^Disclosures/i });
-    fireEvent.keyDown(disclosuresTab, { key: "ArrowRight" });
+    const roomPrivacyTab = screen.getByRole("tab", { name: /^ROOM PRIVACY/i });
+    fireEvent.keyDown(roomPrivacyTab, { key: "ArrowRight" });
     await waitFor(() => {
+      expect(screen.getByTestId("privacy-exports-section")).toBeTruthy();
       expect(screen.getByTestId("deletion-status-panel")).toBeTruthy();
     });
 
-    // Escape closes drawer and restores focus to toggle button
+    // Escape closes drawer and restores focus to masthead PRIVACY button
     fireEvent.keyDown(drawer, { key: "Escape" });
     expect(screen.queryByTestId("privacy-drawer")).toBeNull();
     expect(document.activeElement).toBe(toggleBtn);

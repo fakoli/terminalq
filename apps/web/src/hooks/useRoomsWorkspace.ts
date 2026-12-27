@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { ApiResponseError } from "../api/client";
 import {
   createRoomsApiClient,
   type AddressingSelection,
@@ -51,13 +52,17 @@ export interface BackgroundRoomActivity {
   readonly announcement?: string;
 }
 
+export type RoomsAuthorizationLossReason = "unauthorized" | "forbidden";
+
 export interface UseRoomsWorkspaceOptions {
   readonly principalId: Identifier | null;
+  readonly baseUrl?: string;
   readonly initialRooms?: readonly RoomSummary[];
   readonly initialActiveRoomId?: Identifier | null;
   readonly roomsClient?: RoomsApiClient;
   readonly autoLoad?: boolean;
   readonly presencePollIntervalMs?: number | null;
+  readonly onAuthorizationLost?: (reason: RoomsAuthorizationLossReason) => void;
 }
 
 export interface RoomsWorkspaceState {
@@ -206,16 +211,35 @@ function summaryFromDetail(detail: RoomDetail, lastSelected: boolean): RoomSumma
   };
 }
 
+function authLossReasonFromError(error: unknown): RoomsAuthorizationLossReason | null {
+  if (!(error instanceof ApiResponseError)) {
+    return null;
+  }
+  if (error.status === 401) {
+    return "unauthorized";
+  }
+  if (error.status === 403) {
+    return "forbidden";
+  }
+  return null;
+}
+
 export function useRoomsWorkspace({
   principalId,
+  baseUrl,
   initialRooms = [],
   initialActiveRoomId,
   roomsClient,
   autoLoad = true,
   presencePollIntervalMs = null,
+  onAuthorizationLost,
 }: UseRoomsWorkspaceOptions): RoomsWorkspaceState {
-  const defaultClientRef = useRef<RoomsApiClient | null>(null);
-  const resolvedClient = roomsClient ?? (defaultClientRef.current ??= createRoomsApiClient());
+  const onAuthorizationLostRef = useRef(onAuthorizationLost);
+  onAuthorizationLostRef.current = onAuthorizationLost;
+  const resolvedClient = useMemo(
+    () => roomsClient ?? createRoomsApiClient(baseUrl ? { baseUrl } : undefined),
+    [baseUrl, roomsClient],
+  );
 
   const [ownerPrincipalId, setOwnerPrincipalId] = useState<Identifier | null>(principalId);
   const [rooms, setRooms] = useState<readonly RoomSummary[]>(() =>
@@ -309,6 +333,24 @@ export function useRoomsWorkspace({
         return;
       }
 
+      const authLossReason =
+        (detailResult.status === "rejected" ? authLossReasonFromError(detailResult.reason) : null) ??
+        (draftResult.status === "rejected" ? authLossReasonFromError(draftResult.reason) : null) ??
+        (presenceResult.status === "rejected"
+          ? authLossReasonFromError(presenceResult.reason)
+          : null);
+      if (authLossReason !== null) {
+        setRooms([]);
+        setActiveRoomId(null);
+        setRoomDetailsById({});
+        setUnreadByRoomId({});
+        setPresenceByRoomId({});
+        setInvitationsByRoomId({});
+        setError("Authorization required.");
+        onAuthorizationLostRef.current?.(authLossReason);
+        return;
+      }
+
       if (detailResult.status === "fulfilled") {
         const detail = detailResult.value;
         setRoomDetailsById((prev) => ({ ...prev, [roomId]: detail }));
@@ -390,6 +432,18 @@ export function useRoomsWorkspace({
       if (principalIdRef.current !== capturedPrincipal) {
         return;
       }
+      const authLossReason = authLossReasonFromError(err);
+      if (authLossReason !== null) {
+        setRooms([]);
+        setActiveRoomId(null);
+        setRoomDetailsById({});
+        setUnreadByRoomId({});
+        setPresenceByRoomId({});
+        setInvitationsByRoomId({});
+        setError("Authorization required.");
+        onAuthorizationLostRef.current?.(authLossReason);
+        return;
+      }
       setError(err instanceof Error ? err.message : "Failed to load rooms");
     } finally {
       if (principalIdRef.current === capturedPrincipal) {
@@ -425,6 +479,18 @@ export function useRoomsWorkspace({
       })
       .catch((err) => {
         if (!active || controller.signal.aborted || principalIdRef.current !== capturedPrincipal) {
+          return;
+        }
+        const authLossReason = authLossReasonFromError(err);
+        if (authLossReason !== null) {
+          setRooms([]);
+          setActiveRoomId(null);
+          setRoomDetailsById({});
+          setUnreadByRoomId({});
+          setPresenceByRoomId({});
+          setInvitationsByRoomId({});
+          setError("Authorization required.");
+          onAuthorizationLostRef.current?.(authLossReason);
           return;
         }
         setError(err instanceof Error ? err.message : "Failed to load rooms");

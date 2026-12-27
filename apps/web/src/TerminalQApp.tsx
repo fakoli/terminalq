@@ -1,18 +1,90 @@
 import "./styles/tokens.css";
 import "./styles/global.css";
 
+import { useCallback, useEffect, useState } from "react";
+
+import type { MastheadPrivacyTriggerProps } from "./AppPrivacyController";
+import type {
+  BadgeBotSummary,
+  BadgeCancelConflictNotice,
+  BadgeRuntimeBotRun,
+} from "./components/BotCapabilityBadge";
+import type { ThreadContribution } from "./components/MessageThreadList";
 import { NightWireShell } from "./components/NightWireShell";
-import { useLastRoom } from "./hooks/useLastRoom";
-import type { LastRoomState } from "./hooks/useLastRoom";
-import { useShellAssets } from "./hooks/useShellAssets";
-import type { ShellAssetState } from "./hooks/useShellAssets";
+import type { ComposerPolicy, ComposerScenarioStarter } from "./components/RoomComposer";
+import {
+  RoomCreateDialog,
+  type RoomCreatePayload,
+  type RoomPromotePayload,
+  type RoomPromotionTarget,
+} from "./components/RoomCreateDialog";
+import {
+  RoomInviteDialog,
+  type InviteCreatePayload,
+} from "./components/RoomInviteDialog";
+import type {
+  InspectorBookData,
+  InspectorBriefingData,
+  InspectorEvidenceItem,
+  InspectorLedgerData,
+  InspectorToolReceipt,
+  InspectorVerdictData,
+} from "./components/RoomInspector";
+import type {
+  RailPresenceSnapshot,
+  RailRoomMember,
+  RailRoomSummary,
+  RailUnreadCounts,
+} from "./components/RoomsRail";
+import {
+  RoomsWorkspaceLayout,
+  type WorkspaceReadingPosition,
+  type WorkspaceRoomPin,
+  type WorkspaceStreamStatus,
+} from "./components/RoomsWorkspaceLayout";
+import type {
+  CardApprovalDecisionInput,
+  CardApprovalRequestSummary,
+} from "./components/ToolApprovalCard";
+import type { TurnActivityData } from "./components/TurnActivityBar";
+import {
+  useLastRoom,
+  type LastRoomAuthorizationLossReason,
+  type LastRoomState,
+} from "./hooks/useLastRoom";
+import {
+  useRoomsWorkspace,
+  type RoomsAuthorizationLossReason,
+} from "./hooks/useRoomsWorkspace";
+import {
+  useRuntimeControls,
+  type RuntimeAuthorizationLossReason,
+} from "./hooks/useRuntimeControls";
+import { useShellAssets, type ShellAssetState } from "./hooks/useShellAssets";
+import type { BookArtifactView } from "./nightwire/BookPanel";
+import type { DeskRailRoomSummary } from "./nightwire/DeskRail";
+import type { LedgerArtifactView } from "./nightwire/LedgerPanel";
+import type { WireBriefingArtifact, WireVerdictArtifact } from "./nightwire/mentions";
 import {
   NightWireWorkspace,
+  type NightWireActiveRoomContext,
   type NightWirePanelErrors,
   type NightWireRetryingPanels,
   type NightWireWorkspaceSession,
   type NightWireWorkspaceSnapshot,
 } from "./nightwire/NightWireWorkspace";
+import {
+  useNightWireDesk,
+  type NightWireAuthorizationLossReason,
+} from "./nightwire/useNightWireDesk";
+
+export type AppAuthorizationLossReason =
+  | LastRoomAuthorizationLossReason
+  | RoomsAuthorizationLossReason
+  | RuntimeAuthorizationLossReason
+  | NightWireAuthorizationLossReason;
+
+export type ActiveRoomContext = NightWireActiveRoomContext;
 
 export interface NightWireAppOptions {
   readonly baseUrl?: string;
@@ -30,6 +102,94 @@ export interface TerminalQAppViewProps {
   readonly state: LastRoomState;
   readonly assetState?: ShellAssetState;
   readonly nightWireOptions?: NightWireAppOptions;
+  readonly enableMultiRoom?: boolean;
+  readonly principalId?: string | null;
+  readonly resolvedPrincipalId?: string | null;
+  readonly privacyTrigger?: MastheadPrivacyTriggerProps;
+  readonly onActiveRoomChange?: (context: ActiveRoomContext) => void;
+  readonly onPendingApprovalCountChange?: (count: number) => void;
+  readonly onAuthorizationLost?: (reason: AppAuthorizationLossReason) => void;
+}
+
+interface WorkspaceRoomEntryView {
+  readonly room_id: string;
+  readonly title: string;
+  readonly profile: "night_wire" | "general";
+  readonly revision: number | bigint;
+  readonly role: "owner" | "member" | "bot";
+  readonly room_role?: "owner" | "member" | "viewer";
+  readonly room_kind?: "persistent" | "temporary";
+  readonly room_status?: "active" | "archived" | "expired";
+  readonly expires_at?: string | null;
+  readonly unread_counts?: RailUnreadCounts;
+}
+
+interface WorkspaceActiveDetailView {
+  readonly room: {
+    readonly room_id: string;
+    readonly title: string;
+    readonly profile: "night_wire" | "general";
+    readonly owner_principal_id: string;
+    readonly revision: number;
+  };
+  readonly policy: ComposerPolicy & {
+    readonly expires_at?: string | null;
+  };
+}
+
+interface FallbackRoomDescriptor {
+  readonly room_id: string;
+  readonly title: string;
+  readonly profile: "night_wire" | "general";
+  readonly revision: number;
+  readonly owner_principal_id: string;
+}
+
+interface SharedRoomsBridgeProps {
+  readonly rooms: readonly WorkspaceRoomEntryView[];
+  readonly activeRoomId: string | null;
+  readonly activeRoomDetail: WorkspaceActiveDetailView | null;
+  readonly activeMembers: readonly RailRoomMember[];
+  readonly activeDraftBody: string;
+  readonly activeReadingPosition: WorkspaceReadingPosition;
+  readonly activePresence: RailPresenceSnapshot | null;
+  readonly unreadByRoomId: Readonly<Record<string, RailUnreadCounts>>;
+  readonly hasUnsentDraftByRoomId: Readonly<Record<string, boolean>>;
+  readonly onSelectRoom: (roomId: string) => void;
+  readonly onUpdateDraftBody: (roomId: string, patch: { readonly body?: string }) => void;
+  readonly onClearDraft: (roomId: string) => Promise<void>;
+  readonly onSaveReadingPosition: (
+    roomId: string,
+    position: { readonly contributionId?: string | null; readonly scrollTop?: number },
+  ) => void;
+  readonly onAdvanceReadState: (
+    roomId: string,
+    lastReadSeq: number,
+    options?: { readonly contributionId?: string | null; readonly markAllRead?: boolean },
+  ) => Promise<unknown>;
+  readonly onCreateRoom: (request: RoomCreatePayload) => Promise<{ readonly room: { readonly room_id: string } }>;
+  readonly onPromoteRoom: (roomId: string, request: RoomPromotePayload) => Promise<unknown>;
+  readonly onCreateInvitation: (roomId: string, request: InviteCreatePayload) => Promise<unknown>;
+}
+
+interface SharedRuntimeBridgeProps {
+  readonly bots: readonly BadgeBotSummary[];
+  readonly activeRuns: readonly BadgeRuntimeBotRun[];
+  readonly receipts: readonly InspectorToolReceipt[];
+  readonly approvals: readonly CardApprovalRequestSummary[];
+  readonly pendingApprovalCount: number;
+  readonly busyRunIds: ReadonlySet<string>;
+  readonly cancelConflictByRunId: Readonly<Record<string, BadgeCancelConflictNotice>>;
+  readonly onDecideApproval: (
+    approvalId: string,
+    request: CardApprovalDecisionInput,
+  ) => Promise<unknown>;
+  readonly onRefreshApprovals: () => Promise<void>;
+  readonly onCancelRun: (
+    runId: string,
+    request?: { readonly expected_revision?: number },
+  ) => Promise<unknown>;
+  readonly onRefreshRuntimeState: () => Promise<void>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -50,7 +210,7 @@ function isNonEmptyString(value: unknown): value is string {
  * mandate options, book cap status, conflict-first provenance ledger, or
  * 3-column verdict strip) so `TerminalQApp` mounts `NightWireWorkspace`
  * without unchecked casts while keeping minimal foundation snapshots and
- * general-profile rooms on `NightWireShell`.
+ * general-profile rooms on `NightWireShell` / `RoomsWorkspaceLayout`.
  */
 function isNightWireWorkspaceSnapshot(
   snapshot: LastRoomState["snapshot"],
@@ -151,41 +311,1260 @@ function isNightWireWorkspaceSnapshot(
   });
 }
 
+function mapSnapshotMembers(
+  deskSnapshot: NightWireWorkspaceSnapshot | null,
+  activeMembers: readonly RailRoomMember[],
+): readonly RailRoomMember[] {
+  if (activeMembers.length > 0) {
+    return activeMembers;
+  }
+  if (!deskSnapshot) {
+    return [];
+  }
+  return deskSnapshot.participants.map((participant) => ({
+    principal_id: participant.principal_id,
+    kind: participant.kind,
+    display_name: participant.display_name,
+    ...(participant.handle ? { handle: participant.handle } : {}),
+    room_role: participant.role === "owner" ? "owner" : "member",
+    status: participant.status,
+    ...(participant.specialty !== undefined ? { specialty: participant.specialty } : {}),
+  }));
+}
+
+function mapSnapshotContributions(
+  deskSnapshot: NightWireWorkspaceSnapshot | null,
+): readonly ThreadContribution[] {
+  if (!deskSnapshot) {
+    return [];
+  }
+  return deskSnapshot.contributions.map((contribution) => {
+    const raw = contribution as unknown as Record<string, unknown>;
+    return {
+      contribution_id: contribution.contribution_id,
+      room_id: contribution.room_id,
+      order: contribution.order,
+      author: contribution.author,
+      kind: contribution.kind,
+      title: contribution.title,
+      summary: contribution.summary,
+      body: contribution.body,
+      status: contribution.status,
+      stance: contribution.stance ?? null,
+      revision: contribution.revision,
+      created_at: contribution.created_at,
+      evidence_ids: contribution.evidence_ids,
+      ...(contribution.linked_contribution_ids
+        ? { linked_contribution_ids: contribution.linked_contribution_ids }
+        : {}),
+      ...(contribution.latency_ms !== undefined ? { latency_ms: contribution.latency_ms } : {}),
+      ...(contribution.latency_display !== undefined
+        ? { latency_display: contribution.latency_display }
+        : {}),
+      ...(contribution.dissent !== undefined ? { dissent: contribution.dissent } : {}),
+      ...(typeof raw.in_collapsed_thread === "boolean"
+        ? { in_collapsed_thread: raw.in_collapsed_thread }
+        : {}),
+      ...(typeof raw.linked_briefing_artifact_id === "string" ||
+      raw.linked_briefing_artifact_id === null
+        ? {
+            linked_briefing_artifact_id: raw.linked_briefing_artifact_id as string | null,
+          }
+        : {}),
+      ...(typeof raw.turn_id === "string" || raw.turn_id === null
+        ? { turn_id: raw.turn_id as string | null }
+        : {}),
+      ...(typeof raw.parent_contribution_id === "string" ||
+      raw.parent_contribution_id === null
+        ? { parent_contribution_id: raw.parent_contribution_id as string | null }
+        : {}),
+    };
+  });
+}
+
+function mapSnapshotTurns(
+  deskSnapshot: NightWireWorkspaceSnapshot | null,
+): readonly TurnActivityData[] {
+  const rawSummaries = (
+    deskSnapshot as unknown as {
+      readonly thread_summaries?: TurnActivityData["thread_summary"][];
+    } | null
+  )?.thread_summaries;
+  if (!deskSnapshot || !rawSummaries || rawSummaries.length === 0) {
+    return [];
+  }
+  return rawSummaries
+    .filter((summary): summary is NonNullable<TurnActivityData["thread_summary"]> =>
+      Boolean(summary),
+    )
+    .map((summary) => ({
+      turn_id: summary.turn_id,
+      room_id: deskSnapshot.room.room_id,
+      revision: deskSnapshot.revision,
+      initiator_principal_id: deskSnapshot.room.owner_principal_id,
+      trigger_contribution_id: summary.trigger_contribution_id,
+      root_contribution_id: summary.trigger_contribution_id,
+      status: summary.status,
+      input_cutoff_seq: deskSnapshot.watermark.event_seq,
+      policy_revision: 1,
+      roster_revision: 1,
+      planned_bot_principal_ids: summary.participant_marks.map((mark) => mark.principal_id),
+      runs: [],
+      handoffs: [],
+      missing_contributions: [],
+      budget_usage: {
+        bot_replies_used: summary.reply_count,
+        max_bot_replies: Math.max(summary.reply_count, 5),
+        max_hop_depth_used: summary.handoff_count > 0 ? 1 : 0,
+        max_handoff_hops: 1,
+        runs_used: summary.reply_count,
+        max_runs: Math.max(summary.reply_count, 5),
+        tool_calls_used: 0,
+        max_tool_calls: 10,
+        tokens_used: 0,
+        token_budget: 32000,
+        elapsed_ms: summary.wall_time_ms ?? 0,
+        run_timeout_seconds: 60,
+      },
+      coordinator_synthesis_contribution_id: summary.synthesis_contribution_id ?? null,
+      created_at: deskSnapshot.generated_at,
+      updated_at: deskSnapshot.generated_at,
+      settled_at: summary.status === "complete" ? deskSnapshot.generated_at : null,
+      wall_time_ms: summary.wall_time_ms ?? null,
+      convened_display: summary.convened_display ?? null,
+      thread_summary: summary,
+    }));
+}
+
+function mapSnapshotBriefing(
+  briefing: WireBriefingArtifact | null,
+): InspectorBriefingData | null {
+  if (!briefing) {
+    return null;
+  }
+  return {
+    artifact_id: briefing.artifact_id,
+    title: briefing.title,
+    lede: briefing.lede,
+    version: briefing.version,
+    status: briefing.status,
+    created_at: briefing.created_at,
+    supersedes: briefing.supersedes ?? null,
+    contribution_ids: briefing.contribution_ids,
+    evidence_ids: briefing.evidence_ids,
+  };
+}
+
+function mapSnapshotVerdict(
+  verdict: WireVerdictArtifact | null,
+): InspectorVerdictData | null {
+  if (!verdict) {
+    return null;
+  }
+  return {
+    artifact_id: verdict.artifact_id,
+    verdict: verdict.verdict,
+    verdict_code: verdict.verdict_code,
+    confidence_label: verdict.confidence_label,
+    ...(verdict.stance_label ? { stance_label: verdict.stance_label } : {}),
+    ...(verdict.move_summary ? { move_summary: verdict.move_summary } : {}),
+    ...(verdict.window_label ? { window_label: verdict.window_label } : {}),
+    ...(verdict.foot_note ? { foot_note: verdict.foot_note } : {}),
+    dissent: verdict.dissent,
+  };
+}
+
+function mapSnapshotLedger(ledger: LedgerArtifactView | null): InspectorLedgerData | null {
+  if (!ledger) {
+    return null;
+  }
+  const provenanceEntries = ledger.provenance_entries;
+  if (provenanceEntries && provenanceEntries.length > 0) {
+    return {
+      artifact_id: ledger.artifact_id,
+      ...(ledger.source_count !== undefined ? { source_count: ledger.source_count } : {}),
+      ...(ledger.conflict_count !== undefined ? { conflict_count: ledger.conflict_count } : {}),
+      entries: provenanceEntries.map((entry) => ({
+        entry_id: entry.entry_id,
+        tag: entry.tag,
+        text: entry.text,
+        status: entry.status,
+        ...(entry.recorded_at ? { recorded_at: entry.recorded_at } : {}),
+        ...(entry.evidence_ids ? { evidence_ids: entry.evidence_ids } : {}),
+      })),
+      ...(ledger.note ? { note: ledger.note } : {}),
+    };
+  }
+  return {
+    artifact_id: ledger.artifact_id,
+    entries: ledger.entries.map((entry) => ({
+      entry_id: entry.entry_id,
+      tag: entry.label,
+      text: entry.detail,
+      status: "ok",
+      recorded_at: entry.recorded_at,
+      amount_display: entry.amount_display,
+    })),
+  };
+}
+
+function mapSnapshotBook(book: BookArtifactView | null): InspectorBookData | null {
+  if (!book) {
+    return null;
+  }
+  return {
+    artifact_id: book.artifact_id,
+    as_of: book.as_of,
+    positions: book.positions,
+    totals: book.totals,
+    warnings: book.warnings,
+    ...(book.cap_status ? { cap_status: book.cap_status } : {}),
+    ...(book.target_mix_display ? { target_mix_display: book.target_mix_display } : {}),
+  };
+}
+
+function mapEvidenceVisibility(
+  visibility: string | undefined,
+): InspectorEvidenceItem["visibility"] {
+  switch (visibility) {
+    case "owner_private":
+    case "private":
+      return "private";
+    case "room_shared":
+    case "shared":
+      return "shared";
+    case "restricted":
+      return "restricted";
+    case "deleted":
+      return "deleted";
+    default:
+      return undefined;
+  }
+}
+
+function mapSnapshotEvidence(
+  deskSnapshot: NightWireWorkspaceSnapshot | null,
+): readonly InspectorEvidenceItem[] {
+  if (!deskSnapshot) {
+    return [];
+  }
+  return deskSnapshot.evidence.map((item) => {
+    const raw = item as unknown as Record<string, unknown>;
+    const mappedVisibility = mapEvidenceVisibility(
+      typeof raw.visibility === "string" ? raw.visibility : undefined,
+    );
+    return {
+      evidence_id: item.evidence_id,
+      room_id: item.room_id,
+      source_name: item.source_name,
+      source_kind: item.source_kind,
+      title: item.title,
+      locator: item.locator,
+      excerpt: item.excerpt,
+      observation_time: item.observation_time,
+      retrieved_at: item.retrieved_at,
+      ...(mappedVisibility ? { visibility: mappedVisibility } : {}),
+      ...(typeof raw.redacted_reason === "string" || raw.redacted_reason === null
+        ? { redaction_reason: raw.redacted_reason as string | null }
+        : {}),
+      ...(typeof raw.conflict_group_id === "string" || raw.conflict_group_id === null
+        ? { conflict_group_id: raw.conflict_group_id as string | null }
+        : {}),
+    };
+  });
+}
+
+function mapSnapshotPins(
+  deskSnapshot: NightWireWorkspaceSnapshot | null,
+): readonly WorkspaceRoomPin[] {
+  const rawPins = (
+    deskSnapshot as unknown as { readonly pins?: WorkspaceRoomPin[] } | null
+  )?.pins;
+  if (!deskSnapshot || !rawPins) {
+    return [];
+  }
+  return rawPins.map((pin) => ({
+    pin_id: pin.pin_id,
+    room_id: pin.room_id,
+    scope: pin.scope,
+    target_kind: pin.target_kind,
+    target_id: pin.target_id,
+    target_seq: pin.target_seq,
+    revision: pin.revision,
+    label: pin.label ?? null,
+    created_by_principal_id: pin.created_by_principal_id,
+    created_at: pin.created_at,
+    summary_pill: pin.summary_pill ?? null,
+  }));
+}
+
+function mapSnapshotStarters(
+  deskSnapshot: NightWireWorkspaceSnapshot | null,
+): readonly ComposerScenarioStarter[] {
+  if (!deskSnapshot || !deskSnapshot.starters) {
+    return [];
+  }
+  return deskSnapshot.starters.map((starter) => ({
+    starter_id: starter.starter_id,
+    label: starter.label,
+    prompt: starter.prompt,
+    ...(starter.action_mode ? { action_mode: starter.action_mode } : {}),
+  }));
+}
+
+function resolveComposerPolicy(
+  activeRoomDetail: WorkspaceActiveDetailView | null,
+  activeRoomProfile: "night_wire" | "general",
+): ComposerPolicy {
+  if (activeRoomDetail) {
+    return {
+      room_kind: activeRoomDetail.policy.room_kind,
+      room_status: activeRoomDetail.policy.room_status,
+      reply_policy: activeRoomDetail.policy.reply_policy,
+      execution_limits: activeRoomDetail.policy.execution_limits,
+      policy_revision: activeRoomDetail.policy.policy_revision,
+      roster_revision: activeRoomDetail.policy.roster_revision,
+    };
+  }
+  return {
+    room_kind: "persistent",
+    room_status: "active",
+    reply_policy: {
+      mode: activeRoomProfile === "night_wire" ? "coordinator_opt_in" : "explicit_only",
+      allow_broadcast: true,
+      allow_handoffs: true,
+      coordinator_principal_id: null,
+    },
+    execution_limits: {
+      max_bot_replies_per_message: 5,
+    },
+    policy_revision: 1,
+    roster_revision: 1,
+  };
+}
+
+function createFallbackRoomDescriptor(
+  roomId: string,
+  room: NonNullable<LastRoomState["snapshot"]>["room"],
+): FallbackRoomDescriptor {
+  return {
+    room_id: roomId,
+    title: room.title,
+    profile: room.profile === "general" ? "general" : "night_wire",
+    revision: room.revision,
+    owner_principal_id: room.owner_principal_id,
+  };
+}
+
+function createPromotionTarget(
+  roomId: string,
+  matched: WorkspaceRoomEntryView | undefined,
+): RoomPromotionTarget {
+  return {
+    room_id: roomId,
+    title: matched?.title ?? roomId,
+    revision: matched ? Number(matched.revision) : 1,
+    expires_at: matched?.expires_at ?? null,
+  };
+}
+
+function buildRailRoomList(
+  rooms: readonly WorkspaceRoomEntryView[],
+  fallbackRoom: FallbackRoomDescriptor,
+): readonly RailRoomSummary[] {
+  if (rooms.length > 0) {
+    return rooms.map((room) => ({
+      room_id: room.room_id,
+      title: room.title,
+      role: room.role,
+      ...(room.room_role ? { room_role: room.room_role } : {}),
+      ...(room.room_kind ? { room_kind: room.room_kind } : {}),
+      ...(room.room_status ? { room_status: room.room_status } : {}),
+      ...(room.unread_counts ? { unread_counts: room.unread_counts } : {}),
+    }));
+  }
+  return [
+    {
+      room_id: fallbackRoom.room_id,
+      title: fallbackRoom.title,
+      role: "owner",
+      room_role: "owner",
+      room_kind: "persistent",
+      room_status: "active",
+    },
+  ];
+}
+
+function buildDeskRailRooms(
+  rooms: readonly WorkspaceRoomEntryView[],
+  unreadByRoomId: Readonly<Record<string, RailUnreadCounts>>,
+  hasUnsentDraftByRoomId: Readonly<Record<string, boolean>>,
+  fallbackRoom: FallbackRoomDescriptor,
+): readonly DeskRailRoomSummary[] {
+  if (rooms.length > 0) {
+    return rooms.map((room) => {
+      const unread = unreadByRoomId[room.room_id] ?? room.unread_counts;
+      const unreadTotal = unread
+        ? unread.unread_replies + unread.unread_mentions + unread.unread_approvals
+        : 0;
+      return {
+        room_id: room.room_id,
+        title: room.title,
+        profile: room.profile,
+        room_kind: room.room_kind,
+        room_status: room.room_status,
+        unread_count: unreadTotal,
+        has_draft: Boolean(hasUnsentDraftByRoomId[room.room_id]),
+      };
+    });
+  }
+  return [
+    {
+      room_id: fallbackRoom.room_id,
+      title: fallbackRoom.title,
+      profile: fallbackRoom.profile,
+      room_kind: "persistent",
+      room_status: "active",
+    },
+  ];
+}
+
+interface RoomsWorkspaceRoomViewProps extends SharedRoomsBridgeProps, SharedRuntimeBridgeProps {
+  readonly productName: string;
+  readonly activeRoomId: string;
+  readonly principalId?: string | null;
+  readonly deskSnapshot: NightWireWorkspaceSnapshot | null;
+  readonly deskSession: NightWireWorkspaceSession | null;
+  readonly currentBriefing: WireBriefingArtifact | null;
+  readonly briefingVersions: readonly WireBriefingArtifact[];
+  readonly currentVerdict: WireVerdictArtifact | null;
+  readonly currentLedger: LedgerArtifactView | null;
+  readonly currentBook: BookArtifactView | null;
+  readonly streamStatus: WorkspaceStreamStatus;
+  readonly onRefreshDesk: () => Promise<unknown>;
+  readonly fallbackRoom: FallbackRoomDescriptor;
+  readonly baseUrl?: string;
+  readonly privacyTrigger?: MastheadPrivacyTriggerProps;
+  readonly onOpenCreateRoom: () => void;
+  readonly onOpenPromoteRoom: (roomId: string) => void;
+  readonly onOpenInvite: () => void;
+  readonly onActiveRoomChange?: (context: ActiveRoomContext) => void;
+}
+
+function RoomsWorkspaceRoomView({
+  productName,
+  activeRoomId,
+  principalId,
+  rooms,
+  activeRoomDetail,
+  activeMembers,
+  activeDraftBody,
+  activeReadingPosition,
+  activePresence,
+  unreadByRoomId,
+  hasUnsentDraftByRoomId,
+  onSelectRoom,
+  onUpdateDraftBody,
+  onClearDraft,
+  onSaveReadingPosition,
+  onAdvanceReadState,
+  bots,
+  activeRuns,
+  receipts,
+  approvals,
+  busyRunIds,
+  cancelConflictByRunId,
+  onDecideApproval,
+  onRefreshApprovals,
+  onCancelRun,
+  onRefreshRuntimeState,
+  deskSnapshot: rawDeskSnapshot,
+  deskSession,
+  currentBriefing,
+  briefingVersions,
+  currentVerdict,
+  currentLedger,
+  currentBook,
+  streamStatus,
+  onRefreshDesk,
+  fallbackRoom,
+  baseUrl,
+  privacyTrigger,
+  onOpenCreateRoom,
+  onOpenPromoteRoom,
+  onOpenInvite,
+  onActiveRoomChange,
+}: RoomsWorkspaceRoomViewProps) {
+  const activeSummary = rooms.find((room) => room.room_id === activeRoomId) ?? null;
+  const activeDetail =
+    activeRoomDetail?.room.room_id === activeRoomId ? activeRoomDetail : null;
+  const deskSnapshot = rawDeskSnapshot?.room.room_id === activeRoomId ? rawDeskSnapshot : null;
+
+  const activeRoomTitle =
+    activeDetail?.room.title ??
+    deskSnapshot?.room.title ??
+    activeSummary?.title ??
+    fallbackRoom.title;
+  const activeRoomProfile: "night_wire" | "general" =
+    activeDetail?.room.profile ??
+    deskSnapshot?.room.profile ??
+    activeSummary?.profile ??
+    fallbackRoom.profile;
+  const activeRoomKind =
+    activeDetail?.policy.room_kind ?? activeSummary?.room_kind ?? "persistent";
+  const activeRoomStatus =
+    activeDetail?.policy.room_status ?? activeSummary?.room_status ?? "active";
+  const activeRoomRevision = Number(
+    deskSnapshot?.room.revision ??
+      activeDetail?.room.revision ??
+      activeSummary?.revision ??
+      fallbackRoom.revision,
+  );
+  const activeRoomExpiresAt =
+    activeDetail?.policy.expires_at ?? activeSummary?.expires_at ?? null;
+  const activePrincipalId =
+    deskSession?.principal.principal_id ?? principalId ?? null;
+
+  useEffect(() => {
+    onActiveRoomChange?.({
+      roomId: activeRoomId,
+      roomTitle: activeRoomTitle,
+      roomRevision: activeRoomRevision,
+      roomExpiresAt: activeRoomExpiresAt,
+      principalId: activePrincipalId,
+    });
+  }, [
+    activePrincipalId,
+    activeRoomExpiresAt,
+    activeRoomId,
+    activeRoomRevision,
+    activeRoomTitle,
+    onActiveRoomChange,
+  ]);
+
+  const railRooms = buildRailRoomList(rooms, fallbackRoom);
+  const members = mapSnapshotMembers(deskSnapshot, activeMembers);
+  const contributions = mapSnapshotContributions(deskSnapshot);
+  const turns = mapSnapshotTurns(deskSnapshot);
+  const briefing = mapSnapshotBriefing(currentBriefing);
+  const verdict = mapSnapshotVerdict(currentVerdict);
+  const ledger = mapSnapshotLedger(currentLedger);
+  const book = mapSnapshotBook(currentBook);
+  const pins = mapSnapshotPins(deskSnapshot);
+  const starters = mapSnapshotStarters(deskSnapshot);
+  const evidence = mapSnapshotEvidence(deskSnapshot);
+  const composerPolicy = resolveComposerPolicy(activeDetail, activeRoomProfile);
+
+  const briefingsById: Record<string, InspectorBriefingData> = {};
+  for (const item of briefingVersions) {
+    const mapped = mapSnapshotBriefing(item);
+    if (mapped) {
+      briefingsById[mapped.artifact_id] = mapped;
+    }
+  }
+
+  const approvalsById: Record<string, CardApprovalRequestSummary> = {};
+  for (const approval of approvals) {
+    approvalsById[approval.approval_id] = approval;
+  }
+
+  return (
+    <RoomsWorkspaceLayout
+      productName={productName}
+      rooms={railRooms}
+      activeRoomId={activeRoomId}
+      activeRoomTitle={activeRoomTitle}
+      activeRoomProfile={activeRoomProfile}
+      activeRoomKind={activeRoomKind}
+      activeRoomStatus={activeRoomStatus}
+      activeRoomMode={deskSnapshot?.mode ?? "synthetic"}
+      unreadByRoomId={unreadByRoomId}
+      hasUnsentDraftByRoomId={hasUnsentDraftByRoomId}
+      members={members}
+      presence={activePresence}
+      contributions={contributions}
+      turns={turns}
+      briefing={briefing}
+      briefingsById={briefingsById}
+      verdict={verdict}
+      pins={pins}
+      approvalsById={approvalsById}
+      evidence={evidence}
+      ledger={ledger}
+      book={book}
+      toolReceipts={receipts}
+      bots={bots}
+      activeRuns={activeRuns}
+      busyRunIds={busyRunIds}
+      cancelConflictByRunId={cancelConflictByRunId}
+      onCancelRun={(runId, expectedRevision) =>
+        onCancelRun(
+          runId,
+          expectedRevision !== undefined ? { expected_revision: expectedRevision } : undefined,
+        )
+      }
+      onRefreshRuntimeState={onRefreshRuntimeState}
+      onDecideApproval={onDecideApproval}
+      onRefreshApproval={onRefreshApprovals}
+      composerPolicy={composerPolicy}
+      composerStarters={starters}
+      composerBaseUrl={baseUrl}
+      draftValue={activeDraftBody}
+      onDraftChange={(roomId, body) => onUpdateDraftBody(roomId, { body })}
+      onMessageSent={() => {
+        void onClearDraft(activeRoomId).catch(() => undefined);
+        void onRefreshDesk().catch(() => undefined);
+      }}
+      readingPosition={activeReadingPosition}
+      onSaveReadingPosition={onSaveReadingPosition}
+      onAdvanceReadState={(roomId, seq, options) =>
+        onAdvanceReadState(roomId, seq, options).then(() => undefined)
+      }
+      streamStatus={streamStatus}
+      privacyTrigger={privacyTrigger}
+      dualModeRail={true}
+      onSelectRoom={onSelectRoom}
+      onOpenCreateRoom={onOpenCreateRoom}
+      onOpenPromoteRoom={onOpenPromoteRoom}
+      onOpenInvite={onOpenInvite}
+    />
+  );
+}
+
+interface RoomsWorkspaceRoomHostProps extends SharedRoomsBridgeProps, SharedRuntimeBridgeProps {
+  readonly productName: string;
+  readonly activeRoomId: string;
+  readonly principalId?: string | null;
+  readonly initialSnapshot: NightWireWorkspaceSnapshot | null;
+  readonly fallbackRoom: FallbackRoomDescriptor;
+  readonly nightWireOptions?: NightWireAppOptions;
+  readonly privacyTrigger?: MastheadPrivacyTriggerProps;
+  readonly onOpenCreateRoom: () => void;
+  readonly onOpenPromoteRoom: (roomId: string) => void;
+  readonly onOpenInvite: () => void;
+  readonly onActiveRoomChange?: (context: ActiveRoomContext) => void;
+  readonly onAuthorizationLost?: (reason: AppAuthorizationLossReason) => void;
+}
+
+function RoomsWorkspaceRoomHost(props: RoomsWorkspaceRoomHostProps) {
+  const desk = useNightWireDesk({
+    roomId: props.activeRoomId,
+    principalId: props.principalId,
+    baseUrl: props.nightWireOptions?.baseUrl,
+    initialSnapshot: props.initialSnapshot as Parameters<typeof useNightWireDesk>[0]["initialSnapshot"],
+    initialSession: props.nightWireOptions?.initialSession ?? null,
+    loadSession: props.nightWireOptions?.loadSession ?? true,
+    pollingIntervalMs: props.nightWireOptions?.pollingIntervalMs,
+    reconnectDelaysMs: props.nightWireOptions?.reconnectDelaysMs,
+    onAuthorizationLost: props.onAuthorizationLost,
+  });
+
+  return (
+    <RoomsWorkspaceRoomView
+      {...props}
+      deskSnapshot={desk.snapshot}
+      deskSession={desk.session}
+      currentBriefing={desk.currentBriefing}
+      briefingVersions={desk.briefingVersions}
+      currentVerdict={desk.currentVerdict}
+      currentLedger={desk.currentLedger}
+      currentBook={desk.currentBook}
+      streamStatus={desk.streamStatus}
+      onRefreshDesk={desk.refresh}
+      baseUrl={props.nightWireOptions?.baseUrl}
+    />
+  );
+}
+
+interface MultiRoomWorkspaceViewProps extends SharedRoomsBridgeProps, SharedRuntimeBridgeProps {
+  readonly productName: string;
+  readonly initialRoomId: string;
+  readonly initialSnapshot: NonNullable<LastRoomState["snapshot"]>;
+  readonly initialIsNightWireEnriched: boolean;
+  readonly principalId?: string | null;
+  readonly assetState?: ShellAssetState;
+  readonly nightWireOptions?: NightWireAppOptions;
+  readonly privacyTrigger?: MastheadPrivacyTriggerProps;
+  readonly onActiveRoomChange?: (context: ActiveRoomContext) => void;
+  readonly onPendingApprovalCountChange?: (count: number) => void;
+  readonly onAuthorizationLost?: (reason: AppAuthorizationLossReason) => void;
+}
+
+function MultiRoomWorkspaceView({
+  productName,
+  initialRoomId,
+  initialSnapshot,
+  initialIsNightWireEnriched,
+  principalId,
+  rooms,
+  activeRoomId,
+  activeRoomDetail,
+  activeMembers,
+  activeDraftBody,
+  activeReadingPosition,
+  activePresence,
+  unreadByRoomId,
+  hasUnsentDraftByRoomId,
+  onSelectRoom,
+  onUpdateDraftBody,
+  onClearDraft,
+  onSaveReadingPosition,
+  onAdvanceReadState,
+  onCreateRoom,
+  onPromoteRoom,
+  onCreateInvitation,
+  bots,
+  activeRuns,
+  receipts,
+  approvals,
+  pendingApprovalCount,
+  busyRunIds,
+  cancelConflictByRunId,
+  onDecideApproval,
+  onRefreshApprovals,
+  onCancelRun,
+  onRefreshRuntimeState,
+  assetState,
+  nightWireOptions,
+  privacyTrigger,
+  onActiveRoomChange,
+  onPendingApprovalCountChange,
+  onAuthorizationLost,
+}: MultiRoomWorkspaceViewProps) {
+  const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  const [createDialogMode, setCreateDialogMode] = useState<"create" | "promote">("create");
+  const [promotionTarget, setPromotionTarget] = useState<RoomPromotionTarget | null>(null);
+  const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
+  const [dialogSubmitting, setDialogSubmitting] = useState(false);
+  const [dialogError, setDialogError] = useState<string | null>(null);
+
+  const effectiveActiveRoomId = activeRoomId ?? initialRoomId;
+  const activeSummary = rooms.find((room) => room.room_id === effectiveActiveRoomId) ?? null;
+  const activeDetail =
+    activeRoomDetail?.room.room_id === effectiveActiveRoomId ? activeRoomDetail : null;
+
+  const fallbackRoom = createFallbackRoomDescriptor(initialRoomId, initialSnapshot.room);
+
+  const activeProfile: "night_wire" | "general" =
+    activeDetail?.room.profile ??
+    activeSummary?.profile ??
+    (effectiveActiveRoomId === initialRoomId ? fallbackRoom.profile : "general");
+
+  const isSameInitialRoom = effectiveActiveRoomId === initialRoomId;
+  const useNightWireDeskLayout =
+    activeProfile === "night_wire" && (isSameInitialRoom ? initialIsNightWireEnriched : true);
+  const useBaselineFallbackShell =
+    activeProfile === "night_wire" && isSameInitialRoom && !initialIsNightWireEnriched;
+
+  useEffect(() => {
+    onPendingApprovalCountChange?.(pendingApprovalCount);
+  }, [onPendingApprovalCountChange, pendingApprovalCount]);
+
+  useEffect(() => {
+    if (!useBaselineFallbackShell) {
+      return;
+    }
+    onActiveRoomChange?.({
+      roomId: initialRoomId,
+      roomTitle: initialSnapshot.room.title,
+      roomRevision: initialSnapshot.room.revision,
+      roomExpiresAt: null,
+      principalId: principalId ?? null,
+    });
+  }, [
+    initialRoomId,
+    initialSnapshot.room.revision,
+    initialSnapshot.room.title,
+    onActiveRoomChange,
+    principalId,
+    useBaselineFallbackShell,
+  ]);
+
+  const handleOpenCreateRoom = () => {
+    setDialogError(null);
+    setPromotionTarget(null);
+    setCreateDialogMode("create");
+    setCreateDialogOpen(true);
+  };
+
+  const handleOpenPromoteRoom = (roomId: string) => {
+    const matched = rooms.find((room) => room.room_id === roomId);
+    setDialogError(null);
+    setPromotionTarget(createPromotionTarget(roomId, matched));
+    setCreateDialogMode("promote");
+    setCreateDialogOpen(true);
+  };
+
+  const handleCreateRoomSubmit = async (request: RoomCreatePayload) => {
+    setDialogSubmitting(true);
+    setDialogError(null);
+    try {
+      const created = await onCreateRoom(request);
+      setCreateDialogOpen(false);
+      onSelectRoom(created.room.room_id);
+    } catch (error) {
+      setDialogError(error instanceof Error ? error.message : "Could not create room.");
+    } finally {
+      setDialogSubmitting(false);
+    }
+  };
+
+  const handlePromoteRoomSubmit = async (roomId: string, request: RoomPromotePayload) => {
+    setDialogSubmitting(true);
+    setDialogError(null);
+    try {
+      await onPromoteRoom(roomId, request);
+      setCreateDialogOpen(false);
+    } catch (error) {
+      setDialogError(error instanceof Error ? error.message : "Could not promote room.");
+    } finally {
+      setDialogSubmitting(false);
+    }
+  };
+
+  const handleCreateInvitation = async (request: InviteCreatePayload) => {
+    setDialogSubmitting(true);
+    setDialogError(null);
+    try {
+      await onCreateInvitation(effectiveActiveRoomId, request);
+      setInviteDialogOpen(false);
+    } catch (error) {
+      setDialogError(error instanceof Error ? error.message : "Could not send invitation.");
+    } finally {
+      setDialogSubmitting(false);
+    }
+  };
+
+  const deskRailRooms = buildDeskRailRooms(
+    rooms,
+    unreadByRoomId,
+    hasUnsentDraftByRoomId,
+    fallbackRoom,
+  );
+
+  return (
+    <>
+      {useBaselineFallbackShell ? (
+        <NightWireShell
+          productName={productName}
+          state={{
+            status: "ready",
+            roomId: initialRoomId,
+            snapshot: initialSnapshot,
+            notice: null,
+          }}
+          assetState={assetState}
+          privacyTrigger={privacyTrigger}
+        />
+      ) : useNightWireDeskLayout ? (
+        <NightWireWorkspace
+          productName={productName}
+          roomId={effectiveActiveRoomId}
+          principalId={principalId}
+          initialSnapshot={
+            isSameInitialRoom && isNightWireWorkspaceSnapshot(initialSnapshot, initialRoomId)
+              ? initialSnapshot
+              : null
+          }
+          assetState={assetState}
+          privacyTrigger={privacyTrigger}
+          rooms={deskRailRooms}
+          onSelectRoom={onSelectRoom}
+          onOpenCreateRoom={handleOpenCreateRoom}
+          bots={bots}
+          activeRuns={activeRuns}
+          busyRunIds={busyRunIds}
+          cancelConflictByRunId={cancelConflictByRunId}
+          onCancelRun={(runId, expectedRevision) =>
+            onCancelRun(
+              runId,
+              expectedRevision !== undefined ? { expected_revision: expectedRevision } : undefined,
+            )
+          }
+          onRefreshRuntimeState={onRefreshRuntimeState}
+          onActiveRoomChange={onActiveRoomChange}
+          onAuthorizationLost={onAuthorizationLost}
+          baseUrl={nightWireOptions?.baseUrl}
+          initialSession={nightWireOptions?.initialSession}
+          loadSession={nightWireOptions?.loadSession ?? true}
+          pollingIntervalMs={nightWireOptions?.pollingIntervalMs}
+          reconnectDelaysMs={nightWireOptions?.reconnectDelaysMs}
+          panelErrors={nightWireOptions?.panelErrors}
+          retryingPanels={nightWireOptions?.retryingPanels}
+          onRetryPanel={nightWireOptions?.onRetryPanel}
+        />
+      ) : (
+        <RoomsWorkspaceRoomHost
+          productName={productName}
+          activeRoomId={effectiveActiveRoomId}
+          principalId={principalId}
+          initialSnapshot={
+            isSameInitialRoom && isNightWireWorkspaceSnapshot(initialSnapshot, initialRoomId)
+              ? initialSnapshot
+              : null
+          }
+          rooms={rooms}
+          activeRoomDetail={activeRoomDetail}
+          activeMembers={activeMembers}
+          activeDraftBody={activeDraftBody}
+          activeReadingPosition={activeReadingPosition}
+          activePresence={activePresence}
+          unreadByRoomId={unreadByRoomId}
+          hasUnsentDraftByRoomId={hasUnsentDraftByRoomId}
+          onSelectRoom={onSelectRoom}
+          onUpdateDraftBody={onUpdateDraftBody}
+          onClearDraft={onClearDraft}
+          onSaveReadingPosition={onSaveReadingPosition}
+          onAdvanceReadState={onAdvanceReadState}
+          onCreateRoom={onCreateRoom}
+          onPromoteRoom={onPromoteRoom}
+          onCreateInvitation={onCreateInvitation}
+          bots={bots}
+          activeRuns={activeRuns}
+          receipts={receipts}
+          approvals={approvals}
+          pendingApprovalCount={pendingApprovalCount}
+          busyRunIds={busyRunIds}
+          cancelConflictByRunId={cancelConflictByRunId}
+          onDecideApproval={onDecideApproval}
+          onRefreshApprovals={onRefreshApprovals}
+          onCancelRun={onCancelRun}
+          onRefreshRuntimeState={onRefreshRuntimeState}
+          fallbackRoom={fallbackRoom}
+          nightWireOptions={nightWireOptions}
+          privacyTrigger={privacyTrigger}
+          onOpenCreateRoom={handleOpenCreateRoom}
+          onOpenPromoteRoom={handleOpenPromoteRoom}
+          onOpenInvite={() => {
+            setDialogError(null);
+            setInviteDialogOpen(true);
+          }}
+          onActiveRoomChange={onActiveRoomChange}
+          onAuthorizationLost={onAuthorizationLost}
+        />
+      )}
+
+      <RoomCreateDialog
+        open={createDialogOpen}
+        mode={createDialogMode}
+        promotionTarget={promotionTarget}
+        submitting={dialogSubmitting}
+        error={dialogError}
+        onClose={() => setCreateDialogOpen(false)}
+        onCreateRoom={handleCreateRoomSubmit}
+        onPromoteRoom={handlePromoteRoomSubmit}
+      />
+
+      <RoomInviteDialog
+        open={inviteDialogOpen}
+        mode="create"
+        roomTitle={activeDetail?.room.title ?? activeSummary?.title ?? fallbackRoom.title}
+        rosterRevision={activeDetail?.policy.roster_revision ?? 1}
+        submitting={dialogSubmitting}
+        error={dialogError}
+        onClose={() => setInviteDialogOpen(false)}
+        onCreateInvitation={handleCreateInvitation}
+      />
+    </>
+  );
+}
+
+interface MultiRoomRuntimeHostProps extends SharedRoomsBridgeProps {
+  readonly productName: string;
+  readonly initialRoomId: string;
+  readonly initialSnapshot: NonNullable<LastRoomState["snapshot"]>;
+  readonly initialIsNightWireEnriched: boolean;
+  readonly principalId?: string | null;
+  readonly assetState?: ShellAssetState;
+  readonly nightWireOptions?: NightWireAppOptions;
+  readonly privacyTrigger?: MastheadPrivacyTriggerProps;
+  readonly onActiveRoomChange?: (context: ActiveRoomContext) => void;
+  readonly onPendingApprovalCountChange?: (count: number) => void;
+  readonly onAuthorizationLost?: (reason: AppAuthorizationLossReason) => void;
+}
+
+function MultiRoomRuntimeHost(props: MultiRoomRuntimeHostProps) {
+  const activeRoomId = props.activeRoomId ?? props.initialRoomId;
+  const activeSummary = props.rooms.find((room) => room.room_id === activeRoomId);
+  const activeProfile =
+    props.activeRoomDetail?.room.profile ??
+    activeSummary?.profile ??
+    (activeRoomId === props.initialRoomId ? props.initialSnapshot.room.profile : "general");
+  const useRoomsStream = activeProfile === "general";
+
+  const runtimeState = useRuntimeControls({
+    roomId: activeRoomId,
+    baseUrl: props.nightWireOptions?.baseUrl,
+    autoLoad: true,
+    autoConnectStream: useRoomsStream,
+    onAuthorizationLost: props.onAuthorizationLost,
+  });
+
+  return (
+    <MultiRoomWorkspaceView
+      {...props}
+      bots={runtimeState.bots}
+      activeRuns={runtimeState.runs}
+      receipts={runtimeState.receipts}
+      approvals={runtimeState.approvals}
+      pendingApprovalCount={runtimeState.pendingApprovalCount}
+      busyRunIds={runtimeState.busyRunIds}
+      cancelConflictByRunId={runtimeState.conflictByRunId}
+      onDecideApproval={runtimeState.decideApproval}
+      onRefreshApprovals={runtimeState.refreshApprovals}
+      onCancelRun={runtimeState.cancelRun}
+      onRefreshRuntimeState={runtimeState.refresh}
+    />
+  );
+}
+
+interface MultiRoomWorkspaceHostProps {
+  readonly productName: string;
+  readonly initialRoomId: string;
+  readonly initialSnapshot: NonNullable<LastRoomState["snapshot"]>;
+  readonly initialIsNightWireEnriched: boolean;
+  readonly principalId?: string | null;
+  readonly resolvedPrincipalId: string | null;
+  readonly sessionPrincipalId: string | null;
+  readonly assetState?: ShellAssetState;
+  readonly nightWireOptions?: NightWireAppOptions;
+  readonly privacyTrigger?: MastheadPrivacyTriggerProps;
+  readonly onActiveRoomChange?: (context: ActiveRoomContext) => void;
+  readonly onPendingApprovalCountChange?: (count: number) => void;
+  readonly onAuthorizationLost?: (reason: AppAuthorizationLossReason) => void;
+}
+
+function MultiRoomWorkspaceHost({
+  productName,
+  initialRoomId,
+  initialSnapshot,
+  initialIsNightWireEnriched,
+  principalId,
+  resolvedPrincipalId,
+  sessionPrincipalId,
+  assetState,
+  nightWireOptions,
+  privacyTrigger,
+  onActiveRoomChange,
+  onPendingApprovalCountChange,
+  onAuthorizationLost,
+}: MultiRoomWorkspaceHostProps) {
+  const roomsPrincipalId =
+    principalId === null
+      ? null
+      : (principalId ??
+        nightWireOptions?.initialSession?.principal.principal_id ??
+        resolvedPrincipalId ??
+        sessionPrincipalId ??
+        null);
+  const deskPrincipalId: string | null | undefined =
+    principalId === null ? null : (roomsPrincipalId ?? undefined);
+
+  const roomsState = useRoomsWorkspace({
+    principalId: roomsPrincipalId,
+    baseUrl: nightWireOptions?.baseUrl,
+    initialActiveRoomId: initialRoomId,
+    autoLoad: true,
+    onAuthorizationLost,
+  });
+
+  return (
+    <MultiRoomRuntimeHost
+      productName={productName}
+      initialRoomId={initialRoomId}
+      initialSnapshot={initialSnapshot}
+      initialIsNightWireEnriched={initialIsNightWireEnriched}
+      principalId={deskPrincipalId}
+      rooms={roomsState.rooms}
+      activeRoomId={roomsState.activeRoomId}
+      activeRoomDetail={roomsState.activeRoomDetail}
+      activeMembers={roomsState.activeMembers}
+      activeDraftBody={roomsState.activeDraft.body}
+      activeReadingPosition={roomsState.activeReadingPosition}
+      activePresence={roomsState.activePresence}
+      unreadByRoomId={roomsState.unreadByRoomId}
+      hasUnsentDraftByRoomId={roomsState.hasUnsentDraftByRoomId}
+      onSelectRoom={roomsState.selectRoom}
+      onUpdateDraftBody={roomsState.updateDraft}
+      onClearDraft={roomsState.clearDraft}
+      onSaveReadingPosition={roomsState.saveReadingPosition}
+      onAdvanceReadState={roomsState.advanceReadState}
+      onCreateRoom={roomsState.createRoom}
+      onPromoteRoom={roomsState.promoteRoom}
+      onCreateInvitation={roomsState.createInvitation}
+      assetState={assetState}
+      nightWireOptions={nightWireOptions}
+      privacyTrigger={privacyTrigger}
+      onActiveRoomChange={onActiveRoomChange}
+      onPendingApprovalCountChange={onPendingApprovalCountChange}
+      onAuthorizationLost={onAuthorizationLost}
+    />
+  );
+}
+
+interface MultiRoomPrincipalResolverProps {
+  readonly productName: string;
+  readonly initialRoomId: string;
+  readonly initialSnapshot: NonNullable<LastRoomState["snapshot"]>;
+  readonly initialIsNightWireEnriched: boolean;
+  readonly principalId?: string | null;
+  readonly resolvedPrincipalId: string | null;
+  readonly assetState?: ShellAssetState;
+  readonly nightWireOptions?: NightWireAppOptions;
+  readonly privacyTrigger?: MastheadPrivacyTriggerProps;
+  readonly onActiveRoomChange?: (context: ActiveRoomContext) => void;
+  readonly onPendingApprovalCountChange?: (count: number) => void;
+  readonly onAuthorizationLost?: (reason: AppAuthorizationLossReason) => void;
+}
+
+function MultiRoomPrincipalResolver({
+  productName,
+  initialRoomId,
+  initialSnapshot,
+  initialIsNightWireEnriched,
+  principalId,
+  resolvedPrincipalId,
+  assetState,
+  nightWireOptions,
+  privacyTrigger,
+  onActiveRoomChange,
+  onPendingApprovalCountChange,
+  onAuthorizationLost,
+}: MultiRoomPrincipalResolverProps) {
+  const [sessionPrincipalId, setSessionPrincipalId] = useState<string | null>(null);
+
+  const handleActiveRoomChange = useCallback(
+    (context: ActiveRoomContext) => {
+      if (context.principalId !== null) {
+        setSessionPrincipalId((current) =>
+          current === context.principalId ? current : context.principalId,
+        );
+      }
+      onActiveRoomChange?.(context);
+    },
+    [onActiveRoomChange],
+  );
+
+  return (
+    <MultiRoomWorkspaceHost
+      productName={productName}
+      initialRoomId={initialRoomId}
+      initialSnapshot={initialSnapshot}
+      initialIsNightWireEnriched={initialIsNightWireEnriched}
+      principalId={principalId}
+      resolvedPrincipalId={resolvedPrincipalId}
+      sessionPrincipalId={sessionPrincipalId}
+      assetState={assetState}
+      nightWireOptions={nightWireOptions}
+      privacyTrigger={privacyTrigger}
+      onActiveRoomChange={handleActiveRoomChange}
+      onPendingApprovalCountChange={onPendingApprovalCountChange}
+      onAuthorizationLost={onAuthorizationLost}
+    />
+  );
+}
+
 export function TerminalQAppView({
   productName,
   state,
   assetState,
   nightWireOptions,
+  enableMultiRoom = false,
+  principalId,
+  resolvedPrincipalId = null,
+  privacyTrigger,
+  onActiveRoomChange,
+  onPendingApprovalCountChange,
+  onAuthorizationLost,
 }: TerminalQAppViewProps) {
-  if (state.status === "ready" && isNightWireWorkspaceSnapshot(state.snapshot, state.roomId)) {
-    return (
-      <NightWireWorkspace
-        productName={productName}
-        roomId={state.roomId}
-        initialSnapshot={state.snapshot}
-        assetState={assetState}
-        baseUrl={nightWireOptions?.baseUrl}
-        initialSession={nightWireOptions?.initialSession}
-        loadSession={nightWireOptions?.loadSession ?? true}
-        pollingIntervalMs={nightWireOptions?.pollingIntervalMs}
-        reconnectDelaysMs={nightWireOptions?.reconnectDelaysMs}
-        panelErrors={nightWireOptions?.panelErrors}
-        retryingPanels={nightWireOptions?.retryingPanels}
-        onRetryPanel={nightWireOptions?.onRetryPanel}
-      />
-    );
+  if (state.status === "ready") {
+    if (enableMultiRoom) {
+      const isEnriched = isNightWireWorkspaceSnapshot(state.snapshot, state.roomId);
+      return (
+        <MultiRoomPrincipalResolver
+          productName={productName}
+          initialRoomId={state.roomId}
+          initialSnapshot={state.snapshot}
+          initialIsNightWireEnriched={isEnriched}
+          principalId={principalId}
+          resolvedPrincipalId={resolvedPrincipalId}
+          assetState={assetState}
+          nightWireOptions={nightWireOptions}
+          privacyTrigger={privacyTrigger}
+          onActiveRoomChange={onActiveRoomChange}
+          onPendingApprovalCountChange={onPendingApprovalCountChange}
+          onAuthorizationLost={onAuthorizationLost}
+        />
+      );
+    }
+
+    if (isNightWireWorkspaceSnapshot(state.snapshot, state.roomId)) {
+      return (
+        <NightWireWorkspace
+          productName={productName}
+          roomId={state.roomId}
+          principalId={principalId}
+          initialSnapshot={state.snapshot}
+          assetState={assetState}
+          privacyTrigger={privacyTrigger}
+          onActiveRoomChange={onActiveRoomChange}
+          onAuthorizationLost={onAuthorizationLost}
+          baseUrl={nightWireOptions?.baseUrl}
+          initialSession={nightWireOptions?.initialSession}
+          loadSession={nightWireOptions?.loadSession ?? true}
+          pollingIntervalMs={nightWireOptions?.pollingIntervalMs}
+          reconnectDelaysMs={nightWireOptions?.reconnectDelaysMs}
+          panelErrors={nightWireOptions?.panelErrors}
+          retryingPanels={nightWireOptions?.retryingPanels}
+          onRetryPanel={nightWireOptions?.onRetryPanel}
+        />
+      );
+    }
   }
 
-  return <NightWireShell productName={productName} state={state} assetState={assetState} />;
+  return (
+    <NightWireShell
+      productName={productName}
+      state={state}
+      assetState={assetState}
+      privacyTrigger={privacyTrigger}
+    />
+  );
 }
 
 export interface TerminalQAppProps {
   readonly productName: string;
   readonly nightWireOptions?: NightWireAppOptions;
+  readonly enableMultiRoom?: boolean;
+  readonly principalId?: string | null;
+  readonly privacyTrigger?: MastheadPrivacyTriggerProps;
+  readonly onActiveRoomChange?: (context: ActiveRoomContext) => void;
+  readonly onPendingApprovalCountChange?: (count: number) => void;
+  readonly onAuthorizationLost?: (reason: AppAuthorizationLossReason) => void;
 }
 
-export function TerminalQApp({ productName, nightWireOptions }: TerminalQAppProps) {
-  const state = useLastRoom();
+interface TerminalQAppHostProps extends TerminalQAppProps {
+  readonly resolvedPrincipalId: string | null;
+  readonly onResolvedPrincipal: (principalId: string | null) => void;
+}
+
+function TerminalQAppHost({
+  productName,
+  nightWireOptions,
+  enableMultiRoom = false,
+  principalId,
+  resolvedPrincipalId,
+  onResolvedPrincipal,
+  privacyTrigger,
+  onActiveRoomChange,
+  onPendingApprovalCountChange,
+  onAuthorizationLost,
+}: TerminalQAppHostProps) {
+  const state = useLastRoom({
+    principalId,
+    onAuthorizationLost,
+    onResolvedPrincipal,
+  });
   const assetState = useShellAssets();
   return (
     <TerminalQAppView
@@ -193,6 +1572,24 @@ export function TerminalQApp({ productName, nightWireOptions }: TerminalQAppProp
       state={state}
       assetState={assetState}
       nightWireOptions={nightWireOptions}
+      enableMultiRoom={enableMultiRoom}
+      principalId={principalId}
+      resolvedPrincipalId={resolvedPrincipalId}
+      privacyTrigger={privacyTrigger}
+      onActiveRoomChange={onActiveRoomChange}
+      onPendingApprovalCountChange={onPendingApprovalCountChange}
+      onAuthorizationLost={onAuthorizationLost}
+    />
+  );
+}
+
+export function TerminalQApp(props: TerminalQAppProps) {
+  const [resolvedPrincipalId, setResolvedPrincipalId] = useState<string | null>(null);
+  return (
+    <TerminalQAppHost
+      {...props}
+      resolvedPrincipalId={resolvedPrincipalId}
+      onResolvedPrincipal={setResolvedPrincipalId}
     />
   );
 }
