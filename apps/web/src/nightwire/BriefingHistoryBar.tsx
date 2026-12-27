@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 
+import { RebriefDeltaTable } from "../components/RebriefComparison";
 import {
   formatWireUtcTimestamp,
   matchVerdictForBriefing,
@@ -7,6 +8,7 @@ import {
   type WireBriefingArtifact,
   type WireContribution,
   type WireEvidenceItem,
+  type WireRebriefComparisonSummary,
   type WireVerdictArtifact,
 } from "./mentions";
 
@@ -14,6 +16,7 @@ export type {
   WireBriefingArtifact,
   WireContribution,
   WireEvidenceItem,
+  WireRebriefComparisonSummary,
   WireVerdictArtifact,
 };
 
@@ -30,6 +33,14 @@ export interface BriefingHistoryBarProps {
   readonly contributions?: readonly WireContribution[];
   /** Preserved room evidence catalog for resolving historical evidence citations. */
   readonly evidence?: readonly WireEvidenceItem[];
+  /** Authoritative server-computed row-aligned v(N-1) -> vN re-brief delta comparisons. */
+  readonly rebriefComparisons?: readonly WireRebriefComparisonSummary[];
+  /** Controlled visibility of the row-aligned Δ comparison table or legacy compare drawer. */
+  readonly showDelta?: boolean;
+  /** Initial visibility of the row-aligned Δ table when a server RebriefComparisonSummary is present (defaults to true on current v2+). */
+  readonly defaultShowDelta?: boolean;
+  /** Optional callback invoked when the reader toggles the comparison view. */
+  readonly onToggleDelta?: (nextOpen: boolean) => void;
   /** Optional prefix scoping panel/button IDs. */
   readonly idPrefix?: string;
 }
@@ -42,6 +53,7 @@ export interface BriefingHistoryBarViewProps {
   readonly compareDispatchCount: number;
   readonly compareEvidenceNames: readonly string[];
   readonly compareMissingEvidenceIds: readonly string[];
+  readonly matchedComparison: WireRebriefComparisonSummary | null;
   readonly comparing: boolean;
   readonly comparePanelId: string;
   readonly onSelectBriefing: (artifactId: string) => void;
@@ -95,6 +107,40 @@ function selectCompareTarget(
   );
 }
 
+function resolveMatchedRebriefComparison(
+  activeBriefing: WireBriefingArtifact,
+  compareTarget: WireBriefingArtifact | null,
+  comparisons: readonly WireRebriefComparisonSummary[],
+): WireRebriefComparisonSummary | null {
+  if (comparisons.length === 0) {
+    return null;
+  }
+
+  if (compareTarget) {
+    const exactPair = comparisons.find(
+      (item) =>
+        (item.current_briefing_artifact_id === activeBriefing.artifact_id &&
+          item.previous_briefing_artifact_id === compareTarget.artifact_id) ||
+        (item.previous_briefing_artifact_id === activeBriefing.artifact_id &&
+          item.current_briefing_artifact_id === compareTarget.artifact_id),
+    );
+    if (exactPair) {
+      return exactPair;
+    }
+  }
+
+  const byActiveArtifact = comparisons.find(
+    (item) =>
+      item.current_briefing_artifact_id === activeBriefing.artifact_id ||
+      item.previous_briefing_artifact_id === activeBriefing.artifact_id,
+  );
+  if (byActiveArtifact) {
+    return byActiveArtifact;
+  }
+
+  return null;
+}
+
 export function BriefingHistoryBarView({
   sortedBriefings,
   activeBriefing,
@@ -103,6 +149,7 @@ export function BriefingHistoryBarView({
   compareDispatchCount,
   compareEvidenceNames,
   compareMissingEvidenceIds,
+  matchedComparison,
   comparing,
   comparePanelId,
   onSelectBriefing,
@@ -114,15 +161,40 @@ export function BriefingHistoryBarView({
     currentBriefing !== null &&
     currentBriefing.artifact_id !== activeBriefing.artifact_id;
 
+  const headerKicker = matchedComparison
+    ? `RE-BRIEF · v${matchedComparison.previous_version} PRESERVED`
+    : "Briefing history";
+
+  const compareButtonLabel = matchedComparison
+    ? comparing
+      ? `Hide Δ v${matchedComparison.previous_version} → v${matchedComparison.current_version}`
+      : `Δ diff v${matchedComparison.previous_version} → v${matchedComparison.current_version}`
+    : compareTarget
+      ? comparing
+        ? `Hide v${compareTarget.version}`
+        : `Compare v${compareTarget.version}`
+      : null;
+
   return (
     <section
-      className="nightwire-briefing-history"
+      className={
+        matchedComparison
+          ? "nightwire-briefing-history nightwire-rebrief-bar rebrief-bar"
+          : "nightwire-briefing-history"
+      }
       aria-label="Briefing version history"
       data-active-version={activeBriefing.version}
       data-active-status={activeBriefing.status}
+      data-has-delta-summary={matchedComparison ? "true" : "false"}
     >
-      <div className="nightwire-lede-versions" role="group" aria-label="Briefing versions">
-        <span className="nightwire-micro">Briefing history</span>
+      <div
+        className={
+          matchedComparison ? "nightwire-lede-versions rebrief-head" : "nightwire-lede-versions"
+        }
+        role="group"
+        aria-label="Briefing versions"
+      >
+        <span className="nightwire-micro">{headerKicker}</span>
         {sortedBriefings.map((item) => {
           const isSelected = item.artifact_id === activeBriefing.artifact_id;
           const statusTag = item.status === "current" ? "current" : "prior";
@@ -153,20 +225,43 @@ export function BriefingHistoryBarView({
           </button>
         ) : null}
 
-        {compareTarget ? (
+        {compareButtonLabel ? (
           <button
             type="button"
             className="nightwire-version-compare-btn"
             aria-expanded={comparing}
             aria-controls={comparing ? comparePanelId : undefined}
+            data-toggle-delta={matchedComparison ? "true" : undefined}
             onClick={onToggleCompare}
           >
-            {comparing ? `Hide v${compareTarget.version}` : `Compare v${compareTarget.version}`}
+            {compareButtonLabel}
           </button>
         ) : null}
       </div>
 
-      {comparing && compareTarget ? (
+      {comparing && matchedComparison ? (
+        <div
+          id={comparePanelId}
+          className="nightwire-version-compare nightwire-version-compare-delta"
+          role="region"
+          aria-label={`Re-brief delta v${matchedComparison.previous_version} to v${matchedComparison.current_version}`}
+        >
+          <RebriefDeltaTable summary={matchedComparison} />
+          {compareMissingEvidenceIds.length > 0 ? (
+            <div className="nightwire-version-compare-verdict">
+              {compareMissingEvidenceIds.map((missingId) => (
+                <span
+                  key={`missing-${missingId}`}
+                  className="nightwire-src-missing"
+                  data-missing-evidence-id={missingId}
+                >
+                  Missing source · {missingId}
+                </span>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : comparing && compareTarget ? (
         <div
           id={comparePanelId}
           className="nightwire-version-compare"
@@ -221,9 +316,9 @@ export function BriefingHistoryBarView({
 }
 
 /**
- * Exposes preserved briefing version history after mandate re-briefs (D004),
- * letting readers switch to or compare prior versions without losing historical
- * verdicts, dispatches, or evidence.
+ * Exposes preserved briefing version history after mandate re-briefs, letting
+ * readers switch between `v1`/`v2` versions cleanly and displaying the server-computed
+ * row-aligned `Δ` comparison table (`RebriefComparison`) without stacking raw old prose.
  */
 export function BriefingHistoryBar({
   briefings,
@@ -232,10 +327,12 @@ export function BriefingHistoryBar({
   verdicts = [],
   contributions = [],
   evidence = [],
+  rebriefComparisons = [],
+  showDelta,
+  defaultShowDelta = true,
+  onToggleDelta,
   idPrefix = "nightwire",
 }: BriefingHistoryBarProps) {
-  const [comparing, setComparing] = useState(false);
-
   const sortedBriefings = sortBriefingsNewestFirst(briefings);
   const hasHistory = sortedBriefings.length > 1;
   const activeBriefing = hasHistory
@@ -247,26 +344,67 @@ export function BriefingHistoryBar({
     : null;
   const activeBriefingId = activeBriefing?.artifact_id ?? null;
 
+  const compareTarget =
+    hasHistory && activeBriefing ? selectCompareTarget(activeBriefing, sortedBriefings) : null;
+  const matchedComparison =
+    hasHistory && activeBriefing
+      ? resolveMatchedRebriefComparison(activeBriefing, compareTarget, rebriefComparisons)
+      : null;
+
+  const activeBriefingStatus = activeBriefing?.status ?? null;
+  const shouldDefaultOpen = Boolean(
+    defaultShowDelta && matchedComparison && activeBriefingStatus === "current",
+  );
+  const [uncontrolledComparing, setUncontrolledComparing] = useState(shouldDefaultOpen);
+  const isControlled = showDelta !== undefined;
+
   useEffect(() => {
-    setComparing(false);
-  }, [hasHistory, activeBriefingId]);
+    if (!isControlled) {
+      setUncontrolledComparing(shouldDefaultOpen);
+    }
+  }, [hasHistory, activeBriefingId, shouldDefaultOpen, isControlled]);
 
   if (!hasHistory || !activeBriefing) {
     return null;
   }
 
-  const compareTarget = selectCompareTarget(activeBriefing, sortedBriefings);
-  const compareTargetVerdict = compareTarget
-    ? matchVerdictForBriefing(compareTarget, verdicts)
+  const pairedComparisonBriefing = matchedComparison
+    ? (sortedBriefings.find(
+        (item) =>
+          item.artifact_id ===
+          (matchedComparison.previous_briefing_artifact_id === activeBriefing.artifact_id
+            ? matchedComparison.current_briefing_artifact_id
+            : matchedComparison.previous_briefing_artifact_id),
+      ) ?? null)
     : null;
-  const compareDispatchCount = compareTarget
-    ? countPreservedDispatches(compareTarget, contributions)
-    : 0;
-  const resolvedCompareEvidence = compareTarget
-    ? resolveEvidenceForIds(compareTarget.evidence_ids, evidence)
+  const evidenceTarget = matchedComparison ? pairedComparisonBriefing : compareTarget;
+  const resolvedCompareEvidence = evidenceTarget
+    ? resolveEvidenceForIds(evidenceTarget.evidence_ids, evidence)
     : { items: [], missingIds: [] };
-  const compareEvidenceNames = resolvedCompareEvidence.items.map((item) => item.source_name);
   const compareMissingEvidenceIds = resolvedCompareEvidence.missingIds;
+  const compareTargetVerdict =
+    !matchedComparison && compareTarget
+      ? matchVerdictForBriefing(compareTarget, verdicts)
+      : null;
+  const compareDispatchCount =
+    !matchedComparison && compareTarget
+      ? countPreservedDispatches(compareTarget, contributions)
+      : 0;
+  const compareEvidenceNames = !matchedComparison
+    ? resolvedCompareEvidence.items.map((item) => item.source_name)
+    : [];
+
+  const handleToggleCompare = () => {
+    if (isControlled) {
+      onToggleDelta?.(!showDelta);
+      return;
+    }
+    setUncontrolledComparing((previous) => {
+      const nextOpen = !previous;
+      onToggleDelta?.(nextOpen);
+      return nextOpen;
+    });
+  };
 
   return (
     <BriefingHistoryBarView
@@ -277,10 +415,11 @@ export function BriefingHistoryBar({
       compareDispatchCount={compareDispatchCount}
       compareEvidenceNames={compareEvidenceNames}
       compareMissingEvidenceIds={compareMissingEvidenceIds}
-      comparing={comparing}
+      matchedComparison={matchedComparison}
+      comparing={isControlled ? showDelta : uncontrolledComparing}
       comparePanelId={`${idPrefix}-history-compare-${activeBriefing.artifact_id}`}
       onSelectBriefing={onSelectBriefing}
-      onToggleCompare={() => setComparing((previous) => !previous)}
+      onToggleCompare={handleToggleCompare}
     />
   );
 }
