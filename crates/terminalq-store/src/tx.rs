@@ -334,6 +334,10 @@ struct ApprovalResolvedPayload {
     decision: Option<ApprovalEventDecisionKind>,
     #[serde(default)]
     resolved_at: OptionalStrict<String>,
+    #[serde(default)]
+    resumed_run_id: Option<String>,
+    #[serde(default)]
+    published_contribution_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -432,6 +436,8 @@ struct DisclosureResolvedPayload {
     decision: Option<DisclosureEventDecisionKind>,
     #[serde(default)]
     published_contribution_id: Option<String>,
+    #[serde(default)]
+    resumed_run_id: Option<String>,
     #[serde(default)]
     invalidation_reason: Option<String>,
     policy_version: u64,
@@ -1034,6 +1040,8 @@ fn parse_event_payload(
                 authorizer_principal_id,
                 decision,
                 resolved_at,
+                resumed_run_id,
+                published_contribution_id,
             } = payload;
             validate_contract_identifier(
                 &run_id,
@@ -1062,16 +1070,31 @@ fn parse_event_payload(
                     "approval.resolved authorizer_principal_id must match the contract identifier pattern",
                 )?;
             }
+            if let Some(resumed_run) = resumed_run_id.as_deref() {
+                validate_contract_identifier(
+                    resumed_run,
+                    "approval.resolved resumed_run_id must match the contract identifier pattern",
+                )?;
+            }
+            if let Some(published_ctb) = published_contribution_id.as_deref() {
+                validate_contract_identifier(
+                    published_ctb,
+                    "approval.resolved published_contribution_id must match the contract identifier pattern",
+                )?;
+            }
             let coherent = match status {
                 ApprovalResolvedEventStatus::Approved => {
                     uses_consumed == 0
                         && authorizer_principal_id.is_some()
                         && matches!(decision, Some(ApprovalEventDecisionKind::Approve))
+                        && published_contribution_id.is_none()
                 }
                 ApprovalResolvedEventStatus::Denied => {
                     uses_consumed == 0
                         && authorizer_principal_id.is_some()
                         && matches!(decision, Some(ApprovalEventDecisionKind::Deny))
+                        && resumed_run_id.is_none()
+                        && published_contribution_id.is_none()
                 }
                 ApprovalResolvedEventStatus::Consumed => {
                     uses_consumed == 1
@@ -1080,6 +1103,8 @@ fn parse_event_payload(
                 }
                 ApprovalResolvedEventStatus::Cancelled | ApprovalResolvedEventStatus::Expired => {
                     uses_consumed == 0
+                        && resumed_run_id.is_none()
+                        && published_contribution_id.is_none()
                         && ((authorizer_principal_id.is_none() && decision.is_none())
                             || (authorizer_principal_id.is_some()
                                 && matches!(decision, Some(ApprovalEventDecisionKind::Approve))))
@@ -1224,6 +1249,7 @@ fn parse_event_payload(
                 status,
                 decision,
                 published_contribution_id,
+                resumed_run_id,
                 invalidation_reason,
                 policy_version,
                 revision,
@@ -1243,6 +1269,12 @@ fn parse_event_payload(
                     "disclosure.resolved published_contribution_id must match the contract identifier pattern",
                 )?;
             }
+            if let Some(resumed_run) = resumed_run_id.as_deref() {
+                validate_contract_identifier(
+                    resumed_run,
+                    "disclosure.resolved resumed_run_id must match the contract identifier pattern",
+                )?;
+            }
             if let Some(reason) = invalidation_reason.as_deref() {
                 if reason.chars().count() > 200 {
                     return Err(MutationError::InvalidMutation(
@@ -1257,10 +1289,13 @@ fn parse_event_payload(
                 DisclosureResolvedEventStatus::Denied => {
                     matches!(decision, Some(DisclosureEventDecisionKind::Deny))
                         && published_contribution_id.is_none()
+                        && resumed_run_id.is_none()
                 }
                 DisclosureResolvedEventStatus::Expired
                 | DisclosureResolvedEventStatus::Invalidated => {
-                    decision.is_none() && published_contribution_id.is_none()
+                    decision.is_none()
+                        && published_contribution_id.is_none()
+                        && resumed_run_id.is_none()
                 }
             };
             if !coherent {
