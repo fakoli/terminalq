@@ -2,9 +2,14 @@ import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { RoomMember, RoomPolicy } from "../src/api/rooms";
+import { AddBotDialog } from "../src/components/AddBotDialog";
 import { HandoffCard } from "../src/components/HandoffCard";
 import { MessageThreadList } from "../src/components/MessageThreadList";
-import { RoomComposer, type ComposerScenarioStarter } from "../src/components/RoomComposer";
+import {
+  RoomComposer,
+  type ComposerMember,
+  type ComposerScenarioStarter,
+} from "../src/components/RoomComposer";
 import { TurnActivityBar } from "../src/components/TurnActivityBar";
 import {
   useAddressingPreview,
@@ -1063,5 +1068,256 @@ describe("TurnActivityBar", () => {
         ).toBeTruthy();
       }
     }
+  });
+
+  it("validates Rust RoomTurn and Contribution payloads including PRD-09 thread fields without ApiPayloadError", async () => {
+    const rustPreview = buildPreviewResult({
+      room_id: "room_private_desk",
+      roster_revision: 1,
+      policy_revision: 1,
+      addressing_mode: "default_policy",
+    });
+    const rustCreateResponse = {
+      contribution: {
+        contribution_id: "cnt_live_1",
+        room_id: "room_private_desk",
+        order: 1,
+        author: {
+          principal_id: "prn_local_owner",
+          kind: "human",
+          display_name: "Local Owner",
+          handle: "@owner",
+        },
+        kind: "message",
+        title: "",
+        summary: "",
+        body: "Hello all @mara",
+        status: "filed",
+        stance: null,
+        revision: 1,
+        created_at: "2026-12-27T07:40:00Z",
+        evidence_ids: [],
+        root_contribution_id: null,
+        parent_contribution_id: null,
+        audience: [],
+        addressed_principal_ids: ["prn_mara_bot"],
+        turn_id: "turn_live_1",
+        bot_run_id: null,
+        pinned_by_me: false,
+        pinned_in_room: false,
+        in_collapsed_thread: false,
+        linked_briefing_artifact_id: null,
+      },
+      turn: {
+        turn_id: "turn_live_1",
+        room_id: "room_private_desk",
+        revision: 1,
+        initiator_principal_id: "prn_local_owner",
+        trigger_contribution_id: "cnt_live_1",
+        root_contribution_id: "cnt_live_1",
+        status: "queued",
+        input_cutoff_seq: 1,
+        policy_revision: 1,
+        roster_revision: 1,
+        mandate_version_id: null,
+        rebrief_of_artifact_id: null,
+        planned_bot_principal_ids: ["prn_mara_bot"],
+        runs: [],
+        handoffs: [],
+        missing_contributions: [],
+        budget_usage: {
+          bot_replies_used: 1,
+          max_bot_replies: 5,
+          max_hop_depth_used: 0,
+          max_handoff_hops: 1,
+          runs_used: 1,
+          max_runs: 5,
+          tool_calls_used: 0,
+          max_tool_calls: 10,
+          tokens_used: 0,
+          token_budget: 32000,
+          elapsed_ms: 0,
+          run_timeout_seconds: 60,
+        },
+        coordinator_synthesis_contribution_id: null,
+        created_at: "2026-12-27T07:40:00Z",
+        updated_at: "2026-12-27T07:40:00Z",
+        settled_at: null,
+        wall_time_ms: 0,
+        convened_display: "Convened in 0.0s",
+        thread_summary: {
+          turn_id: "turn_live_1",
+          trigger_contribution_id: "cnt_live_1",
+          synthesis_contribution_id: null,
+          briefing_artifact_id: null,
+          participant_marks: [
+            {
+              principal_id: "prn_mara_bot",
+              callsign: "MARA",
+              mark: "M",
+              dissent: false,
+            },
+          ],
+          reply_count: 0,
+          handoff_count: 0,
+          dissent_count: 0,
+          wall_time_ms: 0,
+          convened_display: "Convened in 0.0s",
+          summary_label: "0 specialist replies",
+          status: "queued",
+          default_collapsed: true,
+          dispatch_contribution_ids: [],
+        },
+      },
+      room_revision: 2,
+      watermark: {
+        event_seq: 4,
+        captured_at: "2026-12-27T07:40:00Z",
+      },
+      idempotent_replay: false,
+    };
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/messages/preview")) {
+        return new Response(JSON.stringify(rustPreview), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify(rustCreateResponse), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const { result } = renderHook(() =>
+      useAddressingPreview({
+        roomId: "room_private_desk",
+        body: "Hello all @mara",
+        addressing: { mode: "default_policy", mention_handles: ["@mara"] },
+        rosterRevision: 1,
+        policyRevision: 1,
+        fetchImplementation: fetchImpl,
+      }),
+    );
+
+    await waitFor(() => expect(result.current.canSend).toBe(true));
+
+    let created: RoomMessageCreateResult | null = null;
+    await act(async () => {
+      created = await result.current.sendMessage();
+    });
+    expect(result.current.error).toBeNull();
+    expect(created).not.toBeNull();
+    expect(created!.contribution.contribution_id).toBe("cnt_live_1");
+    expect(created!.turn?.wall_time_ms).toBe(0);
+  });
+
+  it("shows @ mention autocomplete with bot descriptions in RoomComposer and inserts the chosen handle", async () => {
+    const membersWithDescriptions: readonly ComposerMember[] = [
+      {
+        principal_id: "prn_owner",
+        kind: "human",
+        display_name: "Local Owner",
+        handle: "@owner",
+        room_role: "owner",
+        status: "active",
+      },
+      {
+        principal_id: "prn_mara_bot",
+        kind: "bot",
+        display_name: "Mara",
+        handle: "@mara",
+        room_role: "member",
+        status: "active",
+        description: "Macro Strategist — Tracks rates, liquidity, and regime shifts",
+      },
+      {
+        principal_id: "prn_vigil_bot",
+        kind: "bot",
+        display_name: "Vigil",
+        handle: "@vigil",
+        room_role: "member",
+        status: "active",
+        description: "Risk Officer — Evaluates drawdowns and concentration risk",
+      },
+    ];
+
+    const transport = createMockTransport();
+
+    render(
+      <RoomComposer
+        roomId="room_private_desk"
+        roomTitle="Private Desk"
+        policy={BASE_POLICY}
+        members={membersWithDescriptions}
+        transport={transport}
+      />,
+    );
+
+    const textarea = screen.getByLabelText("Draft message") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "Hello @ma", selectionStart: 9 } });
+
+    const popover = screen.getByTestId("composer-mention-popover");
+    expect(within(popover).getByText("@mara")).toBeTruthy();
+    expect(
+      within(popover).getByText(/Macro Strategist — Tracks rates, liquidity, and regime shifts/),
+    ).toBeTruthy();
+    expect(within(popover).queryByText("@vigil")).toBeNull();
+
+    fireEvent.mouseDown(within(popover).getByRole("option", { name: /@mara/i }));
+    expect(textarea.value).toBe("Hello @mara ");
+  });
+
+  it("lets operators choose bot characters in AddBotDialog library and custom creation", () => {
+    const onSelectBotAvatar = vi.fn();
+    const onCreateBot = vi.fn();
+
+    render(
+      <AddBotDialog
+        open
+        roomTitle="Private Desk"
+        bots={[
+          {
+            bot_id: "bot_mara",
+            principal_id: "prn_mara_bot",
+            status: "active",
+            display_name: "Mara",
+            role: "Macro Strategist",
+            instructions_summary: "Tracks rates and cross-asset regimes.",
+            model_id: "NemoChonk-Nano-95B-A7B-Preview",
+            provider_alias: "local",
+            declared_capabilities: ["room.read", "room.dispatch"],
+          },
+        ]}
+        activeMemberPrincipalIds={[]}
+        defaultModelId="NemoChonk-Nano-95B-A7B-Preview"
+        onSelectBotAvatar={onSelectBotAvatar}
+        onClose={vi.fn()}
+        onAddBotToRoom={vi.fn()}
+        onCreateBot={onCreateBot}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Use Sentinel character for Mara" }));
+    expect(onSelectBotAvatar).toHaveBeenCalledWith("prn_mara_bot", "vigil");
+
+    fireEvent.click(screen.getByRole("tab", { name: /Create custom bot/i }));
+    const picker = screen.getByTestId("bot-character-picker");
+    fireEvent.click(within(picker).getByRole("radio", { name: /Archivist/i }));
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Filings Desk" } });
+    fireEvent.change(screen.getByLabelText("Role"), { target: { value: "SEC analyst" } });
+    fireEvent.change(screen.getByLabelText("Instructions"), {
+      target: { value: "Summarize 10-K filings concisely." },
+    });
+    fireEvent.click(screen.getByTestId("submit-create-bot-button"));
+
+    expect(onCreateBot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        display_name: "Filings Desk",
+        avatar_character: "quill",
+      }),
+    );
   });
 });

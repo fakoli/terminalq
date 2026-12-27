@@ -1412,9 +1412,11 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
 
     render(<MobileDrawerHarness />);
 
-    const inspectorTrigger = screen.getByRole("button", { name: "Inspector" });
-    inspectorTrigger.focus();
-    fireEvent.click(inspectorTrigger);
+    const menuTrigger = screen.getByTestId("mobile-menu-button");
+    menuTrigger.focus();
+    fireEvent.click(menuTrigger);
+    const mobileMenu = screen.getByTestId("mobile-nav-menu");
+    fireEvent.click(within(mobileMenu).getByRole("button", { name: /Inspector/i }));
 
     const inspectorDrawer = screen.getByRole("dialog", { name: "Contextual inspector" });
     const closeDrawerBtn = within(inspectorDrawer).getByRole("button", { name: "Close drawer" });
@@ -1437,10 +1439,10 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
     });
     expect(document.activeElement).toBe(evidenceTab);
 
-    // Escape closes drawer and returns focus strictly to Inspector trigger
+    // Escape closes drawer and returns focus strictly to mobile navigation menu trigger
     fireEvent.keyDown(inspectorDrawer, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "Contextual inspector" })).toBeNull();
-    expect(document.activeElement).toBe(inspectorTrigger);
+    expect(document.activeElement).toBe(menuTrigger);
   });
 
   it("excludes inactive tabIndex=-1 tabs from mobile drawer Tab/Shift+Tab focus cycle even when active tabpanel has no focusable children (F04)", () => {
@@ -1458,7 +1460,8 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    fireEvent.click(screen.getByTestId("mobile-menu-button"));
+    fireEvent.click(within(screen.getByTestId("mobile-nav-menu")).getByRole("button", { name: /Inspector/i }));
     const drawer = screen.getByRole("dialog", { name: "Contextual inspector" });
     const closeDrawerBtn = within(drawer).getByRole("button", { name: "Close drawer" });
     const overviewTab = within(drawer).getByRole("tab", { name: "Overview" });
@@ -1822,7 +1825,8 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
     render(<MobileSearchPaginationHarness />);
 
     // Open mobile Inspector drawer -> Search & Pins -> run filtered search
-    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    fireEvent.click(screen.getByTestId("mobile-menu-button"));
+    fireEvent.click(within(screen.getByTestId("mobile-nav-menu")).getByRole("button", { name: /Inspector/i }));
     const drawer = screen.getByRole("dialog", { name: "Contextual inspector" });
     fireEvent.click(within(drawer).getByRole("tab", { name: "Search & Pins" }));
     fireEvent.change(within(drawer).getByLabelText("Search messages and artifacts"), {
@@ -1845,7 +1849,8 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
     expect(screen.queryByRole("dialog", { name: "Contextual inspector" })).toBeNull();
 
     // Reopen mobile Inspector drawer -> Load more results MUST stay enabled and preserve original filters (F31)
-    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    fireEvent.click(screen.getByTestId("mobile-menu-button"));
+    fireEvent.click(within(screen.getByTestId("mobile-nav-menu")).getByRole("button", { name: /Inspector/i }));
     const reopenedDrawer = screen.getByRole("dialog", { name: "Contextual inspector" });
     const loadMoreBtn = within(reopenedDrawer).getByRole("button", {
       name: "Load more results",
@@ -2020,7 +2025,8 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
     render(<OutOfOrderSearchHarness />);
 
     // Start deferred search "alpha"
-    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    fireEvent.click(screen.getByTestId("mobile-menu-button"));
+    fireEvent.click(within(screen.getByTestId("mobile-nav-menu")).getByRole("button", { name: /Inspector/i }));
     let drawer = screen.getByRole("dialog", { name: "Contextual inspector" });
     fireEvent.click(within(drawer).getByRole("tab", { name: "Search & Pins" }));
     fireEvent.change(within(drawer).getByLabelText("Search messages and artifacts"), {
@@ -2034,7 +2040,8 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
 
     // Close & reopen drawer, then run newer search "beta" which completes immediately
     fireEvent.click(within(drawer).getByRole("button", { name: "Close drawer" }));
-    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    fireEvent.click(screen.getByTestId("mobile-menu-button"));
+    fireEvent.click(within(screen.getByTestId("mobile-nav-menu")).getByRole("button", { name: /Inspector/i }));
     drawer = screen.getByRole("dialog", { name: "Contextual inspector" });
     fireEvent.change(within(drawer).getByLabelText("Search messages and artifacts"), {
       target: { value: "beta" },
@@ -2054,7 +2061,8 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
 
     // Close & reopen drawer -> pagination stays enabled with "beta" + "Risk Desk", NEVER "alpha"
     fireEvent.click(within(drawer).getByRole("button", { name: "Close drawer" }));
-    fireEvent.click(screen.getByRole("button", { name: "Inspector" }));
+    fireEvent.click(screen.getByTestId("mobile-menu-button"));
+    fireEvent.click(within(screen.getByTestId("mobile-nav-menu")).getByRole("button", { name: /Inspector/i }));
     drawer = screen.getByRole("dialog", { name: "Contextual inspector" });
     const loadMoreBtn = within(drawer).getByRole("button", {
       name: "Load more results",

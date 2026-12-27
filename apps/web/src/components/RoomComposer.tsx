@@ -1,8 +1,8 @@
 import { useId, useState } from "react";
 import type { CSSProperties, FormEventHandler, KeyboardEventHandler } from "react";
 
+import { BotAvatar, type BotCharacterId } from "./BotAvatar";
 import { SendIcon, SlidersIcon } from "./Icons";
-
 import { useRoomComposerController } from "../hooks/useAddressingPreview";
 
 export type ComposerAddressingMode = "default_policy" | "explicit_selection" | "broadcast";
@@ -27,6 +27,7 @@ export interface ComposerMember {
   readonly handle?: string;
   readonly room_role: "owner" | "member" | "viewer";
   readonly status: "active" | "invited" | "removed";
+  readonly description?: string | null;
 }
 
 export interface ComposerPolicy {
@@ -99,9 +100,18 @@ export interface ComposerMessageCreated {
     readonly summary: string;
     readonly body: string;
     readonly status: "filing" | "filed" | "superseded";
+    readonly stance?: "supports" | "challenges" | "neutral" | null;
     readonly revision: number;
     readonly created_at: string;
     readonly evidence_ids: string[];
+    readonly root_contribution_id?: string | null;
+    readonly parent_contribution_id?: string | null;
+    readonly turn_id?: string | null;
+    readonly bot_run_id?: string | null;
+    readonly pinned_by_me?: boolean;
+    readonly pinned_in_room?: boolean;
+    readonly in_collapsed_thread?: boolean;
+    readonly linked_briefing_artifact_id?: string | null;
   };
   readonly room_revision: number;
   readonly watermark: {
@@ -118,12 +128,23 @@ export interface ComposerScenarioStarter {
   readonly addressing?: ComposerAddressingSelection;
 }
 
+export interface ComposerMentionOption {
+  readonly id: string;
+  readonly handle: string;
+  readonly displayName: string;
+  readonly description: string;
+  readonly kind: "bot" | "group";
+  readonly principalId: string | null;
+  readonly searchTerms: readonly string[];
+}
+
 export interface RoomComposerViewProps {
   readonly roomTitle: string;
   readonly roomKind: "persistent" | "temporary";
   readonly textareaId: string;
   readonly previewRegionId: string;
   readonly controlsPanelId: string;
+  readonly mentionListboxId: string;
   readonly controlsOpen: boolean;
   readonly onToggleControls: () => void;
   readonly draft: string;
@@ -134,6 +155,12 @@ export interface RoomComposerViewProps {
   readonly maxBotReplies: number;
   readonly activeBots: readonly ComposerMember[];
   readonly selectedBotIds: readonly string[];
+  readonly botAvatarByPrincipalId?: Readonly<Record<string, BotCharacterId>>;
+  readonly mentionMenuOpen: boolean;
+  readonly mentionOptions: readonly ComposerMentionOption[];
+  readonly activeMentionIndex: number;
+  readonly onSelectMention: (option: ComposerMentionOption) => void;
+  readonly onCursorActivity: (selectionStart: number | null) => void;
   readonly parentContributionId: string | null;
   readonly parentSummary: ComposerParentSummary | null;
   readonly hasWireFilter: boolean;
@@ -149,7 +176,7 @@ export interface RoomComposerViewProps {
   readonly broadcastConfirmed: boolean;
   readonly canSend: boolean;
   readonly onTextareaElement?: (element: HTMLTextAreaElement | null) => void;
-  readonly onDraftChange: (nextBody: string) => void;
+  readonly onDraftChange: (nextBody: string, selectionStart?: number | null) => void;
   readonly onStarterClick: (starter: ComposerScenarioStarter) => void;
   readonly onClearParent?: () => void;
   readonly onModeChange: (mode: ComposerAddressingMode) => void;
@@ -194,6 +221,7 @@ export interface RoomComposerProps {
   readonly roomKind?: "persistent" | "temporary";
   readonly policy: ComposerPolicy;
   readonly members: readonly ComposerMember[];
+  readonly botAvatarByPrincipalId?: Readonly<Record<string, BotCharacterId>>;
   readonly starters?: readonly ComposerScenarioStarter[];
   readonly value?: string;
   readonly onValueChange?: (nextBody: string) => void;
@@ -215,10 +243,10 @@ const CONTAINER_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-ask-bg)",
   color: "var(--nw-bone)",
   borderTop: "1px solid var(--nw-hairline-amber)",
-  padding: "var(--nw-space-md)",
+  padding: "10px 14px",
   display: "flex",
   flexDirection: "column",
-  gap: "var(--nw-space-sm)",
+  gap: "8px",
   fontFamily: "var(--nw-font-ui)",
   position: "sticky",
   bottom: 0,
@@ -249,29 +277,13 @@ const ACTIVE_CHIP_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-agent-selected-bg)",
 };
 
-const TEXTAREA_STYLE: CSSProperties = {
-  width: "100%",
-  minHeight: "68px",
-  boxSizing: "border-box",
-  backgroundColor: "var(--nw-input-bg)",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline)",
-  padding: "10px 12px",
-  fontFamily: "var(--nw-font-ui)",
-  fontSize: "var(--nw-size-ui-base)",
-  resize: "vertical",
-};
-
 const SEND_BUTTON_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-amber)",
   color: "var(--nw-masthead-ink)",
   border: "1px solid var(--nw-amber)",
-  padding: "6px 14px",
   fontFamily: "var(--nw-font-mono)",
   fontSize: "var(--nw-size-data)",
   fontWeight: 600,
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
   cursor: "pointer",
 };
 
@@ -339,6 +351,7 @@ export function RoomComposerView({
   textareaId,
   previewRegionId,
   controlsPanelId,
+  mentionListboxId,
   controlsOpen,
   onToggleControls,
   draft,
@@ -349,6 +362,12 @@ export function RoomComposerView({
   maxBotReplies,
   activeBots,
   selectedBotIds,
+  botAvatarByPrincipalId,
+  mentionMenuOpen,
+  mentionOptions,
+  activeMentionIndex,
+  onSelectMention,
+  onCursorActivity,
   parentContributionId,
   parentSummary,
   hasWireFilter,
@@ -394,6 +413,10 @@ export function RoomComposerView({
         : responderCount > 0
           ? `Auto · ${responderCount} ${responderCount === 1 ? "bot" : "bots"}`
           : "Room policy";
+
+  const clampedActiveMentionIndex =
+    mentionOptions.length > 0 ? Math.min(activeMentionIndex, mentionOptions.length - 1) : 0;
+  const activeMentionOption = mentionMenuOpen ? mentionOptions[clampedActiveMentionIndex] : null;
 
   return (
     <section aria-label="Room addressing composer" style={CONTAINER_STYLE}>
@@ -543,6 +566,12 @@ export function RoomComposerView({
                       checked={checked}
                       disabled={disabled || isReadOnlyRoom}
                       onChange={() => onToggleBot(bot.principal_id)}
+                    />
+                    <BotAvatar
+                      principalId={bot.principal_id}
+                      displayName={bot.display_name}
+                      characterId={botAvatarByPrincipalId?.[bot.principal_id]}
+                      size={18}
                     />
                     <span>
                       {bot.display_name}
@@ -707,92 +736,105 @@ export function RoomComposerView({
         </div>
       ) : null}
 
-      <form onSubmit={onSubmit} style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-        <label
-          htmlFor={textareaId}
-          style={{
-            fontFamily: "var(--nw-font-mono)",
-            fontSize: "var(--nw-size-label)",
-            color: "var(--nw-dim)",
-            textTransform: "uppercase",
-            letterSpacing: "0.06em",
-          }}
-        >
+      <form
+        onSubmit={onSubmit}
+        className="tq-composer-form"
+        style={{ position: "relative", display: "flex", flexDirection: "column", gap: "6px" }}
+      >
+        {mentionMenuOpen ? (
+          <div
+            id={mentionListboxId}
+            role="listbox"
+            aria-label="Mention a bot"
+            className="tq-mention-popover tq-composer-mention-popover"
+            data-testid="composer-mention-popover"
+          >
+            {mentionOptions.map((option, index) => {
+              const isSelected = index === clampedActiveMentionIndex;
+              return (
+                <button
+                  key={option.id}
+                  id={option.id}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  className="tq-composer-mention-option"
+                  data-mention-option={option.handle}
+                  onMouseDown={(event) => {
+                    event.preventDefault();
+                    onSelectMention(option);
+                  }}
+                >
+                  {option.principalId ? (
+                    <BotAvatar
+                      principalId={option.principalId}
+                      displayName={option.displayName}
+                      characterId={botAvatarByPrincipalId?.[option.principalId]}
+                      size={26}
+                    />
+                  ) : (
+                    <span className="tq-composer-mention-group-mark" aria-hidden="true">
+                      @
+                    </span>
+                  )}
+                  <span className="tq-composer-mention-copy">
+                    <span className="tq-composer-mention-top">
+                      <span className="tq-composer-mention-handle">{option.handle}</span>
+                      <span className="tq-composer-mention-name">{option.displayName}</span>
+                    </span>
+                    <span className="tq-composer-mention-desc">{option.description}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+
+        <label htmlFor={textareaId} className="nw-sr-only">
           Draft message
         </label>
-        <textarea
-          id={textareaId}
-          ref={onTextareaElement}
-          style={TEXTAREA_STYLE}
-          value={draft}
-          maxLength={8000}
-          disabled={disabled || isReadOnlyRoom || sending}
-          aria-describedby={previewRegionId}
-          placeholder="Write a message or mention @handle — Ctrl+Enter to send"
-          onChange={(event) => onDraftChange(event.target.value)}
-          onKeyDown={onTextareaKeyDown}
-        />
 
-        <div style={ROW_STYLE}>
-          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className={`tq-icon-btn${effectiveControlsOpen ? " is-active" : ""}`}
-              data-testid="room-controls-button"
-              aria-label="Room controls"
-              aria-expanded={effectiveControlsOpen}
-              aria-controls={controlsPanelId}
-              title="Room controls & responder mode"
-              data-tooltip="Room controls"
-              disabled={disabled || isReadOnlyRoom}
-              onClick={onToggleControls}
-            >
-              <SlidersIcon size={14} />
-            </button>
-            <span
-              data-room-visibility="true"
-              style={{
-                fontFamily: "var(--nw-font-mono)",
-                fontSize: "var(--nw-size-label)",
-                color: "var(--nw-dim)",
-              }}
-            >
-              {visibilityLabel} · {compactModePill}
-            </span>
-            {hasWireFilter && !effectiveControlsOpen ? (
-              <span
-                data-wire-filter-notice="true"
-                style={{
-                  fontFamily: "var(--nw-font-mono)",
-                  fontSize: "var(--nw-size-label)",
-                  color: "var(--nw-micro)",
-                }}
-              >
-                Wire filter active (display only — does not change audience or responders)
-              </span>
-            ) : null}
-          </div>
+        <div className="tq-composer-input-row">
+          <button
+            type="button"
+            className={`tq-icon-btn tq-composer-controls-btn${effectiveControlsOpen ? " is-active" : ""}`}
+            data-testid="room-controls-button"
+            aria-label="Room controls"
+            aria-expanded={effectiveControlsOpen}
+            aria-controls={controlsPanelId}
+            title="Room controls & responder mode"
+            data-tooltip="Room controls"
+            disabled={disabled || isReadOnlyRoom}
+            onClick={onToggleControls}
+          >
+            <SlidersIcon size={15} />
+          </button>
+
+          <textarea
+            id={textareaId}
+            ref={onTextareaElement}
+            className="tq-composer-textarea"
+            rows={1}
+            value={draft}
+            maxLength={8000}
+            disabled={disabled || isReadOnlyRoom || sending}
+            role={mentionMenuOpen ? "combobox" : undefined}
+            aria-expanded={mentionMenuOpen ? true : undefined}
+            aria-controls={mentionMenuOpen ? mentionListboxId : undefined}
+            aria-activedescendant={activeMentionOption?.id}
+            aria-autocomplete={mentionMenuOpen ? "list" : undefined}
+            aria-describedby={previewRegionId}
+            placeholder="Message or @mention a bot…"
+            onChange={(event) => onDraftChange(event.target.value, event.target.selectionStart)}
+            onClick={(event) => onCursorActivity(event.currentTarget.selectionStart)}
+            onKeyUp={(event) => onCursorActivity(event.currentTarget.selectionStart)}
+            onKeyDown={onTextareaKeyDown}
+          />
 
           <button
             type="submit"
-            className="tq-send-icon-btn"
-            style={
-              canSend && !disabled && !isReadOnlyRoom
-                ? {
-                    ...SEND_BUTTON_STYLE,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    padding: "7px 11px",
-                  }
-                : {
-                    ...DISABLED_SEND_BUTTON_STYLE,
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    padding: "7px 11px",
-                  }
-            }
+            className="tq-send-icon-btn tq-composer-send-btn"
+            style={canSend && !disabled && !isReadOnlyRoom ? SEND_BUTTON_STYLE : DISABLED_SEND_BUTTON_STYLE}
             disabled={disabled || isReadOnlyRoom || !canSend}
             aria-label={sending ? "Sending…" : "Send"}
             title={sending ? "Sending…" : "Send message (Ctrl+Enter)"}
@@ -801,6 +843,24 @@ export function RoomComposerView({
           >
             <SendIcon size={15} />
           </button>
+        </div>
+
+        <div className="tq-composer-meta-row">
+          <span className="tq-composer-visibility" data-room-visibility="true">
+            {visibilityLabel} · {compactModePill}
+          </span>
+          {hasWireFilter && !effectiveControlsOpen ? (
+            <span
+              data-wire-filter-notice="true"
+              style={{
+                fontFamily: "var(--nw-font-mono)",
+                fontSize: "var(--nw-size-label)",
+                color: "var(--nw-micro)",
+              }}
+            >
+              Wire filter active (display only — does not change audience or responders)
+            </span>
+          ) : null}
         </div>
       </form>
     </section>
@@ -813,6 +873,7 @@ export function RoomComposer({
   roomKind = "persistent",
   policy,
   members,
+  botAvatarByPrincipalId,
   starters = [],
   value,
   onValueChange,
@@ -827,11 +888,17 @@ export function RoomComposer({
 }: RoomComposerProps) {
   const controlsPanelId = useId();
   const [controlsOpen, setControlsOpen] = useState(false);
+
+  const activeBots = members.filter(
+    (member) => member.kind === "bot" && member.status === "active",
+  );
+
   const controller = useRoomComposerController({
     roomId,
     policy,
     value,
     onValueChange,
+    activeBots,
     parentContributionId,
     activeDisplayFilterPrincipalIds,
     disabled,
@@ -840,10 +907,6 @@ export function RoomComposer({
     onMessageSent,
   });
 
-  const activeBots = members.filter(
-    (member) => member.kind === "bot" && member.status === "active",
-  );
-
   return (
     <RoomComposerView
       roomTitle={roomTitle}
@@ -851,6 +914,7 @@ export function RoomComposer({
       textareaId={controller.textareaId}
       previewRegionId={controller.previewRegionId}
       controlsPanelId={controlsPanelId}
+      mentionListboxId={controller.mentionListboxId}
       controlsOpen={controlsOpen}
       onToggleControls={() => setControlsOpen((open) => !open)}
       draft={controller.draft}
@@ -861,6 +925,12 @@ export function RoomComposer({
       maxBotReplies={policy.execution_limits.max_bot_replies_per_message}
       activeBots={activeBots}
       selectedBotIds={controller.selectedBotIds}
+      botAvatarByPrincipalId={botAvatarByPrincipalId}
+      mentionMenuOpen={controller.mentionMenuOpen}
+      mentionOptions={controller.mentionOptions}
+      activeMentionIndex={controller.activeMentionIndex}
+      onSelectMention={controller.handleSelectMention}
+      onCursorActivity={controller.handleCursorActivity}
       parentContributionId={parentContributionId}
       parentSummary={parentSummary}
       hasWireFilter={activeDisplayFilterPrincipalIds.length > 0}

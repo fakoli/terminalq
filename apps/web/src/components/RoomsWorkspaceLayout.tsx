@@ -3,6 +3,7 @@ import type { CSSProperties, KeyboardEvent, KeyboardEventHandler } from "react";
 
 import "../styles/rooms.css";
 import type { MastheadPrivacyTriggerProps } from "../AppPrivacyController";
+import type { BotCharacterId } from "./BotAvatar";
 import type {
   BadgeBotSummary,
   BadgeCancelConflictNotice,
@@ -14,9 +15,11 @@ import type {
 } from "./DisclosureApprovalCard";
 import {
   BotPlusIcon,
+  MenuIcon,
   PanelRightIcon,
   RebriefIcon,
   SearchPinIcon,
+  ShieldIcon,
 } from "./Icons";
 import {
   MessageThreadList,
@@ -175,6 +178,7 @@ export interface RoomsWorkspaceLayoutProps {
   readonly privacyTrigger?: MastheadPrivacyTriggerProps;
   readonly dualModeRail?: boolean;
   readonly bots?: readonly BadgeBotSummary[];
+  readonly botAvatarByPrincipalId?: Readonly<Record<string, BotCharacterId>>;
   readonly activeRuns?: readonly BadgeRuntimeBotRun[];
   readonly busyRunIds?: ReadonlySet<string>;
   readonly cancelConflictByRunId?: Readonly<Record<string, BadgeCancelConflictNotice>>;
@@ -194,6 +198,7 @@ export interface RoomsWorkspaceLayoutViewProps extends RoomsWorkspaceLayoutProps
   readonly detectedViewport: WorkspaceViewportMode;
   readonly inspectorCollapsed: boolean;
   readonly openMobileDrawer: "rooms" | "inspector" | null;
+  readonly mobileMenuOpen: boolean;
   readonly inspectorTab: InspectorTab;
   readonly highlightedEvidenceId: string | null;
   readonly highlightedContributionId: string | null;
@@ -217,11 +222,14 @@ export interface RoomsWorkspaceLayoutViewProps extends RoomsWorkspaceLayoutProps
   readonly onWireScrollElement: (element: HTMLElement | null) => void;
   readonly onRoomsTriggerElement: (element: HTMLButtonElement | null) => void;
   readonly onInspectorTriggerElement: (element: HTMLButtonElement | null) => void;
+  readonly onMobileMenuTriggerElement: (element: HTMLButtonElement | null) => void;
   readonly onDrawerContainerElement: (element: HTMLElement | null) => void;
   readonly onDrawerCloseElement: (element: HTMLButtonElement | null) => void;
   readonly onSkipToMain: () => void;
   readonly onToggleInspector: () => void;
   readonly onCollapseInspector: () => void;
+  readonly onToggleMobileMenu: () => void;
+  readonly onCloseMobileMenu: () => void;
   readonly onOpenRoomsDrawer: () => void;
   readonly onOpenInspectorDrawer: (tab?: InspectorTab) => void;
   readonly onCloseDrawer: () => void;
@@ -524,21 +532,69 @@ function mapParticipantsById(members: readonly RailRoomMember[]) {
   return map;
 }
 
+function formatBotMentionDescription(
+  member: RailRoomMember,
+  bot: BadgeBotSummary | undefined,
+): string | null {
+  if (bot) {
+    const role = bot.definition.role.trim();
+    const summary = bot.definition.instructions_summary.trim();
+    if (role && summary) {
+      const compactSummary = summary.length > 96 ? `${summary.slice(0, 95)}…` : summary;
+      return `${role} — ${compactSummary}`;
+    }
+    if (role) {
+      return role;
+    }
+    if (summary) {
+      return summary.length > 110 ? `${summary.slice(0, 109)}…` : summary;
+    }
+  }
+  return member.specialty?.trim() || null;
+}
+
 function mapComposerMembers(
   composerMembers: readonly ComposerMember[] | undefined,
   members: readonly RailRoomMember[],
+  bots: readonly BadgeBotSummary[] | undefined,
 ): readonly ComposerMember[] {
-  if (composerMembers) {
-    return composerMembers;
+  const botByPrincipalId = new Map<string, BadgeBotSummary>();
+  for (const bot of bots ?? []) {
+    botByPrincipalId.set(bot.principal_id, bot);
   }
-  return members.map((member) => ({
-    principal_id: member.principal_id,
-    kind: member.kind,
-    display_name: member.display_name,
-    ...(member.handle ? { handle: member.handle } : {}),
-    room_role: member.room_role,
-    status: member.status,
-  }));
+  const memberByPrincipalId = new Map<string, RailRoomMember>();
+  for (const member of members) {
+    memberByPrincipalId.set(member.principal_id, member);
+  }
+
+  if (composerMembers) {
+    return composerMembers.map((member) => {
+      if (member.description) {
+        return member;
+      }
+      const railMember = memberByPrincipalId.get(member.principal_id);
+      const description = formatBotMentionDescription(
+        railMember ?? member,
+        botByPrincipalId.get(member.principal_id),
+      );
+      return description ? { ...member, description } : member;
+    });
+  }
+  return members.map((member) => {
+    const description = formatBotMentionDescription(
+      member,
+      botByPrincipalId.get(member.principal_id),
+    );
+    return {
+      principal_id: member.principal_id,
+      kind: member.kind,
+      display_name: member.display_name,
+      ...(member.handle ? { handle: member.handle } : {}),
+      room_role: member.room_role,
+      status: member.status,
+      ...(description ? { description } : {}),
+    };
+  });
 }
 
 function resolveReplyParentSummary(
@@ -699,6 +755,7 @@ export function RoomsWorkspaceLayoutView({
   privacyTrigger,
   dualModeRail = false,
   bots,
+  botAvatarByPrincipalId,
   activeRuns,
   busyRunIds,
   cancelConflictByRunId,
@@ -707,6 +764,7 @@ export function RoomsWorkspaceLayoutView({
   detectedViewport,
   inspectorCollapsed,
   openMobileDrawer,
+  mobileMenuOpen,
   inspectorTab,
   highlightedEvidenceId,
   highlightedContributionId,
@@ -727,11 +785,14 @@ export function RoomsWorkspaceLayoutView({
   onWireScrollElement,
   onRoomsTriggerElement,
   onInspectorTriggerElement,
+  onMobileMenuTriggerElement,
   onDrawerContainerElement,
   onDrawerCloseElement,
   onSkipToMain,
   onToggleInspector,
   onCollapseInspector,
+  onToggleMobileMenu,
+  onCloseMobileMenu,
   onOpenRoomsDrawer,
   onOpenInspectorDrawer,
   onCloseDrawer,
@@ -784,7 +845,7 @@ export function RoomsWorkspaceLayoutView({
 
   const allMissingVoices = mergeMissingVoices(missingVoices, turns);
   const participantsById = mapParticipantsById(members);
-  const resolvedComposerMembers = mapComposerMembers(composerMembers, members);
+  const resolvedComposerMembers = mapComposerMembers(composerMembers, members, bots);
   const replyParentSummary = resolveReplyParentSummary(replyParent, parentSummariesById);
 
   const mergedBriefingsById: Record<string, InspectorBriefingData> = {
@@ -943,6 +1004,7 @@ export function RoomsWorkspaceLayoutView({
       inspectedBotPrincipalId={inspectedBotPrincipalId}
       dualModeTabs={dualModeRail}
       botDissentNotes={botDissentNotes}
+      botAvatarByPrincipalId={botAvatarByPrincipalId}
       onOpenCreateRoom={onOpenCreateRoom}
       onOpenAddBot={onOpenAddBot}
       onOpenPromoteRoom={onOpenPromoteRoom}
@@ -991,20 +1053,24 @@ export function RoomsWorkspaceLayoutView({
       >
         <div className="tq-rooms-masthead-left">
           <h1 className="tq-rooms-wordmark">{productName}</h1>
-          <span className="tq-rooms-mast-badge" data-testid="room-profile-badge">
-            {activeRoomProfile === "night_wire" ? "Night Wire" : "General Room"}
-          </span>
+          {effectiveViewport !== "mobile" ? (
+            <span className="tq-rooms-mast-badge" data-testid="room-profile-badge">
+              {activeRoomProfile === "night_wire" ? "Night Wire" : "General Room"}
+            </span>
+          ) : null}
           <span className="tq-rooms-mast-badge">
             {activeRoomMode === "synthetic" ? "Synthetic Demo" : "Live Workspace"}
           </span>
         </div>
 
         <div className="tq-rooms-masthead-right">
-          <span className="tq-rooms-mast-status" data-stream-status={streamStatus}>
-            {streamStatusWords(streamStatus)}
-          </span>
+          {effectiveViewport !== "mobile" ? (
+            <span className="tq-rooms-mast-status" data-stream-status={streamStatus}>
+              {streamStatusWords(streamStatus)}
+            </span>
+          ) : null}
 
-          {privacyTrigger ? (
+          {effectiveViewport !== "mobile" && privacyTrigger ? (
             <button
               ref={privacyTrigger.buttonRef}
               type="button"
@@ -1031,28 +1097,28 @@ export function RoomsWorkspaceLayoutView({
           ) : null}
 
           {effectiveViewport === "mobile" ? (
-            <>
-              <button
-                ref={onRoomsTriggerElement}
-                type="button"
-                className="tq-rooms-mast-button"
-                aria-expanded={openMobileDrawer === "rooms"}
-                aria-controls={`${baseId}-drawer-rooms`}
-                onClick={onOpenRoomsDrawer}
-              >
-                Rooms
-              </button>
-              <button
-                ref={onInspectorTriggerElement}
-                type="button"
-                className="tq-rooms-mast-button"
-                aria-expanded={openMobileDrawer === "inspector"}
-                aria-controls={`${baseId}-drawer-inspector`}
-                onClick={() => onOpenInspectorDrawer()}
-              >
-                Inspector
-              </button>
-            </>
+            <button
+              ref={onMobileMenuTriggerElement}
+              type="button"
+              className={`tq-rooms-mast-button tq-mobile-menu-btn${mobileMenuOpen ? " is-open" : ""}`}
+              data-testid="mobile-menu-button"
+              aria-label="Open navigation menu"
+              aria-haspopup="menu"
+              aria-expanded={mobileMenuOpen}
+              aria-controls={`${baseId}-mobile-nav-menu`}
+              onClick={onToggleMobileMenu}
+            >
+              <MenuIcon size={17} />
+              {privacyTrigger && privacyTrigger.pendingCount > 0 ? (
+                <span
+                  className="tq-mobile-menu-dot"
+                  data-testid="mobile-menu-pending-badge"
+                  aria-label={`${privacyTrigger.pendingCount} pending privacy items`}
+                >
+                  {privacyTrigger.pendingCount}
+                </span>
+              ) : null}
+            </button>
           ) : (
             <button
               type="button"
@@ -1069,6 +1135,87 @@ export function RoomsWorkspaceLayoutView({
           )}
         </div>
       </header>
+
+      {effectiveViewport === "mobile" && mobileMenuOpen ? (
+        <div
+          className="tq-mobile-nav-backdrop"
+          data-testid="mobile-nav-backdrop"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              onCloseMobileMenu();
+            }
+          }}
+        >
+          <nav
+            id={`${baseId}-mobile-nav-menu`}
+            className="tq-mobile-nav-menu"
+            aria-label="Mobile workspace navigation"
+            data-testid="mobile-nav-menu"
+          >
+            <button
+              ref={onRoomsTriggerElement}
+              type="button"
+              className="tq-mobile-nav-item"
+              aria-expanded={openMobileDrawer === "rooms"}
+              aria-controls={`${baseId}-drawer-rooms`}
+              onClick={() => {
+                onCloseMobileMenu();
+                onOpenRoomsDrawer();
+              }}
+            >
+              <span>Rooms</span>
+              <span className="tq-mobile-nav-meta">
+                {rooms.length} {rooms.length === 1 ? "room" : "rooms"}
+              </span>
+            </button>
+            <button
+              ref={onInspectorTriggerElement}
+              type="button"
+              className="tq-mobile-nav-item"
+              aria-expanded={openMobileDrawer === "inspector"}
+              aria-controls={`${baseId}-drawer-inspector`}
+              onClick={() => {
+                onCloseMobileMenu();
+                onOpenInspectorDrawer();
+              }}
+            >
+              <span>Inspector</span>
+              <span className="tq-mobile-nav-meta">Context &amp; specs</span>
+            </button>
+            {privacyTrigger ? (
+              <button
+                ref={privacyTrigger.buttonRef}
+                type="button"
+                className="tq-mobile-nav-item"
+                data-testid="masthead-privacy-button"
+                aria-haspopup="dialog"
+                aria-expanded={privacyTrigger.open}
+                aria-controls={privacyTrigger.open ? privacyTrigger.controlsId : undefined}
+                onClick={() => {
+                  onCloseMobileMenu();
+                  privacyTrigger.onToggle();
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                  <ShieldIcon size={14} />
+                  <span>Privacy</span>
+                </span>
+                <span
+                  className={`tq-rooms-mast-privacy-count${privacyTrigger.pendingCount === 0 ? " is-zero" : ""}`}
+                  data-testid="masthead-privacy-count"
+                  aria-label={
+                    privacyTrigger.pendingCount === 1
+                      ? "1 pending item"
+                      : `${privacyTrigger.pendingCount} pending items`
+                  }
+                >
+                  {privacyTrigger.pendingCount}
+                </span>
+              </button>
+            ) : null}
+          </nav>
+        </div>
+      ) : null}
 
       <div
         className={gridClassName}
@@ -1138,14 +1285,14 @@ export function RoomsWorkspaceLayoutView({
               {onOpenAddBot ? (
                 <button
                   type="button"
-                  className="tq-icon-btn"
+                  className="tq-bots-cta-btn"
                   data-testid="header-add-bot-button"
                   aria-label="Add bot"
                   title="Add or create a bot"
-                  data-tooltip="Add bot"
                   onClick={onOpenAddBot}
                 >
                   <BotPlusIcon size={14} />
+                  <span>Bots</span>
                 </button>
               ) : null}
               {rebriefProps ? (
@@ -1267,6 +1414,7 @@ export function RoomsWorkspaceLayoutView({
               turns={turns}
               parentSummariesById={parentSummariesById}
               participantsById={participantsById}
+              botAvatarByPrincipalId={botAvatarByPrincipalId}
               briefingsById={mergedBriefingsById}
               verdictsByArtifactId={verdictsByArtifactId}
               defaultVerdict={verdict}
@@ -1313,6 +1461,7 @@ export function RoomsWorkspaceLayoutView({
                 roomKind={activeRoomKind}
                 policy={composerPolicy}
                 members={resolvedComposerMembers}
+                botAvatarByPrincipalId={botAvatarByPrincipalId}
                 starters={composerStarters}
                 value={draftValue}
                 onValueChange={
@@ -1402,6 +1551,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     () => (props.viewportMode ?? detectViewportMode()) === "intermediate",
   );
   const [openMobileDrawer, setOpenMobileDrawer] = useState<"rooms" | "inspector" | null>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("overview");
   const [highlightedEvidenceId, setHighlightedEvidenceId] = useState<string | null>(null);
   const [highlightedContributionId, setHighlightedContributionId] = useState<string | null>(null);
@@ -1431,6 +1581,8 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const wireScrollRef = useRef<HTMLElement | null>(null);
   const roomsTriggerRef = useRef<HTMLButtonElement | null>(null);
   const inspectorTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const mobileMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const mobileMenuOpenRef = useRef<boolean>(false);
   const drawerContainerRef = useRef<HTMLElement | null>(null);
   const drawerCloseRef = useRef<HTMLButtonElement | null>(null);
   const drawerRestoreFocusRef = useRef<HTMLButtonElement | null>(null);
@@ -1475,6 +1627,9 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const handleInspectorTriggerElement = (element: HTMLButtonElement | null) => {
     inspectorTriggerRef.current = element;
   };
+  const handleMobileMenuTriggerElement = (element: HTMLButtonElement | null) => {
+    mobileMenuTriggerRef.current = element;
+  };
   const handleDrawerContainerElement = (element: HTMLElement | null) => {
     drawerContainerRef.current = element;
   };
@@ -1506,9 +1661,13 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
         if (next === "intermediate") {
           setInspectorCollapsed(true);
           setOpenMobileDrawer(null);
+          mobileMenuOpenRef.current = false;
+          setMobileMenuOpen(false);
         } else if (next === "desktop") {
           setInspectorCollapsed(false);
           setOpenMobileDrawer(null);
+          mobileMenuOpenRef.current = false;
+          setMobileMenuOpen(false);
         }
       }
     };
@@ -1532,9 +1691,13 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       if (props.viewportMode === "intermediate") {
         setInspectorCollapsed(true);
         setOpenMobileDrawer(null);
+        mobileMenuOpenRef.current = false;
+        setMobileMenuOpen(false);
       } else if (props.viewportMode === "desktop") {
         setInspectorCollapsed(false);
         setOpenMobileDrawer(null);
+        mobileMenuOpenRef.current = false;
+        setMobileMenuOpen(false);
       }
     }
   }, [props.viewportMode]);
@@ -1745,8 +1908,34 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     }
   }, [props.searchPinsProps?.currentPrincipalId]);
 
+  useEffect(() => {
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape" && mobileMenuOpenRef.current) {
+        event.preventDefault();
+        mobileMenuOpenRef.current = false;
+        setMobileMenuOpen(false);
+        mobileMenuTriggerRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
+
+  const handleToggleMobileMenu = () => {
+    setMobileMenuOpen((prev) => {
+      const next = !prev;
+      mobileMenuOpenRef.current = next;
+      return next;
+    });
+  };
+
+  const handleCloseMobileMenu = () => {
+    mobileMenuOpenRef.current = false;
+    setMobileMenuOpen(false);
+  };
+
   const handleCloseDrawer = () => {
-    const restoreButton = drawerRestoreFocusRef.current;
+    const restoreButton = drawerRestoreFocusRef.current ?? mobileMenuTriggerRef.current;
     drawerRestoreFocusRef.current = null;
     drawerNeedsInitialFocusRef.current = false;
     if (openMobileDrawer === "inspector") {
@@ -1757,17 +1946,21 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   };
 
   const handleOpenRoomsDrawer = () => {
-    drawerRestoreFocusRef.current = roomsTriggerRef.current;
+    mobileMenuOpenRef.current = false;
+    setMobileMenuOpen(false);
+    drawerRestoreFocusRef.current = mobileMenuTriggerRef.current ?? roomsTriggerRef.current;
     drawerNeedsInitialFocusRef.current = true;
     setOpenMobileDrawer("rooms");
   };
 
   const handleOpenInspectorDrawer = (tab?: InspectorTab) => {
+    mobileMenuOpenRef.current = false;
+    setMobileMenuOpen(false);
     if (tab) {
       setInspectorTab(tab);
     }
     if (openMobileDrawer !== "inspector") {
-      drawerRestoreFocusRef.current = inspectorTriggerRef.current;
+      drawerRestoreFocusRef.current = mobileMenuTriggerRef.current ?? inspectorTriggerRef.current;
       drawerNeedsInitialFocusRef.current = true;
       setOpenMobileDrawer("inspector");
     }
@@ -2057,6 +2250,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       detectedViewport={detectedViewport}
       inspectorCollapsed={inspectorCollapsed}
       openMobileDrawer={openMobileDrawer}
+      mobileMenuOpen={mobileMenuOpen}
       inspectorTab={inspectorTab}
       highlightedEvidenceId={highlightedEvidenceId}
       highlightedContributionId={highlightedContributionId}
@@ -2077,11 +2271,14 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       onWireScrollElement={handleWireScrollElement}
       onRoomsTriggerElement={handleRoomsTriggerElement}
       onInspectorTriggerElement={handleInspectorTriggerElement}
+      onMobileMenuTriggerElement={handleMobileMenuTriggerElement}
       onDrawerContainerElement={handleDrawerContainerElement}
       onDrawerCloseElement={handleDrawerCloseElement}
       onSkipToMain={handleSkipToMain}
       onToggleInspector={handleToggleInspector}
       onCollapseInspector={handleCollapseInspector}
+      onToggleMobileMenu={handleToggleMobileMenu}
+      onCloseMobileMenu={handleCloseMobileMenu}
       onOpenRoomsDrawer={handleOpenRoomsDrawer}
       onOpenInspectorDrawer={handleOpenInspectorDrawer}
       onCloseDrawer={handleCloseDrawer}

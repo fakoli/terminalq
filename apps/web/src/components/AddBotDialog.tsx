@@ -1,7 +1,13 @@
 import { useEffect, useId, useState } from "react";
 import type { FormEvent } from "react";
 
-import { BotIcon, BotPlusIcon, CloseIcon, CpuSpecIcon } from "./Icons";
+import {
+  BotAvatar,
+  BotAvatarPicker,
+  BotAvatarStrip,
+  type BotCharacterId,
+} from "./BotAvatar";
+import { BotPlusIcon, CloseIcon, CpuSpecIcon } from "./Icons";
 
 export interface AddBotLibraryEntry {
   readonly bot_id: string;
@@ -21,6 +27,7 @@ export interface CreateCustomBotPayload {
   readonly instructions: string;
   readonly model_id: string;
   readonly add_to_room: boolean;
+  readonly avatar_character: BotCharacterId;
 }
 
 function buildCreateCustomBotPayload(
@@ -29,6 +36,7 @@ function buildCreateCustomBotPayload(
   instructions: string,
   modelId: string,
   addToRoom: boolean,
+  avatarCharacter: BotCharacterId,
 ): CreateCustomBotPayload {
   return {
     display_name: displayName,
@@ -36,6 +44,7 @@ function buildCreateCustomBotPayload(
     instructions,
     model_id: modelId,
     add_to_room: addToRoom,
+    avatar_character: avatarCharacter,
   };
 }
 
@@ -44,6 +53,8 @@ export interface AddBotDialogProps {
   readonly roomTitle: string;
   readonly bots: readonly AddBotLibraryEntry[];
   readonly activeMemberPrincipalIds: readonly string[];
+  readonly botAvatarByPrincipalId?: Readonly<Record<string, BotCharacterId>>;
+  readonly onSelectBotAvatar?: (principalId: string, characterId: BotCharacterId) => void;
   readonly defaultModelId: string;
   readonly submitting?: boolean;
   readonly error?: string | null;
@@ -59,6 +70,8 @@ export interface AddBotDialogViewProps {
   readonly roomTitle: string;
   readonly activeBots: readonly AddBotLibraryEntry[];
   readonly activeMemberPrincipalIds: readonly string[];
+  readonly botAvatarByPrincipalId?: Readonly<Record<string, BotCharacterId>>;
+  readonly onSelectBotAvatar?: (principalId: string, characterId: BotCharacterId) => void;
   readonly defaultModelId: string;
   readonly tab: "library" | "create";
   readonly busyBotId: string | null;
@@ -68,12 +81,14 @@ export interface AddBotDialogViewProps {
   readonly role: string;
   readonly instructions: string;
   readonly modelId: string;
+  readonly avatarCharacter: BotCharacterId;
   readonly addToRoom: boolean;
   readonly onSelectTab: (tab: "library" | "create") => void;
   readonly onDisplayNameChange: (value: string) => void;
   readonly onRoleChange: (value: string) => void;
   readonly onInstructionsChange: (value: string) => void;
   readonly onModelIdChange: (value: string) => void;
+  readonly onAvatarCharacterChange: (character: BotCharacterId) => void;
   readonly onAddToRoomChange: (value: boolean) => void;
   readonly onAddClick: (bot: AddBotLibraryEntry) => void;
   readonly onCreateSubmit: () => void;
@@ -87,6 +102,8 @@ export function AddBotDialogView({
   roomTitle,
   activeBots,
   activeMemberPrincipalIds,
+  botAvatarByPrincipalId,
+  onSelectBotAvatar,
   defaultModelId,
   tab,
   busyBotId,
@@ -96,12 +113,14 @@ export function AddBotDialogView({
   role,
   instructions,
   modelId,
+  avatarCharacter,
   addToRoom,
   onSelectTab,
   onDisplayNameChange,
   onRoleChange,
   onInstructionsChange,
   onModelIdChange,
+  onAvatarCharacterChange,
   onAddToRoomChange,
   onAddClick,
   onCreateSubmit,
@@ -180,7 +199,8 @@ export function AddBotDialogView({
           <div className="tq-add-bot-body">
             <p className="tq-modal-note">
               Adding a bot grants local-only room context access (future messages from this point
-              forward) with zero personal-vault or private-publish permissions.
+              forward) with zero personal-vault or private-publish permissions. Pick any character
+              portrait below to customize how each bot appears.
             </p>
             {activeBots.length === 0 ? (
               <p className="nw-desk-empty">
@@ -192,15 +212,21 @@ export function AddBotDialogView({
                 {activeBots.map((bot) => {
                   const isInRoom = activeMemberPrincipalIds.includes(bot.principal_id);
                   const isBusy = busyBotId === bot.bot_id;
+                  const currentCharacter = botAvatarByPrincipalId?.[bot.principal_id] ?? null;
                   return (
                     <li
                       key={bot.bot_id}
                       className="tq-bot-library-item"
                       data-bot-id={bot.bot_id}
                     >
+                      <BotAvatar
+                        principalId={bot.principal_id}
+                        displayName={bot.display_name}
+                        characterId={currentCharacter}
+                        size={42}
+                      />
                       <div className="tq-bot-library-info">
                         <div className="tq-bot-library-head">
-                          <BotIcon size={13} />
                           <strong>{bot.display_name}</strong>
                           <span className="tq-bot-library-role">{bot.role}</span>
                         </div>
@@ -210,6 +236,16 @@ export function AddBotDialogView({
                           <span>·</span>
                           <span>{bot.model_id}</span>
                         </div>
+                        {onSelectBotAvatar ? (
+                          <BotAvatarStrip
+                            principalId={bot.principal_id}
+                            displayName={bot.display_name}
+                            selectedCharacterId={currentCharacter}
+                            onSelect={(characterId) =>
+                              onSelectBotAvatar(bot.principal_id, characterId)
+                            }
+                          />
+                        ) : null}
                       </div>
                       <div className="tq-bot-library-actions">
                         {onInspectBotSpec ? (
@@ -256,6 +292,14 @@ export function AddBotDialogView({
               onCreateSubmit();
             }}
           >
+            <div className="tq-form-field">
+              <span>Bot character</span>
+              <BotAvatarPicker
+                selectedCharacterId={avatarCharacter}
+                disabled={submitting}
+                onSelect={onAvatarCharacterChange}
+              />
+            </div>
             <label className="tq-form-field">
               <span>Name</span>
               <input
@@ -339,6 +383,8 @@ export function AddBotDialog({
   roomTitle,
   bots,
   activeMemberPrincipalIds,
+  botAvatarByPrincipalId,
+  onSelectBotAvatar,
   defaultModelId,
   submitting = false,
   error = null,
@@ -356,6 +402,7 @@ export function AddBotDialog({
   const [role, setRole] = useState("");
   const [instructions, setInstructions] = useState("");
   const [modelId, setModelId] = useState(defaultModelId);
+  const [avatarCharacter, setAvatarCharacter] = useState<BotCharacterId>("assistant");
   const [addToRoom, setAddToRoom] = useState(true);
 
   useEffect(() => {
@@ -418,6 +465,7 @@ export function AddBotDialog({
           trimmedInstructions,
           trimmedModel,
           addToRoom,
+          avatarCharacter,
         ),
       ),
     )
@@ -425,6 +473,7 @@ export function AddBotDialog({
         setDisplayName("");
         setRole("");
         setInstructions("");
+        setAvatarCharacter("assistant");
         setTab("library");
       })
       .catch((err: unknown) => {
@@ -439,6 +488,8 @@ export function AddBotDialog({
       roomTitle={roomTitle}
       activeBots={activeBots}
       activeMemberPrincipalIds={activeMemberPrincipalIds}
+      botAvatarByPrincipalId={botAvatarByPrincipalId}
+      onSelectBotAvatar={onSelectBotAvatar}
       defaultModelId={defaultModelId}
       tab={tab}
       busyBotId={busyBotId}
@@ -448,12 +499,14 @@ export function AddBotDialog({
       role={role}
       instructions={instructions}
       modelId={modelId}
+      avatarCharacter={avatarCharacter}
       addToRoom={addToRoom}
       onSelectTab={setTab}
       onDisplayNameChange={setDisplayName}
       onRoleChange={setRole}
       onInstructionsChange={setInstructions}
       onModelIdChange={setModelId}
+      onAvatarCharacterChange={setAvatarCharacter}
       onAddToRoomChange={setAddToRoom}
       onAddClick={handleAddClick}
       onCreateSubmit={handleCreateSubmit}

@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, KeyboardEventHandler } from "react";
 
+import { BotAvatar, type BotCharacterId } from "./BotAvatar";
 import {
   DisclosureApprovalCard,
   type CardDisclosureDecisionInput,
@@ -76,6 +77,7 @@ export interface MessageThreadListProps {
   readonly turns?: readonly TurnActivityData[];
   readonly parentSummariesById?: Readonly<Record<string, ThreadParentSummary>>;
   readonly participantsById?: Readonly<Record<string, HandoffPrincipalSummary>>;
+  readonly botAvatarByPrincipalId?: Readonly<Record<string, BotCharacterId>>;
   readonly briefingsById?: Readonly<Record<string, InspectorBriefingData>>;
   readonly verdictsByArtifactId?: Readonly<Record<string, InspectorVerdictData>>;
   readonly defaultVerdict?: InspectorVerdictData | null;
@@ -408,6 +410,7 @@ export function MessageThreadListView({
   turns = [],
   parentSummariesById = {},
   participantsById,
+  botAvatarByPrincipalId,
   briefingsById = {},
   verdictsByArtifactId = {},
   defaultVerdict = null,
@@ -839,9 +842,18 @@ export function MessageThreadListView({
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-            <span style={{ ...SIGIL_STYLE, borderColor: "var(--nw-hairline-amber)", color: "var(--nw-amber)" }} aria-hidden="true">
-              {authorSigilText(item.author)}
-            </span>
+            {item.author.kind === "bot" ? (
+              <BotAvatar
+                principalId={item.author.principal_id}
+                displayName={item.author.display_name}
+                characterId={botAvatarByPrincipalId?.[item.author.principal_id]}
+                size={24}
+              />
+            ) : (
+              <span style={{ ...SIGIL_STYLE, borderColor: "var(--nw-hairline-amber)", color: "var(--nw-amber)" }} aria-hidden="true">
+                {authorSigilText(item.author)}
+              </span>
+            )}
             <span
               style={{
                 fontWeight: 600,
@@ -1141,20 +1153,34 @@ export function MessageThreadListView({
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-            <span
-              style={
-                isDissent
-                  ? {
-                      ...SIGIL_STYLE,
-                      color: "var(--nw-dissent-red)",
-                      borderColor: "var(--nw-dissent-border, var(--nw-dissent-red, #F07A64))",
-                    }
-                  : SIGIL_STYLE
-              }
-              aria-hidden="true"
-            >
-              {authorSigilText(item.author)}
-            </span>
+            {item.author.kind === "bot" ? (
+              <BotAvatar
+                principalId={item.author.principal_id}
+                displayName={item.author.display_name}
+                characterId={botAvatarByPrincipalId?.[item.author.principal_id]}
+                size={24}
+                style={
+                  isDissent
+                    ? { borderColor: "var(--nw-dissent-border, var(--nw-dissent-red, #F07A64))" }
+                    : undefined
+                }
+              />
+            ) : (
+              <span
+                style={
+                  isDissent
+                    ? {
+                        ...SIGIL_STYLE,
+                        color: "var(--nw-dissent-red)",
+                        borderColor: "var(--nw-dissent-border, var(--nw-dissent-red, #F07A64))",
+                      }
+                    : SIGIL_STYLE
+                }
+                aria-hidden="true"
+              >
+                {authorSigilText(item.author)}
+              </span>
+            )}
             <span
               style={{
                 fontWeight: 600,

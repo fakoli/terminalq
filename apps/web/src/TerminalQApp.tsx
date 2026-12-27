@@ -9,6 +9,7 @@ import {
   type AddBotLibraryEntry,
   type CreateCustomBotPayload,
 } from "./components/AddBotDialog";
+import type { BotCharacterId } from "./components/BotAvatar";
 import type {
   BadgeBotSummary,
   BadgeCancelConflictNotice,
@@ -16,7 +17,11 @@ import type {
 } from "./components/BotCapabilityBadge";
 import type { ThreadContribution } from "./components/MessageThreadList";
 import { NightWireShell } from "./components/NightWireShell";
-import type { ComposerPolicy, ComposerScenarioStarter } from "./components/RoomComposer";
+import type {
+  ComposerMessageCreated,
+  ComposerPolicy,
+  ComposerScenarioStarter,
+} from "./components/RoomComposer";
 import {
   RoomCreateDialog,
   type RoomCreatePayload,
@@ -52,6 +57,8 @@ import type {
   CardApprovalRequestSummary,
 } from "./components/ToolApprovalCard";
 import type { TurnActivityData } from "./components/TurnActivityBar";
+import { useRoomConversationFeed } from "./hooks/useAddressingPreview";
+import { useBotAvatars } from "./hooks/useBotAvatars";
 import {
   useLastRoom,
   type LastRoomAuthorizationLossReason,
@@ -206,6 +213,8 @@ interface SharedRuntimeBridgeProps {
     readonly model_id: string;
   }) => Promise<BadgeBotSummary>;
   readonly onRefreshRuntimeState: () => Promise<void>;
+  readonly botAvatarByPrincipalId: Readonly<Record<string, BotCharacterId>>;
+  readonly onSelectBotAvatar: (principalId: string, characterId: BotCharacterId) => void;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -346,6 +355,12 @@ function mapSnapshotMembers(
     status: participant.status,
     ...(participant.specialty !== undefined ? { specialty: participant.specialty } : {}),
   }));
+}
+
+function mapFeedContributions(
+  items: readonly ThreadContribution[],
+): readonly ThreadContribution[] {
+  return items;
 }
 
 function mapSnapshotContributions(
@@ -798,6 +813,12 @@ interface RoomsWorkspaceRoomViewProps extends SharedRoomsBridgeProps, SharedRunt
   readonly currentLedger: LedgerArtifactView | null;
   readonly currentBook: BookArtifactView | null;
   readonly streamStatus: WorkspaceStreamStatus;
+  readonly feedContributions: readonly ThreadContribution[];
+  readonly feedTurns: readonly TurnActivityData[];
+  readonly feedHistoryVisibleFromSeq: number;
+  readonly feedLoaded: boolean;
+  readonly onRefreshFeed: () => Promise<void>;
+  readonly onRecordCreatedMessage: (result: ComposerMessageCreated) => void;
   readonly onRefreshDesk: () => Promise<unknown>;
   readonly fallbackRoom: FallbackRoomDescriptor;
   readonly baseUrl?: string;
@@ -827,6 +848,7 @@ function RoomsWorkspaceRoomView({
   onSaveReadingPosition,
   onAdvanceReadState,
   bots,
+  botAvatarByPrincipalId,
   activeRuns,
   receipts,
   approvals,
@@ -844,6 +866,12 @@ function RoomsWorkspaceRoomView({
   currentLedger,
   currentBook,
   streamStatus,
+  feedContributions,
+  feedTurns,
+  feedHistoryVisibleFromSeq,
+  feedLoaded,
+  onRefreshFeed,
+  onRecordCreatedMessage,
   onRefreshDesk,
   fallbackRoom,
   baseUrl,
@@ -903,8 +931,16 @@ function RoomsWorkspaceRoomView({
 
   const railRooms = buildRailRoomList(rooms, fallbackRoom);
   const members = mapSnapshotMembers(deskSnapshot, activeMembers);
-  const contributions = mapSnapshotContributions(deskSnapshot);
-  const turns = mapSnapshotTurns(deskSnapshot);
+  const snapshotContributions = mapSnapshotContributions(deskSnapshot);
+  const snapshotTurns = mapSnapshotTurns(deskSnapshot);
+  const contributions =
+    feedLoaded && (feedContributions.length > 0 || snapshotContributions.length === 0)
+      ? mapFeedContributions(feedContributions)
+      : snapshotContributions;
+  const turns: readonly TurnActivityData[] =
+    feedLoaded && (feedTurns.length > 0 || snapshotTurns.length === 0)
+      ? feedTurns
+      : snapshotTurns;
   const briefing = mapSnapshotBriefing(currentBriefing);
   const verdict = mapSnapshotVerdict(currentVerdict);
   const ledger = mapSnapshotLedger(currentLedger);
@@ -937,6 +973,7 @@ function RoomsWorkspaceRoomView({
       activeRoomKind={activeRoomKind}
       activeRoomStatus={activeRoomStatus}
       activeRoomMode={deskSnapshot?.mode ?? "synthetic"}
+      historyVisibleFromSeq={feedHistoryVisibleFromSeq}
       unreadByRoomId={unreadByRoomId}
       hasUnsentDraftByRoomId={hasUnsentDraftByRoomId}
       members={members}
@@ -953,6 +990,7 @@ function RoomsWorkspaceRoomView({
       book={book}
       toolReceipts={receipts}
       bots={bots}
+      botAvatarByPrincipalId={botAvatarByPrincipalId}
       activeRuns={activeRuns}
       busyRunIds={busyRunIds}
       cancelConflictByRunId={cancelConflictByRunId}
@@ -970,8 +1008,10 @@ function RoomsWorkspaceRoomView({
       composerBaseUrl={baseUrl}
       draftValue={activeDraftBody}
       onDraftChange={(roomId, body) => onUpdateDraftBody(roomId, { body })}
-      onMessageSent={() => {
+      onMessageSent={(result) => {
+        onRecordCreatedMessage(result);
         void onClearDraft(activeRoomId).catch(() => undefined);
+        void onRefreshFeed().catch(() => undefined);
         void onRefreshDesk().catch(() => undefined);
       }}
       readingPosition={activeReadingPosition}
@@ -1020,6 +1060,18 @@ function RoomsWorkspaceRoomHost(props: RoomsWorkspaceRoomHostProps) {
     onAuthorizationLost: props.onAuthorizationLost,
   });
 
+  const activeSummary = props.rooms.find((room) => room.room_id === props.activeRoomId) ?? null;
+  const activeProfile =
+    props.activeRoomDetail?.room.profile ??
+    activeSummary?.profile ??
+    props.fallbackRoom.profile;
+
+  const feed = useRoomConversationFeed({
+    roomId: props.activeRoomId,
+    enabled: activeProfile === "general",
+    baseUrl: props.nightWireOptions?.baseUrl,
+  });
+
   return (
     <RoomsWorkspaceRoomView
       {...props}
@@ -1031,6 +1083,16 @@ function RoomsWorkspaceRoomHost(props: RoomsWorkspaceRoomHostProps) {
       currentLedger={desk.currentLedger}
       currentBook={desk.currentBook}
       streamStatus={desk.streamStatus}
+      feedContributions={feed.contributions as readonly ThreadContribution[]}
+      feedTurns={feed.turns as readonly TurnActivityData[]}
+      feedHistoryVisibleFromSeq={feed.historyVisibleFromSeq}
+      feedLoaded={feed.loadedRoomId === props.activeRoomId}
+      onRefreshFeed={feed.refresh}
+      onRecordCreatedMessage={(result) =>
+        feed.recordCreatedMessage(
+          result as unknown as Parameters<typeof feed.recordCreatedMessage>[0],
+        )
+      }
       onRefreshDesk={desk.refresh}
       baseUrl={props.nightWireOptions?.baseUrl}
     />
@@ -1089,6 +1151,8 @@ function MultiRoomWorkspaceView({
   onCancelRun,
   onCreateBot,
   onRefreshRuntimeState,
+  botAvatarByPrincipalId,
+  onSelectBotAvatar,
   assetState,
   nightWireOptions,
   privacyTrigger,
@@ -1244,6 +1308,7 @@ function MultiRoomWorkspaceView({
     setDialogError(null);
     try {
       const created = await onCreateBot(toCreateLocalBotInput(payload));
+      onSelectBotAvatar(created.principal_id, payload.avatar_character);
       if (payload.add_to_room && effectiveActiveRoomId) {
         await onAttachBotToRoom(
           effectiveActiveRoomId,
@@ -1407,6 +1472,8 @@ function MultiRoomWorkspaceView({
           onCancelRun={onCancelRun}
           onCreateBot={onCreateBot}
           onRefreshRuntimeState={onRefreshRuntimeState}
+          botAvatarByPrincipalId={botAvatarByPrincipalId}
+          onSelectBotAvatar={onSelectBotAvatar}
           fallbackRoom={
             resolvedFallbackRoom ??
             createSummaryFallbackRoomDescriptor(
@@ -1443,6 +1510,8 @@ function MultiRoomWorkspaceView({
         }
         bots={addBotLibraryEntries}
         activeMemberPrincipalIds={activeMemberPrincipalIds}
+        botAvatarByPrincipalId={botAvatarByPrincipalId}
+        onSelectBotAvatar={onSelectBotAvatar}
         defaultModelId={defaultBotModelId}
         submitting={dialogSubmitting}
         error={dialogError}
@@ -1514,6 +1583,7 @@ function MultiRoomRuntimeHost(props: MultiRoomRuntimeHostProps) {
     autoConnectStream: useRoomsStream,
     onAuthorizationLost: props.onAuthorizationLost,
   });
+  const botAvatars = useBotAvatars();
 
   return (
     <MultiRoomWorkspaceView
@@ -1530,6 +1600,8 @@ function MultiRoomRuntimeHost(props: MultiRoomRuntimeHostProps) {
       onCancelRun={runtimeState.cancelRun}
       onCreateBot={runtimeState.createLocalBot}
       onRefreshRuntimeState={runtimeState.refresh}
+      botAvatarByPrincipalId={botAvatars.avatarByPrincipalId}
+      onSelectBotAvatar={botAvatars.setBotAvatar}
     />
   );
 }

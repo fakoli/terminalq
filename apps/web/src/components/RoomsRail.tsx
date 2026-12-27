@@ -1,6 +1,7 @@
 import { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, FocusEvent, FocusEventHandler, KeyboardEvent, KeyboardEventHandler } from "react";
 
+import { BotAvatar, type BotCharacterId } from "./BotAvatar";
 import { BotPlusIcon, ChevronIcon, CpuSpecIcon, PlusIcon, UserPlusIcon } from "./Icons";
 
 export type RailUnreadCounts = {
@@ -87,6 +88,7 @@ export interface RoomsRailProps {
   readonly activeRailTab?: "desk" | "rooms";
   readonly onSelectRailTab?: (tab: "desk" | "rooms") => void;
   readonly botDissentNotes?: readonly BotDissentNote[];
+  readonly botAvatarByPrincipalId?: Readonly<Record<string, BotCharacterId>>;
   readonly onOpenCreateRoom?: () => void;
   readonly onOpenAddBot?: () => void;
   readonly onOpenPromoteRoom?: (roomId: string) => void;
@@ -291,6 +293,7 @@ export function RoomsRailView({
   uncontrolledRailTab = "desk",
   onUncontrolledRailTabChange,
   botDissentNotes = [],
+  botAvatarByPrincipalId,
   onOpenCreateRoom,
   onOpenAddBot,
   onOpenPromoteRoom,
@@ -389,14 +392,14 @@ export function RoomsRailView({
             {onOpenAddBot ? (
               <button
                 type="button"
-                className="tq-icon-btn"
+                className="tq-bots-cta-btn"
                 onClick={onOpenAddBot}
                 data-testid="open-add-bot-button"
                 aria-label="Add bot"
                 title="Add or create a bot"
-                data-tooltip="Add bot"
               >
                 <BotPlusIcon size={14} />
+                <span>Bots</span>
               </button>
             ) : null}
             {onOpenInvite ? (
@@ -539,40 +542,56 @@ export function RoomsRailView({
                       cursor: "pointer",
                     }}
                   >
-                    <span className="nw-agent-body">
-                      <span className="nw-agent-callsign">
-                        {member.display_name}
-                        {member.handle ? (
-                          <span className="nw-micro" style={{ color: "var(--nw-dim)" }}>
-                            {" "}
-                            {member.handle}
+                    <span
+                      style={{
+                        display: "flex",
+                        alignItems: "flex-start",
+                        gap: "8px",
+                        minWidth: 0,
+                      }}
+                    >
+                      <BotAvatar
+                        principalId={member.principal_id}
+                        displayName={member.display_name}
+                        characterId={botAvatarByPrincipalId?.[member.principal_id]}
+                        size={24}
+                        style={{ marginTop: "1px" }}
+                      />
+                      <span className="nw-agent-body">
+                        <span className="nw-agent-callsign">
+                          {member.display_name}
+                          {member.handle ? (
+                            <span className="nw-micro" style={{ color: "var(--nw-dim)" }}>
+                              {" "}
+                              {member.handle}
+                            </span>
+                          ) : null}
+                        </span>
+                        {member.specialty ? (
+                          <span className="nw-agent-role" style={{ color: "var(--nw-dim)" }}>
+                            {member.specialty}
+                          </span>
+                        ) : null}
+                        <span className="nw-agent-status" style={{ color: "var(--nw-bone-2)" }}>
+                          <span className={botDotClass(availability.status)} aria-hidden="true" />
+                          <span data-testid={`bot-availability-${member.principal_id}`}>
+                            Availability: {availability.text}
+                          </span>
+                        </span>
+                        {dissentNotes.length > 0 ? (
+                          <span
+                            data-testid={`bot-dissent-note-${member.principal_id}`}
+                            className="nw-micro"
+                            style={{
+                              color: "var(--nw-dissent-red)",
+                              marginTop: "2px",
+                              display: "block",
+                            }}
+                          >
+                            DISSENT on {pluralWord(dissentNotes.length, "contribution", "contributions")} (does not affect availability)
                           </span>
                         ) : null}
                       </span>
-                      {member.specialty ? (
-                        <span className="nw-agent-role" style={{ color: "var(--nw-dim)" }}>
-                          {member.specialty}
-                        </span>
-                      ) : null}
-                      <span className="nw-agent-status" style={{ color: "var(--nw-bone-2)" }}>
-                        <span className={botDotClass(availability.status)} aria-hidden="true" />
-                        <span data-testid={`bot-availability-${member.principal_id}`}>
-                          Availability: {availability.text}
-                        </span>
-                      </span>
-                      {dissentNotes.length > 0 ? (
-                        <span
-                          data-testid={`bot-dissent-note-${member.principal_id}`}
-                          className="nw-micro"
-                          style={{
-                            color: "var(--nw-dissent-red)",
-                            marginTop: "2px",
-                            display: "block",
-                          }}
-                        >
-                          DISSENT on {pluralWord(dissentNotes.length, "contribution", "contributions")} (does not affect availability)
-                        </span>
-                      ) : null}
                     </span>
                   </button>
                   {onInspectBotSpec ? (

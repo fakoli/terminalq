@@ -505,6 +505,64 @@ function isTurnBudgetUsageShape(value: unknown): value is TurnBudgetUsage {
   );
 }
 
+function isThreadParticipantMarkShape(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ["principal_id", "callsign", "mark", "dissent"]) &&
+    isIdentifier(value.principal_id) &&
+    typeof value.callsign === "string" &&
+    value.callsign.length >= 1 &&
+    typeof value.mark === "string" &&
+    value.mark.length >= 1 &&
+    typeof value.dissent === "boolean"
+  );
+}
+
+function isCollapsedThreadSummaryShape(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      [
+        "turn_id",
+        "trigger_contribution_id",
+        "participant_marks",
+        "reply_count",
+        "handoff_count",
+        "dissent_count",
+        "summary_label",
+        "status",
+        "default_collapsed",
+        "dispatch_contribution_ids",
+      ],
+      ["synthesis_contribution_id", "briefing_artifact_id", "wall_time_ms", "convened_display"],
+    ) &&
+    isIdentifier(value.turn_id) &&
+    isIdentifier(value.trigger_contribution_id) &&
+    (value.synthesis_contribution_id === undefined ||
+      value.synthesis_contribution_id === null ||
+      isIdentifier(value.synthesis_contribution_id)) &&
+    (value.briefing_artifact_id === undefined ||
+      value.briefing_artifact_id === null ||
+      isIdentifier(value.briefing_artifact_id)) &&
+    Array.isArray(value.participant_marks) &&
+    value.participant_marks.every(isThreadParticipantMarkShape) &&
+    isSafeIntegerAtLeast(value.reply_count, 0) &&
+    isSafeIntegerAtLeast(value.handoff_count, 0) &&
+    isSafeIntegerAtLeast(value.dissent_count, 0) &&
+    (value.wall_time_ms === undefined ||
+      value.wall_time_ms === null ||
+      isSafeIntegerAtLeast(value.wall_time_ms, 0)) &&
+    (value.convened_display === undefined ||
+      value.convened_display === null ||
+      typeof value.convened_display === "string") &&
+    typeof value.summary_label === "string" &&
+    isTurnStatusValue(value.status) &&
+    typeof value.default_collapsed === "boolean" &&
+    isIdentifierArray(value.dispatch_contribution_ids)
+  );
+}
+
 function isRoomTurnShape(value: unknown): value is RoomTurn {
   return (
     isRecord(value) &&
@@ -534,6 +592,9 @@ function isRoomTurnShape(value: unknown): value is RoomTurn {
         "rebrief_of_artifact_id",
         "coordinator_synthesis_contribution_id",
         "settled_at",
+        "wall_time_ms",
+        "convened_display",
+        "thread_summary",
       ],
     ) &&
     isIdentifier(value.turn_id) &&
@@ -558,7 +619,16 @@ function isRoomTurnShape(value: unknown): value is RoomTurn {
     isUtcTimestamp(value.created_at) &&
     typeof value.updated_at === "string" &&
     isUtcTimestamp(value.updated_at) &&
-    isNullableUtcTimestamp(value.settled_at)
+    isNullableUtcTimestamp(value.settled_at) &&
+    (value.wall_time_ms === undefined ||
+      value.wall_time_ms === null ||
+      isSafeIntegerAtLeast(value.wall_time_ms, 0)) &&
+    (value.convened_display === undefined ||
+      value.convened_display === null ||
+      typeof value.convened_display === "string") &&
+    (value.thread_summary === undefined ||
+      value.thread_summary === null ||
+      isCollapsedThreadSummaryShape(value.thread_summary))
   );
 }
 
@@ -598,6 +668,8 @@ function isContributionShape(value: unknown): value is RoomContribution {
         "pinned_by_me",
         "pinned_in_room",
         "memory_citations",
+        "in_collapsed_thread",
+        "linked_briefing_artifact_id",
       ],
     ) &&
     isIdentifier(value.contribution_id) &&
@@ -645,7 +717,42 @@ function isContributionShape(value: unknown): value is RoomContribution {
     (value.handoff === undefined || isHandoffSummaryShape(value.handoff)) &&
     (value.pinned_by_me === undefined || typeof value.pinned_by_me === "boolean") &&
     (value.pinned_in_room === undefined || typeof value.pinned_in_room === "boolean") &&
-    (value.memory_citations === undefined || Array.isArray(value.memory_citations))
+    (value.memory_citations === undefined || Array.isArray(value.memory_citations)) &&
+    (value.in_collapsed_thread === undefined || typeof value.in_collapsed_thread === "boolean") &&
+    (value.linked_briefing_artifact_id === undefined ||
+      value.linked_briefing_artifact_id === null ||
+      isIdentifier(value.linked_briefing_artifact_id))
+  );
+}
+
+function isRoomMessageListShape(value: unknown): value is RoomMessageList {
+  return (
+    isRecord(value) &&
+    hasAllowedKeys(
+      value,
+      ["room_id", "history_visible_from_seq", "items", "total_visible", "watermark"],
+      ["next_cursor"],
+    ) &&
+    isIdentifier(value.room_id) &&
+    isSafeIntegerAtLeast(value.history_visible_from_seq, 0) &&
+    Array.isArray(value.items) &&
+    value.items.every(isContributionShape) &&
+    (value.next_cursor === undefined ||
+      value.next_cursor === null ||
+      typeof value.next_cursor === "string") &&
+    isSafeIntegerAtLeast(value.total_visible, 0) &&
+    isWatermarkShape(value.watermark)
+  );
+}
+
+function isRoomTurnListShape(value: unknown): value is RoomTurnList {
+  return (
+    isRecord(value) &&
+    hasExactKeys(value, ["room_id", "turns", "watermark"]) &&
+    isIdentifier(value.room_id) &&
+    Array.isArray(value.turns) &&
+    value.turns.every(isRoomTurnShape) &&
+    isWatermarkShape(value.watermark)
   );
 }
 
@@ -1514,6 +1621,7 @@ export interface RoomComposerControllerInput {
   };
   readonly value?: string;
   readonly onValueChange?: (nextBody: string) => void;
+  readonly activeBots?: readonly RoomComposerMentionMember[];
   readonly parentContributionId?: string | null;
   readonly activeDisplayFilterPrincipalIds?: readonly string[];
   readonly disabled?: boolean;
@@ -1552,6 +1660,7 @@ export function useRoomComposerController({
   policy,
   value,
   onValueChange,
+  activeBots = [],
   parentContributionId = null,
   activeDisplayFilterPrincipalIds = [],
   disabled = false,
@@ -1694,7 +1803,7 @@ export function useRoomComposerController({
     [submitCurrentDraft],
   );
 
-  const handleTextareaKeyDown = useCallback(
+  const handleBaseTextareaKeyDown = useCallback(
     (event: { key: string; metaKey: boolean; ctrlKey: boolean; preventDefault(): void }) => {
       if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
         event.preventDefault();
@@ -1704,9 +1813,23 @@ export function useRoomComposerController({
     [submitCurrentDraft],
   );
 
+  const mentions = useRoomComposerMentions({
+    draft,
+    activeBots,
+    disabled,
+    isReadOnlyRoom,
+    onUpdateDraft: updateDraft,
+    onBaseTextareaElement: handleTextareaElement,
+    onBaseTextareaKeyDown: handleBaseTextareaKeyDown,
+  });
+
   return {
     textareaId: `${instanceId}-composer-input`,
     previewRegionId: `${instanceId}-preview-region`,
+    mentionListboxId: mentions.mentionListboxId,
+    mentionMenuOpen: mentions.mentionMenuOpen,
+    mentionOptions: mentions.mentionOptions,
+    activeMentionIndex: mentions.activeMentionIndex,
     draft,
     activeStarterId: starterId,
     mode,
@@ -1721,8 +1844,10 @@ export function useRoomComposerController({
     confirmationRequired: previewState.confirmationRequired,
     broadcastConfirmed: previewState.broadcastConfirmed,
     canSend: previewState.canSend,
-    handleTextareaElement,
-    updateDraft,
+    handleTextareaElement: mentions.handleTextareaElement,
+    updateDraft: mentions.handleDraftChange,
+    handleCursorActivity: mentions.handleCursorActivity,
+    handleSelectMention: mentions.handleSelectMention,
     handleStarterClick,
     toggleBotSelection,
     handleModeChange,
@@ -1730,7 +1855,7 @@ export function useRoomComposerController({
     confirmPreview: previewState.confirmPreview,
     submitCurrentDraft,
     handleSubmit,
-    handleTextareaKeyDown,
+    handleTextareaKeyDown: mentions.handleTextareaKeyDown,
   };
 }
 
@@ -2412,5 +2537,452 @@ export function useAskZoneController({
     handleSelectMention,
     handleFormSubmit,
     handleStarterClick,
+  };
+}
+
+export interface RoomComposerMentionMember {
+  readonly principal_id: string;
+  readonly kind: "human" | "bot";
+  readonly display_name: string;
+  readonly handle?: string;
+  readonly status: "active" | "invited" | "removed";
+  readonly description?: string | null;
+}
+
+export interface RoomComposerMentionOption {
+  readonly id: string;
+  readonly handle: string;
+  readonly displayName: string;
+  readonly description: string;
+  readonly kind: "bot" | "group";
+  readonly principalId: string | null;
+  readonly searchTerms: readonly string[];
+}
+
+function formatRoomComposerHandle(member: RoomComposerMentionMember): string {
+  const raw = member.handle?.trim();
+  if (raw) {
+    return raw.startsWith("@") ? raw : `@${raw}`;
+  }
+  const slug = member.display_name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return `@${slug || member.principal_id}`;
+}
+
+function buildRoomComposerMentionOptions(
+  activeBots: readonly RoomComposerMentionMember[],
+): readonly RoomComposerMentionOption[] {
+  const options: RoomComposerMentionOption[] = activeBots.map((bot) => {
+    const handle = formatRoomComposerHandle(bot);
+    const description = bot.description?.trim() || "Local room assistant";
+    const terms = new Set<string>([
+      handle.slice(1).toLowerCase(),
+      bot.display_name.toLowerCase(),
+      ...bot.display_name.toLowerCase().split(/\s+/).filter(Boolean),
+      ...description.toLowerCase().split(/[\s,/·-]+/).filter((word) => word.length > 1),
+    ]);
+    return {
+      id: `composer-mention-${bot.principal_id}`,
+      handle,
+      displayName: bot.display_name,
+      description,
+      kind: "bot",
+      principalId: bot.principal_id,
+      searchTerms: [...terms],
+    };
+  });
+
+  if (activeBots.length > 1) {
+    options.push({
+      id: "composer-mention-desk",
+      handle: "@desk",
+      displayName: "All room bots",
+      description: `Address all ${activeBots.length} active bots in this room`,
+      kind: "group",
+      principalId: null,
+      searchTerms: ["desk", "all", "team", "bots", "everyone"],
+    });
+  }
+
+  return options;
+}
+
+function filterRoomComposerMentionOptions(
+  options: readonly RoomComposerMentionOption[],
+  query: string,
+): readonly RoomComposerMentionOption[] {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) {
+    return options;
+  }
+  const prefixMatches: RoomComposerMentionOption[] = [];
+  const substringMatches: RoomComposerMentionOption[] = [];
+  for (const option of options) {
+    const bareHandle = option.handle.slice(1).toLowerCase();
+    if (
+      bareHandle.startsWith(normalized) ||
+      option.displayName.toLowerCase().startsWith(normalized) ||
+      option.searchTerms.some((term) => term.startsWith(normalized))
+    ) {
+      prefixMatches.push(option);
+    } else if (
+      bareHandle.includes(normalized) ||
+      option.displayName.toLowerCase().includes(normalized) ||
+      option.description.toLowerCase().includes(normalized) ||
+      option.searchTerms.some((term) => term.includes(normalized))
+    ) {
+      substringMatches.push(option);
+    }
+  }
+  return [...prefixMatches, ...substringMatches];
+}
+
+export interface UseRoomComposerMentionsOptions {
+  readonly draft: string;
+  readonly activeBots: readonly RoomComposerMentionMember[];
+  readonly disabled: boolean;
+  readonly isReadOnlyRoom: boolean;
+  readonly onUpdateDraft: (nextBody: string) => void;
+  readonly onBaseTextareaElement: (element: HTMLTextAreaElement | null) => void;
+  readonly onBaseTextareaKeyDown: (event: {
+    readonly key: string;
+    readonly ctrlKey: boolean;
+    readonly metaKey: boolean;
+    preventDefault(): void;
+    stopPropagation(): void;
+  }) => void;
+}
+
+export function useRoomComposerMentions({
+  draft,
+  activeBots,
+  disabled,
+  isReadOnlyRoom,
+  onUpdateDraft,
+  onBaseTextareaElement,
+  onBaseTextareaKeyDown,
+}: UseRoomComposerMentionsOptions) {
+  const mentionListboxId = useId();
+  const [cursorPosition, setCursorPosition] = useState<number>(0);
+  const [mentionDismissedAtText, setMentionDismissedAtText] = useState<string | null>(null);
+  const [activeMentionIndex, setActiveMentionIndex] = useState<number>(0);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const allMentionOptions = useMemo(() => buildRoomComposerMentionOptions(activeBots), [activeBots]);
+  const activeMentionQuery = useMemo(
+    () => findActiveMentionQuery(draft, cursorPosition),
+    [draft, cursorPosition],
+  );
+  const mentionOptions = useMemo(
+    () =>
+      activeMentionQuery
+        ? filterRoomComposerMentionOptions(allMentionOptions, activeMentionQuery.query)
+        : [],
+    [activeMentionQuery, allMentionOptions],
+  );
+  const mentionMenuOpen =
+    !disabled &&
+    !isReadOnlyRoom &&
+    activeMentionQuery !== null &&
+    mentionDismissedAtText !== draft &&
+    mentionOptions.length > 0;
+
+  const handleTextareaElement = useCallback(
+    (element: HTMLTextAreaElement | null) => {
+      textareaRef.current = element;
+      onBaseTextareaElement(element);
+    },
+    [onBaseTextareaElement],
+  );
+
+  const handleDraftChange = useCallback(
+    (nextBody: string, selectionStart?: number | null) => {
+      setMentionDismissedAtText(null);
+      setActiveMentionIndex(0);
+      setCursorPosition(selectionStart ?? nextBody.length);
+      onUpdateDraft(nextBody);
+    },
+    [onUpdateDraft],
+  );
+
+  const handleCursorActivity = useCallback((selectionStart: number | null) => {
+    if (selectionStart !== null) {
+      setCursorPosition(selectionStart);
+    }
+  }, []);
+
+  const handleSelectMention = useCallback(
+    (option: RoomComposerMentionOption) => {
+      if (!activeMentionQuery) {
+        return;
+      }
+      const { nextText, nextCursor } = applyMentionSelection(
+        draft,
+        activeMentionQuery,
+        option.handle,
+      );
+      setMentionDismissedAtText(null);
+      setActiveMentionIndex(0);
+      setCursorPosition(nextCursor);
+      onUpdateDraft(nextText);
+      const input = textareaRef.current;
+      if (input) {
+        input.focus();
+        if (typeof input.setSelectionRange === "function") {
+          requestAnimationFrame(() => {
+            input.setSelectionRange(nextCursor, nextCursor);
+          });
+        }
+      }
+    },
+    [activeMentionQuery, draft, onUpdateDraft],
+  );
+
+  const handleTextareaKeyDown = useCallback(
+    (event: {
+      readonly key: string;
+      readonly ctrlKey: boolean;
+      readonly metaKey: boolean;
+      preventDefault(): void;
+      stopPropagation(): void;
+    }) => {
+      if (mentionMenuOpen) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          setActiveMentionIndex((prev) => (prev + 1) % mentionOptions.length);
+          return;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          setActiveMentionIndex(
+            (prev) => (prev - 1 + mentionOptions.length) % mentionOptions.length,
+          );
+          return;
+        }
+        if ((event.key === "Enter" || event.key === "Tab") && !event.ctrlKey && !event.metaKey) {
+          event.preventDefault();
+          const chosen =
+            mentionOptions[Math.min(activeMentionIndex, mentionOptions.length - 1)];
+          if (chosen) {
+            handleSelectMention(chosen);
+          }
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          setMentionDismissedAtText(draft);
+          return;
+        }
+      }
+      onBaseTextareaKeyDown(event);
+    },
+    [
+      activeMentionIndex,
+      draft,
+      handleSelectMention,
+      mentionMenuOpen,
+      mentionOptions,
+      onBaseTextareaKeyDown,
+    ],
+  );
+
+  return {
+    mentionListboxId,
+    mentionMenuOpen,
+    mentionOptions,
+    activeMentionIndex,
+    handleTextareaElement,
+    handleDraftChange,
+    handleCursorActivity,
+    handleSelectMention,
+    handleTextareaKeyDown,
+  };
+}
+
+export interface UseRoomConversationFeedOptions {
+  readonly roomId: string | null;
+  readonly enabled?: boolean;
+  readonly baseUrl?: string;
+  readonly fetchImplementation?: FetchImplementation;
+  readonly activePollMs?: number;
+}
+
+export interface RoomConversationFeedState {
+  readonly contributions: readonly RoomContribution[];
+  readonly turns: readonly RoomTurn[];
+  readonly historyVisibleFromSeq: number;
+  readonly loadedRoomId: string | null;
+  readonly refresh: () => Promise<void>;
+  readonly recordCreatedMessage: (result: {
+    readonly contribution: RoomContribution;
+    readonly turn?: unknown;
+  }) => void;
+}
+
+function isTurnInFlight(turn: RoomTurn): boolean {
+  return (
+    turn.status === "queued" ||
+    turn.status === "running" ||
+    turn.status === "awaiting_approval"
+  );
+}
+
+async function fetchValidatedFeedJson<T>(
+  request: FetchImplementation,
+  url: string,
+  guard: (value: unknown) => value is T,
+  signal?: AbortSignal,
+): Promise<T | null> {
+  const response = await request(url, {
+    method: "GET",
+    credentials: "same-origin",
+    headers: {
+      Accept: "application/json, application/problem+json",
+    },
+    signal,
+  });
+  if (!response.ok) {
+    return null;
+  }
+  const raw = await readBoundedText(response, MAX_PAYLOAD_BYTES);
+  const parsed = parseJsonObjectStrict(raw);
+  if (!guard(parsed)) {
+    return null;
+  }
+  return parsed;
+}
+
+export function useRoomConversationFeed({
+  roomId,
+  enabled = true,
+  baseUrl = "/api/v1",
+  fetchImplementation,
+  activePollMs = 1500,
+}: UseRoomConversationFeedOptions): RoomConversationFeedState {
+  const [contributions, setContributions] = useState<readonly RoomContribution[]>([]);
+  const [turns, setTurns] = useState<readonly RoomTurn[]>([]);
+  const [historyVisibleFromSeq, setHistoryVisibleFromSeq] = useState(0);
+  const [loadedRoomId, setLoadedRoomId] = useState<string | null>(null);
+
+  const mountedRef = useRef(true);
+  const epochRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      epochRef.current += 1;
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  const refresh = useCallback(async () => {
+    if (!enabled || !roomId || !IDENTIFIER_PATTERN.test(roomId)) {
+      return;
+    }
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const capturedEpoch = epochRef.current;
+    const request: FetchImplementation =
+      fetchImplementation ?? globalThis.fetch.bind(globalThis);
+
+    try {
+      const [messageList, turnList] = await Promise.all([
+        fetchValidatedFeedJson(
+          request,
+          buildUrl(baseUrl, `rooms/${roomId}/messages?limit=200`),
+          isRoomMessageListShape,
+          controller.signal,
+        ).catch(() => null),
+        fetchValidatedFeedJson(
+          request,
+          buildUrl(baseUrl, `rooms/${roomId}/turns?limit=100`),
+          isRoomTurnListShape,
+          controller.signal,
+        ).catch(() => null),
+      ]);
+
+      if (!mountedRef.current || controller.signal.aborted || epochRef.current !== capturedEpoch) {
+        return;
+      }
+
+      if (messageList && messageList.room_id === roomId) {
+        setContributions(messageList.items);
+        setHistoryVisibleFromSeq(messageList.history_visible_from_seq);
+        setLoadedRoomId(roomId);
+      }
+      if (turnList && turnList.room_id === roomId) {
+        setTurns(turnList.turns);
+      }
+    } catch {
+      // Preserve current conversation state across transient network failures.
+    }
+  }, [baseUrl, enabled, fetchImplementation, roomId]);
+
+  useEffect(() => {
+    epochRef.current += 1;
+    abortRef.current?.abort();
+    setContributions([]);
+    setTurns([]);
+    setHistoryVisibleFromSeq(0);
+    setLoadedRoomId(null);
+    if (enabled && roomId) {
+      void refresh();
+    }
+  }, [enabled, roomId, refresh]);
+
+  const hasInFlightTurn = turns.some(isTurnInFlight);
+
+  useEffect(() => {
+    if (!enabled || !roomId || !hasInFlightTurn || activePollMs <= 0) {
+      return;
+    }
+    const timer = setInterval(() => {
+      void refresh();
+    }, activePollMs);
+    return () => clearInterval(timer);
+  }, [activePollMs, enabled, hasInFlightTurn, refresh, roomId]);
+
+  const recordCreatedMessage = useCallback(
+    (result: { readonly contribution: RoomContribution; readonly turn?: unknown }) => {
+      if (!roomId || result.contribution.room_id !== roomId) {
+        return;
+      }
+      setContributions((current) => {
+        if (current.some((item) => item.contribution_id === result.contribution.contribution_id)) {
+          return current;
+        }
+        return [...current, result.contribution];
+      });
+      setLoadedRoomId(roomId);
+      if (isRoomTurnShape(result.turn) && result.turn.room_id === roomId) {
+        const nextTurn = result.turn;
+        setTurns((current) => {
+          const existingIndex = current.findIndex((item) => item.turn_id === nextTurn.turn_id);
+          if (existingIndex === -1) {
+            return [...current, nextTurn];
+          }
+          const copy = [...current];
+          copy[existingIndex] = nextTurn;
+          return copy;
+        });
+      }
+    },
+    [roomId],
+  );
+
+  return {
+    contributions,
+    turns,
+    historyVisibleFromSeq,
+    loadedRoomId,
+    refresh,
+    recordCreatedMessage,
   };
 }

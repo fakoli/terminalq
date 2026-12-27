@@ -216,3 +216,14 @@ export function ShieldIcon({ size = 14, className, style }: IconProps) {
     </svg>
   );
 }
+
+/** Hamburger menu icon for mobile navigation drawer/sheet trigger. */
+export function MenuIcon({ size = 16, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <path d="M2.5 4.25H13.5" />
+      <path d="M2.5 8H13.5" />
+      <path d="M2.5 11.75H13.5" />
+    </svg>
+  );
+}
