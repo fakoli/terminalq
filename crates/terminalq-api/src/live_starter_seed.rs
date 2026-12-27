@@ -378,17 +378,39 @@ async fn repair_existing_live_bot_room_grants(
             .await
             .map_err(|err| format!("failed to read room grant during repair: {err}"))?;
 
-        let (has_publish_grant, publish_denied) = if let Some(grant) = existing_grant {
-            let denied = grant
+        let (allow_read, allow_dispatch) = if let Some(grant) = existing_grant {
+            let read_denied = grant
+                .denied_capabilities
+                .iter()
+                .any(|c| c == "read_room_context");
+            let read_granted = grant
+                .granted_capabilities
+                .iter()
+                .any(|c| c == "read_room_context");
+            let publish_denied = grant
                 .denied_capabilities
                 .iter()
                 .any(|c| c == "publish_contribution");
-            let granted = grant
+            let publish_granted = grant
                 .granted_capabilities
                 .iter()
                 .any(|c| c == "publish_contribution");
-            (granted && !denied, denied)
+            (read_granted && !read_denied, publish_granted && !publish_denied)
         } else {
+            // Only backfill a missing local-only room grant when the active member
+            // already holds non-empty effective room permissions (legacy pre-grant
+            // attachment) so an intentionally empty/restricted membership is never expanded.
+            let pre_existing_perms: Vec<String> = match effective_perms_raw.as_deref() {
+                Some(raw) => serde_json::from_str(raw).map_err(|err| {
+                    format!(
+                        "corrupt effective_permissions_json for {principal_id_raw} in {room_id_raw}: {err}"
+                    )
+                })?,
+                None => Vec::new(),
+            };
+            if pre_existing_perms.is_empty() {
+                continue;
+            }
             let detail = bot_store
                 .get_bot_detail(&bot_id, None)
                 .await
@@ -404,6 +426,7 @@ async fn repair_existing_live_bot_room_grants(
             let allowed_capabilities: BTreeSet<BotCapability> = ver
                 .declared_capabilities
                 .iter()
+                .filter(|raw| pre_existing_perms.iter().any(|p| p == *raw))
                 .filter_map(|raw| match raw.as_str() {
                     "read_room_context" => Some(BotCapability::ReadRoomContext),
                     "read_memory" => Some(BotCapability::ReadMemory),
@@ -415,12 +438,16 @@ async fn repair_existing_live_bot_room_grants(
                     _ => None,
                 })
                 .collect();
+            if allowed_capabilities.is_empty() {
+                continue;
+            }
             let allowed_tool_ids: BTreeSet<ToolId> = ver
                 .required_tools
                 .iter()
                 .filter_map(|raw| ToolId::parse(raw).ok())
                 .collect();
-            let has_publish = allowed_capabilities.contains(&BotCapability::PublishContribution);
+            let allow_read = allowed_capabilities.contains(&BotCapability::ReadRoomContext);
+            let allow_dispatch = allowed_capabilities.contains(&BotCapability::PublishContribution);
             bot_store
                 .upsert_room_grant(UpsertBotRoomGrantCommand {
                     room_id: room_id.clone(),
@@ -437,28 +464,36 @@ async fn repair_existing_live_bot_room_grants(
                 })
                 .await
                 .map_err(|err| format!("failed to repair missing bot room grant: {err}"))?;
-            (has_publish, false)
+            (allow_read, allow_dispatch)
         };
 
-        if !has_publish_grant || publish_denied {
+        if !allow_read && !allow_dispatch {
             continue;
         }
-        let mut perms: Vec<String> = effective_perms_raw
-            .as_deref()
-            .and_then(|raw| serde_json::from_str(raw).ok())
-            .unwrap_or_default();
+        let mut perms: Vec<String> = match effective_perms_raw.as_deref() {
+            Some(raw) => serde_json::from_str(raw).map_err(|err| {
+                format!(
+                    "corrupt effective_permissions_json for {principal_id_raw} in {room_id_raw}: {err}"
+                )
+            })?,
+            None => Vec::new(),
+        };
         let mut changed = false;
-        if !perms.iter().any(|p| p == "room.read") {
+        if allow_read && !perms.iter().any(|p| p == "room.read") {
             perms.push("room.read".to_owned());
             changed = true;
         }
-        if !perms.iter().any(|p| p == "room.dispatch") {
+        if allow_dispatch && !perms.iter().any(|p| p == "room.dispatch") {
             perms.push("room.dispatch".to_owned());
             changed = true;
         }
         if changed {
             let encoded = serde_json::to_string(&perms)
                 .map_err(|err| format!("failed to encode repaired permissions: {err}"))?;
+            let mut tx = pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|err| format!("failed to begin permission repair tx: {err}"))?;
             sqlx::query(
                 "UPDATE room_member_details SET effective_permissions_json = ? \
                  WHERE room_id = ? AND principal_id = ?",
@@ -466,9 +501,21 @@ async fn repair_existing_live_bot_room_grants(
             .bind(encoded)
             .bind(&room_id_raw)
             .bind(&principal_id_raw)
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .map_err(|err| format!("failed to persist repaired bot permissions: {err}"))?;
+            sqlx::query(
+                "UPDATE room_settings SET roster_revision = roster_revision + 1, updated_at = ? \
+                 WHERE room_id = ?",
+            )
+            .bind(now_utc)
+            .bind(&room_id_raw)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| format!("failed to advance roster_revision during repair: {err}"))?;
+            tx.commit()
+                .await
+                .map_err(|err| format!("failed to commit permission repair tx: {err}"))?;
         }
     }
 

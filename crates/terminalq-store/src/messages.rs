@@ -3579,7 +3579,7 @@ async fn load_domain_roster_tx(
             .map_err(|_| MessageStoreError::CorruptData("invalid stored principal"))?;
         let raw_handle = row
             .handle
-            .unwrap_or_else(|| derive_member_handle(principal_id.as_str()));
+            .unwrap_or_else(|| crate::membership::derive_member_handle(principal_id.as_str()));
         let member = RoomMember::new(
             &principal,
             raw_handle,
@@ -3784,7 +3784,7 @@ async fn project_contribution_row(
     let author_handle = row.author_handle.clone().or_else(|| {
         Some(format!(
             "@{}",
-            derive_member_handle(&row.author_principal_id)
+            crate::membership::derive_member_handle(&row.author_principal_id)
         ))
     });
 
@@ -4503,27 +4503,6 @@ fn derive_receipt_id(
     hasher.update(key.as_str().as_bytes());
     let digest = hasher.finalize();
     format!("rcp_{}", encode_hex(&digest[..12]))
-}
-
-fn derive_member_handle(principal_id: &str) -> String {
-    let base = principal_id
-        .strip_prefix("prn_")
-        .unwrap_or(principal_id);
-    let base = base
-        .strip_suffix("_bot")
-        .or_else(|| base.strip_suffix("_human"))
-        .unwrap_or(base);
-    let cleaned: String = base
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-        .take(60)
-        .collect();
-    let trimmed = cleaned.trim_end_matches(['.', '-']);
-    if trimmed.is_empty() || !trimmed.as_bytes()[0].is_ascii_alphanumeric() {
-        "member".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
 }
 
 fn encode_hex(bytes: &[u8]) -> String {

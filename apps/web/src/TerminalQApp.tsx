@@ -976,10 +976,7 @@ function RoomsWorkspaceRoomView({
       activeRoomProfile={activeRoomProfile}
       activeRoomKind={activeRoomKind}
       activeRoomStatus={activeRoomStatus}
-      activeRoomMode={
-        deskSnapshot?.mode ??
-        (bots.some((entry) => entry.definition.harness_id === "local_anvil") ? "live" : "synthetic")
-      }
+      activeRoomMode={deskSnapshot?.mode ?? deskSession?.mode ?? "synthetic"}
       historyVisibleFromSeq={feedHistoryVisibleFromSeq}
       unreadByRoomId={unreadByRoomId}
       hasUnsentDraftByRoomId={hasUnsentDraftByRoomId}

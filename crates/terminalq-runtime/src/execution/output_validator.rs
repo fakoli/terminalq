@@ -814,6 +814,7 @@ impl OutputValidator {
 
         // 3. Enforce observation vs. interpretation separation.
         let mut validated_observations = Vec::with_capacity(draft.observations.len());
+        let mut surviving_observation_indices: BTreeMap<usize, usize> = BTreeMap::new();
         let mut demoted_conversational_interpretations: Vec<ValidatedInterpretation> = Vec::new();
         let mut validated_numerical_values = Vec::new();
         let mut inline_dissent_drafts: Vec<DissentLinkDraft> = Vec::new();
@@ -963,11 +964,13 @@ impl OutputValidator {
                 );
             }
 
+            let validated_idx = validated_observations.len();
             validated_observations.push(ValidatedObservation {
                 text: obs.text.trim().to_owned(),
                 evidence_ids: obs_ev_ids,
                 calculation_id: verified_calc_id,
             });
+            surviving_observation_indices.insert(idx, validated_idx);
         }
 
         // 4. Validate top-level numerical claims against authorized evidence / server calculations.
@@ -1037,14 +1040,19 @@ impl OutputValidator {
                 }
             }
 
-            // Ensure any observation indices referenced by an interpretation exist.
+            // Ensure any observation indices referenced by an interpretation exist
+            // in the surviving `validated_observations` list (never dangling to
+            // out-of-range or demoted entries).
+            let mut mapped_based_on = Vec::with_capacity(interp.based_on_observations.len());
             for &obs_idx in &interp.based_on_observations {
-                if obs_idx >= draft.observations.len() {
+                if let Some(&mapped_idx) = surviving_observation_indices.get(&obs_idx) {
+                    mapped_based_on.push(mapped_idx);
+                } else {
                     issues.push(ValidationIssue::new(
                         ValidationIssueCode::MalformedOutput,
                         format!("{field_prefix}.based_on_observations"),
                         format!(
-                            "interpretation references out-of-range observation index {obs_idx}"
+                            "interpretation references out-of-range or ungrounded observation index {obs_idx}"
                         ),
                     ));
                 }
@@ -1074,7 +1082,7 @@ impl OutputValidator {
             validated_interpretations.push(ValidatedInterpretation {
                 text: interp.text.trim().to_owned(),
                 supporting_evidence_ids: supporting_ids,
-                based_on_observations: interp.based_on_observations.clone(),
+                based_on_observations: mapped_based_on,
             });
         }
 
@@ -1458,21 +1466,9 @@ fn parse_compact_contribution(
         ],
     )?;
     let summary = require_string_field(obj, "summary")?;
-    let citations: Vec<String> = optional_citation_array(obj, "citations")?
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let obs_strings: Vec<String> = optional_string_array(obj, "observations")?
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let interp_strings: Vec<String> = optional_string_array(obj, "interpretations")?
-        .into_iter()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let citations = optional_citation_array(obj, "citations")?;
+    let obs_strings = optional_string_array(obj, "observations")?;
+    let interp_strings = optional_string_array(obj, "interpretations")?;
     let receipt_id = optional_receipt_id(obj)?;
 
     let observations = obs_strings
@@ -2565,8 +2561,7 @@ mod conversational_live_tests {
         let payload = json!({
             "summary": "Pinterest, Inc. trades on the NYSE under the ticker PINS (founded 2010).",
             "observations": [
-                "Room message seq 32 asks for the Pinterest stock ticker.",
-                "   "
+                "Room message seq 32 asks for the Pinterest stock ticker."
             ],
             "interpretations": [
                 "Higher 10-year Treasury yields around 4.5% typically compress growth multiples."
@@ -2630,5 +2625,43 @@ mod conversational_live_tests {
             )
             .expect_err("forbidden credentials must fail closed");
         assert!(err.has_code(ValidationIssueCode::ForbiddenContent));
+
+        // F4 regression: interpretation referencing a demoted observation index must fail closed.
+        let dangling_ref = json!({
+            "summary": "Pinterest trades as PINS.",
+            "observations": [
+                { "text": "Un-cited observation demoted in conversational mode.", "evidence_ids": [] }
+            ],
+            "interpretations": [
+                { "text": "Derived from demoted observation.", "based_on_observations": [0] }
+            ]
+        });
+        let err = validator
+            .validate_value(
+                BotOutputType::Contribution,
+                &dangling_ref,
+                &empty_grounding_context(),
+                None,
+            )
+            .expect_err("dangling based_on_observations index must fail closed");
+        assert!(err.has_code(ValidationIssueCode::MalformedOutput));
+
+        // F5 regression: strict default validator rejects blank compact entries instead of dropping them.
+        let strict = OutputValidator::default();
+        let blank_entry = json!({
+            "summary": "Summary text.",
+            "observations": ["   "],
+            "interpretations": [],
+            "citations": []
+        });
+        let err = strict
+            .validate_value(
+                BotOutputType::Contribution,
+                &blank_entry,
+                &empty_grounding_context(),
+                None,
+            )
+            .expect_err("strict validator must reject blank observation strings");
+        assert!(err.has_code(ValidationIssueCode::MalformedOutput));
     }
 }

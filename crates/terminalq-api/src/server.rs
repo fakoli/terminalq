@@ -672,9 +672,12 @@ pub async fn initialize_services_with_ownership_and_preferences(
         privacy_journal: Some(privacy_journal),
         recovery_report,
         custom_executor: None,
-        scheduler_config: SchedulerConfig {
-            coordinator_synthesis_policy: CoordinatorSynthesisPolicy::OnlyWhenCoordinatorPlanned,
-            ..SchedulerConfig::default()
+        scheduler_config: match config.mode {
+            crate::config::Mode::Live => SchedulerConfig {
+                coordinator_synthesis_policy: CoordinatorSynthesisPolicy::OnlyWhenCoordinatorPlanned,
+                ..SchedulerConfig::default()
+            },
+            crate::config::Mode::Synthetic => SchedulerConfig::default(),
         },
         maintenance_config: LifecycleMaintenanceConfig::default(),
         auto_scheduler_enabled: true,

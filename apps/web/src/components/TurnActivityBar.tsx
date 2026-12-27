@@ -942,7 +942,7 @@ export function TurnActivityBarView({
     );
   }
 
-  if (compactChat && !isCollapsible) {
+  if (compactChat) {
     const primaryRun = turn.runs[0];
     const botId = primaryRun?.bot_principal_id ?? turn.planned_bot_principal_ids[0];
     const botName =

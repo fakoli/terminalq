@@ -1057,7 +1057,7 @@ export function MessageThreadListView({
                 <button
                   key={evidenceId}
                   type="button"
-                  style={ACTION_BUTTON_STYLE}
+                  style={EVIDENCE_BUTTON_STYLE}
                   onClick={() => onSelectEvidence(evidenceId, item.contribution_id)}
                 >
                   Evidence: {evidenceId}

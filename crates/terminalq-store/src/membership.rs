@@ -1940,22 +1940,13 @@ impl MembershipStore {
             invitee_display_name.clone(),
         )
         .map_err(|_| MembershipStoreError::CorruptData("invalid admitted principal"))?;
-        let base_handle =
-            derive_friendly_handle(&invitee_display_name, invitee_principal_id.as_str());
-        let handle_taken: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM room_member_details \
-             WHERE room_id = ? AND principal_id != ? AND LOWER(handle) = LOWER(?)",
+        let chosen_handle_slug = select_unique_room_handle_tx(
+            &mut tx,
+            &room_id,
+            &invitee_principal_id,
+            &invitee_display_name,
         )
-        .bind(room_id.as_str())
-        .bind(invitee_principal_id.as_str())
-        .bind(format!("@{base_handle}"))
-        .fetch_optional(&mut *tx)
         .await?;
-        let chosen_handle_slug = if handle_taken.is_some() {
-            derive_member_handle(invitee_principal_id.as_str())
-        } else {
-            base_handle
-        };
         let _validated_member = RoomMember::new(
             &admitted_principal,
             chosen_handle_slug.clone(),
@@ -4348,6 +4339,27 @@ fn derive_receipt_id(
     format!("{prefix}_{}", encode_hex(&digest[..12]))
 }
 
+fn is_reserved_handle_slug(slug: &str) -> bool {
+    slug.eq_ignore_ascii_case("desk")
+}
+
+fn clean_raw_principal_handle(principal_id: &str) -> String {
+    let cleaned: String = principal_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        .take(56)
+        .collect();
+    let trimmed = cleaned.trim_end_matches(['.', '-']);
+    if trimmed.is_empty()
+        || !trimmed.as_bytes()[0].is_ascii_alphanumeric()
+        || is_reserved_handle_slug(trimmed)
+    {
+        "member".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn derive_friendly_handle(display_name: &str, principal_id: &str) -> String {
     let mut slug = String::new();
     let mut prev_sep = false;
@@ -4364,14 +4376,17 @@ fn derive_friendly_handle(display_name: &str, principal_id: &str) -> String {
         }
     }
     let trimmed = slug.trim_end_matches(['_', '.', '-']);
-    if trimmed.len() >= 2 && trimmed.as_bytes()[0].is_ascii_alphanumeric() {
+    if trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphanumeric()
+        && !is_reserved_handle_slug(trimmed)
+    {
         trimmed.to_owned()
     } else {
         derive_member_handle(principal_id)
     }
 }
 
-fn derive_member_handle(principal_id: &str) -> String {
+pub(crate) fn derive_member_handle(principal_id: &str) -> String {
     let base = principal_id
         .strip_prefix("prn_")
         .unwrap_or(principal_id);
@@ -4382,14 +4397,73 @@ fn derive_member_handle(principal_id: &str) -> String {
     let cleaned: String = base
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
-        .take(60)
+        .take(56)
         .collect();
     let trimmed = cleaned.trim_end_matches(['.', '-']);
-    if trimmed.is_empty() || !trimmed.as_bytes()[0].is_ascii_alphanumeric() {
-        "member".to_owned()
+    if trimmed.is_empty()
+        || !trimmed.as_bytes()[0].is_ascii_alphanumeric()
+        || is_reserved_handle_slug(trimmed)
+    {
+        clean_raw_principal_handle(principal_id)
     } else {
         trimmed.to_owned()
     }
+}
+
+async fn select_unique_room_handle_tx(
+    conn: &mut SqliteConnection,
+    room_id: &RoomId,
+    principal_id: &PrincipalId,
+    display_name: &str,
+) -> Result<String, MembershipStoreError> {
+    let raw_fallback = clean_raw_principal_handle(principal_id.as_str());
+    let mut candidates = Vec::with_capacity(4);
+    for candidate in [
+        derive_friendly_handle(display_name, principal_id.as_str()),
+        derive_member_handle(principal_id.as_str()),
+        raw_fallback.clone(),
+    ] {
+        if !is_reserved_handle_slug(&candidate)
+            && !candidates
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&candidate))
+        {
+            candidates.push(candidate);
+        }
+    }
+
+    for candidate in candidates {
+        let taken: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM room_member_details \
+             WHERE room_id = ? AND principal_id != ? AND LOWER(handle) = LOWER(?)",
+        )
+        .bind(room_id.as_str())
+        .bind(principal_id.as_str())
+        .bind(format!("@{candidate}"))
+        .fetch_optional(&mut *conn)
+        .await?;
+        if taken.is_none() {
+            return Ok(candidate);
+        }
+    }
+
+    for suffix in 2..=9999u32 {
+        let candidate = format!("{raw_fallback}_{suffix}");
+        let taken: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM room_member_details \
+             WHERE room_id = ? AND principal_id != ? AND LOWER(handle) = LOWER(?)",
+        )
+        .bind(room_id.as_str())
+        .bind(principal_id.as_str())
+        .bind(format!("@{candidate}"))
+        .fetch_optional(&mut *conn)
+        .await?;
+        if taken.is_none() {
+            return Ok(candidate);
+        }
+    }
+
+    Ok(raw_fallback)
 }
 
 fn build_included_context_summary(
