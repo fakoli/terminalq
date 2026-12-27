@@ -2487,10 +2487,7 @@ fn is_non_numerical_identifier_or_date(word: &str) -> bool {
     // Skip words containing ASCII letters except recognized numeric unit suffixes
     // (`%`, `bps`, `pts`, `k`, `m`, `b`).
     let stripped = strip_numeric_affixes(word);
-    if stripped.chars().any(|c| c.is_ascii_alphabetic()) {
-        return true;
-    }
-    false
+    stripped.chars().any(|c| c.is_ascii_alphabetic())
 }
 
 fn strip_numeric_affixes(word: &str) -> &str {

@@ -1677,14 +1677,10 @@ fn is_clause_boundary(
             && chars[idx - 1].is_ascii_uppercase()
             && idx + 1 < chars.len()
             && chars[idx + 1].is_ascii_uppercase();
-        if is_decimal
+        return !(is_decimal
             || is_dotted_ticker
             || is_interior_abbreviation_dot(chars, idx)
-            || is_non_breaking_abbreviation_dot(chars, idx)
-        {
-            return false;
-        }
-        return true;
+            || is_non_breaking_abbreviation_dot(chars, idx));
     }
     false
 }

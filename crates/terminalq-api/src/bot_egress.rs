@@ -278,10 +278,7 @@ pub fn is_blocked_internal_host(raw: &str) -> bool {
         return true;
     }
     // Reject bare hostnames (no dot) unless parsed as an IP literal elsewhere.
-    if host.parse::<IpAddr>().is_err() && !host.contains('.') {
-        return true;
-    }
-    false
+    host.parse::<IpAddr>().is_err() && !host.contains('.')
 }
 
 /// Returns true strictly for globally routable public unicast IPv4 and IPv6 addresses.
@@ -358,10 +355,7 @@ fn is_public_unicast_ipv4(v4: Ipv4Addr) -> bool {
         return false;
     }
     // 224.0.0.0/4 (multicast) and 240.0.0.0/4 (reserved / broadcast)
-    if a >= 224 {
-        return false;
-    }
-    true
+    a < 224
 }
 
 fn is_public_unicast_ipv6(v6: Ipv6Addr) -> bool {
@@ -385,10 +379,7 @@ fn is_public_unicast_ipv6(v6: Ipv6Addr) -> bool {
         return false;
     }
     // Block 6to4 (2002::/16)
-    if g0 == 0x2002 {
-        return false;
-    }
-    true
+    g0 != 0x2002
 }
 
 fn is_exact_loopback_literal(host: &str) -> bool {
