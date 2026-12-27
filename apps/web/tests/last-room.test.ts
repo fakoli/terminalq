@@ -222,12 +222,12 @@ describe("useLastRoom", () => {
 
     const { result } = renderHook(() => useLastRoom());
 
-    await waitFor(() => expect(result.current.status).toBe("unavailable"));
+    await waitFor(() => expect(result.current.status).toBe("error"));
     expect(result.current).toEqual({
-      status: "unavailable",
+      status: "error",
       roomId: null,
       snapshot: null,
-      notice: "The saved room is no longer available.",
+      notice: "The saved room could not be restored.",
     });
   });
 
@@ -244,12 +244,12 @@ describe("useLastRoom", () => {
 
     const { result } = renderHook(() => useLastRoom());
 
-    await waitFor(() => expect(result.current.status).toBe("unavailable"));
+    await waitFor(() => expect(result.current.status).toBe("error"));
     expect(result.current).toEqual({
-      status: "unavailable",
+      status: "error",
       roomId: null,
       snapshot: null,
-      notice: "The saved room is no longer available.",
+      notice: "The saved room could not be restored.",
     });
   });
 
@@ -272,12 +272,12 @@ describe("useLastRoom", () => {
 
     const { result } = renderHook(() => useLastRoom());
 
-    await waitFor(() => expect(result.current.status).toBe("unavailable"));
+    await waitFor(() => expect(result.current.status).toBe("error"));
     expect(result.current).toEqual({
-      status: "unavailable",
+      status: "error",
       roomId: null,
       snapshot: null,
-      notice: "The saved room is no longer available.",
+      notice: "The saved room could not be restored.",
     });
   });
 
@@ -313,12 +313,12 @@ describe("useLastRoom", () => {
 
       const { result } = renderHook(() => useLastRoom());
 
-      await waitFor(() => expect(result.current.status).toBe("unavailable"));
+      await waitFor(() => expect(result.current.status).toBe("error"));
       expect(result.current).toEqual({
-        status: "unavailable",
+        status: "error",
         roomId: null,
         snapshot: null,
-        notice: "The saved room is no longer available.",
+        notice: "The saved room could not be restored.",
       });
     },
   );
@@ -362,12 +362,12 @@ describe("useLastRoom", () => {
 
     const { result } = renderHook(() => useLastRoom());
 
-    await waitFor(() => expect(result.current.status).toBe("unavailable"));
+    await waitFor(() => expect(result.current.status).toBe("error"));
     expect(result.current).toEqual({
-      status: "unavailable",
+      status: "error",
       roomId: null,
       snapshot: null,
-      notice: "The saved room is no longer available.",
+      notice: "The saved room could not be restored.",
     });
   });
 

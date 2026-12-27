@@ -30,12 +30,15 @@ export interface PrivacyConflictNotice {
   readonly requiresRefresh: true;
 }
 
+export type PrivacyAuthorizationLossReason = "unauthorized" | "forbidden";
+
 export interface UsePrivacyServicesOptions {
   readonly client?: ServicesPrivacyApiClient;
   readonly baseUrl?: string;
   readonly fetchImplementation?: FetchImplementation;
   readonly roomId?: Identifier | null;
   readonly autoLoad?: boolean;
+  readonly onAuthorizationLost?: (reason: PrivacyAuthorizationLossReason) => void;
 }
 
 export interface UsePrivacyServicesResult {
@@ -78,6 +81,19 @@ export interface UsePrivacyServicesResult {
 
 function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
+}
+
+function authLossReasonFromError(error: unknown): PrivacyAuthorizationLossReason | null {
+  if (!(error instanceof ApiResponseError)) {
+    return null;
+  }
+  if (error.status === 401) {
+    return "unauthorized";
+  }
+  if (error.status === 403) {
+    return "forbidden";
+  }
+  return null;
 }
 
 function toSurfaceError(error: unknown): PrivacySurfaceError {
@@ -208,8 +224,14 @@ function mergeDisclosureList(
 export function usePrivacyServices(
   options: UsePrivacyServicesOptions = {},
 ): UsePrivacyServicesResult {
-  const { client: injectedClient, baseUrl, fetchImplementation, roomId = null, autoLoad = true } =
-    options;
+  const {
+    client: injectedClient,
+    baseUrl,
+    fetchImplementation,
+    roomId = null,
+    autoLoad = true,
+    onAuthorizationLost,
+  } = options;
 
   const client = useMemo(
     () => injectedClient ?? createServicesPrivacyClient({ baseUrl, fetchImplementation }),
@@ -237,6 +259,8 @@ export function usePrivacyServices(
   const [announcement, setAnnouncement] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
+  const onAuthorizationLostRef = useRef(onAuthorizationLost);
+  onAuthorizationLostRef.current = onAuthorizationLost;
   const clientVersionRef = useRef(0);
   const roomScopeVersionRef = useRef(0);
   const roomIdRef = useRef<Identifier | null>(roomId);
@@ -278,6 +302,36 @@ export function usePrivacyServices(
     setPendingDisclosureCount(0);
     setConflictByDisclosureId({});
   }, [client, roomId]);
+
+  const clearSensitiveState = useCallback(() => {
+    serviceListGenRef.current += 1;
+    disclosureListGenRef.current += 1;
+    activeRefreshAbortRef.current?.abort();
+    activeRefreshAbortRef.current = null;
+    setServices([]);
+    setServicesTotal(0);
+    setSelectedBindingId(null);
+    setDisclosures([]);
+    setPendingDisclosureCount(0);
+    setConflictByBindingId({});
+    setConflictByDisclosureId({});
+    setLastRevokeResult(null);
+    setAnnouncement(null);
+  }, []);
+
+  const handleSurfaceError = useCallback(
+    (err: unknown) => {
+      const authLossReason = authLossReasonFromError(err);
+      if (authLossReason !== null) {
+        clearSensitiveState();
+        setError(toSurfaceError(err));
+        onAuthorizationLostRef.current?.(authLossReason);
+        return;
+      }
+      setError(toSurfaceError(err));
+    },
+    [clearSensitiveState],
+  );
 
   const setBindingBusy = useCallback((bindingId: string, busy: boolean) => {
     const counts = bindingBusyCountsRef.current;
@@ -400,14 +454,14 @@ export function usePrivacyServices(
       ) {
         return;
       }
-      setError(toSurfaceError(err));
+      handleSurfaceError(err);
     } finally {
-      if (mountedRef.current && activeRefreshAbortRef.current === controller) {
+      if (mountedRef.current && (activeRefreshAbortRef.current === controller || activeRefreshAbortRef.current === null)) {
         setLoading(false);
         setRefreshing(false);
       }
     }
-  }, [client, roomId]);
+  }, [client, roomId, handleSurfaceError]);
 
   useEffect(() => {
     if (!autoLoad) {
@@ -438,7 +492,7 @@ export function usePrivacyServices(
         return detail;
       } catch (err) {
         if (!isAbortError(err) && mountedRef.current) {
-          setError(toSurfaceError(err));
+          handleSurfaceError(err);
         }
         return null;
       } finally {
@@ -447,7 +501,7 @@ export function usePrivacyServices(
         }
       }
     },
-    [client, setBindingBusy],
+    [client, setBindingBusy, handleSurfaceError],
   );
 
   const connectService = useCallback(
@@ -465,7 +519,7 @@ export function usePrivacyServices(
             mountedRef.current &&
             clientVersion === clientVersionRef.current
           ) {
-            setError(toSurfaceError(err));
+            handleSurfaceError(err);
           }
           return null;
         }
@@ -485,7 +539,7 @@ export function usePrivacyServices(
             mountedRef.current &&
             clientVersion === clientVersionRef.current
           ) {
-            setError(toSurfaceError(refreshErr));
+            handleSurfaceError(refreshErr);
           }
         }
         return created;
@@ -495,7 +549,7 @@ export function usePrivacyServices(
         }
       }
     },
-    [client, syncServicesList],
+    [client, syncServicesList, handleSurfaceError],
   );
 
   const updateService = useCallback(
@@ -537,7 +591,7 @@ export function usePrivacyServices(
             }));
             setAnnouncement("Service state conflict detected. Refresh required.");
           } else {
-            setError(toSurfaceError(err));
+            handleSurfaceError(err);
           }
         }
         return null;
@@ -547,7 +601,7 @@ export function usePrivacyServices(
         }
       }
     },
-    [client, setBindingBusy],
+    [client, setBindingBusy, handleSurfaceError],
   );
 
   const revokeService = useCallback(
@@ -579,7 +633,7 @@ export function usePrivacyServices(
               }));
               setAnnouncement("Service conflict detected while disconnecting. Refresh required.");
             } else {
-              setError(toSurfaceError(err));
+              handleSurfaceError(err);
             }
           }
           return null;
@@ -612,7 +666,7 @@ export function usePrivacyServices(
               mountedRef.current &&
               currentRoomScope === roomScopeVersionRef.current
             ) {
-              setError(toSurfaceError(refreshErr));
+              handleSurfaceError(refreshErr);
             }
           }
         }
@@ -623,7 +677,7 @@ export function usePrivacyServices(
         }
       }
     },
-    [client, setBindingBusy, syncDisclosuresList],
+    [client, setBindingBusy, syncDisclosuresList, handleSurfaceError],
   );
 
   const decideDisclosure = useCallback(
@@ -657,7 +711,7 @@ export function usePrivacyServices(
                 "Disclosure conflict detected. Refresh state to review the latest proposal.",
               );
             } else {
-              setError(toSurfaceError(err));
+              handleSurfaceError(err);
             }
           }
           return null;
@@ -689,7 +743,7 @@ export function usePrivacyServices(
             mountedRef.current &&
             roomScopeVersion === roomScopeVersionRef.current
           ) {
-            setError(toSurfaceError(refreshErr));
+            handleSurfaceError(refreshErr);
           }
         }
         return result;
@@ -699,7 +753,7 @@ export function usePrivacyServices(
         }
       }
     },
-    [client, setDisclosureBusy, syncDisclosuresList],
+    [client, setDisclosureBusy, syncDisclosuresList, handleSurfaceError],
   );
 
   const refreshDisclosure = useCallback(
@@ -726,7 +780,7 @@ export function usePrivacyServices(
           mountedRef.current &&
           roomScopeVersion === roomScopeVersionRef.current
         ) {
-          setError(toSurfaceError(err));
+          handleSurfaceError(err);
         }
       } finally {
         if (mountedRef.current) {
@@ -734,7 +788,7 @@ export function usePrivacyServices(
         }
       }
     },
-    [setDisclosureBusy, syncDisclosuresList],
+    [setDisclosureBusy, syncDisclosuresList, handleSurfaceError],
   );
 
   const refreshService = useCallback(
