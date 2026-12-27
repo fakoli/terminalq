@@ -626,6 +626,27 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
       await expect(page.locator("pre.nightwire-query-block").first()).toBeVisible();
       await page.locator(".nightwire-ledger-toggle").click();
       await assertZeroPageOverflow("expanded thread + source chip + <pre> query block + full ledger");
+
+      // Open room-scoped Privacy Drawer at 320px and verify drawer + page stay <= 320px with zero overflow.
+      const privacyButton = page.getByTestId("masthead-privacy-button");
+      await privacyButton.click();
+      const drawer = page.getByTestId("privacy-drawer");
+      await expect(drawer).toBeVisible();
+      await assertZeroPageOverflow("privacy drawer open");
+      const drawerRect = await drawer.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        return {
+          left: Math.round(rect.left),
+          right: Math.round(rect.right),
+          width: Math.round(rect.width),
+        };
+      });
+      expect(drawerRect.left).toBeGreaterThanOrEqual(0);
+      expect(drawerRect.width).toBeGreaterThan(0);
+      expect(drawerRect.right).toBeLessThanOrEqual(NIGHT_WIRE_REFLOW_WIDTH_PX + 1);
+      await page.keyboard.press("Escape");
+      await expect(drawer).toHaveCount(0);
+      await expect(privacyButton).toBeFocused();
     } finally {
       await reflow.context.close();
     }

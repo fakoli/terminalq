@@ -527,30 +527,75 @@ test.describe("Night Wire v2 live interactive E2E journeys (real synthetic backe
         );
         await expect(page.locator(".nightwire-verdict")).toContainText("REBALANCE");
 
-        // 5b. D004 conditional auto-scroll: expand thread so wire overflows > 120px, scroll to top,
-        //     file another scenario, and verify scroll position stays preserved with "↓ New reply" jump pill.
-        const driftToggle = page.getByTestId("nightwire-thread-toggle");
-        if ((await driftToggle.getAttribute("aria-expanded")) === "false") {
-          await driftToggle.click();
-        }
-        await expect(page.locator(".nightwire-dispatch")).toHaveCount(5);
-        const scrollInfo = await page.evaluate(() => {
+        // 5b. D004 conditional auto-scroll: with VIGIL filter active so dispatch card stays expanded
+        //     across re-briefing (> 120px overflow), scroll to top, trigger mandate re-brief, and
+        //     unconditionally verify scroll position is preserved and "↓ New reply" jump pill appears & jumps.
+        await vigilButton.click();
+        await expect(vigilButton).toHaveAttribute("aria-pressed", "true");
+        // Expand a source chip so the filtered wire comfortably exceeds clientHeight + 120px before & after re-brief.
+        await page.locator(".nightwire-lede .nightwire-src-chip").first().click();
+        const preRebriefScroll = await page.evaluate(() => {
           const scroller = document.querySelector(".nightwire-wire-scroll");
-          if (!scroller) return { scrollable: false };
-          scroller.scrollTop = 0;
+          if (!scroller) return { overflow: 0, scrollTop: -1 };
+          scroller.scrollTo({ top: 0, behavior: "instant" });
           scroller.dispatchEvent(new Event("scroll"));
-          return { scrollable: scroller.scrollHeight > scroller.clientHeight + 120 };
+          return {
+            overflow: scroller.scrollHeight - scroller.clientHeight,
+            scrollTop: Math.round(scroller.scrollTop),
+          };
         });
-        expect(scrollInfo.scrollable, "Expanded thread must make wire scroll overflow > 120px").toBe(
-          true,
-        );
-        await page.locator('.nightwire-chip[data-starter-id="str_nvda_print"]').click();
-        await expect(page.locator(".nightwire-verdict")).toContainText("HOLD THROUGH PRINT");
+        expect(
+          preRebriefScroll.overflow,
+          "Filtered wire with open source disclosure must overflow > 120px",
+        ).toBeGreaterThan(120);
+        expect(preRebriefScroll.scrollTop).toBe(0);
+
+        // Trigger real mandate re-brief while scrolled to top (isNearBottom === false).
+        await page.locator("#nightwire-mandate-risk").selectOption("conservative");
+        await expect(page.locator(".nightwire-verdict")).toContainText("CAP, THEN REBALANCE");
+
         const jumpPill = page.getByTestId("nightwire-new-reply-pill");
-        if (await jumpPill.isVisible()) {
-          await jumpPill.click();
-          await expect(jumpPill).toHaveCount(0);
-        }
+        await expect(jumpPill).toBeVisible();
+        const preservedScrollTop = await page.evaluate(
+          () => document.querySelector(".nightwire-wire-scroll")?.scrollTop ?? -1,
+        );
+        expect(preservedScrollTop, "Scroll position must stay preserved at top when scrolled up").toBe(
+          0,
+        );
+
+        // Clicking "↓ New reply" scrolls near the bottom and dismisses the pill.
+        await jumpPill.click();
+        await expect(jumpPill).toHaveCount(0);
+        await expect
+          .poll(async () =>
+            page.evaluate(() => {
+              const scroller = document.querySelector(".nightwire-wire-scroll");
+              if (!scroller) return { distance: 9999, scrollTop: 0 };
+              return {
+                distance: Math.round(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight),
+                scrollTop: Math.round(scroller.scrollTop),
+              };
+            }),
+          )
+          .toEqual(expect.objectContaining({ distance: 0 }));
+
+        // Now parked at bottom (isNearBottom === true): another re-brief auto-scrolls with zero jump pill.
+        await page.locator("#nightwire-mandate-risk").selectOption("balanced");
+        await expect(page.locator(".nightwire-verdict")).toContainText("REBALANCE");
+        await expect(jumpPill).toHaveCount(0);
+        await expect
+          .poll(async () =>
+            page.evaluate(() => {
+              const scroller = document.querySelector(".nightwire-wire-scroll");
+              if (!scroller) return 9999;
+              return Math.round(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight);
+            }),
+          )
+          .toBeLessThanOrEqual(120);
+
+        // Reset filter cleanly before multi-room journey.
+        await page.keyboard.press("Escape");
+        await expect(allButton).toHaveAttribute("aria-pressed", "true");
 
         // 6. Multi-room creation (+ NEW) mounts RoomsWorkspaceLayout and sends a live message cleanly.
         await page.locator(".nightwire-rail-new-btn").click();

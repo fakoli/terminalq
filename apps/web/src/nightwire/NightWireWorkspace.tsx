@@ -1031,7 +1031,11 @@ export function NightWireWorkspacePresentation({
           <WireTopBar
             threadId={sessionHandle}
             activeFilterLabel={activeFilterLabel}
-            pinnedLabel={!isIdleDesk && !isUnsupportedScope ? pinnedLabel : null}
+            pinnedLabel={
+              activeBriefing && !resolvedThreadError && !isIdleDesk && !isUnsupportedScope
+                ? pinnedLabel
+                : null
+            }
             onJumpToPinned={onJumpToPinned}
           />
 
@@ -1423,6 +1427,7 @@ export function NightWireWorkspaceView({
   const wireScrollRef = useRef<HTMLElement | null>(null);
   const ledeCardRef = useRef<HTMLElement | null>(null);
   const isNearBottomRef = useRef(true);
+  const showNewReplyPillRef = useRef(false);
   const previousContributionCountRef = useRef<number | null>(null);
   const askInputRef = useRef<HTMLInputElement | null>(null);
   const idempotencySeqRef = useRef(0);
@@ -1555,6 +1560,7 @@ export function NightWireWorkspaceView({
     setSelectedAgentId(null);
     setSelectedBriefingId(null);
     setExpandedThreadsByTurnId({});
+    showNewReplyPillRef.current = false;
     setShowNewReplyPill(false);
     isNearBottomRef.current = true;
     previousContributionCountRef.current = null;
@@ -1704,7 +1710,8 @@ export function NightWireWorkspaceView({
     threadError,
   ]);
 
-  // D004 conditional auto-scroll: auto-scroll only when near bottom (<= 120px); otherwise show "↓ New reply" jump pill.
+  // D004 conditional auto-scroll: decide from pre-append near-bottom state (<= 120px);
+  // auto-scroll when parked near bottom, else preserve scroll position and show "↓ New reply" jump pill.
   const contributionCount = desk.snapshot?.contributions.length ?? null;
   useEffect(() => {
     if (contributionCount === null) {
@@ -1719,8 +1726,7 @@ export function NightWireWorkspaceView({
     if (!scroller) {
       return;
     }
-    const distanceFromBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-    if (distanceFromBottom <= 120 && isNearBottomRef.current) {
+    if (isNearBottomRef.current) {
       const reduced =
         typeof window !== "undefined" &&
         typeof window.matchMedia === "function" &&
@@ -1731,11 +1737,31 @@ export function NightWireWorkspaceView({
       } else {
         scroller.scrollTop = targetTop;
       }
+      isNearBottomRef.current = true;
+      showNewReplyPillRef.current = false;
       setShowNewReplyPill(false);
     } else if (scroller.scrollHeight > scroller.clientHeight + 120) {
+      showNewReplyPillRef.current = true;
       setShowNewReplyPill(true);
+    } else {
+      isNearBottomRef.current = true;
+      showNewReplyPillRef.current = false;
+      setShowNewReplyPill(false);
     }
   }, [contributionCount]);
+
+  // Clear jump pill after any layout change (thread collapse, filter, version switch) that removes overflow.
+  useEffect(() => {
+    if (!showNewReplyPillRef.current) {
+      return;
+    }
+    const scroller = wireScrollRef.current;
+    if (scroller && scroller.scrollHeight <= scroller.clientHeight + 120) {
+      isNearBottomRef.current = true;
+      showNewReplyPillRef.current = false;
+      setShowNewReplyPill(false);
+    }
+  });
 
   const handleMainElement = (element: HTMLElement | null) => {
     mainRef.current = element;
@@ -1758,6 +1784,7 @@ export function NightWireWorkspaceView({
     const nearBottom = distanceFromBottom <= 120;
     isNearBottomRef.current = nearBottom;
     if (nearBottom) {
+      showNewReplyPillRef.current = false;
       setShowNewReplyPill(false);
     }
   };
@@ -1807,6 +1834,7 @@ export function NightWireWorkspaceView({
       }
       isNearBottomRef.current = true;
     }
+    showNewReplyPillRef.current = false;
     setShowNewReplyPill(false);
   };
 
