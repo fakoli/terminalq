@@ -293,6 +293,7 @@ async fn stale_expected_revision_fails_closed_without_altering_inflight_turn_pol
                 selected_principal_ids: vec![pid("prn_quill_bot")],
                 mention_handles: Vec::new(),
                 broadcast_confirmed: false,
+                desk_convened: false,
             },
             starter_id: None,
             expected_roster_revision: 0,

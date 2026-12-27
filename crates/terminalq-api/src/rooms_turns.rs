@@ -44,6 +44,7 @@ use terminalq_domain::bot_run::BotRunId;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::IdempotencyKey;
 use terminalq_domain::room::RoomId;
+use terminalq_finance::RebriefComparisonSummary;
 use terminalq_runtime::handoffs::{
     CancelBranchCommand, CancelTurnCommand, ExplicitHandoffRequest, HandoffCoordinator,
     HandoffError, MAX_HANDOFF_TASK_CHARS, MAX_REASON_CHARS, RoomHandoffPolicy, RoomHandoffResult,
@@ -345,6 +346,8 @@ pub struct RoomRebriefResponse {
     pub mandate_artifact_id: String,
     pub changed_inputs: Vec<String>,
     pub room_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<RebriefComparisonSummary>,
 }
 
 // ============================================================================
@@ -996,6 +999,7 @@ async fn rebrief_briefing(
                     mandate_artifact_id: result.mandate_artifact_id,
                     changed_inputs: result.changed_inputs,
                     room_revision,
+                    comparison: result.comparison,
                 },
             )
         }

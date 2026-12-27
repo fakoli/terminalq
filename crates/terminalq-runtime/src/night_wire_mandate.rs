@@ -41,9 +41,10 @@ use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey, Revision};
 use terminalq_domain::room::{ResourceId, RoomId};
 use terminalq_finance::{
-    AssetClass, CapStatusKind, Coverage, Horizon, MandateConfig, MandateOptions, RiskBand,
+    AssetClass, CapStatusKind, Coverage, Horizon, MandateConfig, MandateOptions,
+    RebriefBriefingFields, RebriefComparisonMetadata, RebriefComparisonSummary, RiskBand,
     TargetMix, apply_cap_policy, compute_demo_megacap_cluster, compute_portfolio_drift,
-    format_signed_pts, format_tenths_pct, value_demo_book,
+    compute_rebrief_comparison_summary, format_signed_pts, format_tenths_pct, value_demo_book,
 };
 use terminalq_store::idempotency::RequestFingerprint;
 use terminalq_store::tx::{
@@ -242,7 +243,6 @@ pub struct MandateArtifact {
 
 /// Exact response model for `components.schemas.MandateUpdateResult`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MandateUpdateResult {
     pub mandate: MandateArtifact,
     pub room_revision: u64,
@@ -252,6 +252,16 @@ pub struct MandateUpdateResult {
     pub superseded_artifact_id: Option<String>,
     #[serde(default)]
     pub briefing_artifact_id: Option<String>,
+}
+
+/// Full OpenAPI `components.schemas.MandateUpdateResult` wire payload carrying
+/// the optional server-computed `RebriefComparisonSummary` (`v(N-1) -> vN`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MandateUpdateWithComparison {
+    #[serde(flatten)]
+    pub result: MandateUpdateResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<RebriefComparisonSummary>,
 }
 
 /// Exact model for `components.schemas.Position`.
@@ -418,6 +428,10 @@ pub struct RebriefContribution {
     pub dissent: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_collapsed_thread: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_briefing_artifact_id: Option<String>,
 }
 
 /// Command input for `NightWireMandateCoordinator::update_mandate`.
@@ -901,6 +915,8 @@ impl RebriefGenerator for FinanceRebriefGenerator {
                     ctx.mandate.coverage.value(),
                     ctx.mandate.horizon.value()
                 )),
+                in_collapsed_thread: Some(true),
+                linked_briefing_artifact_id: None,
             },
             RebriefContribution {
                 contribution_id: format!("ctb_vigil_{}", ctx.id_suffix),
@@ -931,6 +947,8 @@ impl RebriefGenerator for FinanceRebriefGenerator {
                     "policy: single_name_cap({}) · eligible: [AAPL, MSFT, NVDA]",
                     ctx.mandate.risk_band.value()
                 )),
+                in_collapsed_thread: Some(true),
+                linked_briefing_artifact_id: None,
             },
             RebriefContribution {
                 contribution_id: format!("ctb_quill_{}", ctx.id_suffix),
@@ -953,6 +971,8 @@ impl RebriefGenerator for FinanceRebriefGenerator {
                 query: Some(
                     "provider: edgar · form: 10-K · accession: 0000320193-25-000121".to_string(),
                 ),
+                in_collapsed_thread: Some(true),
+                linked_briefing_artifact_id: None,
             },
             RebriefContribution {
                 contribution_id: format!("ctb_ledger_{}", ctx.id_suffix),
@@ -977,6 +997,8 @@ impl RebriefGenerator for FinanceRebriefGenerator {
                 latency_display: Some("9s".to_string()),
                 dissent: Some(false),
                 query: Some(format!("provider: ledger · conflicts: {conflict_count}")),
+                in_collapsed_thread: Some(true),
+                linked_briefing_artifact_id: None,
             },
             RebriefContribution {
                 contribution_id: format!("ctb_atlas_{}", ctx.id_suffix),
@@ -1005,6 +1027,8 @@ impl RebriefGenerator for FinanceRebriefGenerator {
                     ctx.briefing_version,
                     ctx.mandate.risk_band.value()
                 )),
+                in_collapsed_thread: Some(true),
+                linked_briefing_artifact_id: None,
             },
         ];
 
@@ -1178,6 +1202,7 @@ impl NightWireMandateCoordinator {
         let bundle = self.generator.generate(&ctx)?;
         validate_generated_bundle(&bundle, &ctx)?;
 
+        let comparison = None;
         let (lead_create, updates, trailing_creates) = build_atomic_batch(
             &parsed_room,
             &parsed_actor,
@@ -1188,6 +1213,7 @@ impl NightWireMandateCoordinator {
             &ctx,
             &bundle,
             &parsed_resources,
+            comparison.clone(),
         )?;
         let (final_revision, replayed) = self
             .store
@@ -1265,6 +1291,21 @@ impl NightWireMandateCoordinator {
             // even before no-op short-circuiting so stale callers always get 409.
             if let Some(expected) = validated.expected_revision {
                 if expected != current_room_revision {
+                    if let Some(ref key) = validated.idempotency_key {
+                        if let Some(replayed) = self
+                            .preflight_replay(
+                                &validated.room_id,
+                                &validated.actor_principal_id,
+                                MANDATE_UPDATE_OPERATION,
+                                key,
+                                &fingerprint,
+                                &occurred_at,
+                            )
+                            .await?
+                        {
+                            return Ok(replayed);
+                        }
+                    }
                     return Err(MandateError::Conflict {
                         code: MandateConflictCode::StaleRevision,
                         detail: format!(
@@ -1357,6 +1398,9 @@ impl NightWireMandateCoordinator {
             let bundle = self.generator.generate(&ctx)?;
             validate_generated_bundle(&bundle, &ctx)?;
 
+            let comparison =
+                compute_mandate_room_rebrief_comparison(&room_state, active_config, &bundle, &ctx)?;
+
             let cas_revision = Revision::new(current_room_revision).map_err(|_| {
                 MandateError::CorruptState("room revision exceeds SQLite range".to_string())
             })?;
@@ -1370,6 +1414,7 @@ impl NightWireMandateCoordinator {
                 &ctx,
                 &bundle,
                 &parsed_resources,
+                comparison.clone(),
             )?;
 
             match self
@@ -1405,6 +1450,22 @@ impl NightWireMandateCoordinator {
                     // Another concurrent writer committed between our snapshot read and
                     // `BEGIN IMMEDIATE`. Re-read and re-evaluate against the latest state.
                     continue;
+                }
+                Err(error @ MutationError::StaleRevision { .. }) => {
+                    if let Some(replayed) = self
+                        .preflight_replay(
+                            &validated.room_id,
+                            &validated.actor_principal_id,
+                            MANDATE_UPDATE_OPERATION,
+                            &effective_key,
+                            &fingerprint,
+                            &occurred_at,
+                        )
+                        .await?
+                    {
+                        return Ok(replayed);
+                    }
+                    return Err(map_mutation_error(error));
                 }
                 Err(error) => return Err(map_mutation_error(error)),
             }
@@ -1558,6 +1619,8 @@ enum DurableMandateResource {
         supersedes: Option<String>,
         mandate: Box<MandateArtifact>,
         committed_result: Box<MandateUpdateResult>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comparison: Option<Box<RebriefComparisonSummary>>,
     },
     #[serde(rename = "night_wire_book")]
     Book {
@@ -1872,6 +1935,7 @@ fn parse_resources(
                 supersedes,
                 mandate,
                 committed_result,
+                comparison: _,
             } => {
                 parsed.mandates.push((
                     MandateVersionRecord {
@@ -2131,6 +2195,7 @@ fn build_atomic_batch(
     ctx: &RebriefContext,
     bundle: &GeneratedRebriefBundle,
     parsed: &ParsedMandateResources,
+    comparison: Option<RebriefComparisonSummary>,
 ) -> Result<
     (
         CreateResourceMutation,
@@ -2196,6 +2261,7 @@ fn build_atomic_batch(
         supersedes: ctx.prior_mandate_id.clone(),
         mandate: Box::new(bundle.mandate.clone()),
         committed_result: Box::new(committed_result),
+        comparison: comparison.map(Box::new),
     };
     let lead_create = CreateResourceMutation {
         actor_principal_id: actor_principal_id.clone(),
@@ -2234,6 +2300,7 @@ fn build_atomic_batch(
             supersedes: prior_mandate.supersedes.clone(),
             mandate: Box::new(superseded),
             committed_result: prior_committed_result.clone(),
+            comparison: None,
         };
         updates.push(build_superseded_update(
             room_id,
@@ -2982,6 +3049,114 @@ fn validate_utc_timestamp(value: &str) -> Result<(), MandateError> {
         ));
     }
     Ok(())
+}
+
+fn compute_mandate_room_rebrief_comparison(
+    room_state: &NightWireMandateRoomState,
+    active_config: MandateConfig,
+    bundle: &GeneratedRebriefBundle,
+    ctx: &RebriefContext,
+) -> Result<Option<RebriefComparisonSummary>, MandateError> {
+    let Some(prior_briefing) = room_state.current_briefing() else {
+        return Ok(None);
+    };
+    if prior_briefing.version < 1
+        || bundle.briefing.version < 2
+        || bundle.briefing.version <= prior_briefing.version
+    {
+        return Ok(None);
+    }
+
+    let prev_mandate_summary = room_state
+        .current_mandate()
+        .and_then(|m| m.mandate.summary.clone())
+        .unwrap_or_else(|| active_config.summary());
+    let prev_verdict = room_state.current_verdict();
+    let prev_book = room_state.current_book();
+    let prev_cap_breach = prev_book
+        .and_then(|b| b.cap_status.as_ref().map(|c| c.text.clone()))
+        .or_else(|| {
+            room_state
+                .current_mandate()
+                .map(|m| m.mandate.cap.cap_detail.clone())
+        })
+        .unwrap_or_else(|| "Within cap".to_string());
+    let prev_cap_over = prev_book
+        .and_then(|b| b.cap_status.as_ref().and_then(|c| c.over_pts))
+        .map(|pts| (pts * 10.0).round() as i64);
+    let prev_dissent = prev_verdict
+        .and_then(|v| v.dissent.first().map(|d| d.position.clone()))
+        .unwrap_or_else(|| "No dissent recorded".to_string());
+
+    let previous_fields = RebriefBriefingFields {
+        mandate_summary: prev_mandate_summary,
+        risk_band: Some(active_config.risk_band),
+        stance_label: prev_verdict
+            .and_then(|v| v.stance_label.clone())
+            .unwrap_or_else(|| "HOLD & TRIM".to_string()),
+        move_summary: prev_verdict
+            .and_then(|v| v.move_summary.clone())
+            .unwrap_or_default(),
+        window_label: prev_verdict
+            .and_then(|v| v.window_label.clone())
+            .unwrap_or_default(),
+        cap_breach_summary: prev_cap_breach,
+        cap_over_tenths_pct: prev_cap_over,
+        dissent_summary: prev_dissent,
+    };
+
+    let curr_cap_breach = bundle
+        .book
+        .cap_status
+        .as_ref()
+        .map(|c| c.text.clone())
+        .unwrap_or_else(|| bundle.mandate.cap.cap_detail.clone());
+    let curr_cap_over = bundle
+        .book
+        .cap_status
+        .as_ref()
+        .and_then(|c| c.over_pts)
+        .map(|pts| (pts * 10.0).round() as i64);
+    let curr_dissent = bundle
+        .verdict
+        .dissent
+        .first()
+        .map(|d| d.position.clone())
+        .unwrap_or_else(|| "No dissent recorded".to_string());
+
+    let current_fields = RebriefBriefingFields {
+        mandate_summary: bundle
+            .mandate
+            .summary
+            .clone()
+            .unwrap_or_else(|| ctx.mandate.summary()),
+        risk_band: Some(ctx.mandate.risk_band),
+        stance_label: bundle
+            .verdict
+            .stance_label
+            .clone()
+            .unwrap_or_else(|| bundle.verdict.verdict_code.clone()),
+        move_summary: bundle.verdict.move_summary.clone().unwrap_or_default(),
+        window_label: bundle.verdict.window_label.clone().unwrap_or_default(),
+        cap_breach_summary: curr_cap_breach,
+        cap_over_tenths_pct: curr_cap_over,
+        dissent_summary: curr_dissent,
+    };
+
+    let meta = RebriefComparisonMetadata {
+        comparison_id: None,
+        room_id: &ctx.room_id,
+        previous_briefing_artifact_id: &prior_briefing.artifact_id,
+        current_briefing_artifact_id: &bundle.briefing.artifact_id,
+        previous_version: prior_briefing.version,
+        current_version: bundle.briefing.version,
+        mandate_artifact_id: &bundle.mandate.artifact_id,
+        created_at: &ctx.occurred_at,
+    };
+
+    compute_rebrief_comparison_summary(&meta, &previous_fields, &current_fields)
+        .map(Some)
+        .map_err(|error| MandateError::CorruptState(error.to_string()))
 }
 
 fn map_mutation_error(error: MutationError) -> MandateError {

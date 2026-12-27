@@ -37,7 +37,7 @@ use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::IdempotencyKey;
 use terminalq_domain::room::RoomId;
 use terminalq_domain::room_policy::RoomExecutionLimits;
-use terminalq_finance::MandateConfig;
+use terminalq_finance::{MandateConfig, RebriefComparisonSummary};
 use terminalq_store::messages::{BotRunRecord, RoomTurnRecord, TurnBudgetUsageRecord};
 use terminalq_store::room_lifecycle::{
     RoomConflictCode, RoomLifecycleError, RoomLifecycleStore, is_contract_identifier,
@@ -103,6 +103,8 @@ pub struct RoomRebriefResult {
     pub changed_inputs: Vec<String>,
     pub room_revision: u64,
     pub idempotent_replay: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<RebriefComparisonSummary>,
 }
 
 /// Immutable synthesis snapshot combining one briefing with its mandate,
@@ -747,6 +749,7 @@ impl MandateRebriefEngine {
             changed_inputs,
             room_revision: room_state.room_revision,
             idempotent_replay: false,
+            comparison: None,
         };
 
         let mut guard = self.lock_state();
@@ -917,6 +920,9 @@ impl MandateRebriefEngine {
             created_at: now.to_owned(),
             updated_at: now.to_owned(),
             settled_at: None,
+            wall_time_ms: Some(0),
+            convened_display: None,
+            thread_summary: None,
         };
 
         let link = RebriefLinkRecord {

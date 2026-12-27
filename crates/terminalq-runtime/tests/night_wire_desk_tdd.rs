@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::Value;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use terminalq_domain::room::RoomId;
-use terminalq_finance::{NightWireAgent, ScenarioId, night_wire_starters};
+use terminalq_finance::{NightWireAgent, ScenarioId, night_wire_starters_for_room};
 use terminalq_runtime::night_wire::{RoomSnapshot, SnapshotArtifact, SubmissionStatus};
 use terminalq_runtime::night_wire_desk::{
     DeskSubmissionCommand, NightWireDeskRuntime, extract_mentioned_principal_ids,
@@ -189,7 +189,10 @@ fn assert_snapshot_integrity(snapshot: &RoomSnapshot) {
         .starters
         .as_ref()
         .expect("Night Wire snapshot must expose starters[]");
-    assert_eq!(starters, &night_wire_starters());
+    assert_eq!(
+        starters,
+        &night_wire_starters_for_room(snapshot.counts.human_participants > 1)
+    );
 
     // All 5 Night Wire specialist bots present with contract-valid live fields.
     for agent in NightWireAgent::ALL {

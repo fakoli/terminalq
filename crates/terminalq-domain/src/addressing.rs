@@ -96,6 +96,7 @@ pub struct AddressingSelection {
     pub selected_principal_ids: Vec<PrincipalId>,
     pub mention_handles: Vec<String>,
     pub broadcast_confirmed: bool,
+    pub desk_convened: bool,
 }
 
 /// A single resolved participant in either `audience` or `responders`.
@@ -133,6 +134,8 @@ pub struct AddressingPreview {
     pub addressing_mode: AddressingMode,
     pub audience: Vec<ResolvedRecipient>,
     pub responders: Vec<ResolvedRecipient>,
+    pub unknown_mentions: Vec<String>,
+    pub convened_via_desk: bool,
     pub display_filter_ignored: bool,
     pub estimated_bot_runs: u32,
 }
@@ -323,6 +326,9 @@ impl fmt::Display for AddressingError {
 
 impl std::error::Error for AddressingError {}
 
+/// Reserved room specialist desk mention token (case-insensitive `@desk`).
+pub const DESK_MENTION_HANDLE: &str = "desk";
+
 /// Extracts `@handle` tokens from a message body without matching email addresses.
 pub fn extract_body_mentions(body: &str) -> Vec<String> {
     let bytes = body.as_bytes();
@@ -334,7 +340,7 @@ pub fn extract_body_mentions(body: &str) -> Vec<String> {
         if bytes[idx] == b'@' {
             let preceded_by_word = idx > 0
                 && (bytes[idx - 1].is_ascii_alphanumeric()
-                    || matches!(bytes[idx - 1], b'_' | b'-' | b'.'));
+                    || matches!(bytes[idx - 1], b'_' | b'-' | b'.' | b'+'));
             if !preceded_by_word {
                 let start = idx + 1;
                 if start < bytes.len() && bytes[start].is_ascii_alphanumeric() {
@@ -349,7 +355,8 @@ pub fn extract_body_mentions(body: &str) -> Vec<String> {
                     while end > start && matches!(bytes[end - 1], b'.' | b'-') {
                         end -= 1;
                     }
-                    if end > start {
+                    let token_len = end.saturating_sub(start);
+                    if token_len > 0 && token_len <= 63 {
                         let raw = &body[start..end];
                         let normalized = raw.to_ascii_lowercase();
                         if seen.insert(normalized) {
@@ -482,19 +489,30 @@ pub fn resolve_addressing_preview(
         }
     }
 
+    let mut explicit_desk_requested = request.addressing.desk_convened;
     let mut mentioned_ids: BTreeSet<PrincipalId> = BTreeSet::new();
+    let mut unknown_mentions: Vec<String> = Vec::new();
     for mention in &combined_mentions {
         let mention_lower = mention.to_ascii_lowercase();
-        let matches: Vec<PrincipalId> = active_by_id
+        if mention_lower == DESK_MENTION_HANDLE {
+            explicit_desk_requested = true;
+            continue;
+        }
+        let mut matches: Vec<PrincipalId> = active_by_id
             .values()
             .filter(|m| m.handle().eq_ignore_ascii_case(&mention_lower))
             .map(|m| m.principal_id().clone())
             .collect();
+        if matches.is_empty() {
+            matches = active_by_id
+                .values()
+                .filter(|m| m.display_name().eq_ignore_ascii_case(&mention_lower))
+                .map(|m| m.principal_id().clone())
+                .collect();
+        }
         match matches.len() {
             0 => {
-                return Err(AddressingError::UnresolvedMention {
-                    mention: mention.clone(),
-                });
+                unknown_mentions.push(format!("@{mention}"));
             }
             1 => {
                 mentioned_ids.insert(matches[0].clone());
@@ -510,6 +528,7 @@ pub fn resolve_addressing_preview(
 
     let max_bot_replies = policy.execution_limits().max_bot_replies_per_message();
     let mut responder_reasons: BTreeMap<PrincipalId, RecipientReason> = BTreeMap::new();
+    let mut convened_via_desk = false;
 
     match request.addressing.mode {
         AddressingMode::Broadcast => {
@@ -534,12 +553,7 @@ pub fn resolve_addressing_preview(
             }
         }
         AddressingMode::ExplicitSelection | AddressingMode::DefaultPolicy => {
-            let has_explicit = !explicit_selected.is_empty() || !mentioned_ids.is_empty();
-            if request.addressing.mode == AddressingMode::ExplicitSelection && !has_explicit {
-                return Err(AddressingError::EmptyExplicitSelection);
-            }
-            if has_explicit {
-                // Explicit selections and resolved @mentions override default policy (D002).
+            if explicit_desk_requested {
                 for id in &explicit_selected {
                     if active_by_id[id].is_eligible_bot_responder() {
                         responder_reasons.insert(id.clone(), RecipientReason::Selected);
@@ -552,30 +566,85 @@ pub fn resolve_addressing_preview(
                             .or_insert(RecipientReason::Mention);
                     }
                 }
-                let requested = u32::try_from(responder_reasons.len()).unwrap_or(u32::MAX);
-                if requested > max_bot_replies {
+                let explicit_count = u32::try_from(responder_reasons.len()).unwrap_or(u32::MAX);
+                if explicit_count > max_bot_replies {
                     return Err(AddressingError::ResponderLimitExceeded {
-                        requested_responders: requested,
+                        requested_responders: explicit_count,
                         max_bot_replies,
                     });
                 }
-            } else if policy.reply_policy().mode() == RoomReplyPolicyMode::CoordinatorOptIn {
-                // Coordinator opt-in applies only when no explicit selections or @mentions exist.
-                let coord_id = policy
-                    .reply_policy()
-                    .coordinator_principal_id()
-                    .expect("validated coordinator_opt_in always has coordinator_principal_id");
-                let Some(coord_member) = active_by_id.get(coord_id) else {
-                    return Err(AddressingError::CoordinatorUnavailable {
-                        coordinator_principal_id: coord_id.clone(),
-                    });
-                };
-                if !coord_member.is_eligible_bot_responder() {
-                    return Err(AddressingError::CoordinatorUnavailable {
-                        coordinator_principal_id: coord_id.clone(),
-                    });
+                if let Some(coord_id) = policy.reply_policy().coordinator_principal_id() {
+                    if (responder_reasons.len() as u32) < max_bot_replies {
+                        if let Some(member) = active_by_id.get(coord_id) {
+                            if member.is_eligible_bot_responder() {
+                                responder_reasons
+                                    .entry(coord_id.clone())
+                                    .or_insert(RecipientReason::Mention);
+                            }
+                        }
+                    }
                 }
-                responder_reasons.insert(coord_id.clone(), RecipientReason::CoordinatorPolicy);
+                for (id, member) in &active_by_id {
+                    if (responder_reasons.len() as u32) >= max_bot_replies {
+                        break;
+                    }
+                    if member.is_eligible_bot_responder() {
+                        responder_reasons
+                            .entry(id.clone())
+                            .or_insert(RecipientReason::Mention);
+                    }
+                }
+                convened_via_desk = !responder_reasons.is_empty();
+            } else {
+                let has_explicit = !explicit_selected.is_empty() || !mentioned_ids.is_empty();
+                if request.addressing.mode == AddressingMode::ExplicitSelection
+                    && !has_explicit
+                    && unknown_mentions.is_empty()
+                {
+                    return Err(AddressingError::EmptyExplicitSelection);
+                }
+                if has_explicit {
+                    // Explicit selections and resolved @mentions override default policy (D002).
+                    for id in &explicit_selected {
+                        if active_by_id[id].is_eligible_bot_responder() {
+                            responder_reasons.insert(id.clone(), RecipientReason::Selected);
+                        }
+                    }
+                    for id in &mentioned_ids {
+                        if active_by_id[id].is_eligible_bot_responder() {
+                            responder_reasons
+                                .entry(id.clone())
+                                .or_insert(RecipientReason::Mention);
+                        }
+                    }
+                    let requested = u32::try_from(responder_reasons.len()).unwrap_or(u32::MAX);
+                    if requested > max_bot_replies {
+                        return Err(AddressingError::ResponderLimitExceeded {
+                            requested_responders: requested,
+                            max_bot_replies,
+                        });
+                    }
+                } else if unknown_mentions.is_empty()
+                    && policy.reply_policy().mode() == RoomReplyPolicyMode::CoordinatorOptIn
+                {
+                    // Coordinator opt-in applies only when no explicit selections or @mentions exist.
+                    let coord_id = policy
+                        .reply_policy()
+                        .coordinator_principal_id()
+                        .expect("validated coordinator_opt_in always has coordinator_principal_id");
+                    let Some(coord_member) = active_by_id.get(coord_id) else {
+                        return Err(AddressingError::CoordinatorUnavailable {
+                            coordinator_principal_id: coord_id.clone(),
+                        });
+                    };
+                    if !coord_member.is_eligible_bot_responder() {
+                        return Err(AddressingError::CoordinatorUnavailable {
+                            coordinator_principal_id: coord_id.clone(),
+                        });
+                    }
+                    responder_reasons.insert(coord_id.clone(), RecipientReason::CoordinatorPolicy);
+                    convened_via_desk = true;
+                }
             }
         }
     }
@@ -620,6 +689,8 @@ pub fn resolve_addressing_preview(
         addressing_mode: request.addressing.mode,
         audience,
         responders,
+        unknown_mentions,
+        convened_via_desk,
         display_filter_ignored: true,
         estimated_bot_runs,
     })

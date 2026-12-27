@@ -133,9 +133,9 @@ pub use ledger::{
 };
 pub use preset::{
     MAX_ACTIVITY_CHARS, NIGHT_WIRE_PROFILE_ID, NightWireAgent, ParticipantActivityStatus,
-    RoomPresetParticipant, RoomProfilePreset, ScenarioStarter, SpecialistRemit,
+    RoomPresetParticipant, RoomProfilePreset, ScenarioStarter, SpecialistRemit, StarterActionMode,
     instantiate_night_wire_preset, night_wire_specialist_remits, night_wire_starters,
-    validate_activity_len,
+    night_wire_starters_for_room, validate_activity_len,
 };
 pub use scenarios::{
     DispatchStance, DissentLabel, EvidenceSourceKind, LinkedDissent, MAX_REBRIEF_DELTA_BADGE_CHARS,

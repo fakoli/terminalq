@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use terminalq_finance::ScenarioStarter;
+use terminalq_finance::{RebriefComparisonSummary, ScenarioStarter};
+use terminalq_store::messages::CollapsedThreadSummaryRecord;
+use terminalq_store::search_pins::RoomPinRecord;
 
 use crate::night_wire_mandate::{
     BookArtifact, LedgerArtifact, MandateArtifact, RebriefContribution, RebriefVerdictArtifact,
@@ -275,6 +277,12 @@ pub struct RoomSnapshot {
     pub generated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starters: Option<Vec<ScenarioStarter>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_summaries: Option<Vec<CollapsedThreadSummaryRecord>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pins: Option<Vec<RoomPinRecord>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebrief_comparisons: Option<Vec<RebriefComparisonSummary>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

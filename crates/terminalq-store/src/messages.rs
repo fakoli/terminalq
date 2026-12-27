@@ -22,8 +22,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use terminalq_domain::addressing::{
     AddressingError, AddressingMode, AddressingPreviewRequest, AddressingSelection, ContributionId,
-    ParentContributionRef, RecipientReason, extract_body_mentions, resolve_addressing_preview,
-    resolve_parent_preview, resolve_thread_link,
+    DESK_MENTION_HANDLE, ParentContributionRef, RecipientReason, extract_body_mentions,
+    resolve_addressing_preview, resolve_parent_preview, resolve_thread_link,
 };
 use terminalq_domain::identity::{Principal, PrincipalId, PrincipalKind};
 use terminalq_domain::ids::{IdempotencyKey, Revision};
@@ -56,6 +56,7 @@ pub const MAX_REBRIEF_DELTA_BADGE_CHARS: usize = 32;
 
 const REBRIEF_BRIEFING_RESOURCE_KIND: &str = "rebrief_briefing_version";
 const REBRIEF_COMPARISON_RESOURCE_KIND: &str = "rebrief_comparison_summary";
+const TURN_THREAD_METADATA_RESOURCE_KIND: &str = "turn_thread_metadata";
 const MINUS_SIGN: char = '−';
 
 const MAX_PARENT_EXCERPT_CHARS: usize = 240;
@@ -156,6 +157,10 @@ pub struct RoomMessagePreviewRecord {
     pub audience: Vec<ResolvedRecipientRecord>,
     pub responders: Vec<ResolvedRecipientRecord>,
     pub ambiguous_mentions: Vec<String>,
+    #[serde(default)]
+    pub unknown_mentions: Vec<String>,
+    #[serde(default)]
+    pub convened_via_desk: bool,
     pub broadcast_bound_exceeded: bool,
     pub display_filter_ignored: bool,
     pub estimated_bot_runs: u32,
@@ -232,6 +237,37 @@ pub struct BotRunRecord {
     pub created_at: String,
 }
 
+/// Compact square sigil entry matching `components.schemas.ThreadParticipantMark`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadParticipantMarkRecord {
+    pub principal_id: String,
+    pub callsign: String,
+    pub mark: String,
+    pub dissent: bool,
+}
+
+/// Server-computed Slack-style collapsed thread summary matching
+/// `components.schemas.CollapsedThreadSummary` in `contracts/openapi.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollapsedThreadSummaryRecord {
+    pub turn_id: String,
+    pub trigger_contribution_id: String,
+    pub synthesis_contribution_id: Option<String>,
+    pub briefing_artifact_id: Option<String>,
+    pub participant_marks: Vec<ThreadParticipantMarkRecord>,
+    pub reply_count: u32,
+    pub handoff_count: u32,
+    pub dissent_count: u32,
+    pub wall_time_ms: Option<u64>,
+    pub convened_display: Option<String>,
+    pub summary_label: String,
+    pub status: String,
+    pub default_collapsed: bool,
+    pub dispatch_contribution_ids: Vec<String>,
+}
+
 /// Wire-compatible room turn matching `components.schemas.RoomTurn`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomTurnRecord {
@@ -256,6 +292,221 @@ pub struct RoomTurnRecord {
     pub created_at: String,
     pub updated_at: String,
     pub settled_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_time_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convened_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_summary: Option<CollapsedThreadSummaryRecord>,
+}
+
+/// Computes the parallel wall-clock duration (in milliseconds) of a room turn
+/// from trigger to settlement — strictly parallel span rather than naive sum
+/// of specialist run latencies.
+pub fn compute_parallel_wall_time_ms(
+    created_at: &str,
+    settled_at: Option<&str>,
+    runs: &[BotRunRecord],
+    budget_elapsed_ms: u64,
+) -> u64 {
+    if let Some(settled_raw) = settled_at {
+        if let (Ok(created_dt), Ok(settled_dt)) = (
+            DateTime::parse_from_rfc3339(created_at),
+            DateTime::parse_from_rfc3339(settled_raw),
+        ) {
+            let span_ms = settled_dt
+                .signed_duration_since(created_dt)
+                .num_milliseconds();
+            if span_ms > 0 {
+                return u64::try_from(span_ms).unwrap_or(0);
+            }
+        }
+    }
+
+    let mut min_start_ms: Option<i64> = None;
+    let mut max_end_ms: Option<i64> = None;
+    for run in runs {
+        if let (Some(s_raw), Some(e_raw)) = (run.started_at.as_deref(), run.completed_at.as_deref())
+        {
+            if let (Ok(s_dt), Ok(e_dt)) = (
+                DateTime::parse_from_rfc3339(s_raw),
+                DateTime::parse_from_rfc3339(e_raw),
+            ) {
+                let s_ms = s_dt.timestamp_millis();
+                let e_ms = e_dt.timestamp_millis();
+                min_start_ms = Some(min_start_ms.map_or(s_ms, |prev| prev.min(s_ms)));
+                max_end_ms = Some(max_end_ms.map_or(e_ms, |prev| prev.max(e_ms)));
+            }
+        }
+    }
+    if let (Some(start_ms), Some(end_ms)) = (min_start_ms, max_end_ms) {
+        let span_ms = end_ms.saturating_sub(start_ms);
+        if span_ms > 0 {
+            return u64::try_from(span_ms).unwrap_or(0);
+        }
+    }
+
+    budget_elapsed_ms
+}
+
+/// Formats a parallel wall-clock duration as a server-authored convening label
+/// matching `CollapsedThreadSummary.convened_display` (max 80 chars).
+pub fn format_convened_display(wall_time_ms: u64) -> String {
+    if wall_time_ms >= 10_000 && wall_time_ms % 1_000 == 0 {
+        format!("Convened in {}s", wall_time_ms / 1_000)
+    } else {
+        let tenths = (wall_time_ms.saturating_add(50)) / 100;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if whole >= 10 && frac == 0 {
+            format!("Convened in {whole}s")
+        } else {
+            format!("Convened in {whole}.{frac}s")
+        }
+    }
+}
+
+/// Formats a server-authored collapsed thread summary label matching
+/// `CollapsedThreadSummary.summary_label` (max 160 chars).
+pub fn format_thread_summary_label(reply_count: u32, handoff_count: u32) -> String {
+    let replies = if reply_count == 1 {
+        "1 specialist reply".to_owned()
+    } else {
+        format!("{reply_count} specialist replies")
+    };
+    if handoff_count == 0 {
+        replies
+    } else if handoff_count == 1 {
+        format!("{replies} + 1 handoff")
+    } else {
+        format!("{replies} + {handoff_count} handoffs")
+    }
+}
+
+/// Derives a compact `ThreadParticipantMarkRecord` from a specialist's principal
+/// identifier, display name, and dissent flag.
+pub fn derive_participant_mark(
+    principal_id: &str,
+    display_name: &str,
+    dissent: bool,
+) -> ThreadParticipantMarkRecord {
+    let trimmed = display_name.trim();
+    let callsign_raw = if trimmed.is_empty() {
+        principal_id.to_ascii_uppercase()
+    } else {
+        trimmed.to_ascii_uppercase()
+    };
+    let callsign: String = callsign_raw.chars().take(24).collect();
+    let mark = callsign
+        .chars()
+        .find(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_else(|| "B".to_owned());
+    ThreadParticipantMarkRecord {
+        principal_id: principal_id.to_owned(),
+        callsign,
+        mark,
+        dissent,
+    }
+}
+
+/// Builds a server-computed [`CollapsedThreadSummaryRecord`] for a coordinated
+/// `@desk` or multi-bot specialist turn.
+#[allow(clippy::too_many_arguments)]
+pub fn build_collapsed_thread_summary(
+    turn_id: &str,
+    trigger_contribution_id: &str,
+    synthesis_contribution_id: Option<String>,
+    briefing_artifact_id: Option<String>,
+    status: &str,
+    runs: &[BotRunRecord],
+    handoffs: &[HandoffSummaryRecord],
+    dissent_by_principal: &BTreeMap<String, bool>,
+    dispatch_contribution_ids: Vec<String>,
+    wall_time_ms: u64,
+) -> CollapsedThreadSummaryRecord {
+    let mut seen_principals = BTreeSet::new();
+    let mut participant_marks = Vec::new();
+    for run in runs {
+        if let Some(synth_id) = synthesis_contribution_id.as_deref() {
+            if run.contribution_id.as_deref() == Some(synth_id) && runs.len() > 1 {
+                continue;
+            }
+        }
+        if seen_principals.insert(run.bot_principal_id.clone()) {
+            let dissent = dissent_by_principal
+                .get(&run.bot_principal_id)
+                .copied()
+                .unwrap_or(false);
+            participant_marks.push(derive_participant_mark(
+                &run.bot_principal_id,
+                &run.bot_display_name,
+                dissent,
+            ));
+        }
+    }
+
+    let mut dedup_dispatches = Vec::with_capacity(dispatch_contribution_ids.len());
+    let mut seen_dispatches = BTreeSet::new();
+    for cid in dispatch_contribution_ids {
+        if synthesis_contribution_id.as_deref() == Some(cid.as_str()) {
+            continue;
+        }
+        if seen_dispatches.insert(cid.clone()) {
+            dedup_dispatches.push(cid);
+        }
+    }
+
+    let reply_count = u32::try_from(dedup_dispatches.len()).unwrap_or(u32::MAX);
+    let handoff_count = u32::try_from(handoffs.len()).unwrap_or(u32::MAX);
+    let dissent_count = u32::try_from(participant_marks.iter().filter(|mark| mark.dissent).count())
+        .unwrap_or(u32::MAX);
+
+    CollapsedThreadSummaryRecord {
+        turn_id: turn_id.to_owned(),
+        trigger_contribution_id: trigger_contribution_id.to_owned(),
+        synthesis_contribution_id,
+        briefing_artifact_id,
+        participant_marks,
+        reply_count,
+        handoff_count,
+        dissent_count,
+        wall_time_ms: Some(wall_time_ms),
+        convened_display: Some(format_convened_display(wall_time_ms)),
+        summary_label: format_thread_summary_label(reply_count, handoff_count),
+        status: status.to_owned(),
+        default_collapsed: true,
+        dispatch_contribution_ids: dedup_dispatches,
+    }
+}
+
+/// Returns `true` when a turn has stored `convened_via_desk` metadata in `resource_states`.
+pub async fn load_turn_convened_via_desk_tx(
+    conn: &mut SqliteConnection,
+    room_id: &RoomId,
+    turn_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let resource_id = format!("turnmeta_{turn_id}");
+    let raw: Option<String> = sqlx::query_scalar(
+        "SELECT state_json FROM resource_states WHERE room_id = ? AND resource_id = ?",
+    )
+    .bind(room_id.as_str())
+    .bind(&resource_id)
+    .fetch_optional(conn)
+    .await?;
+    let Some(state_json) = raw else {
+        return Ok(false);
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(&state_json) {
+        Ok(val) => val,
+        Err(_) => return Ok(false),
+    };
+    Ok(parsed.get("kind").and_then(serde_json::Value::as_str)
+        == Some(TURN_THREAD_METADATA_RESOURCE_KIND)
+        && parsed
+            .get("convened_via_desk")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false))
 }
 
 /// Wire-compatible contribution matching `components.schemas.Contribution`.
@@ -294,6 +545,10 @@ pub struct ContributionRecord {
     pub handoff: Option<HandoffSummaryRecord>,
     pub pinned_by_me: bool,
     pub pinned_in_room: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_collapsed_thread: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_briefing_artifact_id: Option<String>,
 }
 
 /// Wire-compatible commit response matching `components.schemas.RoomMessageCreateResult`.
@@ -1170,6 +1425,58 @@ impl MessageStore {
                 });
             }
 
+            if resolved.convened_via_desk {
+                let meta_resource_id = format!("turnmeta_{turn_id}");
+                let meta_json = serde_json::json!({
+                    "kind": TURN_THREAD_METADATA_RESOURCE_KIND,
+                    "turn_id": &turn_id,
+                    "convened_via_desk": true,
+                })
+                .to_string();
+                ensure_room_scoped_resource(
+                    &mut tx,
+                    &command.room_id,
+                    &meta_resource_id,
+                    &command.now,
+                )
+                .await?;
+                sqlx::query(
+                    "INSERT INTO resource_states (resource_id, room_id, revision, state_json, updated_at) \
+                     VALUES (?, ?, 1, ?, ?) \
+                     ON CONFLICT(resource_id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at",
+                )
+                .bind(&meta_resource_id)
+                .bind(command.room_id.as_str())
+                .bind(&meta_json)
+                .bind(&command.now)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            let is_collapsed_turn = resolved.convened_via_desk || addressed_principal_ids.len() > 1;
+            let wall_time_ms = 0_u64;
+            let convened_display = if is_collapsed_turn {
+                Some(format_convened_display(wall_time_ms))
+            } else {
+                None
+            };
+            let thread_summary = if is_collapsed_turn {
+                Some(build_collapsed_thread_summary(
+                    &turn_id,
+                    contribution_id.as_str(),
+                    None,
+                    None,
+                    "queued",
+                    &run_records,
+                    &[],
+                    &BTreeMap::new(),
+                    Vec::new(),
+                    wall_time_ms,
+                ))
+            } else {
+                None
+            };
+
             scheduled_turn = Some(RoomTurnRecord {
                 turn_id: turn_id.clone(),
                 room_id: command.room_id.as_str().to_owned(),
@@ -1205,6 +1512,9 @@ impl MessageStore {
                 created_at: command.now.clone(),
                 updated_at: command.now.clone(),
                 settled_at: None,
+                wall_time_ms: Some(wall_time_ms),
+                convened_display,
+                thread_summary,
             });
             scheduled_turn_id = Some(turn_id);
         } else {
@@ -1278,6 +1588,8 @@ impl MessageStore {
             handoff: None,
             pinned_by_me: false,
             pinned_in_room: false,
+            in_collapsed_thread: Some(false),
+            linked_briefing_artifact_id: None,
         };
 
         let result = RoomMessageCreateResultRecord {
@@ -1612,6 +1924,8 @@ impl MessageStore {
             handoff,
             pinned_by_me: false,
             pinned_in_room: false,
+            in_collapsed_thread: None,
+            linked_briefing_artifact_id: None,
         })
     }
 
@@ -2620,21 +2934,30 @@ fn resolve_preview_read_only(
         }
     }
 
+    let mut explicit_desk_requested = addressing.desk_convened;
     let mut resolved_mention_ids: BTreeSet<PrincipalId> = BTreeSet::new();
     let mut ambiguous_mentions: Vec<String> = Vec::new();
+    let mut unknown_mentions: Vec<String> = Vec::new();
     for mention in &combined_mentions {
-        let matches: Vec<PrincipalId> = active_by_id
+        if mention.eq_ignore_ascii_case(DESK_MENTION_HANDLE) {
+            explicit_desk_requested = true;
+            continue;
+        }
+        let mut matches: Vec<PrincipalId> = active_by_id
             .values()
             .filter(|m| m.handle().eq_ignore_ascii_case(mention))
             .map(|m| m.principal_id().clone())
             .collect();
+        if matches.is_empty() {
+            matches = active_by_id
+                .values()
+                .filter(|m| m.display_name().eq_ignore_ascii_case(mention))
+                .map(|m| m.principal_id().clone())
+                .collect();
+        }
         match matches.len() {
             0 => {
-                return Err(validation_error(
-                    "addressing.mention_handles",
-                    "unresolved_mention",
-                    "Mentioned handle does not match any active room member.",
-                ));
+                unknown_mentions.push(format!("@{mention}"));
             }
             1 => {
                 resolved_mention_ids.insert(matches[0].clone());
@@ -2677,6 +3000,7 @@ fn resolve_preview_read_only(
                         room_id,
                         state,
                         &active_by_id,
+                        domain_preview.unknown_mentions,
                         parent_summary,
                     ));
                 }
@@ -2701,6 +3025,8 @@ fn resolve_preview_read_only(
                         .map(domain_recipient_to_record)
                         .collect(),
                     ambiguous_mentions: Vec::new(),
+                    unknown_mentions: domain_preview.unknown_mentions,
+                    convened_via_desk: domain_preview.convened_via_desk,
                     broadcast_bound_exceeded: false,
                     display_filter_ignored: true,
                     estimated_bot_runs: domain_preview.estimated_bot_runs,
@@ -2712,6 +3038,7 @@ fn resolve_preview_read_only(
                     room_id,
                     state,
                     &active_by_id,
+                    unknown_mentions,
                     parent_summary,
                 ));
             }
@@ -2722,6 +3049,7 @@ fn resolve_preview_read_only(
     // Ambiguous mention preview path: surface all ambiguous handles without
     // broadening responders or silently falling back to coordinator.
     let mut broadcast_bound_exceeded = false;
+    let mut convened_via_desk = false;
     let mut responder_reasons: BTreeMap<PrincipalId, RecipientReason> = BTreeMap::new();
     match addressing.mode {
         AddressingMode::Broadcast => {
@@ -2760,6 +3088,19 @@ fn resolve_preview_read_only(
                 return Err(MessageStoreError::Conflict {
                     code: RoomConflictCode::BudgetExceeded,
                 });
+            }
+            if explicit_desk_requested {
+                for (id, member) in &active_by_id {
+                    if (responder_reasons.len() as u32) >= max_direct {
+                        break;
+                    }
+                    if member.is_eligible_bot_responder() {
+                        responder_reasons
+                            .entry(id.clone())
+                            .or_insert(RecipientReason::Mention);
+                    }
+                }
+                convened_via_desk = !responder_reasons.is_empty();
             }
         }
     }
@@ -2807,6 +3148,8 @@ fn resolve_preview_read_only(
         audience,
         responders,
         ambiguous_mentions,
+        unknown_mentions,
+        convened_via_desk,
         broadcast_bound_exceeded,
         display_filter_ignored: true,
         estimated_bot_runs,
@@ -2818,6 +3161,7 @@ fn build_broadcast_bound_exceeded_preview(
     room_id: &RoomId,
     state: &LoadedRoomState,
     active_by_id: &BTreeMap<PrincipalId, &RoomMember>,
+    unknown_mentions: Vec<String>,
     parent_summary: Option<ParentMessageSummaryRecord>,
 ) -> RoomMessagePreviewRecord {
     let audience = active_by_id
@@ -2850,6 +3194,8 @@ fn build_broadcast_bound_exceeded_preview(
         audience,
         responders: Vec::new(),
         ambiguous_mentions: Vec::new(),
+        unknown_mentions,
+        convened_via_desk: false,
         broadcast_bound_exceeded: true,
         display_filter_ignored: true,
         estimated_bot_runs: 0,
@@ -3431,6 +3777,33 @@ async fn project_contribution_row(
         ))
     });
 
+    let in_collapsed_thread = match row.turn_id.as_deref() {
+        Some(tid) => {
+            let convened = load_turn_convened_via_desk_tx(conn, room_id, tid).await?;
+            let is_multi_bot = if convened {
+                true
+            } else {
+                let planned_json: Option<String> = sqlx::query_scalar(
+                    "SELECT planned_bot_principal_ids_json FROM room_turns WHERE room_id = ? AND turn_id = ?",
+                )
+                .bind(room_id.as_str())
+                .bind(tid)
+                .fetch_optional(&mut *conn)
+                .await?;
+                planned_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                    .is_some_and(|ids| ids.len() > 1)
+            };
+            if is_multi_bot {
+                Some(row.contribution_kind == "dispatch")
+            } else {
+                Some(false)
+            }
+        }
+        None => None,
+    };
+
     Ok(ContributionRecord {
         contribution_id: row.contribution_id.clone(),
         room_id: row.room_id.clone(),
@@ -3464,6 +3837,8 @@ async fn project_contribution_row(
         handoff,
         pinned_by_me,
         pinned_in_room,
+        in_collapsed_thread,
+        linked_briefing_artifact_id: None,
     })
 }
 
@@ -3900,6 +4275,7 @@ fn fingerprint_create_message(cmd: &CreateMessageCommand) -> RequestFingerprint 
         hash_len_str(&mut hasher, &handle);
     }
     hasher.update([u8::from(cmd.addressing.broadcast_confirmed)]);
+    hasher.update([u8::from(cmd.addressing.desk_convened)]);
     hasher.update(cmd.expected_roster_revision.to_be_bytes());
     hasher.update(cmd.expected_policy_revision.to_be_bytes());
     RequestFingerprint::from_sha256(hasher.finalize().into())

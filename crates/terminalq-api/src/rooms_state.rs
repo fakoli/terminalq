@@ -177,6 +177,8 @@ pub struct DraftAddressingRequest {
     pub mention_handles: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_non_null_broadcast_confirmed")]
     pub broadcast_confirmed: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_non_null_bool")]
+    pub desk_convened: Option<bool>,
 }
 
 /// Wire request matching `components.schemas.RoomDraftUpsertRequest`.
@@ -712,6 +714,7 @@ fn parse_draft_addressing(
         selected_principal_ids,
         mention_handles,
         broadcast_confirmed: raw.broadcast_confirmed.unwrap_or(false),
+        desk_convened: raw.desk_convened.unwrap_or(false),
     })
 }
 
