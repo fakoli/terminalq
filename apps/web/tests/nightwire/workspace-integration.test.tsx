@@ -694,7 +694,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     }
   });
 
-  it("keeps the published verdict when SSE completes before the submission request", () => {
+  it.each([100, 375])("keeps the published verdict when SSE completes %i ms into a retry", (delay) => {
     const snapshot = loadGoldenSnapshot();
     const sending = makeDeskState({
       snapshot: { ...snapshot, contributions: [], artifacts: [], filing: undefined },
@@ -710,7 +710,22 @@ describe("Night Wire workspace integration, version history, and recovery states
     try {
       const { rerender } = render(<NightWireWorkspaceView productName="TerminalQ" desk={sending} />);
       const updates = document.querySelector('[data-nightwire-live-region="workspace"]');
-      act(() => { vi.advanceTimersByTime(100); });
+      // An inline validation error leaves the previous progress message in place.
+      act(() => { vi.advanceTimersByTime(500); });
+      const rejected = makeDeskState({
+        snapshot: sending.snapshot,
+        submissionProblem: {
+          status: 400,
+          code: "validation_error",
+          title: "Invalid question",
+          detail: "Please edit the question.",
+          type: "about:blank",
+          instance: "",
+        },
+      });
+      rerender(<NightWireWorkspaceView productName="TerminalQ" desk={rejected} />);
+      rerender(<NightWireWorkspaceView productName="TerminalQ" desk={sending} />);
+      act(() => { vi.advanceTimersByTime(delay); });
       rerender(<NightWireWorkspaceView productName="TerminalQ" desk={published} />);
       act(() => { vi.advanceTimersByTime(500); });
       expect(updates?.textContent).toBe("Briefing v1 published: HOLD & TRIM.");
@@ -857,7 +872,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     // A second fast failure still needs a new live-region mutation.
     rerender(<NightWireWorkspaceView productName="TerminalQ" desk={conveningDesk} />);
     rerender(<NightWireWorkspaceView productName="TerminalQ" desk={failedDesk} />);
-    expect(liveRegion?.textContent).toBe("");
+    await waitFor(() => expect(liveRegion?.textContent).toBe(""));
     await waitFor(() => expect(liveRegion?.textContent).toContain("Desk filing failed."));
 
     fireEvent.click(screen.getByRole("button", { name: "Retry filing" }));

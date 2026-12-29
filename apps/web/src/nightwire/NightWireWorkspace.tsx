@@ -1510,27 +1510,30 @@ export function NightWireWorkspaceView({
       return;
     }
     const queue = pendingAnnouncementRef.current;
-    if (queue[queue.length - 1] !== trimmed) {
-      queue.push(trimmed);
-    }
-    if (announcementTimerRef.current !== null) {
-      return;
-    }
+    if (queue.at(-1) === trimmed) return;
+    queue.push(trimmed);
+    if (queue.length > 1) return;
+    // New information supersedes a delayed repeat from the previous batch.
+    if (announcementTimerRef.current !== null) clearTimeout(announcementTimerRef.current);
     const scheduledEpoch = roomEpochRef.current;
-    // Chromium can coalesce a fast retry into no accessibility event. Let it see the clear.
-    const repeated = announcement === trimmed;
-    if (repeated) setAnnouncement("");
     announcementTimerRef.current = setTimeout(() => {
       announcementTimerRef.current = null;
       if (!mountedRef.current || roomEpochRef.current !== scheduledEpoch) {
         pendingAnnouncementRef.current.length = 0;
         return;
       }
-      const messages = pendingAnnouncementRef.current.splice(0);
-      if (messages.length > 0) {
-        setAnnouncement(messages.join(" "));
+      const next = queue.splice(0).join(" ");
+      if (next !== announcement) {
+        setAnnouncement(next);
+        return;
       }
-    }, repeated ? 150 : 0);
+      // Chromium needs time to observe the clear before identical text is reinserted.
+      setAnnouncement("");
+      announcementTimerRef.current = setTimeout(() => {
+        announcementTimerRef.current = null;
+        setAnnouncement(next);
+      }, 150);
+    }, 0);
   }
 
   useEffect(() => {
