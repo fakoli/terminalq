@@ -667,6 +667,58 @@ describe("Night Wire workspace integration, version history, and recovery states
     sse.close();
   });
 
+  it("announces progress only once across the request and active filing", () => {
+    const snapshot = loadGoldenSnapshot();
+    const sending = makeDeskState({ snapshot, isSubmitting: true });
+    const filing = makeDeskState({
+      snapshot: {
+        ...snapshot,
+        contributions: snapshot.contributions.map((item) =>
+          item.kind === "dispatch" ? { ...item, status: "filing" } : item,
+        ),
+      },
+    });
+    vi.useFakeTimers();
+    try {
+      const { rerender } = render(<NightWireWorkspaceView productName="TerminalQ" desk={sending} />);
+      const updates = document.querySelector('[data-nightwire-live-region="workspace"]');
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(updates?.textContent).toBe("The desk is reading your question.");
+      fireEvent.click(document.querySelector('button[data-agent="VIGIL"]')!);
+      act(() => { vi.advanceTimersByTime(1); });
+      rerender(<NightWireWorkspaceView productName="TerminalQ" desk={filing} />);
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(updates?.textContent).toBe("Filtered dispatches to VIGIL.");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the published verdict when SSE completes before the submission request", () => {
+    const snapshot = loadGoldenSnapshot();
+    const sending = makeDeskState({
+      snapshot: { ...snapshot, contributions: [], artifacts: [], filing: undefined },
+      isSubmitting: true,
+    });
+    const published = makeDeskState({
+      snapshot,
+      currentBriefing: snapshot.artifacts.find((a) => a.kind === "briefing")!,
+      currentVerdict: snapshot.artifacts.find((a) => a.kind === "verdict")!,
+      isSubmitting: true,
+    });
+    vi.useFakeTimers();
+    try {
+      const { rerender } = render(<NightWireWorkspaceView productName="TerminalQ" desk={sending} />);
+      const updates = document.querySelector('[data-nightwire-live-region="workspace"]');
+      act(() => { vi.advanceTimersByTime(100); });
+      rerender(<NightWireWorkspaceView productName="TerminalQ" desk={published} />);
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(updates?.textContent).toBe("Briefing v1 published: HOLD & TRIM.");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("renders distinct first-paint skeleton, idle desk, convening, scope-sheet, failed-thread, and panel-isolated retry states with batched aria-live announcements that never steal focus (AC 3)", async () => {
     const golden = loadGoldenSnapshot();
 
@@ -769,6 +821,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     rerender(<NightWireWorkspaceView productName="TerminalQ" desk={scopeDesk} />);
     expect(wire.getAttribute("data-workspace-state")).toBe("scope-sheet");
     expect(document.querySelector('[data-nightwire-state="scope-sheet"]')).not.toBeNull();
+    expect(screen.getByLabelText("Synthetic demo coverage").closest("[aria-live]")).toBeNull();
     expect(screen.getByText(scopeExplanation)).toBeTruthy();
     expect(screen.getByText(/No market analysis was generated\./)).toBeTruthy();
     await waitFor(() => {
@@ -800,6 +853,12 @@ describe("Night Wire workspace integration, version history, and recovery states
       expect(liveRegion?.textContent).toContain("Desk filing failed.");
     });
     expect(document.activeElement).toBe(askInput);
+
+    // A second fast failure still needs a new live-region mutation.
+    rerender(<NightWireWorkspaceView productName="TerminalQ" desk={conveningDesk} />);
+    rerender(<NightWireWorkspaceView productName="TerminalQ" desk={failedDesk} />);
+    expect(liveRegion?.textContent).toBe("");
+    await waitFor(() => expect(liveRegion?.textContent).toContain("Desk filing failed."));
 
     fireEvent.click(screen.getByRole("button", { name: "Retry filing" }));
     expect(failedDesk.refresh).toHaveBeenCalledTimes(1);

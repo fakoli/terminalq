@@ -176,7 +176,6 @@ export function ScopeSheetCard({ scopeExplanation, hasStarters = false }: {
       data-nightwire-state="scope-sheet"
       data-lede-kind="scope-sheet"
       aria-label="Synthetic demo coverage"
-      aria-live="polite"
     >
       <h2 className="nightwire-lede-head">This question is outside the demo</h2>
       <p className="nightwire-lede-body">

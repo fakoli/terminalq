@@ -1459,6 +1459,7 @@ export function NightWireWorkspaceView({
   const previousRoomIdRef = useRef<string | null>(roomId);
   const hasHydratedSnapshotRef = useRef(false);
   const previousCurrentBriefingIdRef = useRef<string | null>(null);
+  const progressHandledRef = useRef(false);
   const previousMandateSummaryRef = useRef("");
   const previousUnsupportedIdRef = useRef<string | null>(null);
   const previousThreadFailedRef = useRef(false);
@@ -1516,6 +1517,9 @@ export function NightWireWorkspaceView({
       return;
     }
     const scheduledEpoch = roomEpochRef.current;
+    // Chromium can coalesce a fast retry into no accessibility event. Let it see the clear.
+    const repeated = announcement === trimmed;
+    if (repeated) setAnnouncement("");
     announcementTimerRef.current = setTimeout(() => {
       announcementTimerRef.current = null;
       if (!mountedRef.current || roomEpochRef.current !== scheduledEpoch) {
@@ -1526,7 +1530,7 @@ export function NightWireWorkspaceView({
       if (messages.length > 0) {
         setAnnouncement(messages.join(" "));
       }
-    }, 0);
+    }, repeated ? 150 : 0);
   }
 
   useEffect(() => {
@@ -1552,6 +1556,7 @@ export function NightWireWorkspaceView({
     clearPendingAnnouncements();
     hasHydratedSnapshotRef.current = false;
     previousCurrentBriefingIdRef.current = null;
+    progressHandledRef.current = false;
     previousMandateSummaryRef.current = "";
     previousUnsupportedIdRef.current = null;
     previousThreadFailedRef.current = false;
@@ -1617,6 +1622,7 @@ export function NightWireWorkspaceView({
       return;
     }
     if (previousId !== currentBriefingId) {
+      progressHandledRef.current = true;
       setSelectedBriefingId(currentBriefingId);
       pendingQuestionTargetRevisionRef.current = null;
       setPendingQuestion(null);
@@ -1675,8 +1681,14 @@ export function NightWireWorkspaceView({
   // Fast filings should speak the result once, without stale progress competing with it.
   const mandateLabel = resolveMandateBandLabel(currentMandate);
   useEffect(() => {
-    if (!isSubmitting && !filingActive && !isRebriefing) return;
+    if (!isSubmitting && !filingActive && !isRebriefing) {
+      progressHandledRef.current = false;
+      return;
+    }
+    // A filing can outlive its POST, or publish via SSE before the POST settles.
+    if (progressHandledRef.current) return;
     const progress = setTimeout(() => {
+      progressHandledRef.current = true;
       if (!isRebriefing || (!currentBriefingId && !pendingMandateLabelRef.current)) {
         enqueueAnnouncement("The desk is reading your question.");
       } else {
