@@ -1,0 +1,102 @@
+#!/usr/bin/env -S uv run --offline --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Collect distribution notices for a native, default-feature tq build."""
+
+import json
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+from zipfile import ZIP_DEFLATED, ZipFile
+
+ROOT = Path(__file__).resolve().parents[1]
+WEB = ROOT / "apps/web"
+NOTICE_NAMES = ("LICENSE", "LICENCE", "NOTICE", "UNLICENSE", "COPYING", "COPYRIGHT",
+                "PATENTS", "THIRD_PARTY", "THIRD-PARTY")
+
+
+def output(*command):
+    return subprocess.check_output(command, cwd=ROOT, text=True).strip()
+
+
+def collect(archive):
+    rust_version = output("rustc", "-vV")
+    host = next(line.removeprefix("host: ") for line in rust_version.splitlines() if line.startswith("host: "))
+    metadata = json.loads(output("cargo", "metadata", "--locked", "--offline",
+                                 "--format-version", "1", "--filter-platform", host))
+    tree = output("cargo", "tree", "--locked", "--offline", "--target", host,
+                  "-p", "terminalq-cli", "--edges", "normal,no-proc-macro",
+                  "--prefix", "none", "--format", "{p}")
+    packages = {" ".join(line.split()[:2]) for line in tree.splitlines()}
+    index = [rust_version.splitlines()[0], host, "", "Rust runtime dependency graph"]
+    archive.write(ROOT / "LICENSE", "LICENSE")
+    sysroot = Path(output("rustc", "--print", "sysroot"))
+    rust_notices = sysroot / "share/doc/rust/COPYRIGHT-library.html"
+    if not rust_notices.is_file():
+        raise SystemExit("Install matching rust-docs or review the toolchain notices separately")
+    archive.write(rust_notices, "rust/COPYRIGHT-library.html")
+
+    for package in metadata["packages"]:
+        name = package["name"]
+        version = package["version"]
+        key = f"{name} v{version}"
+        if package["id"] in metadata["workspace_members"]:
+            if package["license"] != "Apache-2.0":
+                raise SystemExit(f"Check the first-party license for {key}")
+            packages.discard(key)
+            continue
+        if key not in packages:
+            continue
+        packages.remove(key)
+        license_id = package["license"]
+        if not license_id:
+            raise SystemExit(f"Missing license declaration for {key}")
+        index.append(f"{key}  {license_id}")
+        root = Path(package["manifest_path"]).parent
+        notices = [file for file in root.rglob("*") if file.name.upper().startswith(NOTICE_NAMES)
+                   and not file.is_symlink() and file.is_file()]
+        if not notices:
+            # This reviewed archive omits the text. Use the bundled Apache license.
+            if key != "crc-catalog v2.5.0" or license_id != "MIT OR Apache-2.0":
+                raise SystemExit(f"Review missing notices for {key}")
+            index[-1] += "  (Apache-2.0 selected, see LICENSE)"
+        for notice in sorted(notices):
+            archive.write(notice, f"rust/{name}-{version}/{notice.relative_to(root).as_posix()}")
+    if packages:
+        raise SystemExit(f"Unmatched Cargo packages: {sorted(packages)}")
+
+    lock = json.loads((WEB / "package-lock.json").read_text())["packages"]
+    manifest = json.loads((WEB / "package.json").read_text())
+    if any(package.get("license") != "Apache-2.0" for package in (manifest, lock[""])):
+        raise SystemExit("Check the first-party browser license")
+    if manifest["dependencies"] != lock[""]["dependencies"]:
+        raise SystemExit("Browser dependencies and lockfile disagree")
+    browser = {path for path, package in lock.items() if path and not package.get("dev")}
+    if browser != {"node_modules/react", "node_modules/react-dom", "node_modules/scheduler"}:
+        raise SystemExit("Review browser notices for the changed runtime dependencies")
+    index.extend(["", "Browser libraries and generated helpers"])
+    for path in sorted(browser | {"node_modules/vite", "node_modules/rollup"}):
+        package = lock[path]
+        if package.get("license") != "MIT":
+            raise SystemExit(f"Review browser license for {path}")
+        index.append(f"{path.removeprefix('node_modules/')} {package['version']}  MIT")
+    for path in ("THIRD_PARTY_NOTICES.txt", "fonts/OFL.txt", "fonts/LICENSES.md"):
+        archive.write(WEB / "public" / path, f"web/{path}")
+    archive.writestr("inventory.txt", "\n".join(index) + "\n")
+
+
+if __name__ == "__main__":
+    destination = ROOT / "target/terminalq-licenses.zip"
+    destination.parent.mkdir(exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as staging:
+        candidate = Path(staging) / destination.name
+        # Cargo can unpack source archives with timestamps before the ZIP epoch.
+        with ZipFile(candidate, "w", compression=ZIP_DEFLATED, strict_timestamps=False) as bundle:
+            collect(bundle)
+        with ZipFile(candidate) as bundle:
+            if corrupt := bundle.testzip():
+                raise SystemExit(f"Archive verification failed for {corrupt}")
+        candidate.replace(destination)
+    print(destination)

@@ -17,6 +17,14 @@ dropped.
 Contributors and coding agents: read `AGENTS.md` for repository layout,
 verification commands, contract rules, and design provenance boundaries.
 
+## License
+
+TerminalQ’s original code and the six bot portraits are available under the
+[Apache License 2.0](LICENSE), including for commercial use. Third-party
+software and fonts retain their own licenses. See the [license inventory and
+distribution notes](docs/licensing.md) for attribution, archived design
+material and the separate rights needed for live data.
+
 ## Product direction
 
 - **Rooms, not a single desk.** Persistent and temporary rooms with human and
