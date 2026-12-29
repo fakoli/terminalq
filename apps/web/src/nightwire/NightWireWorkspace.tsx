@@ -1455,7 +1455,7 @@ export function NightWireWorkspaceView({
     ledger: 0,
   });
   const announcementTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingAnnouncementRef = useRef<string[]>([]);
+  const pendingAnnouncementRef = useRef(new Map<string, string>());
   const previousRoomIdRef = useRef<string | null>(roomId);
   const hasHydratedSnapshotRef = useRef(false);
   const previousCurrentBriefingIdRef = useRef<string | null>(null);
@@ -1495,10 +1495,10 @@ export function NightWireWorkspaceView({
       clearTimeout(announcementTimerRef.current);
       announcementTimerRef.current = null;
     }
-    pendingAnnouncementRef.current.length = 0;
+    pendingAnnouncementRef.current.clear();
   }
 
-  function enqueueAnnouncement(message: string, expectedEpoch?: number): void {
+  function enqueueAnnouncement(message: string, topic = message, expectedEpoch?: number): void {
     if (!mountedRef.current) {
       return;
     }
@@ -1510,19 +1510,21 @@ export function NightWireWorkspaceView({
       return;
     }
     const queue = pendingAnnouncementRef.current;
-    if (queue.at(-1) === trimmed) return;
-    queue.push(trimmed);
-    if (queue.length > 1) return;
+    // One update per topic in this batch. A result replaces progress but keeps other cues.
+    const awaitingFlush = queue.size > 0;
+    queue.set(topic, trimmed);
+    if (awaitingFlush) return;
     // New information supersedes a delayed repeat from the previous batch.
     if (announcementTimerRef.current !== null) clearTimeout(announcementTimerRef.current);
     const scheduledEpoch = roomEpochRef.current;
     announcementTimerRef.current = setTimeout(() => {
       announcementTimerRef.current = null;
       if (!mountedRef.current || roomEpochRef.current !== scheduledEpoch) {
-        pendingAnnouncementRef.current.length = 0;
+        queue.clear();
         return;
       }
-      const next = queue.splice(0).join(" ");
+      const next = [...queue.values()].join(" ");
+      queue.clear();
       if (next !== announcement) {
         setAnnouncement(next);
         return;
@@ -1646,6 +1648,7 @@ export function NightWireWorkspaceView({
         stance
           ? `Briefing v${currentBriefingVersion ?? 1} published: ${stance}.`
           : `Briefing v${currentBriefingVersion ?? 1} published.`,
+        "filing",
       );
     }
   }, [currentBriefingId, currentBriefingVersion, desk.currentBriefing, desk.currentVerdict, desk.snapshot]);
@@ -1693,13 +1696,14 @@ export function NightWireWorkspaceView({
     const progress = setTimeout(() => {
       progressHandledRef.current = true;
       if (!isRebriefing || (!currentBriefingId && !pendingMandateLabelRef.current)) {
-        enqueueAnnouncement("The desk is reading your question.");
+        enqueueAnnouncement("The desk is reading your question.", "filing");
       } else {
         const label = pendingMandateLabelRef.current ?? mandateLabel;
         enqueueAnnouncement(
           label
             ? `Re-briefing the desk for ${label} mandate.`
             : "Re-briefing the desk for updated mandate.",
+          "filing",
         );
       }
     }, 300);
@@ -1717,7 +1721,7 @@ export function NightWireWorkspaceView({
       threadError || (extractedProblem && !isInlineValidationProblem(extractedProblem)),
     );
     if (hasThreadFailure && !previousThreadFailedRef.current) {
-      enqueueAnnouncement("Desk filing failed. You can retry or edit your question.");
+      enqueueAnnouncement("Desk filing failed. You can retry or edit your question.", "filing");
     }
     previousThreadFailedRef.current = hasThreadFailure;
 
@@ -1732,6 +1736,7 @@ export function NightWireWorkspaceView({
     if (visibleUnsupportedId !== null && previousUnsupportedIdRef.current !== visibleUnsupportedId) {
       enqueueAnnouncement(
         "This question is outside the demo. Your draft is still available.",
+        "filing",
       );
     }
     previousUnsupportedIdRef.current = visibleUnsupportedId;
@@ -2234,7 +2239,7 @@ export function NightWireWorkspaceView({
           delete next[panel];
           return next;
         });
-        enqueueAnnouncement(`${label} panel refreshed.`, myEpoch);
+        enqueueAnnouncement(`${label} panel refreshed.`, panel, myEpoch);
       })
       .catch((error: unknown) => {
         if (
@@ -2252,7 +2257,7 @@ export function NightWireWorkspaceView({
         );
         if (problem) {
           setLocalPanelErrors((current) => ({ ...current, [panel]: problem }));
-          enqueueAnnouncement(`${label} panel is unavailable.`, myEpoch);
+          enqueueAnnouncement(`${label} panel is unavailable.`, panel, myEpoch);
         }
       })
       .finally(() => {

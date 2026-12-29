@@ -694,7 +694,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     }
   });
 
-  it.each([100, 375])("keeps the published verdict when SSE completes %i ms into a retry", (delay) => {
+  it.each([100, 300, 375])("keeps the published verdict when SSE completes %i ms into a retry", (delay) => {
     const snapshot = loadGoldenSnapshot();
     const sending = makeDeskState({
       snapshot: { ...snapshot, contributions: [], artifacts: [], filing: undefined },
@@ -727,8 +727,9 @@ describe("Night Wire workspace integration, version history, and recovery states
       rerender(<NightWireWorkspaceView productName="TerminalQ" desk={sending} />);
       act(() => { vi.advanceTimersByTime(delay); });
       rerender(<NightWireWorkspaceView productName="TerminalQ" desk={published} />);
+      fireEvent.click(document.querySelector('button[data-agent="VIGIL"]')!);
       act(() => { vi.advanceTimersByTime(500); });
-      expect(updates?.textContent).toBe("Briefing v1 published: HOLD & TRIM.");
+      expect(updates?.textContent).toBe("Briefing v1 published: HOLD & TRIM. Filtered dispatches to VIGIL.");
     } finally {
       vi.useRealTimers();
     }
@@ -878,6 +879,10 @@ describe("Night Wire workspace integration, version history, and recovery states
     fireEvent.click(screen.getByRole("button", { name: "Retry filing" }));
     expect(failedDesk.refresh).toHaveBeenCalledTimes(1);
 
+    // A published snapshot supersedes a failure queued in the same turn.
+    rerender(<NightWireWorkspaceView productName="TerminalQ" desk={conveningDesk} />);
+    rerender(<NightWireWorkspaceView productName="TerminalQ" desk={failedDesk} />);
+
     // 6. Isolated panel error with panel-scoped retry (siblings + wire stay readable)
     const onRetryPanel = vi.fn();
     const readyDesk = makeDeskState({
@@ -909,6 +914,7 @@ describe("Night Wire workspace integration, version history, and recovery states
       />,
     );
 
+    await waitFor(() => expect(liveRegion?.textContent).toBe("Briefing v1 published: HOLD & TRIM."));
     // Center Wire, Mandate, and Ledger remain fully rendered
     expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
     expect(screen.getByText("Balanced · 15% cap · 10Y · US+DM")).toBeTruthy();

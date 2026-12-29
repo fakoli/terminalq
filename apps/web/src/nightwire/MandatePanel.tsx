@@ -436,7 +436,9 @@ export function MandatePanelView({
       })}
 
       <div className="nightwire-mandate-status-wrap">
-        {isBusy ? <span className="nightwire-sr-only">Updating mandate…</span> : null}
+        <span className="nightwire-sr-only" aria-live="polite">
+          {isBusy ? "Updating mandate…" : ""}
+        </span>
         <div
           key={flashState.token}
           className={

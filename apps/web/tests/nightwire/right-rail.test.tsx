@@ -247,6 +247,8 @@ describe("MandatePanel (R015 / AC 1)", () => {
 
     // No flash on initial mount.
     expect(container.querySelector(".nightwire-mandate-status.is-flash")).toBeNull();
+    const busyNotice = container.querySelector('.nightwire-mandate-status-wrap [aria-live="polite"]');
+    expect(busyNotice?.textContent).toBe("");
 
     riskSelect.focus();
     fireEvent.change(riskSelect, { target: { value: "conservative" } });
@@ -256,7 +258,7 @@ describe("MandatePanel (R015 / AC 1)", () => {
     expect(horizonSelect.disabled).toBe(true);
     expect(coverageSelect.disabled).toBe(true);
     expect(riskSelect.getAttribute("aria-busy")).toBe("true");
-    expect(screen.getByText("Updating mandate…")).toBeTruthy();
+    expect(screen.getByText("Updating mandate…")).toBe(busyNotice);
 
     await act(async () => {
       resolvePatch();
@@ -265,6 +267,7 @@ describe("MandatePanel (R015 / AC 1)", () => {
 
     expect(riskSelect.disabled).toBe(false);
     expect(riskSelect.value).toBe("conservative");
+    expect(busyNotice?.textContent).toBe("");
     expect(document.activeElement).toBe(riskSelect);
     expect(screen.getByText("Conservative · 10%")).toBeTruthy();
     expect(screen.getByText("Conservative · 10% cap · 10Y · US+DM")).toBeTruthy();
