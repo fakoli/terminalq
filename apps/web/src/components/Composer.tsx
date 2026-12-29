@@ -42,7 +42,7 @@ export function ComposerView({
           onChange={(event) => onValueChange(event.target.value)}
         />
         <button type="submit" className="nw-file-button" disabled={disabled}
-          aria-disabled={!canSend} aria-label="Send" aria-describedby="night-wire-ask-hint"
+          aria-disabled={disabled || !canSend} aria-label="Send" aria-describedby="night-wire-ask-hint"
           title={canSend ? "Send (Enter)" : "Sending unavailable in this view"}>
           <SendIcon size={18} />
         </button>

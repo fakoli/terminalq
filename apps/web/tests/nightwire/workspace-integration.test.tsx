@@ -453,6 +453,25 @@ describe("Night Wire workspace integration, version history, and recovery states
     sse.close();
   });
 
+  it("moves focus into standalone mobile panels when there are no mode tabs", async () => {
+    const stream = createControlledSseResponse();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(stream.response));
+    render(<NightWireWorkspace roomId="room_night_wire" initialSnapshot={loadGoldenSnapshot()}
+      initialSession={loadGoldenSession()} />);
+
+    for (const [button, panel] of [
+      ["Open desk and rooms", "The desk"],
+      ["Inspector", "Mandate, portfolio and sources"],
+    ] as const) {
+      fireEvent.click(screen.getByRole("button", { name: button }));
+      const region = screen.getByRole("complementary", { name: panel });
+      await waitFor(() => expect(document.activeElement).toBe(region));
+      fireEvent.keyDown(region, { key: "Escape" });
+      await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("main")));
+    }
+    stream.close();
+  });
+
   it("preserves legacy foundation NightWireShell rendering in TerminalQAppView for baseline snapshots", () => {
     render(
       <TerminalQAppView

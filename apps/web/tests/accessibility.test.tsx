@@ -444,7 +444,7 @@ describe("Night Wire keyboard navigation, focus preservation, reduced motion and
 
   it("submits drafts via Composer while preserving focus, named form landmark, and scoped shortcut description", () => {
     const onSubmitDraft = vi.fn();
-    render(
+    const { rerender } = render(
       <Composer
         disabled={false}
         statusLabel="synthetic demo"
@@ -472,6 +472,9 @@ describe("Night Wire keyboard navigation, focus preservation, reduced motion and
     expect(onSubmitDraft).toHaveBeenCalledWith("Check sector weights");
     expect(input.value).toBe("");
     expect(document.activeElement).toBe(input);
+
+    rerender(<Composer disabled statusLabel="loading" roomId="room_night_wire" onSubmitDraft={onSubmitDraft} />);
+    expect(submit.getAttribute("aria-disabled")).toBe("true");
   });
 
   it("does not hijack focus on room switch, non-ready transitions, or after voluntary blur to whitespace (F2-F5, F10)", () => {

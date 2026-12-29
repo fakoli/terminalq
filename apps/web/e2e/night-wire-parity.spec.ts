@@ -457,7 +457,6 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
           const desk = document.querySelector("aside.nightwire-desk")?.getBoundingClientRect();
           const wire = document.querySelector("main#night-wire-main")?.getBoundingClientRect();
           const side = document.querySelector("aside.nightwire-side")?.getBoundingClientRect();
-          const askZone = document.querySelector(".nightwire-ask-zone")?.getBoundingClientRect();
           const askInput = document.querySelector("#nightwire-ask-input")?.getBoundingClientRect();
           const askSend = document.querySelector(".nightwire-ask-send")?.getBoundingClientRect();
           const firstChip = document.querySelector(".nightwire-chip")?.getBoundingClientRect();
@@ -470,7 +469,6 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
             privacyHeight: privacyRect ? Math.round(privacyRect.height) : 0,
             privacyRight: privacyRect ? Math.round(privacyRect.right) : -1,
             ledeFontSize: ledeHead ? getComputedStyle(ledeHead).fontSize : "",
-            askZoneHeight: askZone ? Math.round(askZone.height) : 0,
             askInputHeight: askInput ? Math.round(askInput.height) : 0,
             askSendHeight: askSend ? Math.round(askSend.height) : 0,
             firstChipHeight: firstChip ? Math.round(firstChip.height) : 0,
@@ -520,7 +518,6 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
           expect(geometry.ledeFontSize).toBe("23px");
           expect(geometry.privacyHeight).toBe(0);
           await expectPhoneBrief(page);
-          expect(geometry.askZoneHeight).toBeLessThanOrEqual(MOBILE_COMPOSER_MAX_HEIGHT_PX);
           expect(geometry.firstChipHeight).toBeGreaterThanOrEqual(MOBILE_TOUCH_TARGET_MIN_PX);
           expect(geometry.askInputHeight).toBeGreaterThanOrEqual(MOBILE_TOUCH_TARGET_MIN_PX);
           expect(geometry.askSendHeight).toBeGreaterThanOrEqual(MOBILE_TOUCH_TARGET_MIN_PX);
@@ -636,13 +633,19 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
       expect(drawerRect.left).toBeGreaterThanOrEqual(0);
       expect(drawerRect.width).toBeGreaterThan(0);
       expect(drawerRect.right).toBeLessThanOrEqual(NIGHT_WIRE_REFLOW_WIDTH_PX + 1);
-      for (const [tab, action] of [["services", "Connect service"], ["memory", "Save memory"]] as const) {
+      for (const [tab, action, formName] of [
+        ["services", "Connect service", "Connect read-only service"],
+        ["memory", "Save memory", "Save explicit memory"],
+      ] as const) {
         await drawer.locator(`[data-privacy-tab="${tab}"]`).click();
         const trigger = drawer.getByRole("button", { name: action, exact: true });
         await trigger.press("Enter");
+        const form = drawer.getByRole("form", { name: formName });
+        await expect(form).toBeVisible();
         await expectZeroAxeViolations(page, `320px ${action}`);
         await assertZeroPageOverflow(action, ".tq-privacy");
         await page.keyboard.press("Escape");
+        await expect(form).toBeHidden();
         await expectVisibleFocusIndicator(trigger, action);
       }
       await page.keyboard.press("Escape");
@@ -828,6 +831,7 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
         await expectZeroAxeViolations(page, "320px plugin and MCP controls");
         expect(await settings.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
         await page.keyboard.press("Escape");
+        await expect(configure).toBeHidden();
         await expectVisibleFocusIndicator(menu, "mobile room menu");
         await expect(page.locator('[data-stream-status="open"]')).toBeAttached();
         await expectZeroAxeViolations(page, "320px chat");

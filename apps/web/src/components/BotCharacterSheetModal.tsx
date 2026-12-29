@@ -1425,7 +1425,7 @@ export function BotCharacterSheetModalView({
                               type="button"
                               className="tq-button tq-button-primary"
                               data-testid="catalog-skill-submit"
-                              disabled={catalogBusy || !newSkillName.trim() || !newSkillPrompt.trim()}
+                              disabled={submitting || catalogBusy || !newSkillName.trim() || !newSkillPrompt.trim()}
                               onClick={onAddSkill}
                             >
                               {catalogBusy ? "Saving…" : "Add and enable skill"}
@@ -1515,7 +1515,7 @@ export function BotCharacterSheetModalView({
                               type="button"
                               className="tq-button tq-button-primary"
                               data-testid="catalog-plugin-submit"
-                              disabled={catalogBusy || !newPluginName.trim()}
+                              disabled={submitting || catalogBusy || !newPluginName.trim()}
                               onClick={onAddPlugin}
                             >
                               {catalogBusy ? "Saving…" : "Add and enable plugin"}
@@ -1632,7 +1632,7 @@ export function BotCharacterSheetModalView({
                               type="button"
                               className="tq-button tq-button-primary"
                               data-testid="catalog-mcp-submit"
-                              disabled={catalogBusy || !newMcpName.trim() || !newMcpEndpoint.trim()}
+                              disabled={submitting || catalogBusy || !newMcpName.trim() || !newMcpEndpoint.trim()}
                               onClick={onAddMcp}
                             >
                               {catalogBusy ? "Saving…" : "Register and enable server"}
@@ -1677,7 +1677,7 @@ export function BotCharacterSheetModalView({
                 type="submit"
                 className="tq-button tq-button-primary"
                 data-testid="sheet-save-button"
-                disabled={submitting}
+                disabled={submitting || catalogBusy}
               >
                 {submitting
                   ? mode === "create"
@@ -1962,6 +1962,7 @@ export function BotCharacterSheetModal({
   };
 
   const handleSubmit = async () => {
+    if (submitting || catalogBusy) return;
     const cleanName = displayName.trim();
     const cleanRole = role.trim();
     const cleanPrompt = instructions.trim();
@@ -2225,13 +2226,23 @@ export function BotCharacterSheetModal({
     void handleAddSkill();
   };
 
-  const deleteCatalogItem = async (id: string, remove?: (id: string) => Promise<void>) => {
-    if (!remove || catalogBusy) return;
+  const deleteCatalogItem = async (kind: typeof catalogKind, id: string) => {
+    const remove = { skills: onDeleteSkill, plugins: onDeletePlugin, mcps: onDeleteMcp }[kind];
+    if (!remove || submitting || catalogBusy) return;
     setCatalogBusy(true);
     setLocalError(null);
     setStatusNote(null);
     try {
       await remove(id);
+      const withoutDeletedItem = (ids: string[]) => ids.filter(selected => selected !== id);
+      if (kind === "skills") {
+        setSkillIds(withoutDeletedItem);
+        setNewPluginSkills(withoutDeletedItem);
+      } else if (kind === "plugins") {
+        setPluginIds(withoutDeletedItem);
+      } else {
+        setMcpIds(withoutDeletedItem);
+      }
       setStatusNote("Removed from the catalog.");
     } catch (error) {
       setLocalError(error instanceof Error ? error.message : "Could not remove this catalog item. Try again.");
@@ -2362,14 +2373,14 @@ export function BotCharacterSheetModal({
       onNewSkillSummaryChange={setNewSkillSummary}
       onNewSkillPromptChange={setNewSkillPrompt}
       onAddSkill={handleAddSkillClick}
-      onDeleteSkillClick={(id) => void deleteCatalogItem(id, onDeleteSkill)}
+      onDeleteSkillClick={(id) => void deleteCatalogItem("skills", id)}
       onNewPluginNameChange={setNewPluginName}
       onNewPluginSummaryChange={setNewPluginSummary}
       onToggleNewPluginTool={handleToggleNewPluginTool}
       onToggleNewPluginSkill={handleToggleNewPluginSkill}
       onNewPluginDomainsChange={setNewPluginDomains}
       onAddPlugin={handleAddPluginClick}
-      onDeletePluginClick={(id) => void deleteCatalogItem(id, onDeletePlugin)}
+      onDeletePluginClick={(id) => void deleteCatalogItem("plugins", id)}
       onNewMcpNameChange={setNewMcpName}
       onNewMcpSummaryChange={setNewMcpSummary}
       onNewMcpTransportChange={setNewMcpTransport}
@@ -2379,7 +2390,7 @@ export function BotCharacterSheetModal({
       onNewMcpReadOnlyChange={setNewMcpReadOnly}
       onNewMcpAllowLoopbackChange={setNewMcpAllowLoopback}
       onAddMcp={handleAddMcpClick}
-      onDeleteMcpClick={(id) => void deleteCatalogItem(id, onDeleteMcp)}
+      onDeleteMcpClick={(id) => void deleteCatalogItem("mcps", id)}
     />
   );
 }

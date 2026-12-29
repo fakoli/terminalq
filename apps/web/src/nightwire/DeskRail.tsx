@@ -398,6 +398,7 @@ function DeskRailView({
     <aside
       className="nightwire-desk"
       aria-label="The desk"
+      tabIndex={-1}
       aria-busy={loading || undefined}
       data-filter-agent={activeAgentId ?? "ALL"}
     >

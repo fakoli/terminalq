@@ -303,7 +303,7 @@ test.describe("TerminalQ browser accessibility qualification (WCAG 2.2 AA)", () 
             }
             current = current.parentElement;
           }
-          let result: Rgba = { r: 14, g: 12, b: 9, a: 1 };
+          let result: Rgba = { r: 255, g: 255, b: 255, a: 1 };
           for (let i = layers.length - 1; i >= 0; i -= 1) {
             result = compositeOver(layers[i]!, result);
           }

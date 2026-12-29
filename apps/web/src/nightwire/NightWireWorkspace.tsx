@@ -1213,6 +1213,7 @@ export function NightWireWorkspacePresentation({
         <aside
           className="nightwire-side"
           aria-label="Mandate, portfolio and sources"
+          tabIndex={-1}
           aria-busy={isFirstPaintLoading || undefined}
         >
           {hasSideInspectorTabs ? (
@@ -1855,11 +1856,13 @@ export function NightWireWorkspaceView({
     requestAnimationFrame(() => {
       if (panel === "wire") {
         mainRef.current?.focus();
-      } else if (panel === "side") {
-        sideTabRefs.current[sideTab]?.focus();
-      } else {
-        mainRef.current?.parentElement?.querySelector<HTMLButtonElement>('.nightwire-rail-tab[aria-selected="true"]')?.focus();
+        return;
       }
+      const region = mainRef.current?.parentElement?.querySelector<HTMLElement>(
+        panel === "side" ? ".nightwire-side" : ".nightwire-desk",
+      );
+      const selectedTab = region?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+      (selectedTab ?? region)?.focus();
     });
   };
 
