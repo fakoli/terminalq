@@ -245,12 +245,12 @@ export function parseResetFrame(
   };
 }
 
-function parseDurableEventFrame(
+export function parseDurableEventEnvelope(
   expectedRoomId: Identifier,
   eventName: string,
   idField: string | null,
   rawData: string,
-): ParsedSseFrame {
+) {
   if (idField === null || !DECIMAL_CURSOR_PATTERN.test(idField)) {
     throw new ApiPayloadError();
   }
@@ -277,7 +277,9 @@ function parseDurableEventFrame(
     throw new ApiPayloadError();
   }
 
-  const envelopeBase = {
+  return {
+    event_type: eventName,
+    payload: parsed.payload,
     event_id: parsed.event_id,
     room_id: parsed.room_id,
     room_seq: parsed.room_seq,
@@ -286,12 +288,22 @@ function parseDurableEventFrame(
     cause: parsed.cause,
     occurred_at: parsed.occurred_at,
   };
-  const payload = parsed.payload;
+}
+
+function parseDurableEventFrame(
+  expectedRoomId: Identifier,
+  eventName: string,
+  idField: string | null,
+  rawData: string,
+): ParsedSseFrame {
+  const { payload, ...envelopeBase } = parseDurableEventEnvelope(
+    expectedRoomId, eventName, idField, rawData,
+  );
 
   if (eventName === "submission.filing") {
     if (
       !hasExactKeys(payload, SUBMISSION_FILING_PAYLOAD_KEYS) ||
-      payload.submission_id !== parsed.entity_id ||
+      payload.submission_id !== envelopeBase.entity_id ||
       !isIdentifier(payload.step_id) ||
       typeof payload.label !== "string" ||
       (payload.status !== "pending" &&
@@ -321,7 +333,7 @@ function parseDurableEventFrame(
         CONTRIBUTION_CREATED_REQUIRED_KEYS,
         CONTRIBUTION_CREATED_OPTIONAL_KEYS,
       ) ||
-      payload.contribution_id !== parsed.entity_id ||
+      payload.contribution_id !== envelopeBase.entity_id ||
       !isSafeIntegerAtLeast(payload.order, 1) ||
       !isPrincipalSummary(payload.author) ||
       (payload.contribution_kind !== "message" &&
@@ -364,14 +376,14 @@ function parseDurableEventFrame(
         ARTIFACT_PUBLISHED_REQUIRED_KEYS,
         ARTIFACT_PUBLISHED_OPTIONAL_KEYS,
       ) ||
-      payload.artifact_id !== parsed.entity_id ||
+      payload.artifact_id !== envelopeBase.entity_id ||
       (payload.artifact_kind !== "briefing" &&
         payload.artifact_kind !== "mandate" &&
         payload.artifact_kind !== "book" &&
         payload.artifact_kind !== "ledger" &&
         payload.artifact_kind !== "verdict" &&
         payload.artifact_kind !== "watchlist") ||
-      payload.revision !== parsed.entity_revision ||
+      payload.revision !== envelopeBase.entity_revision ||
       (payload.version !== undefined &&
         payload.version !== null &&
         !isSafeIntegerAtLeast(payload.version, 1)) ||
@@ -400,8 +412,8 @@ function parseDurableEventFrame(
         MANDATE_UPDATED_REQUIRED_KEYS,
         MANDATE_UPDATED_OPTIONAL_KEYS,
       ) ||
-      payload.artifact_id !== parsed.entity_id ||
-      payload.revision !== parsed.entity_revision ||
+      payload.artifact_id !== envelopeBase.entity_id ||
+      payload.revision !== envelopeBase.entity_revision ||
       typeof payload.risk_band !== "string" ||
       payload.risk_band.length < 1 ||
       payload.risk_band.length > 64 ||

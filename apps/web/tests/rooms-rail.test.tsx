@@ -787,31 +787,31 @@ describe("RoomsRail component (unread counters, background activity, presence vs
 
     // Transient human presence in words
     expect(screen.getByTestId("human-presence-prn_owner_human").textContent).toContain(
-      "Presence: Online · typing",
+      "owner · Online · typing",
     );
     expect(screen.getByTestId("human-presence-prn_reviewer_human").textContent).toContain(
-      "Presence: Away",
+      "Away",
     );
 
     // Bot operational availability, work, approval waits, pauses in words
     expect(screen.getByTestId("bot-availability-prn_wire_bot").textContent).toContain(
-      "Availability: Working on Q4 filings",
+      "Working on Q4 filings",
     );
     expect(screen.getByTestId("bot-availability-prn_approval_bot").textContent).toContain(
-      "Availability: Awaiting approval for portfolio read",
+      "Awaiting approval for portfolio read",
     );
     expect(screen.getByTestId("bot-availability-prn_paused_bot").textContent).toContain(
-      "Availability: Paused by room owner",
+      "Paused by room owner",
     );
 
     // Risk Desk has a DISSENT on a contribution, yet its bot availability MUST remain "available"
     const riskButton = screen.getByRole("button", { name: /Risk Desk/i });
     expect(riskButton.getAttribute("data-bot-availability")).toBe("available");
     expect(screen.getByTestId("bot-availability-prn_risk_bot").textContent).toContain(
-      "Availability: Available for risk checks",
+      "Available for risk checks",
     );
     expect(screen.getByTestId("bot-dissent-note-prn_risk_bot").textContent).toContain(
-      "DISSENT on 1 contribution (does not affect availability)",
+      "Dissent on 1 contribution (does not affect availability)",
     );
   });
 
@@ -861,7 +861,7 @@ describe("RoomCreateDialog (persistent vs temporary rules, roster presets, promo
       />,
     );
 
-    fireEvent.change(screen.getByLabelText("ROOM TITLE"), {
+    fireEvent.change(screen.getByLabelText("Room title"), {
       target: { value: "Temp Research Room" },
     });
 
@@ -871,9 +871,9 @@ describe("RoomCreateDialog (persistent vs temporary rules, roster presets, promo
     const rulesBox = screen.getByTestId("temporary-room-rules");
     expect(rulesBox.textContent).toContain("24 hours");
     expect(rulesBox.textContent).toContain("Excluded from workspace backups");
-    expect(rulesBox.textContent).toContain("≤1 hour");
-    expect(rulesBox.textContent).toContain("non-content tombstone");
-    expect(rulesBox.textContent).toContain("Durable memory is disabled by default");
+    expect(rulesBox.textContent).toContain("within one hour after expiry");
+    expect(rulesBox.textContent).toContain("Only a record of deletion remains, without room content");
+    expect(rulesBox.textContent).toContain("Saving memories is off by default");
 
     const submitButton = screen.getByTestId("create-room-submit") as HTMLButtonElement;
     expect(submitButton.disabled).toBe(true);
@@ -991,7 +991,7 @@ describe("RoomInviteDialog (history boundary, included context, bot disclosure, 
     expect(contextBox.textContent).toContain("Future messages only");
 
     // Switch to bot participant
-    fireEvent.change(screen.getByLabelText("PARTICIPANT TYPE"), {
+    fireEvent.change(screen.getByLabelText("Participant type"), {
       target: { value: "bot" },
     });
 
@@ -1012,8 +1012,8 @@ describe("RoomInviteDialog (history boundary, included context, bot disclosure, 
     expect(submit.disabled).toBe(true);
 
     // Switch to explicit range history boundary and confirm bot disclosure
-    fireEvent.click(screen.getByLabelText(/Explicit history range/i));
-    fireEvent.change(screen.getByLabelText("VISIBLE FROM SEQUENCE"), {
+    fireEvent.click(screen.getByLabelText(/Include earlier messages/i));
+    fireEvent.change(screen.getByLabelText("First visible sequence number"), {
       target: { value: "12" },
     });
     fireEvent.click(screen.getByTestId("confirm-bot-disclosure-checkbox"));
@@ -1115,11 +1115,11 @@ describe("RoomInviteDialog (history boundary, included context, bot disclosure, 
       />,
     );
 
-    fireEvent.change(screen.getByLabelText("INVITEE PRINCIPAL ID"), {
+    fireEvent.change(screen.getByLabelText("Participant ID"), {
       target: { value: "prn_reviewer_human" },
     });
-    fireEvent.click(screen.getByLabelText(/Explicit history range/i));
-    fireEvent.change(screen.getByLabelText("VISIBLE FROM SEQUENCE"), {
+    fireEvent.click(screen.getByLabelText(/Include earlier messages/i));
+    fireEvent.change(screen.getByLabelText("First visible sequence number"), {
       target: { value: "" },
     });
 
@@ -1156,7 +1156,7 @@ describe("RoomInviteDialog (history boundary, included context, bot disclosure, 
       />,
     );
 
-    fireEvent.change(screen.getByLabelText("PARTICIPANT TYPE"), {
+    fireEvent.change(screen.getByLabelText("Participant type"), {
       target: { value: "bot" },
     });
     fireEvent.click(screen.getByTestId("confirm-bot-disclosure-checkbox"));

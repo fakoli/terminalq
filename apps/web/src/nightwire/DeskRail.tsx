@@ -1,3 +1,6 @@
+import { BotAvatar } from "../components/BotAvatar";
+import { CheckIcon, ChevronIcon, ClockIcon, InfoIcon, PeopleIcon, PlusIcon } from "../components/Icons";
+import { formatOpenedUtc } from "./mentions";
 import { useCallback, useId, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 
@@ -70,55 +73,6 @@ export interface DeskRailProps {
   readonly onSelectRailTab?: (tab: "desk" | "rooms") => void;
 }
 
-// Local UTC formatter matching Masthead.tsx semantics. Masthead.tsx is outside T608 scope,
-// and transport-boundary.test.ts forbids component imports of non-component exports from
-// presentation-component modules or from modules importing src/api/*.
-const RFC3339_UTC_PATTERN =
-  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$/;
-
-function formatSessionOpenedUtc(openedAt: string): {
-  readonly label: string;
-  readonly dateTime?: string;
-} {
-  const trimmed = openedAt.trim();
-  const match = RFC3339_UTC_PATTERN.exec(trimmed);
-  if (!match) {
-    return { label: "opened — UTC" };
-  }
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const hour = Number(match[4]);
-  const minute = Number(match[5]);
-  const second = match[6] === undefined ? 0 : Number(match[6]);
-  const offset = match[7]!;
-  const offsetHour = offset === "Z" ? 0 : Number(offset.slice(1, 3));
-  const offsetMinute = offset === "Z" ? 0 : Number(offset.slice(4, 6));
-  const calendarCheck = new Date(Date.UTC(year, month - 1, day));
-  const epochMs = Date.parse(trimmed);
-  if (
-    month < 1 ||
-    month > 12 ||
-    day < 1 ||
-    day > 31 ||
-    hour > 23 ||
-    minute > 59 ||
-    second > 59 ||
-    offsetHour > 23 ||
-    offsetMinute > 59 ||
-    calendarCheck.getUTCFullYear() !== year ||
-    calendarCheck.getUTCMonth() !== month - 1 ||
-    calendarCheck.getUTCDate() !== day ||
-    !Number.isFinite(epochMs)
-  ) {
-    return { label: "opened — UTC" };
-  }
-  const parsed = new Date(epochMs);
-  const hh = String(parsed.getUTCHours()).padStart(2, "0");
-  const mm = String(parsed.getUTCMinutes()).padStart(2, "0");
-  return { label: `opened ${hh}:${mm} UTC`, dateTime: trimmed };
-}
-
 function resolveActivityStatus(
   participant: DeskRailParticipant,
   isConvening: boolean,
@@ -170,14 +124,6 @@ function statusWording(status: DeskRailActivityStatus): string {
 function resolveCallsign(participant: DeskRailParticipant): string {
   const source = participant.callsign?.trim() || participant.display_name.trim() || "AGENT";
   return source.toUpperCase();
-}
-
-function resolveLetterMark(participant: DeskRailParticipant, callsign: string): string {
-  const explicit = participant.mark?.trim();
-  if (explicit) {
-    return explicit;
-  }
-  return callsign.slice(0, 1);
 }
 
 function resolveRoleLabel(participant: DeskRailParticipant): string {
@@ -254,7 +200,7 @@ function DeskRailView({
   const safeFiledCount = Number.isSafeInteger(filedCount) && filedCount >= 0 ? filedCount : 0;
 
   const normalizedSessionId = sessionId.trim() || "—";
-  const { label: openedLabel, dateTime: openedDateTime } = formatSessionOpenedUtc(openedAt);
+  const openedLabel = formatOpenedUtc(openedAt);
 
   const showDualModeTabs = rooms !== undefined || onOpenCreateRoom !== undefined;
   const roomList = rooms ?? [];
@@ -295,8 +241,8 @@ function DeskRailView({
 
   const deskPanelContent = (
     <>
-      <div className="nightwire-rail-head">
-        <h2 className="nightwire-micro nightwire-rail-heading">THE DESK</h2>
+      <div className="nightwire-sr-only">
+        <h2 className="nightwire-micro nightwire-rail-heading">Desk</h2>
         <span className="nightwire-micro" data-server-count="agents">
           {displayedAgentCount} {displayedAgentCount === 1 ? "AGENT" : "AGENTS"}
         </span>
@@ -321,30 +267,13 @@ function DeskRailView({
             aria-pressed={isAllSelected}
             onClick={() => onSelectAgent(null)}
           >
-            <span className="nightwire-agent-mark" aria-hidden="true">
-              all
-            </span>
-            <span className="nightwire-agent-who">
-              <span className="nightwire-agent-name">ALL DISPATCHES</span>
-              <span className="nightwire-agent-role">the full thread</span>
-            </span>
-            <span className="nightwire-agent-act">
-              <span
-                className={`nightwire-dot ${isConvening ? "nightwire-dot-reading" : "nightwire-dot-watching"}`}
-                aria-hidden="true"
-              />
-              <span className="nightwire-sr-only">
-                {isConvening ? "status: reading, " : "status: watching, "}
-              </span>
-              <span className="nightwire-agent-act-text" data-server-count="filed">
-                {isConvening ? "convening…" : `${safeFiledCount} filed`}
-              </span>
-            </span>
+            <PeopleIcon />
+            <span className="nightwire-agent-name">All specialists</span>
+            {isAllSelected && <CheckIcon />}
           </button>
 
           {agents.map((agent) => {
             const callsign = resolveCallsign(agent);
-            const mark = resolveLetterMark(agent, callsign);
             const roleLabel = resolveRoleLabel(agent);
             const activityStatus = resolveActivityStatus(agent, isConvening);
             const dotClass = dotClassForStatus(activityStatus);
@@ -364,15 +293,12 @@ function DeskRailView({
                 aria-pressed={isSelected}
                 onClick={() => onSelectAgent(isSelected ? null : agent.principal_id)}
               >
-                <span className="nightwire-agent-mark" aria-hidden="true">
-                  {mark}
-                </span>
+                <BotAvatar size={38} principalId={agent.principal_id} displayName={callsign} />
                 <span className="nightwire-agent-who">
-                  <span className="nightwire-agent-name">{callsign}</span>
+                  <span className="nightwire-agent-name">
+                    {callsign}<span className={`nightwire-dot ${dotClass}`} aria-hidden="true" />
+                  </span>
                   <span className="nightwire-agent-role">{roleLabel}</span>
-                </span>
-                <span className="nightwire-agent-act">
-                  <span className={`nightwire-dot ${dotClass}`} aria-hidden="true" />
                   <span className="nightwire-sr-only">status: {statusText}, </span>
                   <span className="nightwire-agent-act-text">{activityText}</span>
                 </span>
@@ -394,11 +320,12 @@ function DeskRailView({
                   className="nightwire-agent-spec-btn"
                   data-spec-agent={callsign}
                   data-spec-principal-id={agent.principal_id}
-                  aria-label={`Inspect ${callsign} bot spec`}
+                  aria-label={`Inspect ${callsign} bot details`}
+                  title={`Inspect ${callsign} bot details`}
                   aria-pressed={isSpecSelected}
                   onClick={() => onInspectBotSpec(agent.principal_id)}
                 >
-                  SPEC
+                  <InfoIcon />
                 </button>
               </div>
             );
@@ -417,14 +344,14 @@ function DeskRailView({
           const isCurrentRoom = room.room_id === activeRoomId;
           const kindBadge =
             room.room_status === "expired"
-              ? "EXPIRED"
+              ? "Expired"
               : room.room_status === "archived"
-                ? "ARCHIVED"
+                ? "Archived"
                 : room.room_kind === "temporary"
-                  ? "TEMP"
+                  ? "Temporary"
                   : room.profile === "night_wire"
-                    ? "DESK"
-                    : "ROOM";
+                    ? "Desk"
+                    : "Room";
           return (
             <button
               key={room.room_id}
@@ -454,9 +381,9 @@ function DeskRailView({
                     marginTop: "4px",
                   }}
                 >
-                  {room.has_draft ? <span className="nightwire-micro">DRAFT</span> : null}
+                  {room.has_draft ? <span className="nightwire-micro">Draft</span> : null}
                   {room.unread_count !== undefined && room.unread_count > 0 ? (
-                    <span className="nightwire-micro">{room.unread_count} UNREAD</span>
+                    <span className="nightwire-micro">{room.unread_count} unread</span>
                   ) : null}
                 </div>
               ) : null}
@@ -471,6 +398,7 @@ function DeskRailView({
     <aside
       className="nightwire-desk"
       aria-label="The desk"
+      tabIndex={-1}
       aria-busy={loading || undefined}
       data-filter-agent={activeAgentId ?? "ALL"}
     >
@@ -490,7 +418,7 @@ function DeskRailView({
                 onClick={() => handleChooseRailTab("desk")}
                 onKeyDown={handleRailTabKeyDown}
               >
-                DESK · {displayedAgentCount}
+                Desk <span>{displayedAgentCount}</span>
               </button>
               <button
                 id={`${railBaseId}-tab-rooms`}
@@ -504,7 +432,7 @@ function DeskRailView({
                 onClick={() => handleChooseRailTab("rooms")}
                 onKeyDown={handleRailTabKeyDown}
               >
-                ROOMS · {roomList.length}
+                Rooms <span>{roomList.length}</span>
               </button>
             </div>
             {onOpenCreateRoom ? (
@@ -513,9 +441,10 @@ function DeskRailView({
                 className="nightwire-rail-new-btn"
                 data-testid="rail-new-room-button"
                 aria-label="Create new room"
+                title="Create new room"
                 onClick={onOpenCreateRoom}
               >
-                + NEW
+                <PlusIcon size={18} />
               </button>
             ) : null}
           </div>
@@ -542,8 +471,12 @@ function DeskRailView({
         deskPanelContent
       )}
 
-      <div className="nightwire-desk-footer">
-        <span className="nightwire-micro">READING THE DOTS</span>
+      <details className="nightwire-desk-footer">
+        <summary><ClockIcon /> Session details <ChevronIcon /></summary>
+        <div className="nightwire-session-meta">
+          {normalizedSessionId} · <time dateTime={openedLabel.includes("—") ? undefined : openedAt.trim()}>{openedLabel}</time>
+        </div>
+        <div data-server-count="filed">{isConvening ? "Convening…" : `${safeFiledCount} filed`}</div>
         <div className="nightwire-legend" role="group" aria-label="Status dot legend">
           <span className="nightwire-legend-item">
             <span className="nightwire-dot nightwire-dot-ready" aria-hidden="true" />
@@ -559,11 +492,7 @@ function DeskRailView({
           </span>
         </div>
 
-        <span className="nightwire-micro nightwire-session-heading">SESSION</span>
-        <span className="nightwire-session-meta">
-          {normalizedSessionId} · <time dateTime={openedDateTime}>{openedLabel}</time>
-        </span>
-      </div>
+      </details>
     </aside>
   );
 }

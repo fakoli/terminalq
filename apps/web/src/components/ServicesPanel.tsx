@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type {
   CSSProperties,
   FormEvent,
@@ -219,50 +219,20 @@ function scopesForProvider(provider: PanelServiceProviderKind) {
   return ALL_READ_ONLY_SCOPES.filter((item) => item.provider === provider);
 }
 
-const SECTION_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-panel-bg)",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline)",
-  borderRadius: "var(--nw-radius)",
-  padding: "var(--nw-space-lg)",
-  display: "flex",
-  flexDirection: "column",
-  gap: "var(--nw-space-md)",
-  maxWidth: "100%",
-  minWidth: 0,
-  boxSizing: "border-box",
-  overflowWrap: "anywhere",
-  fontFamily: "var(--nw-font-ui)",
-  fontSize: "var(--nw-size-ui-base)",
-};
-
-const HEADER_STYLE: CSSProperties = {
-  display: "flex",
-  flexWrap: "wrap",
-  alignItems: "center",
-  justifyContent: "space-between",
-  gap: "var(--nw-space-sm)",
-  paddingBottom: "var(--nw-space-sm)",
-  borderBottom: "1px solid var(--nw-hairline)",
-  minWidth: 0,
-};
-
 const TITLE_STYLE: CSSProperties = {
   margin: 0,
-  fontFamily: "var(--nw-font-editorial)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-question)",
-  fontWeight: 600,
-  color: "var(--nw-bone)",
+  fontWeight: 700,
+  color: "var(--nw-ink)",
   lineHeight: 1.25,
 };
 
 const SUBTITLE_STYLE: CSSProperties = {
   margin: 0,
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
   color: "var(--nw-dim)",
-  letterSpacing: "0.06em",
-  textTransform: "uppercase",
 };
 
 const ACTION_ROW_STYLE: CSSProperties = {
@@ -274,30 +244,26 @@ const ACTION_ROW_STYLE: CSSProperties = {
 };
 
 const PRIMARY_BUTTON_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-amber)",
-  color: "var(--nw-masthead-ink)",
+  backgroundColor: "var(--nw-accent)",
+  color: "var(--nw-action-ink)",
   border: "1px solid var(--nw-mast-rule)",
   borderRadius: "var(--nw-radius)",
   padding: "8px 12px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
   cursor: "pointer",
 };
 
 const SECONDARY_BUTTON_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-card-bg)",
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   border: "1px solid var(--nw-hairline)",
   borderRadius: "var(--nw-radius)",
   padding: "8px 12px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
   cursor: "pointer",
 };
 
@@ -308,10 +274,8 @@ const DANGER_BUTTON_STYLE: CSSProperties = {
   borderRadius: "var(--nw-radius)",
   padding: "8px 12px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
   cursor: "pointer",
 };
 
@@ -362,25 +326,23 @@ const DL_STYLE: CSSProperties = {
 };
 
 const DT_STYLE: CSSProperties = {
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
   color: "var(--nw-dim)",
   marginBottom: "2px",
 };
 
 const DD_STYLE: CSSProperties = {
   margin: 0,
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   fontSize: "var(--nw-size-body)",
   overflowWrap: "anywhere",
 };
 
 const INPUT_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-input-bg)",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline)",
+  color: "var(--nw-ink)",
+  border: "1px solid var(--nw-field-edge)",
   borderRadius: "var(--nw-radius)",
   padding: "8px 10px",
   minHeight: "36px",
@@ -403,11 +365,9 @@ const FIELDSET_STYLE: CSSProperties = {
 };
 
 const LEGEND_STYLE: CSSProperties = {
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
-  color: "var(--nw-amber)",
+  color: "var(--nw-accent)",
   padding: "0 4px",
 };
 
@@ -415,7 +375,7 @@ const CHECKBOX_LABEL_STYLE: CSSProperties = {
   display: "flex",
   alignItems: "flex-start",
   gap: "8px",
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   fontSize: "var(--nw-size-compact)",
   cursor: "pointer",
 };
@@ -423,13 +383,11 @@ const CHECKBOX_LABEL_STYLE: CSSProperties = {
 const BADGE_BASE_STYLE: CSSProperties = {
   display: "inline-block",
   padding: "2px 6px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  letterSpacing: "0.06em",
-  textTransform: "uppercase",
   borderRadius: "var(--nw-radius)",
   border: "1px solid var(--nw-hairline)",
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   backgroundColor: "var(--nw-rail-bg)",
 };
 
@@ -450,8 +408,8 @@ function statusBadgeStyle(status: PanelServiceConnectionStatus): CSSProperties {
   }
   return {
     ...BADGE_BASE_STYLE,
-    borderColor: "var(--nw-amber)",
-    color: "var(--nw-amber)",
+    borderColor: "var(--nw-accent)",
+    color: "var(--nw-accent)",
   };
 }
 
@@ -662,14 +620,14 @@ export function ServicesPanelView({
     label,
   }));
   return (
-    <section aria-labelledby={headingId} style={SECTION_STYLE} data-testid="services-panel">
-      <div style={HEADER_STYLE}>
+    <section aria-labelledby={headingId} className="tq-privacy-section" data-testid="services-panel">
+      <div className="tq-privacy-section-header">
         <div style={{ minWidth: 0 }}>
           <h2 id={headingId} style={TITLE_STYLE}>
-            Personal Services
+            Personal services
           </h2>
           <p style={SUBTITLE_STYLE}>
-            Read-only connections · Zero automatic bot or room grants
+            Only you have access until you grant it to a bot or room.
           </p>
         </div>
         <div style={ACTION_ROW_STYLE}>
@@ -687,18 +645,19 @@ export function ServicesPanelView({
             <button
               ref={onConnectToggleRef}
               type="button"
+              hidden={connectOpen}
               style={PRIMARY_BUTTON_STYLE}
               aria-expanded={connectOpen}
               aria-controls={connectPanelId}
               onClick={onToggleConnect}
             >
-              {connectOpen ? "Close connect form" : "Connect service"}
+              Connect service
             </button>
           ) : null}
         </div>
       </div>
 
-      <div aria-live="polite" role="status" style={SUBTITLE_STYLE}>
+      <div aria-live="polite" role="status" className={announcement?.endsWith("state refreshed.") ? "nw-sr-only" : undefined} style={SUBTITLE_STYLE}>
         {announcement ?? ""}
       </div>
 
@@ -717,6 +676,7 @@ export function ServicesPanelView({
           onKeyDown={(event) => {
             if (event.key === "Escape") {
               event.preventDefault();
+              event.stopPropagation();
               onCloseConnect();
             }
           }}
@@ -725,8 +685,8 @@ export function ServicesPanelView({
             Connect read-only service
           </h3>
           <p style={{ margin: 0, color: "var(--nw-dim)", fontSize: "var(--nw-size-compact)" }}>
-            New connections are strictly read-only and start with zero bot or room grants.
-            Credentials stay inside the local credential vault and are never displayed here.
+            Use the account reference from your service and the ID from your local vault.
+            Never paste passwords, keys or account numbers. Connections are read-only.
           </p>
 
           {connectValidationError ? (
@@ -736,7 +696,7 @@ export function ServicesPanelView({
           ) : null}
 
           <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-            <span style={DT_STYLE}>Provider category</span>
+            <span style={DT_STYLE}>Service type</span>
             <select
               style={INPUT_STYLE}
               value={connectProvider}
@@ -751,7 +711,7 @@ export function ServicesPanelView({
           </label>
 
           <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-            <span style={DT_STYLE}>Safe account label</span>
+            <span style={DT_STYLE}>Account nickname</span>
             <input
               ref={onConnectLabelInputRef}
               type="text"
@@ -763,7 +723,7 @@ export function ServicesPanelView({
           </label>
 
           <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-            <span style={DT_STYLE}>Safe account reference</span>
+            <span style={DT_STYLE}>Account reference</span>
             <input
               type="text"
               style={INPUT_STYLE}
@@ -774,7 +734,7 @@ export function ServicesPanelView({
           </label>
 
           <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-            <span style={DT_STYLE}>Opaque vault handle (vlt_*)</span>
+            <span style={DT_STYLE}>Vault reference (starts with vlt_)</span>
             <input
               type="text"
               style={INPUT_STYLE}
@@ -794,7 +754,7 @@ export function ServicesPanelView({
                   onChange={() => onToggleConnectScope(item.scope)}
                 />
                 <span>
-                  {item.label} ({item.scope})
+                  {item.label} <small>({item.scope})</small>
                 </span>
               </label>
             ))}
@@ -815,7 +775,7 @@ export function ServicesPanelView({
         <p style={{ margin: 0, color: "var(--nw-dim)" }}>Loading connected services...</p>
       ) : services.length === 0 ? (
         <div style={CARD_STYLE}>
-          <p style={{ margin: 0, color: "var(--nw-bone)" }}>
+          <p style={{ margin: 0, color: "var(--nw-ink)" }}>
             No personal services connected yet.
           </p>
           <p style={{ margin: 0, color: "var(--nw-dim)", fontSize: "var(--nw-size-compact)" }}>
@@ -850,9 +810,9 @@ export function ServicesPanelView({
                         backgroundColor: isSelected
                           ? "var(--nw-agent-selected-bg)"
                           : "var(--nw-card-bg)",
-                        color: "var(--nw-bone)",
+                        color: "var(--nw-ink)",
                         border: isSelected
-                          ? "1px solid var(--nw-hairline-amber)"
+                          ? "1px solid var(--nw-hairline-accent)"
                           : "1px solid var(--nw-hairline)",
                         borderRadius: "var(--nw-radius)",
                         display: "flex",
@@ -872,7 +832,7 @@ export function ServicesPanelView({
                           gap: "6px",
                         }}
                       >
-                        <strong style={{ color: "var(--nw-bone)" }}>
+                        <strong style={{ color: "var(--nw-ink)" }}>
                           {service.account_label}
                         </strong>
                         <span style={statusBadgeStyle(service.status)}>
@@ -899,7 +859,7 @@ export function ServicesPanelView({
               style={CARD_STYLE}
               data-testid="service-detail-card"
             >
-              <div style={HEADER_STYLE}>
+              <div className="tq-privacy-section-header">
                 <div style={{ minWidth: 0 }}>
                   <h3 style={{ ...TITLE_STYLE, fontSize: "var(--nw-size-dispatch-head)" }}>
                     {selectedService.account_label}
@@ -1045,12 +1005,13 @@ export function ServicesPanelView({
                   style={{
                     ...CARD_STYLE,
                     backgroundColor: "var(--nw-rail-bg)",
-                    borderColor: "var(--nw-hairline-amber)",
+                    borderColor: "var(--nw-hairline-accent)",
                   }}
                   onSubmit={onRestrictSubmit(selectedService)}
                   onKeyDown={(event) => {
                     if (event.key === "Escape") {
                       event.preventDefault();
+                      event.stopPropagation();
                       onCloseRestrict();
                     }
                   }}
@@ -1075,7 +1036,7 @@ export function ServicesPanelView({
                           onChange={() => onToggleDraftScope(item.scope)}
                         />
                         <span>
-                          {item.label} ({item.scope})
+                          {item.label} <small>({item.scope})</small>
                         </span>
                       </label>
                     ))}
@@ -1144,6 +1105,7 @@ export function ServicesPanelView({
                   onKeyDown={(event) => {
                     if (event.key === "Escape") {
                       event.preventDefault();
+                      event.stopPropagation();
                       onCloseDisconnect();
                     }
                   }}
@@ -1199,8 +1161,8 @@ export function ServicesPanelView({
                   minWidth: 0,
                 }}
               >
-                <h4 style={{ ...DT_STYLE, margin: 0, color: "var(--nw-amber)" }}>
-                  Recent sanitized activity
+                <h4 style={{ ...DT_STYLE, margin: 0, color: "var(--nw-accent)" }}>
+                  Recent activity
                 </h4>
                 {!selectedService.recent_activity || selectedService.recent_activity.length === 0 ? (
                   <p style={{ margin: 0, color: "var(--nw-dim)", fontSize: "var(--nw-size-compact)" }}>
@@ -1228,7 +1190,7 @@ export function ServicesPanelView({
                           </span>
                           <span style={SUBTITLE_STYLE}>{entry.occurred_at}</span>
                         </div>
-                        <p style={{ margin: 0, color: "var(--nw-bone-2)", fontSize: "var(--nw-size-compact)" }}>
+                        <p style={{ margin: 0, color: "var(--nw-copy)", fontSize: "var(--nw-size-compact)" }}>
                           {entry.summary}
                         </p>
                       </li>
@@ -1310,6 +1272,11 @@ export function ServicesPanel({
 
   // Focus management refs (stable callbacks so typing/rerenders never steal focus)
   const connectToggleRef = useRef<HTMLButtonElement | null>(null);
+  const wasFormOpen = useRef(false);
+  useLayoutEffect(() => {
+    if (wasFormOpen.current && !connectOpen) connectToggleRef.current?.focus();
+    wasFormOpen.current = connectOpen;
+  });
   const connectLabelInputRef = useRef<HTMLInputElement | null>(null);
   const restrictToggleRef = useRef<HTMLButtonElement | null>(null);
   const restrictFirstControlRef = useRef<HTMLInputElement | null>(null);
@@ -1456,7 +1423,6 @@ export function ServicesPanel({
   const closeConnectForm = () => {
     setConnectOpen(false);
     setConnectValidationError(null);
-    connectToggleRef.current?.focus();
   };
 
   const handleConnectSubmit: FormEventHandler<HTMLElement> = (event: FormEvent<HTMLElement>) => {
@@ -1501,7 +1467,6 @@ export function ServicesPanel({
         setConnectAccountRef("");
         setConnectVaultRef("");
         setConnectOpen(false);
-        connectToggleRef.current?.focus();
       } catch {
         setConnectValidationError("Unable to connect service. Check your inputs and try again.");
       }

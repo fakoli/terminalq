@@ -88,7 +88,6 @@ const MAX_COLLAPSED_SUMMARY_CHARS = 140;
 const MAX_EXPANDED_SUMMARY_CHARS = 500;
 
 interface StatusDescriptor {
-  readonly symbol: string;
   readonly label: string;
   readonly color: string;
   readonly borderColor: string;
@@ -97,73 +96,63 @@ interface StatusDescriptor {
 
 const TOOL_STATUS_META: Readonly<Record<ReceiptToolCallStatus, StatusDescriptor>> = {
   requested: {
-    symbol: "○",
     label: "Requested",
     color: "var(--nw-dim)",
     borderColor: "var(--nw-hairline)",
     backgroundColor: "var(--nw-rail-bg)",
   },
   awaiting_approval: {
-    symbol: "◈",
     label: "Awaiting approval",
-    color: "var(--nw-amber)",
-    borderColor: "var(--nw-hairline-amber)",
+    color: "var(--nw-accent)",
+    borderColor: "var(--nw-hairline-accent)",
     backgroundColor: "var(--nw-panel-bg)",
   },
   authorized: {
-    symbol: "◎",
     label: "Authorized",
     color: "var(--nw-system-blue)",
     borderColor: "var(--nw-hairline)",
     backgroundColor: "var(--nw-rail-bg)",
   },
   running: {
-    symbol: "▶",
     label: "Running",
-    color: "var(--nw-amber)",
-    borderColor: "var(--nw-hairline-amber)",
+    color: "var(--nw-accent)",
+    borderColor: "var(--nw-hairline-accent)",
     backgroundColor: "var(--nw-panel-bg)",
   },
   completed: {
-    symbol: "✓",
     label: "Completed",
     color: "var(--nw-positive-green)",
     borderColor: "var(--nw-positive-border)",
     backgroundColor: "var(--nw-rail-bg)",
   },
   denied: {
-    symbol: "✕",
     label: "Denied",
     color: "var(--nw-dissent-red)",
     borderColor: "var(--nw-dissent-red)",
     backgroundColor: "var(--nw-dissent-tint)",
   },
   failed: {
-    symbol: "!",
     label: "Failed",
     color: "var(--nw-dissent-red)",
     borderColor: "var(--nw-dissent-red)",
     backgroundColor: "var(--nw-dissent-tint)",
   },
   cancelled: {
-    symbol: "⊘",
     label: "Cancelled",
     color: "var(--nw-dim)",
     borderColor: "var(--nw-hairline)",
     backgroundColor: "var(--nw-rail-bg)",
   },
   timed_out: {
-    symbol: "◷",
     label: "Timed out",
     color: "var(--nw-dissent-red)",
     borderColor: "var(--nw-dissent-red)",
     backgroundColor: "var(--nw-dissent-tint)",
   },
   uncertain: {
-    symbol: "?",
     label: "Uncertain outcome",
-    color: "var(--nw-amber)",
-    borderColor: "var(--nw-hairline-amber)",
+    color: "var(--nw-accent)",
+    borderColor: "var(--nw-hairline-accent)",
     backgroundColor: "var(--nw-dissent-tint)",
   },
 };
@@ -231,7 +220,7 @@ function formatProgressSummary(
 
 const CARD_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-card-bg)",
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   border: "1px solid var(--nw-hairline)",
   borderRadius: "var(--nw-radius)",
   padding: "var(--nw-space-md)",
@@ -264,10 +253,10 @@ const TITLE_GROUP_STYLE: CSSProperties = {
 };
 
 const TOOL_NAME_STYLE: CSSProperties = {
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-compact)",
-  fontWeight: 600,
-  color: "var(--nw-bone)",
+  fontWeight: 700,
+  color: "var(--nw-ink)",
 };
 
 const BADGE_BASE_STYLE: CSSProperties = {
@@ -276,29 +265,25 @@ const BADGE_BASE_STYLE: CSSProperties = {
   gap: "4px",
   padding: "2px 8px",
   borderRadius: "var(--nw-radius)",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  letterSpacing: "0.04em",
-  textTransform: "uppercase",
 };
 
 const TOGGLE_BUTTON_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-panel-bg)",
-  color: "var(--nw-amber)",
-  border: "1px solid var(--nw-hairline-amber)",
+  color: "var(--nw-accent)",
+  border: "1px solid var(--nw-hairline-accent)",
   borderRadius: "var(--nw-radius)",
   padding: "6px 10px",
-  minHeight: "32px",
-  fontFamily: "var(--nw-font-mono)",
+  minHeight: "36px",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  letterSpacing: "0.05em",
-  textTransform: "uppercase",
   cursor: "pointer",
 };
 
 const SUMMARY_LINE_STYLE: CSSProperties = {
   margin: 0,
-  color: "var(--nw-bone-2)",
+  color: "var(--nw-copy)",
   fontSize: "var(--nw-size-body)",
   lineHeight: 1.45,
 };
@@ -316,23 +301,21 @@ const DETAILS_REGION_STYLE: CSSProperties = {
 const DL_STYLE: CSSProperties = {
   margin: 0,
   display: "grid",
-  gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
+  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 200px), 1fr))",
   gap: "var(--nw-space-sm) var(--nw-space-md)",
   minWidth: 0,
 };
 
 const DT_STYLE: CSSProperties = {
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  letterSpacing: "0.06em",
-  textTransform: "uppercase",
   color: "var(--nw-dim)",
   marginBottom: "2px",
 };
 
 const DD_STYLE: CSSProperties = {
   margin: 0,
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   fontSize: "var(--nw-size-compact)",
   overflowWrap: "anywhere",
 };
@@ -352,7 +335,7 @@ const EVIDENCE_BUTTON_STYLE: CSSProperties = {
   border: "1px solid var(--nw-hairline)",
   borderRadius: "var(--nw-radius)",
   padding: "4px 8px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
   cursor: "pointer",
 };
@@ -363,7 +346,7 @@ const EVIDENCE_STATIC_BADGE_STYLE: CSSProperties = {
   border: "1px solid var(--nw-hairline)",
   borderRadius: "var(--nw-radius)",
   padding: "4px 8px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
   display: "inline-block",
 };
@@ -431,29 +414,10 @@ function ToolReceiptCardView({
               backgroundColor: statusMeta.backgroundColor,
             }}
           >
-            <span aria-hidden="true">{statusMeta.symbol}</span>
             <span>{statusMeta.label}</span>
           </span>
-          {approvalLabel ? (
-            <span
-              style={{
-                ...BADGE_BASE_STYLE,
-                color: "var(--nw-amber)",
-                border: "1px solid var(--nw-hairline-amber)",
-                backgroundColor: "var(--nw-panel-bg)",
-              }}
-            >
-              {approvalLabel}
-            </span>
-          ) : null}
-          <span
-            style={{
-              ...BADGE_BASE_STYLE,
-              color: "var(--nw-dim)",
-              border: "1px solid var(--nw-hairline)",
-              backgroundColor: "var(--nw-rail-bg)",
-            }}
-          >
+          {approvalLabel && <span style={BADGE_BASE_STYLE}>{approvalLabel}</span>}
+          <span style={BADGE_BASE_STYLE}>
             {receipt.execution_mode === "live" ? "Live mode" : "Synthetic mode"}
           </span>
         </div>
@@ -470,12 +434,11 @@ function ToolReceiptCardView({
       </header>
 
       <p style={SUMMARY_LINE_STYLE}>
-        <strong style={{ color: "var(--nw-bone)" }}>
+        <strong style={{ color: "var(--nw-ink)" }}>
           {botDisplayName ?? receipt.bot_id}
         </strong>{" "}
         <span style={{ color: "var(--nw-dim)" }}>(v{receipt.bot_version})</span>
-        {" · "}
-        {collapsedSummary}
+        {!expanded && <> · {collapsedSummary}</>}
       </p>
 
       {expanded ? (
@@ -487,7 +450,7 @@ function ToolReceiptCardView({
         >
           {receipt.post_revocation_redacted ? (
             <p role="status" style={NOTICE_STYLE}>
-              Restricted details withheld after evidence revocation; permitted historical attribution
+              Restricted details withheld after evidence revocation. Permitted historical attribution
               remains visible.
             </p>
           ) : null}
@@ -501,7 +464,7 @@ function ToolReceiptCardView({
             </div>
 
             <div>
-              <dt style={DT_STYLE}>Safe input summary</dt>
+              <dt style={DT_STYLE}>Inputs</dt>
               <dd style={DD_STYLE}>{expandedSummary}</dd>
             </div>
 
@@ -546,7 +509,7 @@ function ToolReceiptCardView({
             </div>
 
             <div>
-              <dt style={DT_STYLE}>Invocation metadata</dt>
+              <dt style={DT_STYLE}>Run details</dt>
               <dd style={DD_STYLE}>
                 <code>{receipt.tool_call_id}</code> · run <code>{receipt.run_id}</code> · gen{" "}
                 {receipt.execution_generation} · rev {receipt.revision}
@@ -554,7 +517,7 @@ function ToolReceiptCardView({
             </div>
 
             <div>
-              <dt style={DT_STYLE}>Canonical args digest</dt>
+              <dt style={DT_STYLE}>Input fingerprint</dt>
               <dd style={DD_STYLE}>
                 <code title={receipt.canonical_args_digest}>
                   {receipt.canonical_args_digest.slice(0, 16)}…
@@ -634,7 +597,7 @@ function ToolReceiptCardView({
           {receipt.warnings.length > 0 ? (
             <div role="status" aria-label="Receipt warnings">
               <div style={DT_STYLE}>Warnings</div>
-              <ul style={{ margin: 0, paddingLeft: "18px", color: "var(--nw-amber)" }}>
+              <ul style={{ margin: 0, paddingLeft: "18px", color: "var(--nw-dissent-red)" }}>
                 {receipt.warnings.map((warning, index) => (
                   <li key={`${receipt.tool_call_id}-warn-${index}`} style={{ fontSize: "var(--nw-size-compact)" }}>
                     {boundText(warning, MAX_EXPANDED_SUMMARY_CHARS)}

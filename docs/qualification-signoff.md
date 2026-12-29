@@ -24,9 +24,11 @@ approvals below are recorded by human reviewers.
    qualification pins `maxDiffPixelRatio: 0.005` (at most `0.5%` perceptual
    pixel diff) and `updateSnapshots: "none"` in `apps/web/playwright.config.ts`,
    enforced by `apps/web/tests/screenshot-policy.test.ts` (`T513`) across `1440`,
-   `960`, and `390` CSS px viewports plus `320` CSS px reflow. Every committed
-   baseline creation or update under
-   `apps/web/e2e/responsive-visual.spec.ts-snapshots/` must record:
+   `960`, and `390` CSS px viewports plus `320` CSS px reflow. Before updating either
+   `apps/web/e2e/responsive-visual.spec.ts-snapshots/` or
+   `apps/web/e2e/night-wire-baselines/`, have an independent reviewer inspect
+   the actual unmasked PNGs and resolve any visual holds. Matching pixels
+   establish repeatability only. Each entry below must record
    - the baseline filename,
    - a concrete reason for the change,
    - the approving reviewer's identifier,
@@ -50,9 +52,32 @@ approvals below are recorded by human reviewers.
 
 | Baseline | Reason | Status | Approving Reviewer | Date | Automated Check Reference |
 | --- | --- | --- | --- | --- | --- |
-| `night-wire-1440-chromium.png` | Initial 1440px desktop three-column baseline committed in T513 | pending manual sign-off | pending | pending | T513 (`apps/web/tests/screenshot-policy.test.ts`, `maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`) |
-| `night-wire-960-chromium.png` | Initial 960px compact three-column baseline committed in T513 | pending manual sign-off | pending | pending | T513 (`apps/web/tests/screenshot-policy.test.ts`, `maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`) |
-| `night-wire-390-chromium.png` | Initial 390px mobile stacked baseline committed in T513 | pending manual sign-off | pending | pending | T513 (`apps/web/tests/screenshot-policy.test.ts`, `maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`) |
+| `night-wire-1440-chromium.png` | Saved briefing on the new three-column desktop with one session disclosure and a draft-only composer | approved | fakoli | 2026-12-29 | T513 (`apps/web/tests/screenshot-policy.test.ts`, `maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`) |
+| `night-wire-960-chromium.png` | Compact saved view with a readable participant list, narrow brief and inspector | approved | fakoli | 2026-12-29 | T513 (`apps/web/tests/screenshot-policy.test.ts`, `maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`) |
+| `night-wire-390-chromium.png` | Phone saved briefing with a collapsed rationale and explicit draft-only status | approved | fakoli | 2026-12-29 | T513 (`apps/web/tests/screenshot-policy.test.ts`, `maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`) |
+| `night-wire-1440x900-chromium.png` | Quiet workspace with the question, signed decision, visible dissent, source links and portfolio | approved | fakoli | 2026-12-29 | T612 / T513 (`apps/web/e2e/night-wire-parity.spec.ts`, `maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`) |
+| `night-wire-1440x900-thread-expanded-chromium.png` | First specialist in view, open chevron points up and the signed objection stays in context | approved | fakoli | 2026-12-29 | T612 / T513 (`apps/web/e2e/night-wire-parity.spec.ts`, `maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`) |
+| `night-wire-1440x900-privacy-drawer-chromium.png` | Room-scoped privacy panel with policy, memory and sharing choices | approved | fakoli | 2026-12-29 | T612 / T513 (`apps/web/e2e/night-wire-parity.spec.ts`, `maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`) |
+| `night-wire-1120x800-chromium.png` | Compact desktop with the thread control and full disclaimer in view | approved | fakoli | 2026-12-29 | T612 / T513 (`apps/web/e2e/night-wire-parity.spec.ts`, `maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`) |
+| `night-wire-390x844-chromium.png` | Phone decision, dissent, sources and replies above the dock with Read full analysis closed | approved | fakoli | 2026-12-29 | T612 / T513 (`apps/web/e2e/night-wire-parity.spec.ts`, `maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`) |
+
+## Quiet professional workspace review
+
+The owner selected direction B and the phone disclosure on 2026-12-28.
+The independent Impeccable finish reviewer inspected all eight unmasked
+Chromium images and held the expanded thread. The first review also
+flagged tool identifiers wrapping in the inspector and text glyphs in
+plugin actions. After correction, open disclosures point up, tool IDs have
+separate lines and add actions use the shared icon. The review packet also
+records the owner-selected design and phone behavior.
+
+On 2026-12-29 UTC the reviewer returned `ship` for those four corrections.
+Only the expanded thread PNG changed in the second set. The owner approved
+all eight exact images as `fakoli` before installation. The SHA-256 of the
+eight filename-sorted `sha256sum` lines (basenames only, LF endings) is
+`27bb73eed489b7f541e281508b8edd89e87a16e90a20bc025c84eff4bbed31d2`.
+This approval covers the visual baselines. All four manual assistive
+technology walkthroughs remain pending.
 
 ## Verification
 

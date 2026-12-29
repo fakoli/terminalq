@@ -1,374 +1,135 @@
-/* TerminalQ Night Wire — Left Desk Rail roster, legend, and session footer.
- * Source of truth: docs/provenance/DESIGN.md and docs/provenance/frontend/mockups/night-wire.html
- * Flat ink on warm carbon. Sharp 0px corners, flat hairlines, zero elevation layers.
- * Responsive <= 880px and <= 350px overrides live in layout.css; base layout properties
- * overridden by those media queries use :where() (zero specificity) so cascade order is invariant.
- */
-
-.nightwire-rail-head {
+/* The roster, its independent inspect action, and the desk/room tab groups. */
+.nightwire-rail-tabs,
+.nightwire-rail-tablist,
+.nightwire-side-tabs,
+.nightwire-rail-tab,
+.nightwire-side-tab,
+.nightwire-agent,
+.nightwire-roster-row,
+.nightwire-agent-name,
+.nightwire-desk-footer summary {
   display: flex;
+  align-items: center;
+}
+
+.nightwire-rail-tabs,
+.nightwire-side-tabs {
+  min-height: 52px;
+  flex: none;
   justify-content: space-between;
-  align-items: center;
-  gap: var(--nw-space-sm);
-  padding: 13px 14px 9px;
-  border-bottom: 1px solid var(--nw-hairline-subtle);
+  border-bottom: 1px solid var(--nw-hairline);
 }
-
-.nightwire-rail-heading {
-  margin: 0;
-}
-
-:where(.nightwire-roster) {
-  display: flex;
-  flex-direction: column;
-}
-
-.nightwire-roster {
-  padding: 6px 8px 10px;
-  gap: 2px;
-}
-
-:where(.nightwire-agent) {
-  grid-template-columns: var(--nw-mark-size) minmax(0, 1fr);
-}
-
-.nightwire-agent {
-  display: grid;
-  align-items: center;
-  gap: 9px;
-  width: 100%;
-  min-height: 44px;
-  padding: 8px 6px;
+.nightwire-rail-tabs { margin-inline: 20px; }
+.nightwire-rail-tablist,
+.nightwire-side-tabs { align-items: stretch; gap: 20px; justify-content: flex-start; }
+.nightwire-rail-tablist { align-self: stretch; }
+.nightwire-rail-tab,
+.nightwire-side-tab,
+.nightwire-rail-new-btn,
+.nightwire-agent-spec-btn,
+.nightwire-agent,
+.nightwire-room-card {
+  background: transparent;
+  border: 0;
+  color: var(--nw-dim);
   text-align: left;
-  font: inherit;
-  color: var(--nw-bone);
-  background-color: transparent;
-  border: 1px solid transparent;
-  border-radius: 0;
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
+  padding: 0;
+  min-height: var(--nw-touch-min);
+  gap: 7px;
+  font-size: var(--nw-size-note);
 }
-
-.nightwire-agent:hover {
-  background-color: var(--nw-agent-hover-bg);
+.nightwire-rail-tab,
+.nightwire-side-tab {
+  position: relative;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
 }
-
-.nightwire-agent:focus-visible {
-  outline: 2px solid var(--nw-amber);
-  outline-offset: 2px;
+:is(.nightwire-rail-tab,.nightwire-side-tab)[aria-selected="true"] {
+  border-color: var(--nw-accent);
+  color: var(--nw-ink);
+  font-weight: 700;
 }
-
-.nightwire-agent.is-selected {
-  background-color: var(--nw-agent-selected-bg);
-  border-color: var(--nw-hairline-amber);
-}
-
-:where(.nightwire-agent-mark) {
-  width: var(--nw-mark-size);
-  height: var(--nw-mark-size);
-  font-size: var(--nw-size-ui-base);
-}
-
-.nightwire-agent-mark {
+.nightwire-rail-tab span { font-weight: 400; font-size: var(--nw-size-label); color: var(--nw-dim); }
+.nightwire-rail-new-btn,
+.nightwire-agent-spec-btn {
   display: grid;
   place-items: center;
-  font-family: var(--nw-font-serif);
-  font-weight: 600;
-  line-height: 1;
-  color: var(--nw-bone);
-  background-color: var(--nw-mark-bg);
-  border: 1px solid var(--nw-hairline);
-  border-radius: 0;
+  flex: 0 0 36px;
+  width: 36px;
+  border-radius: var(--nw-radius);
 }
+.nightwire-rail-new-btn { margin-right: -4px; }
+:is(.nightwire-rail-tab,.nightwire-side-tab):hover { color: var(--nw-accent); }
+.nightwire-rail-new-btn:hover, .nightwire-agent-spec-btn:hover,
+.nightwire-agent-spec-btn[aria-pressed="true"] { background: var(--nw-canvas); color: var(--nw-accent); }
 
-.nightwire-agent.is-selected .nightwire-agent-mark {
-  background-color: var(--nw-amber);
-  border-color: var(--nw-amber);
-  color: var(--nw-masthead-ink);
-}
-
-.nightwire-agent-all .nightwire-agent-mark {
-  font-family: var(--nw-font-mono);
-  font-weight: 400;
-  font-size: var(--nw-size-label);
-  letter-spacing: 0.02em;
-}
-
-.nightwire-agent-who {
+.nightwire-roster { display: grid; gap: 10px; padding: 18px 12px; }
+.nightwire-roster-row,
+.nightwire-agent,
+.nightwire-room-card { border-radius: var(--nw-radius); }
+.nightwire-agent,
+.nightwire-room-card {
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
+  width: 100%;
+  gap: 11px;
+  padding: 10px 8px;
+  color: var(--nw-ink);
 }
+.nightwire-roster-row .nightwire-agent { padding-right: 0; }
+.nightwire-agent { align-items: flex-start; }
+.nightwire-agent-who { display: grid; min-width: 0; text-align: left; }
+.nightwire-agent-name { font-weight: 700; gap: 8px; line-height: 1.4; }
+.nightwire-agent-role,
+.nightwire-agent-act-text { font-size: var(--nw-size-label); line-height: 1.55; }
+.nightwire-agent-role { color: var(--nw-dim); }
+.nightwire-agent-act-text { color: var(--nw-copy); overflow-wrap: anywhere; white-space: normal; }
+[data-activity-status="dissent"] .nightwire-agent-act-text { color: var(--nw-dissent-red); }
+.nightwire-agent-all { align-items: center; margin-bottom: 10px; }
+.nightwire-agent-all svg:last-child { margin-left: auto; }
 
-.nightwire-agent-name {
-  font-family: var(--nw-font-mono);
-  font-size: var(--nw-size-data);
-  font-weight: 400;
-  line-height: 1.35;
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
-  color: var(--nw-bone);
+:is(.nightwire-agent,.nightwire-room-card):hover { background: var(--nw-agent-hover-bg); }
+:is(.nightwire-agent,.nightwire-room-card,.nightwire-roster-row).is-selected {
+  background: var(--nw-agent-selected-bg);
+  color: var(--nw-accent);
 }
-
-.nightwire-agent-role {
-  font-family: var(--nw-font-serif);
-  font-style: italic;
-  font-size: var(--nw-size-note);
-  font-weight: 400;
-  line-height: 1.35;
-  color: var(--nw-dim);
-}
-
-.nightwire-agent-act {
-  grid-column: 2;
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  margin-top: 3px;
-  font-family: var(--nw-font-mono);
-  font-size: var(--nw-size-label);
-  line-height: 1.35;
-  letter-spacing: 0.02em;
-  color: var(--nw-micro);
-  min-width: 0;
-}
-
-.nightwire-agent-act > .nightwire-dot {
-  margin-top: 4px;
-}
-
-.nightwire-agent-act-text {
-  min-width: 0;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
 .nightwire-dot {
   display: inline-block;
   width: var(--nw-dot-size);
   height: var(--nw-dot-size);
-  flex: 0 0 auto;
-  background-color: var(--nw-micro);
-  border-radius: 0;
+  border-radius: 50%;
+  background: var(--nw-watching);
+  flex: none;
 }
+.nightwire-dot-ready { background: var(--nw-positive-green); }
+.nightwire-dot-reading { background: var(--nw-accent); animation: nightwire-pulse 1200ms ease-in-out infinite; }
+.nightwire-dot-dissent { background: var(--nw-dissent-red); }
 
-.nightwire-dot-ready {
-  background-color: var(--nw-positive-green);
+.nightwire-desk-footer {
+  margin: auto 16px 10px;
+  border-top: 1px solid var(--nw-hairline);
+  font-size: var(--nw-size-label);
+  color: var(--nw-dim);
+  line-height: 1.6;
 }
-
-.nightwire-dot-reading {
-  background-color: var(--nw-amber);
-  animation: nightwire-pulse 1s steps(2, end) infinite;
-}
-
-.nightwire-dot-dissent {
-  background-color: var(--nw-dissent-red);
-}
-
-.nightwire-dot-watching {
-  background-color: var(--nw-watching);
-}
-
-.nightwire-desk-empty {
-  margin: 0;
-  padding: 12px 14px;
-  font-family: var(--nw-font-mono);
+.nightwire-desk-footer summary {
+  min-height: 50px;
+  padding-inline: 4px;
   font-size: var(--nw-size-note);
-  color: var(--nw-micro);
-}
-
-.nightwire-desk-skeleton {
-  display: flex;
-  flex-direction: column;
   gap: 8px;
-  padding: 10px 12px;
+  list-style: none;
 }
+.nightwire-desk-footer summary::-webkit-details-marker { display: none; }
+.nightwire-desk-footer summary svg:last-child { margin-left: auto; }
+.nightwire-desk-footer[open] summary svg:last-child { rotate: 90deg; }
+.nightwire-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-block: 8px; }
+.nightwire-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+.nightwire-desk-empty { padding: 18px; color: var(--nw-dim); }
+.nightwire-desk-skeleton-row { margin: 20px; height: 44px; background: var(--nw-skeleton-fill); }
 
-.nightwire-desk-skeleton-row {
-  height: 44px;
-  background-color: var(--nw-skeleton-fill);
-  border: 1px solid var(--nw-skeleton-stroke);
-}
-
-.nightwire-legend {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 10px;
-  margin-top: 4px;
-  font-family: var(--nw-font-mono);
-  font-size: var(--nw-size-label);
-  line-height: 1.4;
-  color: var(--nw-micro);
-}
-
-.nightwire-legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.nightwire-session-heading {
-  margin-top: 9px;
-}
-
-.nightwire-session-meta {
-  font-family: var(--nw-font-mono);
-  font-size: var(--nw-size-note);
-  line-height: 1.4;
-  letter-spacing: 0.02em;
-  color: var(--nw-bone-2);
-  font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
-}
-
-/* Night Wire v2 dual-mode left rail tabs (DESK / ROOMS + external + NEW) & split SPEC trigger */
-.nightwire-rail-tabs {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: stretch;
-  border-bottom: 1px solid var(--nw-hairline);
-  height: 38px;
-  min-width: 0;
-}
-
-.nightwire-rail-tablist {
-  flex: 1 1 auto;
-  display: flex;
-  align-items: stretch;
-  min-width: 0;
-}
-
-.nightwire-rail-tab {
-  flex: 1 1 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  border-right: 1px solid var(--nw-hairline-subtle);
-  background-color: transparent;
-  font-family: var(--nw-font-mono);
-  font-size: var(--nw-size-label);
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
-  color: var(--nw-dim);
-  padding: 0 6px;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-
-.nightwire-rail-tab:hover {
-  background-color: var(--nw-agent-hover-bg);
-  color: var(--nw-bone);
-}
-
-.nightwire-rail-tab[aria-selected="true"] {
-  color: var(--nw-amber);
-  border-bottom-color: var(--nw-amber);
-  background-color: var(--nw-agent-selected-bg);
-}
-
-.nightwire-rail-new-btn {
-  flex: 0 0 auto;
-  border: 0;
-  background-color: transparent;
-  padding: 0 10px;
-  font-family: var(--nw-font-mono);
-  font-size: var(--nw-size-label);
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
-  color: var(--nw-positive-green);
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.nightwire-rail-new-btn:hover {
-  background-color: var(--nw-green-card-bg);
-  color: var(--nw-positive-green-hover);
-}
-
-.nightwire-roster-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: stretch;
-  border: 1px solid transparent;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
-}
-
-.nightwire-roster-row:hover {
-  background-color: var(--nw-agent-hover-bg);
-}
-
-.nightwire-roster-row.is-selected {
-  background-color: var(--nw-agent-selected-bg);
-  border-color: var(--nw-hairline-amber);
-}
-
-.nightwire-agent-spec-btn {
-  border: 0;
-  border-left: 1px solid transparent;
-  background-color: transparent;
-  padding: 0 7px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-family: var(--nw-font-mono);
-  font-size: var(--nw-size-label);
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: var(--nw-muted);
-  opacity: 1;
-  cursor: pointer;
-}
-
-.nightwire-roster-row:hover .nightwire-agent-spec-btn,
-.nightwire-roster-row.is-selected .nightwire-agent-spec-btn {
-  border-left-color: var(--nw-hairline-subtle);
-  color: var(--nw-dim);
-}
-
-.nightwire-agent-spec-btn:hover {
-  color: var(--nw-amber);
-  background-color: var(--nw-agent-selected-bg);
-}
-
-.nightwire-room-card {
-  display: block;
-  width: 100%;
-  text-align: left;
-  padding: 8px 9px;
-  margin-bottom: 4px;
-  border: 1px solid var(--nw-hairline-subtle);
-  background-color: transparent;
-  color: var(--nw-bone);
-  cursor: pointer;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
-}
-
-.nightwire-room-card:hover {
-  background-color: var(--nw-agent-hover-bg);
-  border-color: var(--nw-hairline);
-}
-
-.nightwire-room-card.is-selected {
-  background-color: var(--nw-agent-selected-bg);
-  border-color: var(--nw-hairline-amber);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .nightwire-agent,
-  .nightwire-rail-tab,
-  .nightwire-roster-row,
-  .nightwire-room-card {
-    transition-duration: 0.001ms;
-  }
-
-  .nightwire-dot-reading {
-    animation: none;
-  }
+@media (min-width: 881px) and (max-width: 1320px) {
+  .nightwire-rail-tabs { margin-inline: 14px; }
+  .nightwire-roster { padding-inline: 6px; gap: 5px; }
+  .nightwire-agent { gap: 7px; }
+  .nightwire-rail-tablist { gap: 14px; }
+  .nightwire-agent .tq-bot-avatar { max-width: 32px; max-height: 32px; }
 }

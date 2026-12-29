@@ -75,6 +75,8 @@ const WEB_INDEX_HTML: &str = include_str!("../assets/web/index.html");
 const WEB_APP_JAVASCRIPT: &str = include_str!("../assets/web/assets/app.js");
 const WEB_APP_STYLESHEET: &str = include_str!("../assets/web/assets/index.css");
 
+const FONT_LATO_400_LATIN: &[u8] = include_bytes!("../assets/web/fonts/lato-400-latin.woff2");
+const FONT_LATO_700_LATIN: &[u8] = include_bytes!("../assets/web/fonts/lato-700-latin.woff2");
 const FONT_ARCHIVO_LATIN: &[u8] = include_bytes!("../assets/web/fonts/archivo-latin.woff2");
 const FONT_AZERET_MONO_LATIN: &[u8] = include_bytes!("../assets/web/fonts/azeret-mono-latin.woff2");
 const FONT_SPECTRAL_400_LATIN: &[u8] =
@@ -820,6 +822,8 @@ async fn web_app_stylesheet() -> impl IntoResponse {
 
 fn resolve_embedded_font(name: &str) -> Option<&'static [u8]> {
     match name {
+        "lato-400-latin.woff2" => Some(FONT_LATO_400_LATIN),
+        "lato-700-latin.woff2" => Some(FONT_LATO_700_LATIN),
         "archivo-latin.woff2" => Some(FONT_ARCHIVO_LATIN),
         "azeret-mono-latin.woff2" => Some(FONT_AZERET_MONO_LATIN),
         "spectral-400-latin.woff2" => Some(FONT_SPECTRAL_400_LATIN),

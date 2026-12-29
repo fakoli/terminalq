@@ -217,4 +217,106 @@ describe("BotCharacterSheetModal", () => {
     expect(payload.loadout.internet_enabled).toBe(true);
     expect(payload.loadout.tool_ids).toContain("web_search");
   });
+
+  it("removes deleted items from bot and plugin drafts without changing unrelated selections", async () => {
+    const onSaveBot = vi.fn();
+    render(
+      <BotCharacterSheetModal
+        open mode="edit" roomTitle="Private Desk" activeRoomId="rm_private" defaultModelId="local-model"
+        initialBot={{
+          ...MARA_DETAIL,
+          loadout: { ...MARA_DETAIL.loadout, mcp_ids: ["mcp_local_template"] },
+        }}
+        catalog={{
+          ...SAMPLE_CATALOG,
+          skills: SAMPLE_CATALOG.skills.map(skill => ({ ...skill, builtin: false })),
+          plugins: SAMPLE_CATALOG.plugins.map(plugin => ({ ...plugin, builtin: false })),
+          mcps: SAMPLE_CATALOG.mcps.map(server => ({ ...server, builtin: false })),
+        }}
+        onClose={vi.fn()} onCreateBot={vi.fn()} onSaveBot={onSaveBot}
+        onDeleteSkill={vi.fn()} onDeletePlugin={vi.fn()} onDeleteMcp={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("sheet-tab-catalog"));
+    fireEvent.click(screen.getByTestId("catalog-subtab-plugins"));
+    const skill = () => screen.getByRole("button", { name: "Macro Regime Brief" });
+    fireEvent.click(skill());
+    expect(skill().getAttribute("aria-pressed")).toBe("true");
+    for (const kind of ["plugins", "skills", "mcps"]) {
+      fireEvent.click(screen.getByTestId(`catalog-subtab-${kind}`));
+      fireEvent.click(screen.getByText("Delete", { selector: "summary" }));
+      fireEvent.click(screen.getByRole("button", { name: "Delete from catalog" }));
+      await screen.findByText("Removed from the catalog.");
+    }
+    fireEvent.click(screen.getByTestId("catalog-subtab-plugins"));
+    expect(skill().getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByTestId("sheet-tab-plugins").textContent).toContain("Plugins & MCP (0)");
+    fireEvent.click(screen.getByTestId("sheet-save-button"));
+    expect(onSaveBot).toHaveBeenCalledWith("bot_mara", expect.objectContaining({
+      skill_ids: [], plugin_ids: [], mcp_ids: [], tool_ids: MARA_DETAIL.loadout.tool_ids,
+    }));
+  });
+
+  it("previews the matching site rule and makes catalog removal explicit and retryable", async () => {
+    const onDeletePlugin = vi.fn()
+      .mockRejectedValueOnce(new Error("Plugin is in use."))
+      .mockResolvedValueOnce(undefined);
+    const onCreateBot = vi.fn();
+    render(
+      <BotCharacterSheetModal
+        open
+        mode="create"
+        roomTitle="Private Desk"
+        activeRoomId="rm_private"
+        defaultModelId="local-model"
+        initialBot={null}
+        catalog={{
+          ...SAMPLE_CATALOG,
+          plugins: SAMPLE_CATALOG.plugins.map(plugin => ({ ...plugin, builtin: false })),
+        }}
+        onClose={vi.fn()}
+        onDeletePlugin={onDeletePlugin}
+        onCreateBot={onCreateBot}
+        onSaveBot={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("sheet-tab-loadout"));
+    const warning = screen.getByText(/selecting a web tool turns on internet access/i);
+    expect(screen.getByRole("checkbox", { name: /Web Search/ }).getAttribute("aria-describedby"))
+      .toBe(warning.id);
+    fireEvent.click(screen.getByTestId("sheet-tab-plugins"));
+    fireEvent.click(screen.getByText("Review sites"));
+    expect(screen.getByText("fred.stlouisfed.org, reuters.com")).toBeTruthy();
+    expect(screen.getByText(/turns on internet access in the draft/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Block these sites" }));
+    expect(onCreateBot).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("sheet-tab-internet"));
+    expect((screen.getByTestId("sheet-internet-toggle") as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByTestId("egress-mode-denylist").getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByText("reuters.com", { selector: ".tq-rpg-domain-chip span" })).toBeTruthy();
+    fireEvent.click(screen.getByTestId("egress-mode-allowlist"));
+    fireEvent.click(screen.getByTestId("sheet-tab-plugins"));
+    fireEvent.click(screen.getByText("Review sites"));
+    expect(screen.getByRole("button", { name: "Allow these sites" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Macro & Live Web Pack" }));
+
+    fireEvent.click(screen.getByTestId("sheet-tab-catalog"));
+    fireEvent.click(screen.getByTestId("catalog-subtab-plugins"));
+    fireEvent.click(screen.getByText("Delete", { selector: "summary" }));
+    expect(onDeletePlugin).not.toHaveBeenCalled();
+    const remove = screen.getByRole("button", { name: "Delete from catalog" });
+    fireEvent.click(remove);
+    expect((remove as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByTestId("sheet-save-button") as HTMLButtonElement).disabled).toBe(true);
+    await screen.findByText("Plugin is in use.");
+    expect(screen.getByTestId("sheet-tab-plugins").textContent).toContain("Plugins & MCP (1)");
+    fireEvent.click(remove);
+    await screen.findByText("Removed from the catalog.");
+    expect(screen.getByTestId("sheet-tab-plugins").textContent).toContain("Plugins & MCP (0)");
+    expect(onDeletePlugin).toHaveBeenCalledTimes(2);
+    expect(onDeletePlugin).toHaveBeenCalledWith("plugin_macro_live_web");
+    expect(onCreateBot).not.toHaveBeenCalled();
+  });
 });

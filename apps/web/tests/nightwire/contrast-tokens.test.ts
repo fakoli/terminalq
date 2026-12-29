@@ -15,7 +15,7 @@ import nightWireConfig, {
 
 const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const REPO_ROOT = resolve(WEB_ROOT, "../..");
-const DESIGN_MD_PATH = resolve(REPO_ROOT, "docs/provenance/DESIGN.md");
+const DESIGN_MD_PATH = resolve(REPO_ROOT, "DESIGN.md");
 const NIGHTWIRE_CSS_DIR = resolve(WEB_ROOT, "src/nightwire");
 const TOKENS_CSS_PATH = resolve(NIGHTWIRE_CSS_DIR, "tokens.css");
 const BASELINES_DIR = resolve(WEB_ROOT, "e2e/night-wire-baselines");
@@ -54,12 +54,12 @@ interface BaselineManifest {
 function parseDesignMdColors(markdown: string): ReadonlyMap<string, string> {
   const fmMatch = /^---\n([\s\S]*?)\n---/m.exec(markdown);
   if (!fmMatch) {
-    throw new Error("docs/provenance/DESIGN.md is missing YAML frontmatter");
+    throw new Error("DESIGN.md is missing YAML frontmatter");
   }
   const frontmatter = fmMatch[1]!;
   const colorsBlockMatch = /^colors:\n((?:  [^\n]+\n?)+)/m.exec(frontmatter);
   if (!colorsBlockMatch) {
-    throw new Error("docs/provenance/DESIGN.md frontmatter is missing colors section");
+    throw new Error("DESIGN.md frontmatter is missing colors section");
   }
 
   const map = new Map<string, string>();
@@ -175,7 +175,7 @@ describe("Night Wire DESIGN.md token parity and WCAG 2.2 AA contrast ratios (R01
         `Token ${cssVar} drifted from DESIGN.md (${expectedHex})`,
       ).toBe(normalizeColorString(expectedHex));
     }
-    expect(cssTokens.get("--nw-radius")).toBe("0px");
+    expect(cssTokens.get("--nw-radius")).toBe("8px");
   });
 
   it("proves every DESIGN.md foreground/background text pair meets >= 4.5:1 WCAG 2.2 AA contrast", () => {
@@ -187,7 +187,7 @@ describe("Night Wire DESIGN.md token parity and WCAG 2.2 AA contrast ratios (R01
       return parseColor(val);
     };
 
-    const carbon = color("carbon");
+    const canvas = color("canvas");
     const railBg = color("rail-bg");
     const panelBg = color("panel-bg");
     const cardBg = color("card-bg");
@@ -196,75 +196,79 @@ describe("Night Wire DESIGN.md token parity and WCAG 2.2 AA contrast ratios (R01
     const hoverBg = color("hover-bg");
     const agentSelectedBg = color("agent-selected-bg");
     const masthead = color("masthead");
-    const amber = color("amber");
+    const accent = color("accent");
     const positiveGreen = color("positive-green");
     const positiveGreenHover = color("positive-green-hover");
     const dissentRed = color("dissent-red");
     const dissentTintOnCard = compositeOver(color("dissent-tint"), cardBg);
     const dissentTintOnRail = compositeOver(color("dissent-tint"), railBg);
-    const dissentCardOnCarbon = compositeOver(color("dissent-card-tint"), carbon);
-    const dissentCardHoverOnCarbon = compositeOver(color("dissent-card-hover"), carbon);
+    const dissentCardOnCanvas = compositeOver(color("dissent-card-tint"), canvas);
+    const dissentCardHoverOnCanvas = compositeOver(color("dissent-card-hover"), canvas);
 
     const textPairs: ReadonlyArray<readonly [string, RgbaColor, RgbaColor]> = [
-      // Primary & secondary bone inks across every warm carbon ground
-      ["bone on carbon", color("bone"), carbon],
-      ["bone on rail-bg", color("bone"), railBg],
-      ["bone on panel-bg", color("bone"), panelBg],
-      ["bone on card-bg", color("bone"), cardBg],
-      ["bone on hover-bg", color("bone"), hoverBg],
-      ["bone on agent-selected-bg", color("bone"), agentSelectedBg],
-      ["bone on input-bg", color("bone"), inputBg],
-      ["bone-2 on carbon", color("bone-2"), carbon],
-      ["bone-2 on rail-bg", color("bone-2"), railBg],
-      ["bone-2 on panel-bg", color("bone-2"), panelBg],
-      ["bone-2 on card-bg", color("bone-2"), cardBg],
-      ["bone-2 on input-bg", color("bone-2"), inputBg],
-      ["bone-2 on dissent-card-tint", color("bone-2"), dissentCardOnCarbon],
-      ["bone-2 on dissent-card-hover", color("bone-2"), dissentCardHoverOnCarbon],
+      // Primary and secondary ink on all reading surfaces
+      ["ink on canvas", color("ink"), canvas],
+      ["ink on rail-bg", color("ink"), railBg],
+      ["ink on panel-bg", color("ink"), panelBg],
+      ["ink on card-bg", color("ink"), cardBg],
+      ["ink on hover-bg", color("ink"), hoverBg],
+      ["ink on agent-selected-bg", color("ink"), agentSelectedBg],
+      ["ink on input-bg", color("ink"), inputBg],
+      ["copy on canvas", color("copy"), canvas],
+      ["copy on rail-bg", color("copy"), railBg],
+      ["copy on panel-bg", color("copy"), panelBg],
+      ["copy on card-bg", color("copy"), cardBg],
+      ["copy on input-bg", color("copy"), inputBg],
+      ["copy on dissent-card-tint", color("copy"), dissentCardOnCanvas],
+      ["copy on dissent-card-hover", color("copy"), dissentCardHoverOnCanvas],
 
       // Apparatus dim, micro, and placeholder inks
-      ["dim on carbon", color("dim"), carbon],
+      ["dim on canvas", color("dim"), canvas],
       ["dim on rail-bg", color("dim"), railBg],
       ["dim on panel-bg", color("dim"), panelBg],
       ["dim on card-bg", color("dim"), cardBg],
       ["dim on agent-selected-bg", color("dim"), agentSelectedBg],
-      ["micro on carbon", color("micro"), carbon],
+      ["micro on canvas", color("micro"), canvas],
       ["micro on rail-bg", color("micro"), railBg],
       ["micro on panel-bg", color("micro"), panelBg],
       ["micro on card-bg", color("micro"), cardBg],
       ["micro on ask-bg", color("micro"), askBg],
-      ["muted on carbon", color("muted"), carbon],
+      ["muted on canvas", color("muted"), canvas],
       ["muted on rail-bg", color("muted"), railBg],
       ["muted on card-bg", color("muted"), cardBg],
       ["muted on agent-selected-bg", color("muted"), agentSelectedBg],
       ["placeholder on input-bg", color("placeholder"), inputBg],
 
-      // Amber signal & masthead band pairs
-      ["amber on carbon", amber, carbon],
-      ["amber on rail-bg", amber, railBg],
-      ["amber on panel-bg", amber, panelBg],
-      ["amber on card-bg", amber, cardBg],
-      ["amber-dim on carbon", color("amber-dim"), carbon],
+      // Accent signal & masthead band pairs
+      ["accent on canvas", accent, canvas],
+      ["accent on rail-bg", accent, railBg],
+      ["accent on panel-bg", accent, panelBg],
+      ["accent on card-bg", accent, cardBg],
+      ["accent-dim on canvas", color("accent-dim"), canvas],
       ["masthead-ink on masthead", color("masthead-ink"), masthead],
       ["mast-ink-dim on masthead", color("mast-ink-dim"), masthead],
       ["mast-ink-soft on masthead", color("mast-ink-soft"), masthead],
-      ["masthead-ink on amber (active chip/detent)", color("masthead-ink"), amber],
+      ["action text on accent", color("action-ink"), accent],
+      ["action text on hover", color("action-ink"), color("accent-hover")],
+      ["accent on selected item", accent, agentSelectedBg],
+      ["accent on profile", accent, color("profile-bg")],
+      ["dim on profile", color("dim"), color("profile-bg")],
 
       // Semantic green, red, and system-blue text pairs
-      ["positive-green on carbon", positiveGreen, carbon],
+      ["positive-green on canvas", positiveGreen, canvas],
       ["positive-green on rail-bg", positiveGreen, railBg],
       ["positive-green on panel-bg", positiveGreen, panelBg],
       ["action-ink on positive-green", color("action-ink"), positiveGreen],
       ["action-ink on positive-green-hover", color("action-ink"), positiveGreenHover],
-      ["dissent-red on carbon", dissentRed, carbon],
+      ["dissent-red on canvas", dissentRed, canvas],
       ["dissent-red on rail-bg", dissentRed, railBg],
       ["dissent-red on card-bg", dissentRed, cardBg],
       ["dissent-red on dissent-tint/card-bg", dissentRed, dissentTintOnCard],
-      ["dissent-red on dissent-card-tint/carbon", dissentRed, dissentCardOnCarbon],
+      ["dissent-red on dissent-card-tint/canvas", dissentRed, dissentCardOnCanvas],
       ["dissent-ink on dissent-tint/card-bg", color("dissent-ink"), dissentTintOnCard],
       ["dissent-ink on dissent-tint/rail-bg", color("dissent-ink"), dissentTintOnRail],
       ["dissent-detent-ink on dissent-red", color("dissent-detent-ink"), dissentRed],
-      ["system-blue on carbon", color("system-blue"), carbon],
+      ["system-blue on canvas", color("system-blue"), canvas],
       ["system-blue on panel-bg", color("system-blue"), panelBg],
       ["system-blue on card-bg", color("system-blue"), cardBg],
     ];
@@ -277,6 +281,7 @@ describe("Night Wire DESIGN.md token parity and WCAG 2.2 AA contrast ratios (R01
     }
 
     // Non-text 6x6 watching status dot meets WCAG 1.4.11 (>= 3.0:1) on rail-bg.
+    expect(contrastRatio(color("field-edge"), inputBg)).toBeGreaterThanOrEqual(3);
     const watchingRatio = contrastRatio(color("watching"), railBg);
     expect(
       watchingRatio,
@@ -284,7 +289,7 @@ describe("Night Wire DESIGN.md token parity and WCAG 2.2 AA contrast ratios (R01
     ).toBeGreaterThanOrEqual(3.0);
   });
 
-  it("enforces flat ink-on-carbon geometry and zero remote font URLs across all Night Wire CSS modules", () => {
+  it("enforces flat ink-on-canvas geometry and zero remote font URLs across all Night Wire CSS modules", () => {
     const cssFiles = [
       "tokens.css",
       "fonts.css",
@@ -293,6 +298,8 @@ describe("Night Wire DESIGN.md token parity and WCAG 2.2 AA contrast ratios (R01
       "wire.css",
       "side-rail.css",
       "rooms.css",
+      "dialogs.css",
+      "privacy.css",
     ];
     for (const file of cssFiles) {
       const content = readFileSync(resolve(NIGHTWIRE_CSS_DIR, file), "utf8");

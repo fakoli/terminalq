@@ -2478,11 +2478,18 @@ function playwrightConfigRuntimeImports(
   return imports;
 }
 
-function runtimeImports(file: SourceFile): RuntimeImport[] {
+// Many entry points share dependencies. parse() replaces the AST on path or source changes.
+const importsByAst = new WeakMap<ts.SourceFile, readonly RuntimeImport[]>();
+
+function runtimeImports(file: SourceFile): readonly RuntimeImport[] {
   if (extname(file.path) === ".html") {
     return htmlRuntimeImports(file);
   }
   const source = parse(file);
+  const cached = importsByAst.get(source);
+  if (cached) {
+    return cached;
+  }
   const imports: RuntimeImport[] = [...playwrightConfigRuntimeImports(file, source)];
   const loaderAliases = runtimeLoaderAliases(file);
   if (loaderAliases.has(LOADER_ANALYSIS_FAILURE)) {
@@ -2612,6 +2619,7 @@ function runtimeImports(file: SourceFile): RuntimeImport[] {
   }
 
   visit(source);
+  importsByAst.set(source, imports);
   return imports;
 }
 
@@ -6677,6 +6685,13 @@ describe("browser transport boundaries", () => {
     expect(environmentImportViolation(unknownMetaLoader, graph, clientMethods)).toContain(
       "unresolved runtime import",
     );
+  });
+
+  it("rechecks imports when a previously clean source changes", () => {
+    const file = { path: "src/main.tsx", source: "import 'react';" };
+    expect(directMswViolation(file)).toBeNull();
+    file.source = "import 'msw';";
+    expect(directMswViolation(file)).toContain("MSW is allowed only");
   });
 
   it("allows direct MSW imports only in development mocks and rendered component tests", () => {

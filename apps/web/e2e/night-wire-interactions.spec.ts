@@ -171,15 +171,31 @@ test.describe("Night Wire v2 live interactive E2E journeys (real synthetic backe
 
         if (cell.riskBand !== currentBand) {
           const prevVersion = Number(await lede.getAttribute("data-briefing-version"));
+          const priorMandateId = await page
+            .locator(".nightwire-panel-mandate")
+            .getAttribute("data-mandate-id");
+          expect(priorMandateId).toBeTruthy();
           const patchResponsePromise = page.waitForResponse(
             (res) =>
-              res.url().endsWith(`/api/v1/rooms/${NIGHT_WIRE_ROOM_ID}/mandate`) &&
+              res.url() === `${liveSession.origin}/api/v1/rooms/${NIGHT_WIRE_ROOM_ID}/mandate` &&
               res.request().method() === "PATCH",
           );
           await riskSelect.selectOption(cell.riskBand);
           const patchResponse = await patchResponsePromise;
           expect(patchResponse.status()).toBe(200);
-          const patchJson = (await patchResponse.json()) as {
+          await expect(lede).toHaveAttribute("data-briefing-version", String(prevVersion + 1));
+
+          // Chromium can discard a no-store PATCH body before Playwright reads it.
+          // Once the UI has advanced, replay the exact keyed request for the stored result.
+          const request = patchResponse.request();
+          expect(request.postDataJSON().idempotency_key).toMatch(/\S/);
+          const replay = await context.request.patch(request.url(), {
+            headers: { Origin: liveSession.origin, "Content-Type": "application/json" },
+            data: request.postDataBuffer()!,
+            maxRedirects: 0,
+          });
+          expect(replay.status()).toBe(200);
+          const patchJson = (await replay.json()) as {
             changed: boolean;
             rebrief_status: string;
             superseded_artifact_id: string | null;
@@ -187,12 +203,9 @@ test.describe("Night Wire v2 live interactive E2E journeys (real synthetic backe
           };
           expect(patchJson.changed).toBe(true);
           expect(patchJson.rebrief_status).toBe("completed");
-          expect(patchJson.superseded_artifact_id).toBeTruthy();
+          expect(patchJson.superseded_artifact_id).toBe(priorMandateId);
           expect(patchJson.briefing_artifact_id).toBeTruthy();
-
-          await expect
-            .poll(async () => Number(await lede.getAttribute("data-briefing-version")))
-            .toBeGreaterThan(prevVersion);
+          expect(await lede.getAttribute("data-briefing-id")).toBe(patchJson.briefing_artifact_id);
           currentBand = cell.riskBand;
         }
 
@@ -381,7 +394,7 @@ test.describe("Night Wire v2 live interactive E2E journeys (real synthetic backe
         await vigilButton.click();
         await expect(vigilButton).toHaveAttribute("aria-pressed", "true");
         await expect(allButton).toHaveAttribute("aria-pressed", "false");
-        await expect(page.locator(".nightwire-wire-top-right")).toHaveText("Agent filter · VIGIL");
+        await expect(page.locator(".nightwire-wire-top .nightwire-micro")).toHaveText("Filter · VIGIL");
         await expect(page.locator(".nightwire-dispatch")).toHaveCount(1);
         await expect(page.locator(".nightwire-dispatch").first()).toHaveAttribute(
           "data-agent",
@@ -398,7 +411,7 @@ test.describe("Night Wire v2 live interactive E2E journeys (real synthetic backe
         await page.keyboard.press("Escape");
         await expect(allButton).toHaveAttribute("aria-pressed", "true");
         await expect(vigilButton).toHaveAttribute("aria-pressed", "false");
-        await expect(page.locator(".nightwire-wire-top-right")).toHaveText("Filter · All agents");
+        await expect(page.locator(".nightwire-wire-top .nightwire-micro")).toHaveCount(0);
         await expect(askInput).toHaveValue("Brief the desk on AAPL.");
 
         // Clicking an already-selected agent toggles back to ALL DISPATCHES.
@@ -422,8 +435,8 @@ test.describe("Night Wire v2 live interactive E2E journeys (real synthetic backe
         await expect(mentionPopover).toBeVisible();
         await mentionPopover.locator('[role="option"]').first().click();
         await expect(page.locator(".nightwire-mention-preview")).toBeVisible();
-        await expect(page.locator(".nightwire-mention-preview")).toContainText("RESPONDERS:");
-        await expect(page.locator(".nightwire-mention-preview")).toContainText("FILTER UNCHANGED");
+        await expect(page.locator(".nightwire-mention-preview")).toContainText("Replies from");
+        await expect(page.locator(".nightwire-mention-preview")).toContainText("Filter unchanged");
 
         await askInput.fill("@risk @macro How exposed am I to AAPL into the earnings print?");
         await page.keyboard.press("Enter");
@@ -513,14 +526,17 @@ test.describe("Night Wire v2 live interactive E2E journeys (real synthetic backe
 
         const scopeCard = page.locator('[data-nightwire-state="scope-sheet"]');
         await expect(scopeCard).toBeVisible();
-        await expect(scopeCard).toContainText("The desk is on it.");
-        await expect(scopeCard).toContainText("scope sheet · no market claims made · synthetic demo");
+        await expect(scopeCard).toContainText("This question is outside the demo");
+        await expect(scopeCard).toContainText("No market analysis was generated.");
+        await scopeCard.getByText("Available questions and specialist roles").click();
+        await expect(scopeCard.locator("details p")).toBeVisible();
+        await expect(scopeCard).toContainText(scopeJson.scope_explanation!);
         await expect(scopeCard).toContainText("AAPL");
         await expect(scopeCard).toContainText("NVDA");
         await expect(page.locator(".nightwire-dispatch")).toHaveCount(0);
 
         // Recover cleanly from scope sheet by picking an authored scenario chip.
-        await scopeCard.getByRole("button", { name: "Portfolio drift" }).click();
+        await page.getByRole("button", { name: "Portfolio drift" }).click();
         await expect(page.locator("main#night-wire-main")).toHaveAttribute(
           "data-workspace-state",
           "ready",

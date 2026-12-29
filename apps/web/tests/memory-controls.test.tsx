@@ -792,14 +792,19 @@ describe("useMemoryControls hook + MemoryPanel end-to-end workflows", () => {
 
     // 1. Active capture & recall policy clearly displayed
     const policyBanner = screen.getByTestId("memory-policy-banner");
-    expect(within(policyBanner).getByText(/Capture: Bot "Remember this\?" suggestions/i)).toBeTruthy();
-    expect(within(policyBanner).getByText(/Recall: Enabled/i)).toBeTruthy();
+    const capture = within(policyBanner).getByRole("combobox", { name: "Save memories in this room" });
+    expect((capture as HTMLSelectElement).value).toBe("suggest_only");
+    expect(within(capture).getByRole("option", { name: "Confirm bot suggestions" })).toBeTruthy();
+    const recall = within(policyBanner).getByRole("checkbox", { name: /Allow authorized memory recall/ });
+    expect((recall as HTMLInputElement).checked).toBe(true);
 
-    // 2. Visually distinct conversation history, 4-scope saved memory, and run_local context
+    // 2. The storage distinctions remain accessible without pushing down the list.
     const boundaries = screen.getByTestId("memory-context-boundaries");
-    expect(within(boundaries).getByText(/1 · Conversation history/i)).toBeTruthy();
-    expect(within(boundaries).getByText(/2 · Saved memory \(4 scopes\)/i)).toBeTruthy();
-    expect(within(boundaries).getByText(/3 · run_local context/i)).toBeTruthy();
+    fireEvent.click(within(boundaries).getByText("What gets saved?"));
+    expect(within(boundaries).getByText("Conversation history")).toBeTruthy();
+    expect(within(boundaries).getByText("Saved memory")).toBeTruthy();
+    expect(within(boundaries).getByText("Temporary working context")).toBeTruthy();
+    expect(within(boundaries).getByText(/discards its working notes/)).toBeTruthy();
 
     // 3. Bot "Remember this?" suggestion distinguished as inferred -> accept with scope override
     const suggestionCard = screen.getByTestId("memory-suggestion-sug_demo_01");
@@ -1164,7 +1169,7 @@ describe("App mounted privacy drawer, visual parity, and WCAG 2.2 AA", () => {
     // Open drawer via visible masthead PRIVACY button (zero off-screen hiding)
     const toggleBtn = screen.getByTestId("masthead-privacy-button");
     expect(toggleBtn.closest("header")).not.toBeNull();
-    expect(toggleBtn.textContent).toContain("PRIVACY");
+    expect(toggleBtn.textContent).toContain("Privacy");
     fireEvent.click(toggleBtn);
 
     const drawer = await screen.findByTestId("privacy-drawer");
@@ -1237,15 +1242,15 @@ describe("App mounted privacy drawer, visual parity, and WCAG 2.2 AA", () => {
     };
 
     const pairs: ReadonlyArray<readonly [string, string]> = [
-      ["--nw-bone", "--nw-panel-bg"],
-      ["--nw-bone", "--nw-card-bg"],
-      ["--nw-bone", "--nw-rail-bg"],
-      ["--nw-bone-2", "--nw-rail-bg"],
+      ["--nw-ink", "--nw-panel-bg"],
+      ["--nw-ink", "--nw-card-bg"],
+      ["--nw-ink", "--nw-rail-bg"],
+      ["--nw-copy", "--nw-rail-bg"],
       ["--nw-dim", "--nw-panel-bg"],
       ["--nw-dim", "--nw-card-bg"],
-      ["--nw-amber", "--nw-panel-bg"],
-      ["--nw-amber", "--nw-card-bg"],
-      ["--nw-masthead-ink", "--nw-amber"],
+      ["--nw-accent", "--nw-panel-bg"],
+      ["--nw-accent", "--nw-card-bg"],
+      ["--nw-action-ink", "--nw-accent"],
       ["--nw-positive-green", "--nw-rail-bg"],
       ["--nw-action-ink", "--nw-positive-green"],
       ["--nw-dissent-red", "--nw-rail-bg"],
@@ -1285,12 +1290,13 @@ describe("App mounted privacy drawer, visual parity, and WCAG 2.2 AA", () => {
 
     const memorySection = screen.getByTestId("memory-panel");
     const deletionSection = screen.getByTestId("deletion-status-panel");
-    expect(memorySection.style.maxWidth).toBe("100%");
-    expect(memorySection.style.minWidth).toBe("0px");
-    expect(memorySection.style.overflowWrap).toBe("anywhere");
-    expect(deletionSection.style.maxWidth).toBe("100%");
-    expect(deletionSection.style.minWidth).toBe("0px");
-    expect(deletionSection.style.overflowWrap).toBe("anywhere");
+    expect(memorySection.classList.contains("tq-privacy-section")).toBe(true);
+    expect(deletionSection.classList.contains("tq-privacy-section")).toBe(true);
+    const privacyCss = readFileSync(resolve(WEB_ROOT, "src/nightwire/privacy.css"), "utf8");
+    const sectionRule = privacyCss.match(/\.tq-privacy-section,[^{]+\{([^}]+)\}/)?.[1];
+    expect(sectionRule).toContain("max-width: 100%");
+    expect(sectionRule).toContain("min-width: 0");
+    expect(sectionRule).toContain("overflow-wrap: anywhere");
 
     // Zero inline animations or transitions (WCAG 2.3.3 reduced motion)
     for (const element of container.querySelectorAll<HTMLElement>("*")) {

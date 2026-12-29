@@ -1,5 +1,4 @@
-import "./fonts.css";
-import "./tokens.css";
+import "../styles/tokens.css";
 import "./desk-rail.css";
 import "./wire.css";
 import "./side-rail.css";
@@ -29,7 +28,9 @@ import {
   type MandateUpdatePatch,
   type MandateUpdateResultView,
 } from "./MandatePanel";
-import { Masthead } from "./Masthead";
+import { Masthead, type DeskPanel } from "./Masthead";
+import { BotIcon, OverviewIcon } from "../components/Icons";
+import { BotAvatar } from "../components/BotAvatar";
 import type {
   MandateUpdateRequest as ApiMandateUpdateRequest,
   RoomSnapshot as ApiRoomSnapshot,
@@ -336,6 +337,8 @@ export interface NightWireWorkspacePresentationProps {
   readonly cancelConflictByRunId?: Readonly<Record<string, BadgeCancelConflictNotice>>;
   readonly onCancelRun?: (runId: string, expectedRevision?: number) => Promise<unknown> | void;
   readonly onRefreshRuntimeState?: () => Promise<unknown> | void;
+  readonly mobilePanel: DeskPanel;
+  readonly onChangePanel: (panel: DeskPanel) => void;
   readonly sideTabsId: string;
   readonly sideTab: "brief" | "bot_spec";
   readonly inspectedBotPrincipalId: string | null;
@@ -374,10 +377,9 @@ export interface NightWireWorkspacePresentationProps {
   readonly onSelectAgent: (principalId: string | null) => void;
   readonly onClearFilter: () => void;
   readonly onSelectBriefing: (artifactId: string) => void;
-  readonly onBookSelectSymbol: (prompt: string) => void;
+  readonly onPrefillDraft: (prompt: string) => void;
   readonly onAskDraftChange: (nextValue: string) => void;
   readonly onAskSubmit: (payload: AskZoneSubmitPayload) => Promise<boolean>;
-  readonly onScopeStarterSelect: (starter: WireStarterPrompt) => void;
   readonly onRetryFailedSubmission: () => void;
   readonly onDismissThreadError: () => void;
   readonly onUpdateMandate: (patch: MandateUpdatePatch) => Promise<MandateUpdateResultView>;
@@ -664,6 +666,8 @@ export function NightWireWorkspacePresentation({
   cancelConflictByRunId,
   onCancelRun,
   onRefreshRuntimeState,
+  mobilePanel,
+  onChangePanel,
   sideTabsId,
   sideTab,
   inspectedBotPrincipalId,
@@ -702,10 +706,9 @@ export function NightWireWorkspacePresentation({
   onSelectAgent,
   onClearFilter,
   onSelectBriefing,
-  onBookSelectSymbol,
+  onPrefillDraft,
   onAskDraftChange,
   onAskSubmit,
-  onScopeStarterSelect,
   onRetryFailedSubmission,
   onDismissThreadError,
   onUpdateMandate,
@@ -963,18 +966,40 @@ export function NightWireWorkspacePresentation({
   };
 
   return (
-    <div className="nightwire-app" data-theme="night-wire">
-      <a className="nightwire-skip-link" href="#night-wire-main" onClick={onSkipToWire}>
+    <div
+      className="nightwire-app"
+      data-theme="night-wire"
+      data-mobile-panel={mobilePanel}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && mobilePanel !== "wire" && !event.defaultPrevented && !privacyTrigger?.open) {
+          event.preventDefault();
+          onChangePanel("wire");
+        }
+      }}
+    >
+      <a className="nightwire-skip-link" href="#night-wire-main" onClick={() => mobilePanel !== "wire" ? onChangePanel("wire") : onSkipToWire()}>
         Skip to the wire
       </a>
 
       <Masthead
         productName={productName}
-        sessionId={sessionHandle}
-        openedAt={openedAt}
         mode={mode}
         privacyTrigger={privacyTrigger}
-      />
+        panel={mobilePanel}
+        onChangePanel={onChangePanel}
+      >
+          <WireTopBar
+            roomName={snapshot?.room.title || rooms?.find((room) => room.room_id === roomId)?.title || "Night Wire"}
+            pinnedVersion={briefingVersions.find((item) => item.artifact_id === primaryPin?.target_id)?.version}
+            activeFilterLabel={activeFilterLabel}
+            pinnedLabel={
+              activeBriefing && !resolvedThreadError && !isIdleDesk && !isUnsupportedScope
+                ? pinnedLabel
+                : null
+            }
+            onJumpToPinned={onJumpToPinned}
+          />
+      </Masthead>
 
       {showAssetNotice ? (
         <section
@@ -983,11 +1008,9 @@ export function NightWireWorkspacePresentation({
           aria-label="Shell asset notice"
           data-asset-status="degraded"
         >
-          <span className="nightwire-problem-title">Asset fallback</span>
+          <span className="nightwire-problem-title">Some styles couldn’t load</span>
           <span className="nightwire-problem-detail">
-            Fallback shell styling or typography is active because the following assets failed to
-            load: {assetFailures.map((failure) => failure.name).join(", ")}. The reading surface
-            remains usable.
+            Using substitutes for {assetFailures.map((failure) => failure.name).join(", ")}.
           </span>{" "}
           <button
             type="button"
@@ -1012,7 +1035,10 @@ export function NightWireWorkspacePresentation({
           loading={isFirstPaintLoading}
           rooms={rooms}
           activeRoomId={roomId}
-          onSelectRoom={onSelectRoom}
+          onSelectRoom={onSelectRoom && ((selectedRoomId) => {
+            if (mobilePanel === "desk") onChangePanel("wire");
+            onSelectRoom(selectedRoomId);
+          })}
           onOpenCreateRoom={onOpenCreateRoom}
           onInspectBotSpec={hasSideInspectorTabs ? onInspectBotSpec : undefined}
           inspectedBotPrincipalId={inspectedBotPrincipalId}
@@ -1028,17 +1054,6 @@ export function NightWireWorkspacePresentation({
           data-workspace-state={workspaceStateAttr}
           data-room-id={roomId ?? undefined}
         >
-          <WireTopBar
-            threadId={sessionHandle}
-            activeFilterLabel={activeFilterLabel}
-            pinnedLabel={
-              activeBriefing && !resolvedThreadError && !isIdleDesk && !isUnsupportedScope
-                ? pinnedLabel
-                : null
-            }
-            onJumpToPinned={onJumpToPinned}
-          />
-
           <div
             className="nightwire-sr-only"
             role="status"
@@ -1052,6 +1067,7 @@ export function NightWireWorkspacePresentation({
           <div
             ref={onWireScrollElement}
             className="nightwire-wire-scroll"
+            tabIndex={isUnsupportedScope ? 0 : undefined}
             onScroll={onWireScroll}
           >
             {isFirstPaintLoading ? (
@@ -1072,6 +1088,8 @@ export function NightWireWorkspacePresentation({
                 {displayedQuestion && !isIdleDesk ? (
                   <QuestionBlock
                     question={displayedQuestion}
+                    author={pendingQuestion || (latestMessage && latestMessage.author.principal_id === desk.session?.principal.principal_id)
+                      ? "You" : latestMessage?.author.display_name}
                     filedAt={
                       isUnsupportedScope
                         ? scopeFiledAt
@@ -1098,12 +1116,7 @@ export function NightWireWorkspacePresentation({
                 ) : isUnsupportedScope ? (
                   <ScopeSheetCard
                     scopeExplanation={scopeExplanationText}
-                    filedAt={scopeFiledAt}
-                    chiefName={chiefName}
-                    chiefRole={chiefRole}
-                    starters={snapshot?.starters ?? []}
-                    onSelectStarter={onScopeStarterSelect}
-                    isSubmitting={desk.isSubmitting || retryingSubmission}
+                    hasStarters={Boolean(snapshot?.starters?.length)}
                   />
                 ) : isConvening && !activeBriefing ? (
                   <ConveningState
@@ -1112,7 +1125,10 @@ export function NightWireWorkspacePresentation({
                     steps={snapshot?.filing?.steps ?? []}
                   />
                 ) : isIdleDesk ? (
-                  <IdleDeskState />
+                  <IdleDeskState
+                    onDraftExample={snapshot?.synthetic && !snapshot.starters?.length && !askDraft
+                      ? onPrefillDraft : undefined}
+                  />
                 ) : (
                   <>
                     <BriefingHistoryBar
@@ -1196,7 +1212,8 @@ export function NightWireWorkspacePresentation({
 
         <aside
           className="nightwire-side"
-          aria-label="Mandate, book and ledger"
+          aria-label="Mandate, portfolio and sources"
+          tabIndex={-1}
           aria-busy={isFirstPaintLoading || undefined}
         >
           {hasSideInspectorTabs ? (
@@ -1213,7 +1230,7 @@ export function NightWireWorkspacePresentation({
                 onClick={() => onSelectSideTab("brief")}
                 onKeyDown={handleSideTabKeyDown}
               >
-                BRIEF
+                <OverviewIcon /> Brief
               </button>
               <button
                 id={`${sideTabsId}-tab-bot_spec`}
@@ -1227,7 +1244,7 @@ export function NightWireWorkspacePresentation({
                 onClick={() => onSelectSideTab("bot_spec")}
                 onKeyDown={handleSideTabKeyDown}
               >
-                BOT SPEC
+                <BotIcon size={16} /> Bot details
               </button>
             </div>
           ) : null}
@@ -1267,7 +1284,7 @@ export function NightWireWorkspacePresentation({
                 {effectivePanelErrors.book ? (
                   <PanelErrorCard
                     panelKey="book"
-                    panelName="The book"
+                    panelName="Portfolio"
                     problem={effectivePanelErrors.book}
                     onRetry={() => onRetryPanel("book")}
                     retrying={Boolean(effectiveRetryingPanels.book)}
@@ -1275,7 +1292,7 @@ export function NightWireWorkspacePresentation({
                 ) : (
                   <BookPanel
                     book={desk.currentBook}
-                    onSelectSymbol={onBookSelectSymbol}
+                    onSelectSymbol={onPrefillDraft}
                     isLoading={isFirstPaintLoading}
                   />
                 )}
@@ -1283,7 +1300,7 @@ export function NightWireWorkspacePresentation({
                 {effectivePanelErrors.ledger ? (
                   <PanelErrorCard
                     panelKey="ledger"
-                    panelName="Ledger"
+                    panelName="Sources"
                     problem={effectivePanelErrors.ledger}
                     onRetry={() => onRetryPanel("ledger")}
                     retrying={Boolean(effectiveRetryingPanels.ledger)}
@@ -1312,22 +1329,21 @@ export function NightWireWorkspacePresentation({
                   aria-label="Bot capability specification"
                   data-testid="nightwire-bot-spec-panel"
                 >
-                  <div className="nightwire-panel-head">
-                    <h2 className="nightwire-micro nightwire-panel-title">BOT SPEC</h2>
-                    <span className="nightwire-micro">
-                      {(bots ?? []).length} {(bots ?? []).length === 1 ? "BOT" : "BOTS"}
-                    </span>
-                  </div>
+                  {!inspectedBotPrincipalId && (
+                    <div className="nightwire-panel-head">
+                      <h2 className="nightwire-micro nightwire-panel-title">Desk bots</h2>
+                      <span className="nightwire-micro">{bots?.length ?? 0}</span>
+                    </div>
+                  )}
                   {(() => {
                     const availableBots = bots ?? [];
-                    const focusedBots = inspectedBotPrincipalId
+                    const displayBots = inspectedBotPrincipalId
                       ? availableBots.filter(
                           (bot) =>
                             bot.principal_id === inspectedBotPrincipalId ||
                             bot.bot_id === inspectedBotPrincipalId,
                         )
                       : availableBots;
-                    const displayBots = focusedBots;
 
                     if (displayBots.length === 0) {
                       const matchedParticipant = inspectedBotPrincipalId
@@ -1335,28 +1351,19 @@ export function NightWireWorkspacePresentation({
                             (participant) => participant.principal_id === inspectedBotPrincipalId,
                           ) ?? null
                         : null;
+                      const name = matchedParticipant?.callsign?.trim() || matchedParticipant?.display_name;
                       return (
-                        <div className="nightwire-spec-card">
-                          <dl className="nightwire-spec-dl">
-                            <dt>BOT</dt>
-                            <dd>
-                              {matchedParticipant
-                                ? (matchedParticipant.callsign?.trim() ||
-                                    matchedParticipant.display_name)
-                                : "All desk bots"}
-                            </dd>
-                            {matchedParticipant?.specialty ? (
-                              <>
-                                <dt>ROLE</dt>
-                                <dd>{matchedParticipant.specialty}</dd>
-                              </>
-                            ) : null}
-                            <dt>STATUS</dt>
-                            <dd>
-                              Runtime capability specifications will appear once loaded from the
-                              authorized runtime registry.
-                            </dd>
-                          </dl>
+                        <div className="tq-bot-permissions">
+                          {matchedParticipant && name && (
+                            <header>
+                              <BotAvatar principalId={matchedParticipant.principal_id} displayName={name} size={54} />
+                              <div>
+                                <h3>{name}</h3>
+                                {matchedParticipant.specialty}
+                              </div>
+                            </header>
+                          )}
+                          <p>Bot settings and room permissions aren’t available for this selection.</p>
                         </div>
                       );
                     }
@@ -1467,6 +1474,7 @@ export function NightWireWorkspaceView({
     Readonly<Record<string, boolean>>
   >({});
   const [showNewReplyPill, setShowNewReplyPill] = useState(false);
+  const [mobilePanel, setMobilePanel] = useState<DeskPanel>("wire");
   const [sideTab, setSideTab] = useState<"brief" | "bot_spec">("brief");
   const [inspectedBotPrincipalId, setInspectedBotPrincipalId] = useState<string | null>(null);
   const [askDraft, setAskDraft] = useState("");
@@ -1564,6 +1572,7 @@ export function NightWireWorkspaceView({
     setShowNewReplyPill(false);
     isNearBottomRef.current = true;
     previousContributionCountRef.current = null;
+    setMobilePanel("wire");
     setSideTab("brief");
     setInspectedBotPrincipalId(null);
     setAskDraft("");
@@ -1696,7 +1705,7 @@ export function NightWireWorkspaceView({
         : null;
     if (visibleUnsupportedId !== null && previousUnsupportedIdRef.current !== visibleUnsupportedId) {
       enqueueAnnouncement(
-        "Question is outside authored synthetic scenarios; showing scope sheet.",
+        "This question is outside the demo. Your draft is still available.",
       );
     }
     previousUnsupportedIdRef.current = visibleUnsupportedId;
@@ -1842,6 +1851,21 @@ export function NightWireWorkspaceView({
     askInputRef.current = element;
   };
 
+  const changePanel = (panel: DeskPanel) => {
+    setMobilePanel(panel);
+    requestAnimationFrame(() => {
+      if (panel === "wire") {
+        mainRef.current?.focus();
+        return;
+      }
+      const region = mainRef.current?.parentElement?.querySelector<HTMLElement>(
+        panel === "side" ? ".nightwire-side" : ".nightwire-desk",
+      );
+      const selectedTab = region?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+      (selectedTab ?? region)?.focus();
+    });
+  };
+
   const handleSkipToWire = () => {
     mainRef.current?.focus();
   };
@@ -1851,6 +1875,7 @@ export function NightWireWorkspaceView({
   };
 
   const handleSelectAgent = (principalId: string | null) => {
+    if (mobilePanel === "desk") changePanel("wire");
     activeAgentFilterRef.current = principalId;
     setSelectedAgentId(principalId);
     if (principalId === null) {
@@ -1888,12 +1913,17 @@ export function NightWireWorkspaceView({
     }
   };
 
-  const handleBookSelectSymbol = (prompt: string) => {
+  const handlePrefillDraft = (prompt: string) => {
     latestAskDraftRef.current = prompt;
     pendingRetrySubmissionRef.current = null;
     pendingConflictRefreshRef.current = null;
     setAskDraft(prompt);
-    askInputRef.current?.focus();
+    if (mobilePanel === "side") {
+      setMobilePanel("wire");
+      requestAnimationFrame(() => askInputRef.current?.focus());
+    } else {
+      askInputRef.current?.focus();
+    }
   };
 
   const handleAskDraftChange = (nextValue: string) => {
@@ -2003,12 +2033,6 @@ export function NightWireWorkspaceView({
       latestRevisionRef.current,
     );
     return executeSubmission(request);
-  };
-
-  const handleScopeStarterSelect = (starter: WireStarterPrompt) => {
-    void handleAskSubmit(
-      buildAskSubmitPayload(starter.prompt, starter.starter_id, desk.snapshot?.participants ?? []),
-    );
   };
 
   const handleRetryFailedSubmission = () => {
@@ -2245,6 +2269,10 @@ export function NightWireWorkspaceView({
   const handleInspectBotSpec = (principalId: string) => {
     setInspectedBotPrincipalId(principalId);
     setSideTab("bot_spec");
+    if (mobilePanel === "desk") {
+      setMobilePanel("side");
+      requestAnimationFrame(() => sideTabRefs.current.bot_spec?.focus());
+    }
   };
 
   const handleSideTabButtonRef = (
@@ -2273,6 +2301,8 @@ export function NightWireWorkspaceView({
       cancelConflictByRunId={cancelConflictByRunId}
       onCancelRun={onCancelRun}
       onRefreshRuntimeState={onRefreshRuntimeState}
+      mobilePanel={mobilePanel}
+      onChangePanel={changePanel}
       sideTabsId={sideTabsId}
       sideTab={sideTab}
       inspectedBotPrincipalId={inspectedBotPrincipalId}
@@ -2311,10 +2341,9 @@ export function NightWireWorkspaceView({
       onSelectAgent={handleSelectAgent}
       onClearFilter={handleClearFilter}
       onSelectBriefing={handleSelectBriefing}
-      onBookSelectSymbol={handleBookSelectSymbol}
+      onPrefillDraft={handlePrefillDraft}
       onAskDraftChange={handleAskDraftChange}
       onAskSubmit={handleAskSubmit}
-      onScopeStarterSelect={handleScopeStarterSelect}
       onRetryFailedSubmission={handleRetryFailedSubmission}
       onDismissThreadError={handleDismissThreadError}
       onUpdateMandate={handleUpdateMandate}

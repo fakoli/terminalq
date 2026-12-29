@@ -1,15 +1,15 @@
+import { ModalFrame } from "./ModalFrame";
 import { useEffect, useId, useState } from "react";
-import type { FormEvent } from "react";
+import type { FormEvent, KeyboardEvent } from "react";
 
 import { BotAvatar, type BotCharacterId } from "./BotAvatar";
 import {
   CloseIcon,
   GlobeIcon,
-  HeartbeatIcon,
-  PlugIcon,
-  SettingsGearIcon,
-  SparklesIcon,
-  WrenchIcon,
+  ClockIcon,
+  LockIcon,
+  ChevronIcon,
+  PlusIcon,
 } from "./Icons";
 import type {
   BotAttributes,
@@ -63,6 +63,12 @@ export interface BotCharacterSheetModalProps {
 }
 
 type SheetTab = "identity" | "internet" | "loadout" | "plugins" | "heartbeat" | "catalog";
+
+const WEBSITE_RULES = {
+  allowlist: "Selected sites only",
+  denylist: "Block selected sites",
+  unrestricted: "All public sites",
+} as const;
 
 interface ArchetypePreset {
   readonly id: string;
@@ -198,32 +204,58 @@ const HEARTBEAT_INTERVAL_PRESETS: readonly { readonly label: string; readonly se
   { label: "4h", seconds: 14400 },
 ];
 
+function moveChoice(event: KeyboardEvent<HTMLElement>) {
+  const choices = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"));
+  const current = choices.indexOf(event.target as HTMLButtonElement);
+  if (current < 0) return;
+  let next = current;
+  switch (event.key) {
+    case "Home": next = 0; break;
+    case "End": next = choices.length - 1; break;
+    case "ArrowLeft":
+    case "ArrowUp": next = (current + choices.length - 1) % choices.length; break;
+    case "ArrowRight":
+    case "ArrowDown": next = (current + 1) % choices.length; break;
+    default: return;
+  }
+  event.preventDefault();
+  choices[next]?.focus();
+  choices[next]?.click();
+}
+
+const ATTRIBUTES = [
+  ["rigor", "Rigor"],
+  ["depth", "Analytical depth"],
+  ["skepticism", "Skepticism"],
+  ["tool_initiative", "Tool initiative"],
+] as const;
+
 function describeAttribute(key: keyof BotAttributes, value: number): string {
   switch (key) {
     case "rigor":
       return value >= 80
-        ? "Strict verification — cites sources & refuses guesswork"
+        ? "Cites sources and refuses guesswork."
         : value >= 45
-          ? "Balanced precision — flags estimates cleanly"
-          : "Fluid brainstorming — fast, conversational framing";
+          ? "Flags estimates and explains uncertainty."
+          : "Explores ideas conversationally.";
     case "depth":
       return value >= 80
-        ? "Deep brief — multi-factor analysis & second-order effects"
+        ? "Examines multiple factors and indirect effects."
         : value >= 45
-          ? "Focused — clear reasoning with key catalysts"
-          : "Concise — short, punchy bottom-line answers";
+          ? "Focuses on the key catalysts."
+          : "Starts with the bottom line.";
     case "skepticism":
       return value >= 80
-        ? "Contrarian — stress-tests assumptions & tail risks"
+        ? "Stress-tests assumptions and tail risks."
         : value >= 45
-          ? "Balanced — weighs upside alongside key risks"
-          : "Constructive — synthesizes consensus & next steps";
+          ? "Weighs potential gains against risks."
+          : "Looks for agreement and next steps.";
     case "tool_initiative":
       return value >= 75
-        ? "Proactive — verifies live facts/web/MCPs automatically"
+        ? "Uses permitted tools to verify facts automatically."
         : value >= 40
-          ? "Selective — runs tools when live data adds value"
-          : "Manual — only runs tools when explicitly asked";
+          ? "Runs tools when live data adds value."
+          : "Uses tools only when asked.";
   }
 }
 
@@ -265,6 +297,22 @@ function computeEffectiveSummary(
   };
 }
 
+function CatalogDeleteAction({ name, disabled, onDelete }: {
+  readonly name: string;
+  readonly disabled: boolean;
+  readonly onDelete: () => void;
+}) {
+  return (
+    <details className="tq-catalog-delete">
+      <summary>Delete<span className="nw-sr-only"> {name}</span></summary>
+      <p>Remove {name} from the catalog now? Canceling bot edits won’t restore it.</p>
+      <button type="button" className="tq-button" disabled={disabled} onClick={onDelete}>
+        Delete from catalog
+      </button>
+    </details>
+  );
+}
+
 export interface BotCharacterSheetModalViewProps {
   readonly open: boolean;
   readonly titleId: string;
@@ -278,6 +326,8 @@ export interface BotCharacterSheetModalViewProps {
   readonly visibleError: string | null;
   readonly statusNote: string | null;
   readonly activeTab: SheetTab;
+  readonly previewExpanded: boolean;
+  readonly onTogglePreview: () => void;
   readonly displayName: string;
   readonly role: string;
   readonly modelId: string;
@@ -400,6 +450,8 @@ export function BotCharacterSheetModalView({
   visibleError,
   statusNote,
   activeTab,
+  previewExpanded,
+  onTogglePreview,
   displayName,
   role,
   modelId,
@@ -507,29 +559,21 @@ export function BotCharacterSheetModalView({
   }
 
   return (
-    <div
-      className="tq-modal-backdrop"
-      role="presentation"
-      data-testid="bot-character-sheet-backdrop"
-      onClick={(event) => {
-        if (event.target === event.currentTarget && !submitting) {
-          onClose();
-        }
-      }}
+    <ModalFrame
+      titleId={titleId}
+      backdropId="bot-character-sheet-backdrop"
+      onDismiss={submitting ? undefined : onClose}
+      dismissOnBackdrop
     >
       <div
         className="tq-modal tq-rpg-sheet-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
         data-testid="bot-character-sheet-modal"
       >
         <div className="tq-modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-            <SettingsGearIcon size={16} />
             <h2 id={titleId} className="tq-modal-title">
               {mode === "create"
-                ? "Bot Character Creator"
+                ? "Create bot"
                 : `Configure ${displayName || initialBot?.display_name || "Bot"}`}
             </h2>
             {mode === "edit" && initialBot ? (
@@ -539,17 +583,17 @@ export function BotCharacterSheetModalView({
           <button
             type="button"
             className="tq-icon-btn"
-            aria-label="Close bot character sheet"
+            aria-label="Close bot settings"
             title="Close"
             disabled={submitting}
             onClick={onClose}
           >
-            <CloseIcon size={14} />
+            <CloseIcon size={20} />
           </button>
         </div>
 
         {loadingInitial ? (
-          <div className="tq-rpg-loading">Loading bot character sheet…</div>
+          <div className="tq-rpg-loading">Loading bot settings…</div>
         ) : (
           <form
             className="tq-rpg-sheet-form"
@@ -559,115 +603,123 @@ export function BotCharacterSheetModalView({
             }}
           >
             <div className="tq-rpg-layout">
-              <aside className="tq-rpg-character-card" aria-label="Character preview">
+              <aside className="tq-rpg-character-card" aria-label="Bot profile">
                 <div className="tq-rpg-portrait-frame">
-                  <BotAvatar characterId={avatarCharacter} displayName={displayName || "Bot"} size={92} />
+                  <BotAvatar characterId={avatarCharacter} displayName={displayName || "Bot"} size={62} />
                   <div className="tq-rpg-portrait-meta">
-                    <span className="tq-rpg-eyebrow">CHARACTER SHEET</span>
                     <strong className="tq-rpg-char-name">
-                      {displayName.trim() || "Unnamed Bot"}
+                      {displayName.trim() || "New bot"}
                     </strong>
                     <span className="tq-rpg-char-role">
-                      {role.trim() || "Choose an archetype or set role"}
+                      {role.trim() || "Choose a role preset or enter a role"}
                     </span>
                   </div>
                 </div>
 
-                <div className="tq-rpg-avatar-row" role="radiogroup" aria-label="Character portrait">
-                  {CHARACTER_CHOICES.map((char) => {
-                    const selected = avatarCharacter === char.id;
-                    return (
-                      <button
-                        key={char.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={selected}
-                        className={`tq-rpg-avatar-chip${selected ? " is-selected" : ""}`}
-                        data-character-option={char.id}
-                        title={char.label}
-                        onClick={() => onAvatarCharacterChange(char.id)}
-                      >
-                        <BotAvatar characterId={char.id} size={28} />
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="tq-rpg-stat-block" data-testid="rpg-stat-summary">
-                  <div className="tq-rpg-stat-head">
-                    <span className="tq-rpg-eyebrow">ATTRIBUTES</span>
-                    <span className="tq-rpg-points-badge">{effectiveSummary.totalPoints} PTS</span>
+                <button
+                  type="button"
+                  className="tq-profile-toggle"
+                  aria-controls={`${titleId}-profile`}
+                  aria-expanded={previewExpanded}
+                  onClick={onTogglePreview}
+                >
+                  Portrait, attributes and presets <ChevronIcon direction={previewExpanded ? "up" : "down"} />
+                </button>
+                <div className="tq-profile-details" id={`${titleId}-profile`} data-expanded={previewExpanded}>
+                  <div className="tq-rpg-avatar-row" role="radiogroup" aria-label="Bot portrait" onKeyDown={moveChoice}>
+                    {CHARACTER_CHOICES.map((char) => {
+                      const selected = avatarCharacter === char.id;
+                      return (
+                        <button
+                          key={char.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          aria-label={char.label}
+                          tabIndex={selected ? 0 : -1}
+                          className={`tq-rpg-avatar-chip${selected ? " is-selected" : ""}`}
+                          data-character-option={char.id}
+                          title={char.label}
+                          onClick={() => onAvatarCharacterChange(char.id)}
+                        >
+                          <BotAvatar characterId={char.id} size={33} style={{ borderRadius: "5px" }} />
+                        </button>
+                      );
+                    })}
                   </div>
-                  {(
-                    [
-                      ["RIG", "Rigor", attributes.rigor],
-                      ["DEP", "Depth", attributes.depth],
-                      ["SKP", "Skepticism", attributes.skepticism],
-                      ["TOL", "Tool Init", attributes.tool_initiative],
-                    ] as const
-                  ).map(([code, label, val]) => (
-                    <div key={code} className="tq-rpg-stat-meter" title={`${label}: ${val}/100`}>
-                      <span className="tq-rpg-stat-code">{code}</span>
-                      <div className="tq-rpg-stat-track" aria-hidden="true">
-                        <div className="tq-rpg-stat-fill" style={{ width: `${val}%` }} />
-                      </div>
-                      <span className="tq-rpg-stat-val">{val}</span>
+
+                  <div className="tq-rpg-stat-block" data-testid="rpg-stat-summary">
+                    <div className="tq-rpg-stat-head">
+                      <span className="tq-rpg-eyebrow">Attributes</span>
+                      <span className="tq-rpg-points-badge">{effectiveSummary.totalPoints} points</span>
                     </div>
-                  ))}
-                </div>
-
-                <div className="tq-rpg-loadout-summary">
-                  <div className={`tq-rpg-status-chip${internetEnabled ? " is-on" : ""}`}>
-                    <GlobeIcon size={12} />
-                    <span>
-                      {internetEnabled
-                        ? `WEB ON · ${egressMode.toUpperCase()}`
-                        : "LOCAL ONLY (NO WEB)"}
-                    </span>
-                  </div>
-                  <div className={`tq-rpg-status-chip${heartbeatEnabled ? " is-heartbeat" : ""}`}>
-                    <HeartbeatIcon size={12} />
-                    <span>
-                      {heartbeatEnabled
-                        ? `HEARTBEAT · ${formatIntervalLabel(heartbeatInterval)}`
-                        : "HEARTBEAT OFF"}
-                    </span>
-                  </div>
-                  <div className="tq-rpg-counts-grid">
-                    <span>{effectiveSummary.toolCount} tools</span>
-                    <span>{effectiveSummary.skillCount} skills</span>
-                    <span>{effectiveSummary.pluginCount} plugins</span>
-                    <span>{effectiveSummary.mcpCount} MCPs</span>
-                  </div>
-                </div>
-
-                <div className="tq-rpg-archetypes">
-                  <span className="tq-rpg-eyebrow">CLASS PRESETS</span>
-                  <div className="tq-rpg-archetype-grid">
-                    {ARCHETYPE_PRESETS.map((preset) => (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        className="tq-rpg-archetype-btn"
-                        data-testid={`archetype-${preset.id}`}
-                        onClick={() => onApplyArchetype(preset)}
-                      >
-                        {preset.label}
-                      </button>
+                    {ATTRIBUTES.map(([key, label]) => (
+                      <div key={key} className="tq-rpg-stat-meter">
+                        <span>{label}</span>
+                        <div className="tq-rpg-stat-track" aria-hidden="true">
+                          <div className="tq-rpg-stat-fill" style={{ width: `${attributes[key]}%` }} />
+                        </div>
+                        <span>{attributes[key]}</span>
+                      </div>
                     ))}
+                  </div>
+
+                  <div className="tq-rpg-loadout-summary">
+                    <div className={`tq-rpg-status-chip${internetEnabled ? " is-on" : ""}`}>
+                      {internetEnabled ? <GlobeIcon /> : <LockIcon />}
+                      <span>
+                        {internetEnabled
+                          ? WEBSITE_RULES[egressMode]
+                          : "Local only, no web access"}
+                      </span>
+                    </div>
+                    <div className={`tq-rpg-status-chip${heartbeatEnabled ? " is-heartbeat" : ""}`}>
+                      <ClockIcon />
+                      <span>
+                        {heartbeatEnabled
+                          ? `Scheduled checks · ${formatIntervalLabel(heartbeatInterval)} · ${heartbeatStatus}`
+                          : "Scheduled checks off"}
+                      </span>
+                    </div>
+                    <div className="tq-rpg-counts-grid">
+                      {effectiveSummary.toolCount} {effectiveSummary.toolCount === 1 ? "tool" : "tools"},{" "}
+                      {effectiveSummary.skillCount} {effectiveSummary.skillCount === 1 ? "skill" : "skills"},{" "}
+                      {effectiveSummary.pluginCount} {effectiveSummary.pluginCount === 1 ? "plugin" : "plugins"},{" "}
+                      {effectiveSummary.mcpCount} MCP {effectiveSummary.mcpCount === 1 ? "server" : "servers"}
+                    </div>
+                  </div>
+
+                  <div className="tq-rpg-archetypes">
+                    <span className="tq-rpg-eyebrow">Role presets</span>
+                    <p className="tq-rpg-muted">
+                      Replaces the draft’s profile, instructions, tools, access and schedule.
+                    </p>
+                    <div className="tq-rpg-archetype-grid">
+                      {ARCHETYPE_PRESETS.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          className="tq-rpg-archetype-btn"
+                          data-testid={`archetype-${preset.id}`}
+                          onClick={() => onApplyArchetype(preset)}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
               </aside>
 
               <div className="tq-rpg-config-pane">
-                <div className="tq-rpg-tabs" role="tablist" aria-label="Bot configuration sections">
+                <div className="tq-rpg-tabs" role="tablist" aria-label="Bot configuration sections" onKeyDown={moveChoice}>
                   {(
                     [
-                      ["identity", "Identity & Prompt"],
-                      ["internet", "Internet & Egress"],
-                      ["loadout", `Tools & Skills (${effectiveSummary.toolCount + effectiveSummary.skillCount})`],
-                      ["plugins", `Plugins & MCPs (${effectiveSummary.pluginCount + effectiveSummary.mcpCount})`],
-                      ["heartbeat", `Heartbeat${heartbeatEnabled ? " ♥" : ""}`],
+                      ["identity", "Profile"],
+                      ["internet", "Internet"],
+                      ["loadout", `Tools & skills (${effectiveSummary.toolCount + effectiveSummary.skillCount})`],
+                      ["plugins", `Plugins & MCP (${effectiveSummary.pluginCount + effectiveSummary.mcpCount})`],
+                      ["heartbeat", "Schedule"],
                       ["catalog", "Catalog"],
                     ] as const
                   ).map(([tabId, label]) => (
@@ -676,6 +728,9 @@ export function BotCharacterSheetModalView({
                       type="button"
                       role="tab"
                       aria-selected={activeTab === tabId}
+                      id={`${titleId}-tab-${tabId}`}
+                      aria-controls={`${titleId}-panel`}
+                      tabIndex={activeTab === tabId ? 0 : -1}
                       data-testid={`sheet-tab-${tabId}`}
                       className={`tq-rpg-tab${activeTab === tabId ? " is-active" : ""}`}
                       onClick={() => onSelectTab(tabId)}
@@ -696,12 +751,18 @@ export function BotCharacterSheetModalView({
                   </div>
                 ) : null}
 
-                <div className="tq-rpg-tab-body">
+                <div
+                  className="tq-rpg-tab-body"
+                  role="tabpanel"
+                  id={`${titleId}-panel`}
+                  aria-labelledby={`${titleId}-tab-${activeTab}`}
+                  key={activeTab}
+                >
                   {activeTab === "identity" ? (
                     <div className="tq-rpg-section">
-                      <div className="tq-rpg-two-col">
+                      <div className="tq-rpg-two-col tq-rpg-identity-fields">
                         <label className="tq-form-field">
-                          <span>Bot Name</span>
+                          <span>Name</span>
                           <input
                             type="text"
                             data-testid="sheet-bot-name"
@@ -713,7 +774,7 @@ export function BotCharacterSheetModalView({
                           />
                         </label>
                         <label className="tq-form-field">
-                          <span>Role / Class Title</span>
+                          <span>Role</span>
                           <input
                             type="text"
                             data-testid="sheet-bot-role"
@@ -727,21 +788,15 @@ export function BotCharacterSheetModalView({
                       </div>
 
                       <div className="tq-rpg-sliders-grid">
-                        {(
-                          [
-                            ["rigor", "Rigor & Grounding"],
-                            ["depth", "Analytical Depth"],
-                            ["skepticism", "Skepticism & Dissent"],
-                            ["tool_initiative", "Tool Initiative"],
-                          ] as const
-                        ).map(([key, label]) => (
+                        {ATTRIBUTES.map(([key, label]) => (
                           <label key={key} className="tq-rpg-slider-card">
                             <div className="tq-rpg-slider-head">
                               <span>{label}</span>
-                              <strong>{attributes[key]}/100</strong>
+                              <span><strong>{attributes[key]}</strong> / 100</span>
                             </div>
                             <input
                               type="range"
+                              aria-label={label}
                               min={0}
                               max={100}
                               step={1}
@@ -758,9 +813,9 @@ export function BotCharacterSheetModalView({
                       </div>
 
                       <label className="tq-form-field">
-                        <span>System Prompt ({instructions.length}/16000)</span>
+                        <span>Instructions <small>{instructions.length} / 16000</small></span>
                         <textarea
-                          rows={6}
+                          rows={3}
                           data-testid="sheet-system-prompt"
                           className="tq-rpg-prompt-textarea"
                           value={instructions}
@@ -773,7 +828,7 @@ export function BotCharacterSheetModalView({
 
                       <div className="tq-rpg-two-col">
                         <label className="tq-form-field">
-                          <span>Local Model ID</span>
+                          <span>Local model</span>
                           <input
                             type="text"
                             data-testid="sheet-model-id"
@@ -810,22 +865,22 @@ export function BotCharacterSheetModalView({
                           onChange={(e) => onInternetEnabledChange(e.target.checked)}
                         />
                         <div>
-                          <strong>Allow Live Internet Access</strong>
+                          <strong>Allow internet access</strong>
                           <p>
-                            Enables public HTTPS tools (Web Search, Page Reader, Market Quotes, FRED,
-                            SEC EDGAR) through TerminalQ&apos;s SSRF-hardened egress guard.
+                            Let permitted tools search public sites and read pages, market quotes, FRED data and SEC filings over HTTPS.
                           </p>
                         </div>
                       </label>
 
                       <div className="tq-rpg-field-group">
-                        <span className="tq-rpg-eyebrow">DOMAIN ACCESS POLICY</span>
-                        <div className="tq-rpg-segmented" role="radiogroup" aria-label="Domain egress policy">
+                        <span className="tq-rpg-eyebrow">Website access</span>
+                        {!internetEnabled && <span className="tq-rpg-muted">These rules apply only when internet access is on.</span>}
+                        <div className="tq-rpg-segmented" role="radiogroup" aria-label="Domain access" onKeyDown={moveChoice}>
                           {(
                             [
-                              ["allowlist", "Allowlist Only", "Only reach domains listed below"],
-                              ["denylist", "Denylist", "Public web except domains below"],
-                              ["unrestricted", "Unrestricted Web", "All public HTTPS domains"],
+                              ["allowlist", WEBSITE_RULES.allowlist, "Only reach domains listed below"],
+                              ["denylist", WEBSITE_RULES.denylist, "Public web except domains below"],
+                              ["unrestricted", WEBSITE_RULES.unrestricted, "All public HTTPS domains"],
                             ] as const
                           ).map(([val, title, desc]) => (
                             <button
@@ -833,6 +888,7 @@ export function BotCharacterSheetModalView({
                               type="button"
                               role="radio"
                               aria-checked={egressMode === val}
+                              tabIndex={egressMode === val ? 0 : -1}
                               data-testid={`egress-mode-${val}`}
                               disabled={!internetEnabled || submitting}
                               className={`tq-rpg-segment-btn${egressMode === val ? " is-selected" : ""}`}
@@ -849,15 +905,16 @@ export function BotCharacterSheetModalView({
                         <div className="tq-rpg-field-group">
                           <span className="tq-rpg-eyebrow">
                             {egressMode === "allowlist"
-                              ? "ALLOWED DOMAINS (exact & subdomains)"
-                              : "BLOCKED / DENIED DOMAINS (exact & subdomains)"}
+                              ? "Allowed domains and subdomains"
+                              : "Blocked domains and subdomains"}
                           </span>
                           <div className="tq-rpg-domain-input-row">
                             <input
                               type="text"
                               data-testid="egress-domain-input"
+                              aria-label="Domain"
                               value={domainDraft}
-                              placeholder="e.g. sec.gov or reuters.com"
+                              placeholder="e.g. sec.gov"
                               disabled={!internetEnabled || submitting}
                               onChange={(e) => onDomainDraftChange(e.target.value)}
                               onKeyDown={(e) => {
@@ -882,8 +939,8 @@ export function BotCharacterSheetModalView({
                             {egressDomains.length === 0 ? (
                               <span className="tq-rpg-muted">
                                 {egressMode === "allowlist"
-                                  ? "No domains allowlisted yet — add at least one domain so this bot can reach the web."
-                                  : "No domains denied — all public HTTPS sites are reachable."}
+                                  ? "No sites allowed. Add a domain to allow access."
+                                  : "No sites blocked."}
                               </span>
                             ) : (
                               egressDomains.map((dom) => (
@@ -894,7 +951,7 @@ export function BotCharacterSheetModalView({
                                     aria-label={`Remove ${dom}`}
                                     onClick={() => onRemoveDomain(dom)}
                                   >
-                                    ×
+                                    <CloseIcon />
                                   </button>
                                 </span>
                               ))
@@ -902,7 +959,7 @@ export function BotCharacterSheetModalView({
                           </div>
 
                           <div className="tq-rpg-quick-domains">
-                            <span className="tq-rpg-muted">Quick add:</span>
+                            <span className="tq-rpg-muted">{egressMode === "allowlist" ? "Allow a site" : "Block a site"}</span>
                             {QUICK_DOMAINS.map((dom) => (
                               <button
                                 key={dom}
@@ -911,18 +968,17 @@ export function BotCharacterSheetModalView({
                                 disabled={!internetEnabled || egressDomains.includes(dom)}
                                 onClick={() => onAddDomain(dom)}
                               >
-                                + {dom}
+                                {dom}
                               </button>
                             ))}
                           </div>
                         </div>
                       ) : null}
 
-                      <p className="tq-modal-note">
-                        SSRF Protection Active: Private RFC1918 networks, loopback, Tailscale
-                        (<code>100.64.0.0/10</code> &amp; <code>.ts.net</code>), cloud metadata IPs,
-                        and DNS rebinding are always blocked on public web tools.
-                      </p>
+                      <details className="tq-rpg-muted">
+                        <summary>Network limits</summary>
+                        Public web tools block private networks, local addresses, Tailscale, cloud metadata addresses and DNS rebinding.
+                      </details>
                     </div>
                   ) : null}
 
@@ -931,7 +987,7 @@ export function BotCharacterSheetModalView({
                       <div className="tq-rpg-field-group">
                         <div className="tq-rpg-section-head">
                           <span className="tq-rpg-eyebrow">
-                            <WrenchIcon size={12} /> EQUIPPED TOOLS
+                            Tools
                           </span>
                           {!internetEnabled ? (
                             <button
@@ -939,10 +995,15 @@ export function BotCharacterSheetModalView({
                               className="tq-rpg-inline-link"
                               onClick={() => onInternetEnabledChange(true)}
                             >
-                              Enable Internet Access for Web Tools
+                              Enable internet access
                             </button>
                           ) : null}
                         </div>
+                        {!internetEnabled && (
+                          <span className="tq-rpg-muted" id={`${titleId}-web-tool-note`}>
+                            Selecting a web tool turns on internet access in this draft.
+                          </span>
+                        )}
                         <div className="tq-rpg-card-grid">
                           {catalog.tools.map((tool) => {
                             const equipped = toolIds.includes(tool.id);
@@ -957,17 +1018,16 @@ export function BotCharacterSheetModalView({
                                   type="checkbox"
                                   checked={equipped}
                                   disabled={submitting}
+                                  aria-describedby={needsWeb && !equipped ? `${titleId}-web-tool-note` : undefined}
                                   onChange={() => onToggleTool(tool.id, tool.requires_internet)}
                                 />
                                 <div className="tq-rpg-equip-content">
                                   <div className="tq-rpg-equip-head">
                                     <strong>{tool.name}</strong>
                                     {tool.requires_internet ? (
-                                      <span className={`tq-rpg-mini-badge${needsWeb ? " is-warn" : ""}`}>
-                                        WEB
-                                      </span>
+                                      <span className="tq-rpg-mini-badge">Web</span>
                                     ) : (
-                                      <span className="tq-rpg-mini-badge">LOCAL</span>
+                                      <span className="tq-rpg-mini-badge">Local</span>
                                     )}
                                   </div>
                                   <p>{tool.summary}</p>
@@ -981,7 +1041,7 @@ export function BotCharacterSheetModalView({
                       <div className="tq-rpg-field-group">
                         <div className="tq-rpg-section-head">
                           <span className="tq-rpg-eyebrow">
-                            <SparklesIcon size={12} /> EQUIPPED SKILLS ({catalog.skills.length} IN CATALOG)
+                            Skills ({catalog.skills.length} available)
                           </span>
                           <button
                             type="button"
@@ -991,7 +1051,7 @@ export function BotCharacterSheetModalView({
                               onSelectTab("catalog");
                             }}
                           >
-                            + Add Custom Skill
+                            <PlusIcon /> Add skill
                           </button>
                         </div>
                         <div className="tq-rpg-card-grid">
@@ -1029,7 +1089,7 @@ export function BotCharacterSheetModalView({
                       <div className="tq-rpg-field-group">
                         <div className="tq-rpg-section-head">
                           <span className="tq-rpg-eyebrow">
-                            <PlugIcon size={12} /> PLUGINS (CAPABILITY BUNDLES)
+                            Plugins
                           </span>
                           <button
                             type="button"
@@ -1039,7 +1099,7 @@ export function BotCharacterSheetModalView({
                               onSelectTab("catalog");
                             }}
                           >
-                            + Create Plugin
+                            <PlusIcon /> Create plugin
                           </button>
                         </div>
                         <div className="tq-rpg-card-grid">
@@ -1053,31 +1113,44 @@ export function BotCharacterSheetModalView({
                               >
                                 <input
                                   type="checkbox"
+                                  id={`${titleId}-plugin-${plugin.id}`}
                                   checked={equipped}
                                   disabled={submitting}
                                   onChange={() => onTogglePlugin(plugin.id)}
                                 />
                                 <div className="tq-rpg-equip-content">
                                   <div className="tq-rpg-equip-head">
-                                    <strong>{plugin.name}</strong>
+                                    <label htmlFor={`${titleId}-plugin-${plugin.id}`}><strong>{plugin.name}</strong></label>
                                     <span className="tq-rpg-mini-badge">{plugin.category}</span>
                                   </div>
                                   <p>{plugin.summary}</p>
                                   <div className="tq-rpg-equip-tags">
                                     {plugin.tool_ids.length > 0 ? (
-                                      <span>{plugin.tool_ids.length} tools</span>
+                                      <span>{plugin.tool_ids.length} {plugin.tool_ids.length === 1 ? "tool" : "tools"}</span>
                                     ) : null}
                                     {plugin.skill_ids.length > 0 ? (
-                                      <span>{plugin.skill_ids.length} skills</span>
+                                      <span>{plugin.skill_ids.length} {plugin.skill_ids.length === 1 ? "skill" : "skills"}</span>
                                     ) : null}
                                     {plugin.default_domains.length > 0 ? (
-                                      <button
-                                        type="button"
-                                        className="tq-rpg-inline-link"
-                                        onClick={() => onApplyPluginDomains(plugin)}
-                                      >
-                                        Apply domains
-                                      </button>
+                                      <details className="tq-plugin-domains">
+                                        <summary>Review sites<span className="nw-sr-only"> for {plugin.name}</span></summary>
+                                        <p>{plugin.default_domains.join(", ")}</p>
+                                        <p>
+                                          {!internetEnabled && "This turns on internet access in the draft. "}
+                                          {egressMode === "unrestricted"
+                                            ? "This list has no effect while all public sites are allowed."
+                                            : "The rule includes subdomains."}
+                                        </p>
+                                        <button
+                                          type="button"
+                                          className="tq-rpg-inline-link"
+                                          disabled={submitting}
+                                          onClick={() => onApplyPluginDomains(plugin)}
+                                        >
+                                          {egressMode === "denylist" ? "Block these sites"
+                                            : egressMode === "allowlist" ? "Allow these sites" : "Add to site list"}
+                                        </button>
+                                      </details>
                                     ) : null}
                                   </div>
                                 </div>
@@ -1089,7 +1162,7 @@ export function BotCharacterSheetModalView({
 
                       <div className="tq-rpg-field-group">
                         <div className="tq-rpg-section-head">
-                          <span className="tq-rpg-eyebrow">MCP SERVERS (HTTP &amp; STDIO)</span>
+                          <span className="tq-rpg-eyebrow">MCP servers</span>
                           <button
                             type="button"
                             className="tq-rpg-inline-link"
@@ -1098,7 +1171,7 @@ export function BotCharacterSheetModalView({
                               onSelectTab("catalog");
                             }}
                           >
-                            + Register MCP Server
+                            <PlusIcon /> Register server
                           </button>
                         </div>
                         <div className="tq-rpg-mcp-list">
@@ -1113,18 +1186,19 @@ export function BotCharacterSheetModalView({
                               >
                                 <input
                                   type="checkbox"
+                                  id={`${titleId}-mcp-${mcp.id}`}
                                   checked={equipped}
                                   disabled={submitting}
                                   onChange={() => onToggleMcp(mcp.id)}
                                 />
                                 <div className="tq-rpg-equip-content">
                                   <div className="tq-rpg-equip-head">
-                                    <strong>{mcp.name}</strong>
+                                    <label htmlFor={`${titleId}-mcp-${mcp.id}`}><strong>{mcp.name}</strong></label>
                                     <span className="tq-rpg-mini-badge">
                                       {mcp.transport.toUpperCase()}
                                     </span>
                                     {mcp.read_only ? (
-                                      <span className="tq-rpg-mini-badge">READ-ONLY</span>
+                                      <span className="tq-rpg-mini-badge">Read-only</span>
                                     ) : null}
                                   </div>
                                   <p>{mcp.summary}</p>
@@ -1141,15 +1215,15 @@ export function BotCharacterSheetModalView({
                                         onClick={() => onDiscoverMcp(mcp.id)}
                                       >
                                         {discoveringMcpId === mcp.id
-                                          ? "Probing…"
-                                          : "Discover Tools"}
+                                          ? "Checking…"
+                                          : "Discover tools"}
                                       </button>
                                     ) : null}
                                     {disc ? (
                                       <span className={disc.ok ? "tq-rpg-ok" : "tq-rpg-warn"}>
                                         {disc.ok
                                           ? `${disc.tools.length} tool(s): ${disc.tools.map((t) => t.name).join(", ") || "none"}`
-                                          : disc.error || "Probe failed"}
+                                          : disc.error || "Check failed"}
                                       </span>
                                     ) : null}
                                   </div>
@@ -1173,22 +1247,21 @@ export function BotCharacterSheetModalView({
                           onChange={(e) => onHeartbeatEnabledChange(e.target.checked)}
                         />
                         <div>
-                          <strong>Enable Proactive Bot Heartbeat</strong>
+                          <strong>Schedule checks</strong>
                           <p>
-                            Periodically wakes this bot while the room is idle to check for open
-                            questions or high-value updates. Real user messages always take priority
-                            and quiet ticks never spam chat.
+                            Check for open questions or updates while the room is idle. New messages take priority.
                           </p>
                         </div>
                       </label>
 
                       <div className="tq-rpg-field-group">
-                        <span className="tq-rpg-eyebrow">CADENCE (MINIMUM 60s FLOOR)</span>
+                        <span className="tq-rpg-eyebrow">Check interval</span>
                         <div className="tq-rpg-quick-domains">
                           {HEARTBEAT_INTERVAL_PRESETS.map((preset) => (
                             <button
                               key={preset.seconds}
                               type="button"
+                              aria-pressed={heartbeatInterval === preset.seconds}
                               className={`tq-rpg-quick-chip${heartbeatInterval === preset.seconds ? " is-selected" : ""}`}
                               disabled={!heartbeatEnabled || submitting}
                               onClick={() => onHeartbeatIntervalChange(preset.seconds)}
@@ -1215,10 +1288,11 @@ export function BotCharacterSheetModalView({
                           <label className="tq-form-field">
                             <span>State</span>
                             <select
-                              value={heartbeatStatus}
+                              value={heartbeatEnabled ? heartbeatStatus : "off"}
                               disabled={!heartbeatEnabled || submitting}
                               onChange={(e) => onHeartbeatStatusChange(e.target.value)}
                             >
+                              {!heartbeatEnabled && <option value="off">Off</option>}
                               <option value="active">Active</option>
                               <option value="paused">Paused</option>
                             </select>
@@ -1227,14 +1301,14 @@ export function BotCharacterSheetModalView({
                       </div>
 
                       <label className="tq-form-field">
-                        <span>Heartbeat Checklist Instruction</span>
+                        <span>Instructions for each check</span>
                         <textarea
                           rows={4}
                           data-testid="sheet-heartbeat-prompt"
                           value={heartbeatPrompt}
                           disabled={!heartbeatEnabled || submitting}
                           onChange={(e) => onHeartbeatPromptChange(e.target.value)}
-                          placeholder="What should this bot check on each heartbeat pulse?"
+                          placeholder="What should the bot check?"
                         />
                       </label>
 
@@ -1246,14 +1320,15 @@ export function BotCharacterSheetModalView({
                           onChange={(e) => onHeartbeatSuppressNoopChange(e.target.checked)}
                         />
                         <span>
-                          Suppress no-op ticks (stay silent when nothing meaningful has changed)
+                          Stay silent when nothing changes
                         </span>
                       </label>
 
                       {mode === "edit" && initialBot ? (
                         <div className="tq-rpg-telemetry-box">
                           <div>
-                            <strong>Heartbeat Telemetry</strong>
+                            <strong>Recent checks</strong>
+                            {hasPulseHandler && <p>Checking now may post a message to this room.</p>}
                             <p className="tq-rpg-muted">
                               Posted: {initialBot.loadout.heartbeat.fire_count} · Quiet checks:{" "}
                               {initialBot.loadout.heartbeat.noop_count} · Last outcome:{" "}
@@ -1270,7 +1345,7 @@ export function BotCharacterSheetModalView({
                               disabled={pulsing || submitting}
                               onClick={onPulseNow}
                             >
-                              {pulsing ? "Pulsing…" : "Pulse Now"}
+                              {pulsing ? "Checking…" : "Check now"}
                             </button>
                           ) : null}
                         </div>
@@ -1280,12 +1355,16 @@ export function BotCharacterSheetModalView({
 
                   {activeTab === "catalog" ? (
                     <div className="tq-rpg-section">
+                      <span className="tq-rpg-muted">
+                        Catalog changes take effect immediately. Save the bot separately to use your selections.
+                      </span>
                       <div className="tq-rpg-quick-domains">
                         {(["skills", "plugins", "mcps"] as const).map((kind) => (
                           <button
                             key={kind}
                             type="button"
                             data-testid={`catalog-subtab-${kind}`}
+                            aria-pressed={catalogKind === kind}
                             className={`tq-rpg-quick-chip${catalogKind === kind ? " is-selected" : ""}`}
                             onClick={() => onSelectCatalogKind(kind)}
                           >
@@ -1293,51 +1372,63 @@ export function BotCharacterSheetModalView({
                               ? `Skills (${catalog.skills.length})`
                               : kind === "plugins"
                                 ? `Plugins (${catalog.plugins.length})`
-                                : `MCP Servers (${catalog.mcps.length})`}
+                                : `MCP servers (${catalog.mcps.length})`}
                           </button>
                         ))}
                       </div>
 
                       {catalogKind === "skills" ? (
                         <div className="tq-rpg-catalog-form">
-                          <span className="tq-rpg-eyebrow">ADD CUSTOM SKILL</span>
+                          <span className="tq-rpg-eyebrow">New skill</span>
                           <div className="tq-rpg-two-col">
-                            <input
-                              type="text"
-                              data-testid="catalog-skill-name"
-                              placeholder="Skill name (e.g. Earnings Call Q&A)"
-                              value={newSkillName}
-                              onChange={(e) => onNewSkillNameChange(e.target.value)}
-                            />
-                            <input
-                              type="text"
-                              placeholder="Category (e.g. research)"
-                              value={newSkillCategory}
-                              onChange={(e) => onNewSkillCategoryChange(e.target.value)}
-                            />
+                            <label className="tq-form-field">
+                              <span>Skill name</span>
+                              <input
+                                type="text"
+                                data-testid="catalog-skill-name"
+                                placeholder="Skill name (e.g. Earnings Call Q&A)"
+                                value={newSkillName}
+                                onChange={(e) => onNewSkillNameChange(e.target.value)}
+                              />
+                            </label>
+                            <label className="tq-form-field">
+                              <span>Category</span>
+                              <input
+                                type="text"
+                                placeholder="Category (e.g. research)"
+                                value={newSkillCategory}
+                                onChange={(e) => onNewSkillCategoryChange(e.target.value)}
+                              />
+                            </label>
                           </div>
-                          <input
-                            type="text"
-                            placeholder="One-line summary"
-                            value={newSkillSummary}
-                            onChange={(e) => onNewSkillSummaryChange(e.target.value)}
-                          />
-                          <textarea
-                            rows={3}
-                            data-testid="catalog-skill-prompt"
-                            placeholder="Operational skill instructions injected into bots that equip this skill…"
-                            value={newSkillPrompt}
-                            onChange={(e) => onNewSkillPromptChange(e.target.value)}
-                          />
+                          <label className="tq-form-field">
+                            <span>Summary</span>
+                            <input
+                              type="text"
+                              placeholder="One-line summary"
+                              value={newSkillSummary}
+                              onChange={(e) => onNewSkillSummaryChange(e.target.value)}
+                            />
+                          </label>
+                          <label className="tq-form-field">
+                            <span>Instructions</span>
+                            <textarea
+                              rows={3}
+                              data-testid="catalog-skill-prompt"
+                              placeholder="Explain when and how the bot should use this skill."
+                              value={newSkillPrompt}
+                              onChange={(e) => onNewSkillPromptChange(e.target.value)}
+                            />
+                          </label>
                           <div>
                             <button
                               type="button"
                               className="tq-button tq-button-primary"
                               data-testid="catalog-skill-submit"
-                              disabled={catalogBusy || !newSkillName.trim() || !newSkillPrompt.trim()}
+                              disabled={submitting || catalogBusy || !newSkillName.trim() || !newSkillPrompt.trim()}
                               onClick={onAddSkill}
                             >
-                              {catalogBusy ? "Saving…" : "Add & Equip Skill"}
+                              {catalogBusy ? "Saving…" : "Add and enable skill"}
                             </button>
                           </div>
                           <ul className="tq-rpg-catalog-list">
@@ -1348,13 +1439,11 @@ export function BotCharacterSheetModalView({
                                   <p>{s.summary}</p>
                                 </div>
                                 {!s.builtin && hasDeleteSkill ? (
-                                  <button
-                                    type="button"
-                                    className="tq-button"
-                                    onClick={() => onDeleteSkillClick(s.id)}
-                                  >
-                                    Delete
-                                  </button>
+                                  <CatalogDeleteAction
+                                    name={s.name}
+                                    disabled={catalogBusy || submitting}
+                                    onDelete={() => onDeleteSkillClick(s.id)}
+                                  />
                                 ) : null}
                               </li>
                             ))}
@@ -1364,25 +1453,33 @@ export function BotCharacterSheetModalView({
 
                       {catalogKind === "plugins" ? (
                         <div className="tq-rpg-catalog-form">
-                          <span className="tq-rpg-eyebrow">ADD CUSTOM PLUGIN BUNDLE</span>
-                          <input
-                            type="text"
-                            data-testid="catalog-plugin-name"
-                            placeholder="Plugin name (e.g. Earnings & News Pack)"
-                            value={newPluginName}
-                            onChange={(e) => onNewPluginNameChange(e.target.value)}
-                          />
-                          <input
-                            type="text"
-                            placeholder="Summary"
-                            value={newPluginSummary}
-                            onChange={(e) => onNewPluginSummaryChange(e.target.value)}
-                          />
+                          <span className="tq-rpg-eyebrow">New plugin</span>
+                          <label className="tq-form-field">
+                            <span>Plugin name</span>
+                            <input
+                              type="text"
+                              data-testid="catalog-plugin-name"
+                              placeholder="Plugin name (e.g. Earnings & News Pack)"
+                              value={newPluginName}
+                              onChange={(e) => onNewPluginNameChange(e.target.value)}
+                            />
+                          </label>
+                          <label className="tq-form-field">
+                            <span>Summary</span>
+                            <input
+                              type="text"
+                              placeholder="Summary"
+                              value={newPluginSummary}
+                              onChange={(e) => onNewPluginSummaryChange(e.target.value)}
+                            />
+                          </label>
+                          <strong>Tools</strong>
                           <div className="tq-rpg-quick-domains">
                             {catalog.tools.map((t) => (
                               <button
                                 key={t.id}
                                 type="button"
+                                aria-pressed={newPluginTools.includes(t.id)}
                                 className={`tq-rpg-quick-chip${newPluginTools.includes(t.id) ? " is-selected" : ""}`}
                                 onClick={() => onToggleNewPluginTool(t.id)}
                               >
@@ -1390,11 +1487,13 @@ export function BotCharacterSheetModalView({
                               </button>
                             ))}
                           </div>
+                          <strong>Skills</strong>
                           <div className="tq-rpg-quick-domains">
                             {catalog.skills.map((s) => (
                               <button
                                 key={s.id}
                                 type="button"
+                                aria-pressed={newPluginSkills.includes(s.id)}
                                 className={`tq-rpg-quick-chip${newPluginSkills.includes(s.id) ? " is-selected" : ""}`}
                                 onClick={() => onToggleNewPluginSkill(s.id)}
                               >
@@ -1402,21 +1501,24 @@ export function BotCharacterSheetModalView({
                               </button>
                             ))}
                           </div>
-                          <input
-                            type="text"
-                            placeholder="Suggested domains (comma-separated, e.g. sec.gov, reuters.com)"
-                            value={newPluginDomains}
-                            onChange={(e) => onNewPluginDomainsChange(e.target.value)}
-                          />
+                          <label className="tq-form-field">
+                            <span>Suggested domains (comma-separated)</span>
+                            <input
+                              type="text"
+                              placeholder="Suggested domains (comma-separated, e.g. sec.gov, reuters.com)"
+                              value={newPluginDomains}
+                              onChange={(e) => onNewPluginDomainsChange(e.target.value)}
+                            />
+                          </label>
                           <div>
                             <button
                               type="button"
                               className="tq-button tq-button-primary"
                               data-testid="catalog-plugin-submit"
-                              disabled={catalogBusy || !newPluginName.trim()}
+                              disabled={submitting || catalogBusy || !newPluginName.trim()}
                               onClick={onAddPlugin}
                             >
-                              {catalogBusy ? "Saving…" : "Add & Equip Plugin"}
+                              {catalogBusy ? "Saving…" : "Add and enable plugin"}
                             </button>
                           </div>
                           <ul className="tq-rpg-catalog-list">
@@ -1427,13 +1529,11 @@ export function BotCharacterSheetModalView({
                                   <p>{p.summary}</p>
                                 </div>
                                 {!p.builtin && hasDeletePlugin ? (
-                                  <button
-                                    type="button"
-                                    className="tq-button"
-                                    onClick={() => onDeletePluginClick(p.id)}
-                                  >
-                                    Delete
-                                  </button>
+                                  <CatalogDeleteAction
+                                    name={p.name}
+                                    disabled={catalogBusy || submitting}
+                                    onDelete={() => onDeletePluginClick(p.id)}
+                                  />
                                 ) : null}
                               </li>
                             ))}
@@ -1443,54 +1543,72 @@ export function BotCharacterSheetModalView({
 
                       {catalogKind === "mcps" ? (
                         <div className="tq-rpg-catalog-form">
-                          <span className="tq-rpg-eyebrow">REGISTER MCP SERVER</span>
+                          <span className="tq-rpg-eyebrow">Register MCP server</span>
                           <div className="tq-rpg-two-col">
-                            <input
-                              type="text"
-                              data-testid="catalog-mcp-name"
-                              placeholder="MCP name (e.g. Local Research MCP)"
-                              value={newMcpName}
-                              onChange={(e) => onNewMcpNameChange(e.target.value)}
-                            />
-                            <select
-                              value={newMcpTransport}
-                              onChange={(e) => onNewMcpTransportChange(e.target.value as McpTransport)}
-                            >
-                              <option value="http">HTTP / Streamable HTTP</option>
-                              <option value="stdio">Local Stdio Process</option>
-                            </select>
+                            <label className="tq-form-field">
+                              <span>Server name</span>
+                              <input
+                                type="text"
+                                data-testid="catalog-mcp-name"
+                                placeholder="MCP name (e.g. Local Research MCP)"
+                                value={newMcpName}
+                                onChange={(e) => onNewMcpNameChange(e.target.value)}
+                              />
+                            </label>
+                            <label className="tq-form-field">
+                              <span>Connection</span>
+                              <select
+                                value={newMcpTransport}
+                                onChange={(e) => onNewMcpTransportChange(e.target.value as McpTransport)}
+                              >
+                                <option value="http">HTTP / Streamable HTTP</option>
+                                <option value="stdio">Local Stdio Process</option>
+                              </select>
+                            </label>
                           </div>
-                          <input
-                            type="text"
-                            data-testid="catalog-mcp-endpoint"
-                            placeholder={
-                              newMcpTransport === "http"
-                                ? "https://... or http://127.0.0.1:8787/mcp"
-                                : "Executable (e.g. python3 or uvx)"
-                            }
-                            value={newMcpEndpoint}
-                            onChange={(e) => onNewMcpEndpointChange(e.target.value)}
-                          />
-                          {newMcpTransport === "stdio" ? (
+                          <label className="tq-form-field">
+                            <span>Server URL or command</span>
                             <input
                               type="text"
-                              placeholder="Space-separated arguments (e.g. -m my_mcp_server)"
-                              value={newMcpArgs}
-                              onChange={(e) => onNewMcpArgsChange(e.target.value)}
+                              data-testid="catalog-mcp-endpoint"
+                              placeholder={
+                                newMcpTransport === "http"
+                                  ? "https://... or http://127.0.0.1:8787/mcp"
+                                  : "Executable (e.g. python3 or uvx)"
+                              }
+                              value={newMcpEndpoint}
+                              onChange={(e) => onNewMcpEndpointChange(e.target.value)}
                             />
+                          </label>
+                          {newMcpTransport === "stdio" ? (
+                            <label className="tq-form-field">
+                              <span>Arguments (space-separated)</span>
+                              <input
+                                type="text"
+                                placeholder="Space-separated arguments (e.g. -m my_mcp_server)"
+                                value={newMcpArgs}
+                                onChange={(e) => onNewMcpArgsChange(e.target.value)}
+                              />
+                            </label>
                           ) : null}
-                          <input
-                            type="text"
-                            placeholder="Allowed tool names (optional, comma-separated; blank = all read-only)"
-                            value={newMcpAllowedTools}
-                            onChange={(e) => onNewMcpAllowedToolsChange(e.target.value)}
-                          />
-                          <input
-                            type="text"
-                            placeholder="Short description"
-                            value={newMcpSummary}
-                            onChange={(e) => onNewMcpSummaryChange(e.target.value)}
-                          />
+                          <label className="tq-form-field">
+                            <span>Allowed tools (blank allows all read-only tools)</span>
+                            <input
+                              type="text"
+                              placeholder="Allowed tool names (optional, comma-separated; blank = all read-only)"
+                              value={newMcpAllowedTools}
+                              onChange={(e) => onNewMcpAllowedToolsChange(e.target.value)}
+                            />
+                          </label>
+                          <label className="tq-form-field">
+                            <span>Description</span>
+                            <input
+                              type="text"
+                              placeholder="Short description"
+                              value={newMcpSummary}
+                              onChange={(e) => onNewMcpSummaryChange(e.target.value)}
+                            />
+                          </label>
                           <div className="tq-rpg-two-col">
                             <label className="tq-form-checkbox">
                               <input
@@ -1514,10 +1632,10 @@ export function BotCharacterSheetModalView({
                               type="button"
                               className="tq-button tq-button-primary"
                               data-testid="catalog-mcp-submit"
-                              disabled={catalogBusy || !newMcpName.trim() || !newMcpEndpoint.trim()}
+                              disabled={submitting || catalogBusy || !newMcpName.trim() || !newMcpEndpoint.trim()}
                               onClick={onAddMcp}
                             >
-                              {catalogBusy ? "Saving…" : "Register & Equip MCP"}
+                              {catalogBusy ? "Saving…" : "Register and enable server"}
                             </button>
                           </div>
                           <ul className="tq-rpg-catalog-list">
@@ -1529,13 +1647,11 @@ export function BotCharacterSheetModalView({
                                   <p>{m.endpoint_or_command}</p>
                                 </div>
                                 {!m.builtin && hasDeleteMcp ? (
-                                  <button
-                                    type="button"
-                                    className="tq-button"
-                                    onClick={() => onDeleteMcpClick(m.id)}
-                                  >
-                                    Delete
-                                  </button>
+                                  <CatalogDeleteAction
+                                    name={m.name}
+                                    disabled={catalogBusy || submitting}
+                                    onDelete={() => onDeleteMcpClick(m.id)}
+                                  />
                                 ) : null}
                               </li>
                             ))}
@@ -1561,21 +1677,21 @@ export function BotCharacterSheetModalView({
                 type="submit"
                 className="tq-button tq-button-primary"
                 data-testid="sheet-save-button"
-                disabled={submitting}
+                disabled={submitting || catalogBusy}
               >
                 {submitting
                   ? mode === "create"
                     ? "Creating…"
                     : "Saving…"
                   : mode === "create"
-                    ? "Create Character Bot"
-                    : "Save Loadout"}
+                    ? "Create bot"
+                    : "Save changes"}
               </button>
             </div>
           </form>
         )}
       </div>
-    </div>
+    </ModalFrame>
   );
 }
 
@@ -1676,6 +1792,7 @@ export function BotCharacterSheetModal({
   onDiscoverMcp,
 }: BotCharacterSheetModalProps) {
   const titleId = useId();
+  const [previewExpanded, setPreviewExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState<SheetTab>("identity");
   const [localError, setLocalError] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
@@ -1754,6 +1871,7 @@ export function BotCharacterSheetModal({
     setLocalError(null);
     setStatusNote(null);
     setLastPulseResult(null);
+    setPreviewExpanded(false);
     setActiveTab("identity");
 
     if (mode === "edit" && initialBot) {
@@ -1802,17 +1920,6 @@ export function BotCharacterSheetModal({
     }
   }, [open, mode, initialBot, defaultModelId]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !submitting) {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, submitting, onClose]);
-
   if (!open) {
     return null;
   }
@@ -1833,7 +1940,7 @@ export function BotCharacterSheetModal({
     setPluginIds([...preset.plugin_ids]);
     setHeartbeatEnabled(preset.heartbeat_enabled);
     setHeartbeatInterval(preset.heartbeat_interval);
-    setStatusNote(`Loaded "${preset.label}" archetype preset.`);
+    setStatusNote(`${preset.label} applied to this draft.`);
   };
 
   const handleAddDomain = (raw?: string) => {
@@ -1855,6 +1962,7 @@ export function BotCharacterSheetModal({
   };
 
   const handleSubmit = async () => {
+    if (submitting || catalogBusy) return;
     const cleanName = displayName.trim();
     const cleanRole = role.trim();
     const cleanPrompt = instructions.trim();
@@ -1871,7 +1979,7 @@ export function BotCharacterSheetModal({
       return;
     }
     if (!cleanPrompt) {
-      setLocalError("System prompt cannot be empty.");
+      setLocalError("Enter instructions for this bot.");
       setActiveTab("identity");
       return;
     }
@@ -1928,11 +2036,11 @@ export function BotCharacterSheetModal({
       setLastPulseResult(res);
       setStatusNote(
         res.posted
-          ? `Heartbeat posted to room: ${res.outcome}`
-          : `Heartbeat checked quietly (${res.outcome})`,
+          ? `Posted to the room · ${res.outcome}`
+          : `Checked without posting · ${res.outcome}`,
       );
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : "Heartbeat pulse failed.");
+      setLocalError(err instanceof Error ? err.message : "Could not run the check.");
     } finally {
       setPulsing(false);
     }
@@ -1974,7 +2082,7 @@ export function BotCharacterSheetModal({
       setNewSkillName("");
       setNewSkillSummary("");
       setNewSkillPrompt("");
-      setStatusNote(`Created & equipped skill "${saved.name}".`);
+      setStatusNote(`Added ${saved.name} to the catalog and selected it in this draft.`);
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : "Could not create skill.");
     } finally {
@@ -2008,7 +2116,7 @@ export function BotCharacterSheetModal({
       setNewPluginName("");
       setNewPluginSummary("");
       setNewPluginDomains("");
-      setStatusNote(`Created & equipped plugin "${saved.name}".`);
+      setStatusNote(`Added ${saved.name} to the catalog and selected it in this draft.`);
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : "Could not create plugin.");
     } finally {
@@ -2050,7 +2158,7 @@ export function BotCharacterSheetModal({
       setNewMcpSummary("");
       setNewMcpArgs("");
       setNewMcpAllowedTools("");
-      setStatusNote(`Registered & equipped MCP "${saved.name}".`);
+      setStatusNote(`Registered ${saved.name} and selected it in this draft.`);
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : "Could not register MCP server.");
     } finally {
@@ -2088,9 +2196,7 @@ export function BotCharacterSheetModal({
   const handleApplyPluginDomains = (plugin: CatalogPluginRecord) => {
     setInternetEnabled(true);
     setEgressDomains((prev) => [...new Set([...prev, ...plugin.default_domains])]);
-    setStatusNote(
-      `Added ${plugin.default_domains.length} suggested domain(s) from ${plugin.name}.`,
-    );
+    setStatusNote(`Added sites from ${plugin.name} to this draft. Review the current rule under Internet.`);
   };
 
   const handleToggleMcp = (id: string) => {
@@ -2120,9 +2226,28 @@ export function BotCharacterSheetModal({
     void handleAddSkill();
   };
 
-  const handleDeleteSkillClick = (id: string) => {
-    if (onDeleteSkill) {
-      void onDeleteSkill(id);
+  const deleteCatalogItem = async (kind: typeof catalogKind, id: string) => {
+    const remove = { skills: onDeleteSkill, plugins: onDeletePlugin, mcps: onDeleteMcp }[kind];
+    if (!remove || submitting || catalogBusy) return;
+    setCatalogBusy(true);
+    setLocalError(null);
+    setStatusNote(null);
+    try {
+      await remove(id);
+      const withoutDeletedItem = (ids: string[]) => ids.filter(selected => selected !== id);
+      if (kind === "skills") {
+        setSkillIds(withoutDeletedItem);
+        setNewPluginSkills(withoutDeletedItem);
+      } else if (kind === "plugins") {
+        setPluginIds(withoutDeletedItem);
+      } else {
+        setMcpIds(withoutDeletedItem);
+      }
+      setStatusNote("Removed from the catalog.");
+    } catch (error) {
+      setLocalError(error instanceof Error ? error.message : "Could not remove this catalog item. Try again.");
+    } finally {
+      setCatalogBusy(false);
     }
   };
 
@@ -2138,20 +2263,8 @@ export function BotCharacterSheetModal({
     void handleAddPlugin();
   };
 
-  const handleDeletePluginClick = (id: string) => {
-    if (onDeletePlugin) {
-      void onDeletePlugin(id);
-    }
-  };
-
   const handleAddMcpClick = () => {
     void handleAddMcp();
-  };
-
-  const handleDeleteMcpClick = (id: string) => {
-    if (onDeleteMcp) {
-      void onDeleteMcp(id);
-    }
   };
 
   return (
@@ -2168,6 +2281,8 @@ export function BotCharacterSheetModal({
       visibleError={localError ?? error}
       statusNote={statusNote}
       activeTab={activeTab}
+      previewExpanded={previewExpanded}
+      onTogglePreview={() => setPreviewExpanded((current) => !current)}
       displayName={displayName}
       role={role}
       modelId={modelId}
@@ -2258,14 +2373,14 @@ export function BotCharacterSheetModal({
       onNewSkillSummaryChange={setNewSkillSummary}
       onNewSkillPromptChange={setNewSkillPrompt}
       onAddSkill={handleAddSkillClick}
-      onDeleteSkillClick={handleDeleteSkillClick}
+      onDeleteSkillClick={(id) => void deleteCatalogItem("skills", id)}
       onNewPluginNameChange={setNewPluginName}
       onNewPluginSummaryChange={setNewPluginSummary}
       onToggleNewPluginTool={handleToggleNewPluginTool}
       onToggleNewPluginSkill={handleToggleNewPluginSkill}
       onNewPluginDomainsChange={setNewPluginDomains}
       onAddPlugin={handleAddPluginClick}
-      onDeletePluginClick={handleDeletePluginClick}
+      onDeletePluginClick={(id) => void deleteCatalogItem("plugins", id)}
       onNewMcpNameChange={setNewMcpName}
       onNewMcpSummaryChange={setNewMcpSummary}
       onNewMcpTransportChange={setNewMcpTransport}
@@ -2275,7 +2390,7 @@ export function BotCharacterSheetModal({
       onNewMcpReadOnlyChange={setNewMcpReadOnly}
       onNewMcpAllowLoopbackChange={setNewMcpAllowLoopback}
       onAddMcp={handleAddMcpClick}
-      onDeleteMcpClick={handleDeleteMcpClick}
+      onDeleteMcpClick={(id) => void deleteCatalogItem("mcps", id)}
     />
   );
 }

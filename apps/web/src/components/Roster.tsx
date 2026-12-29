@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useRef } from "react";
 import type { FocusEvent, FocusEventHandler, KeyboardEvent, KeyboardEventHandler } from "react";
 
+import { ClockIcon, PeopleIcon } from "./Icons";
 import { LoadingState } from "./LoadingState";
 
 export interface RosterParticipant {
@@ -63,6 +64,7 @@ export interface RosterViewProps {
   readonly loading?: boolean;
   readonly roomId?: string | null;
   readonly watermarkSeq?: number | null;
+  readonly sessionDetails?: React.ReactNode;
 }
 
 export function RosterView({
@@ -77,6 +79,7 @@ export function RosterView({
   loading = false,
   roomId = null,
   watermarkSeq = null,
+  sessionDetails,
 }: RosterViewProps) {
   const activeFilterPrincipalId =
     selectedPrincipalId &&
@@ -95,14 +98,14 @@ export function RosterView({
       data-filter-principal={activeFilterPrincipalId ?? "all"}
     >
       <div className="nw-rail-head">
-        <h2 className="nw-micro nw-rail-heading">THE DESK</h2>
+        <h2 className="nw-micro nw-rail-heading">Desk</h2>
         {loading ? (
           <span className="nw-skeleton-bar nw-skeleton-bar-sm nw-skeleton-w-30" aria-hidden="true" />
         ) : (
           <span className="nw-micro" data-server-count="participants">
             {participantCount !== null
-              ? `${participantCount} ${participantCount === 1 ? "PARTICIPANT" : "PARTICIPANTS"}`
-              : "0 PARTICIPANTS"}
+              ? `${participantCount} ${participantCount === 1 ? "participant" : "participants"}`
+              : "0 participants"}
           </span>
         )}
       </div>
@@ -125,17 +128,11 @@ export function RosterView({
               aria-pressed={activeFilterPrincipalId === null}
               onClick={() => onSelectPrincipal(null)}
             >
-              <span className="nw-agent-mark" aria-hidden="true">
-                ALL
-              </span>
-              <span className="nw-agent-body">
-                <span className="nw-agent-callsign">ALL DISPATCHES</span>
-                <span className="nw-agent-role">the full thread</span>
-                <span className="nw-agent-status">
-                  <span className="nw-dot nw-dot-ready" aria-hidden="true" />
-                  <span data-server-count="contributions">
-                    {contributionCount !== null ? `${contributionCount} filed` : "full wire"}
-                  </span>
+              <PeopleIcon />
+              <span className="nw-agent-callsign">All dispatches</span>
+              <span className="nw-sr-only">
+                <span data-server-count="contributions">
+                  {contributionCount !== null ? `${contributionCount} filed` : "full wire"}
                 </span>
               </span>
             </button>
@@ -185,8 +182,8 @@ export function RosterView({
         <p className="nw-desk-empty">No participants loaded.</p>
       )}
 
-      <div className="nw-legend">
-        <span className="nw-micro">READING THE DOTS</span>
+      <details className="nw-session-footer">
+        <summary><ClockIcon /> Session details</summary>
         <div className="nw-legend-items">
           <span className="nw-legend-item">
             <span className="nw-dot nw-dot-ready" aria-hidden="true" />
@@ -201,18 +198,15 @@ export function RosterView({
             <span>dissent</span>
           </span>
         </div>
-      </div>
-
-      <div className="nw-session-footer">
-        <span className="nw-micro">SESSION</span>
         <span className="nw-session-value">
           {roomId !== null && watermarkSeq !== null
-            ? `${roomId} · seq ${watermarkSeq}`
+            ? `${roomId} · Event ${watermarkSeq}`
             : loading
               ? "Loading session…"
               : "Session inactive"}
         </span>
-      </div>
+        {sessionDetails}
+      </details>
     </aside>
   );
 }
@@ -225,6 +219,7 @@ export interface RosterProps {
   readonly loading?: boolean;
   readonly roomId?: string | null;
   readonly watermarkSeq?: number | null;
+  readonly sessionDetails?: React.ReactNode;
 }
 
 export function Roster({
@@ -235,6 +230,7 @@ export function Roster({
   loading = false,
   roomId = null,
   watermarkSeq = null,
+  sessionDetails,
 }: RosterProps) {
   const listRef = useRef<HTMLElement | null>(null);
   const focusedTargetRef = useRef<{ target: string; index: number } | null>(null);
@@ -316,7 +312,7 @@ export function Roster({
       return;
     }
 
-    // buttons[0] is ALL DISPATCHES; participant buttons start at index 1.
+    // buttons[0] is All dispatches; participant buttons start at index 1.
     const fallbackParticipantIndex = Math.min(tracked.index, Math.max(currentIds.length - 1, 0));
     const fallbackButton =
       currentIds.length > 0 ? (buttons[fallbackParticipantIndex + 1] ?? buttons[0]) : buttons[0];
@@ -377,6 +373,7 @@ export function Roster({
       loading={loading}
       roomId={roomId}
       watermarkSeq={watermarkSeq}
+      sessionDetails={sessionDetails}
     />
   );
 }

@@ -117,8 +117,7 @@ export function BotAvatar({
         flexShrink: 0,
         display: "block",
         objectFit: "cover",
-        backgroundColor: "var(--nw-input-bg, #0e0c09)",
-        border: "1px solid var(--nw-hairline-amber)",
+        borderRadius: "50%",
         ...style,
       }}
     />

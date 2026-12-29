@@ -14,7 +14,10 @@ import type {
   CardDisclosureProposal,
 } from "./DisclosureApprovalCard";
 import {
-  BotPlusIcon,
+  BotIcon,
+  CloseIcon,
+  LockIcon,
+  TerminalMark,
   MenuIcon,
   PanelRightIcon,
   RebriefIcon,
@@ -272,8 +275,8 @@ const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
 
 const PIN_PILL_STYLE: CSSProperties = {
-  borderColor: "var(--nw-hairline-amber)",
-  color: "var(--nw-amber)",
+  borderColor: "var(--nw-hairline-accent)",
+  color: "var(--nw-accent)",
   backgroundColor: "var(--nw-card-bg)",
   minHeight: "28px",
   maxWidth: "100%",
@@ -284,22 +287,20 @@ const NEW_REPLY_PILL_WRAP_STYLE: CSSProperties = {
   display: "flex",
   justifyContent: "center",
   padding: "6px 12px",
-  backgroundColor: "var(--nw-carbon)",
+  backgroundColor: "var(--nw-canvas)",
   borderTop: "1px solid var(--nw-hairline)",
 };
 
 const NEW_REPLY_PILL_BUTTON_STYLE: CSSProperties = {
   minHeight: "36px",
   padding: "6px 14px",
-  backgroundColor: "var(--nw-amber)",
-  color: "var(--nw-masthead-ink)",
+  backgroundColor: "var(--nw-accent)",
+  color: "var(--nw-action-ink)",
   border: "1px solid var(--nw-mast-rule)",
   borderRadius: "var(--nw-radius)",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  fontWeight: 600,
-  letterSpacing: "0.06em",
-  textTransform: "uppercase",
+  fontWeight: 700,
   cursor: "pointer",
 };
 
@@ -358,9 +359,9 @@ function formatPinPillText(pin: WorkspaceRoomPin | (PinPanelItem & { readonly su
   }
   if (pin.label && pin.label.trim().length > 0) {
     const trimmed = pin.label.trim();
-    return /^pinned\b/i.test(trimmed) ? trimmed : `PINNED · ${trimmed}`;
+    return /^pinned\b/i.test(trimmed) ? trimmed : `Pinned · ${trimmed}`;
   }
-  return "PINNED";
+  return "Pinned";
 }
 
 function resolvePrimaryHeaderPin(
@@ -411,8 +412,8 @@ function resolvePrimaryHeaderPin(
         ? briefingsById[pinnedContribution.linked_briefing_artifact_id]
         : undefined;
       const briefTitle = linkedBrief
-        ? `PINNED · ${linkedBrief.title} (v${linkedBrief.version})`
-        : `PINNED · ${pinnedContribution.title}`;
+        ? `Pinned · ${linkedBrief.title} (v${linkedBrief.version})`
+        : `Pinned · ${pinnedContribution.title}`;
       return {
         targetKind: "artifact",
         targetId: pinnedContribution.linked_briefing_artifact_id,
@@ -422,7 +423,7 @@ function resolvePrimaryHeaderPin(
     return {
       targetKind: "contribution",
       targetId: pinnedContribution.contribution_id,
-      label: `PINNED · ${pinnedContribution.title || pinnedContribution.summary}`,
+      label: `Pinned · ${pinnedContribution.title || pinnedContribution.summary}`,
     };
   }
 
@@ -480,13 +481,13 @@ function streamStatusWords(status: WorkspaceStreamStatus): string {
     case "open":
       return "Live stream connected";
     case "connecting":
-      return "Connecting to room stream";
+      return "Connecting…";
     case "polling":
-      return "Reconnecting · polling snapshots";
+      return "Reconnecting…";
     case "unauthorized":
       return "Authorization required";
     case "error":
-      return "Stream paused · retry pending";
+      return "Room updates paused";
     case "idle":
       return "Standby";
   }
@@ -837,6 +838,7 @@ export function RoomsWorkspaceLayoutView({
 }: RoomsWorkspaceLayoutViewProps) {
   const effectiveViewport = viewportMode ?? detectedViewport;
   const isMobileDrawerOpen = effectiveViewport === "mobile" && openMobileDrawer !== null;
+  const participantCount = members.filter((member) => member.status !== "removed").length;
   const mainLandmarkId = `${baseId}-main`;
   const railLandmarkId = `${baseId}-rail`;
   const inspectorLandmarkId = `${baseId}-inspector`;
@@ -977,6 +979,7 @@ export function RoomsWorkspaceLayoutView({
       book={activeRoomProfile === "night_wire" ? book : null}
       toolReceipts={toolReceipts}
       bots={bots}
+      botAvatarByPrincipalId={botAvatarByPrincipalId}
       selectedBotPrincipalId={inspectedBotPrincipalId}
       activeRuns={activeRuns}
       busyRunIds={busyRunIds}
@@ -990,10 +993,17 @@ export function RoomsWorkspaceLayoutView({
       onJumpToQuestion={(contributionId) => onJumpToTarget("contribution", contributionId)}
       rebriefProps={enhancedRebriefProps}
       searchPinsProps={enhancedSearchPinsProps}
-      onClose={effectiveViewport === "mobile" ? onCloseDrawer : onCollapseInspector}
-      closeLabel={effectiveViewport === "mobile" ? "Close inspector drawer" : "Collapse inspector"}
+      onClose={effectiveViewport === "mobile" ? undefined : onCollapseInspector}
+      closeLabel="Collapse inspector"
     />
   );
+
+  // Focus the persistent menu trigger before the dialog captures its return target.
+  const openFromRail = <Args extends string[]>(open: ((...args: Args) => void) | undefined) =>
+    open && isMobileDrawerOpen ? (...args: Args) => {
+      onCloseDrawer();
+      open(...args);
+    } : open;
 
   const railNode = (
     <RoomsRail
@@ -1007,16 +1017,16 @@ export function RoomsWorkspaceLayoutView({
       selectedPrincipalId={selectedPrincipalId}
       onSelectPrincipal={onSelectPrincipal}
       onInspectBotSpec={bots !== undefined || dualModeRail ? onInspectBotSpec : undefined}
-      onConfigureBot={onConfigureBot}
+      onConfigureBot={openFromRail(onConfigureBot)}
       botLoadoutBadgesByPrincipalId={botLoadoutBadgesByPrincipalId}
       inspectedBotPrincipalId={inspectedBotPrincipalId}
       dualModeTabs={dualModeRail}
       botDissentNotes={botDissentNotes}
       botAvatarByPrincipalId={botAvatarByPrincipalId}
-      onOpenCreateRoom={onOpenCreateRoom}
-      onOpenAddBot={onOpenAddBot}
-      onOpenPromoteRoom={onOpenPromoteRoom}
-      onOpenInvite={onOpenInvite}
+      onOpenCreateRoom={openFromRail(onOpenCreateRoom)}
+      onOpenAddBot={openFromRail(onOpenAddBot)}
+      onOpenPromoteRoom={openFromRail(onOpenPromoteRoom)}
+      onOpenInvite={openFromRail(onOpenInvite)}
     />
   );
 
@@ -1060,50 +1070,6 @@ export function RoomsWorkspaceLayoutView({
         aria-hidden={isMobileDrawerOpen || undefined}
       >
         <div className="tq-rooms-masthead-left">
-          <h1 className="tq-rooms-wordmark">{productName}</h1>
-          {effectiveViewport !== "mobile" ? (
-            <span className="tq-rooms-mast-badge" data-testid="room-profile-badge">
-              {activeRoomProfile === "night_wire" ? "Night Wire" : "General Room"}
-            </span>
-          ) : null}
-          <span className="tq-rooms-mast-badge">
-            {activeRoomMode === "synthetic" ? "Synthetic Demo" : "Live Workspace"}
-          </span>
-        </div>
-
-        <div className="tq-rooms-masthead-right">
-          {effectiveViewport !== "mobile" ? (
-            <span className="tq-rooms-mast-status" data-stream-status={streamStatus}>
-              {streamStatusWords(streamStatus)}
-            </span>
-          ) : null}
-
-          {effectiveViewport !== "mobile" && privacyTrigger ? (
-            <button
-              ref={privacyTrigger.buttonRef}
-              type="button"
-              className="tq-rooms-mast-privacy"
-              data-testid="masthead-privacy-button"
-              aria-haspopup="dialog"
-              aria-expanded={privacyTrigger.open}
-              aria-controls={privacyTrigger.open ? privacyTrigger.controlsId : undefined}
-              onClick={privacyTrigger.onToggle}
-            >
-              <span>PRIVACY</span>{" "}
-              <span
-                className={`tq-rooms-mast-privacy-count${privacyTrigger.pendingCount === 0 ? " is-zero" : ""}`}
-                data-testid="masthead-privacy-count"
-                aria-label={
-                  privacyTrigger.pendingCount === 1
-                    ? "1 pending item"
-                    : `${privacyTrigger.pendingCount} pending items`
-                }
-              >
-                {privacyTrigger.pendingCount}
-              </span>
-            </button>
-          ) : null}
-
           {effectiveViewport === "mobile" ? (
             <button
               ref={(node) => {
@@ -1119,7 +1085,7 @@ export function RoomsWorkspaceLayoutView({
                   : "Open navigation menu"
               }
               aria-expanded={mobileMenuOpen}
-              aria-controls={`${baseId}-mobile-nav-menu`}
+              aria-controls={mobileMenuOpen ? `${baseId}-mobile-nav-menu` : undefined}
               onClick={onToggleMobileMenu}
             >
               <MenuIcon size={17} />
@@ -1133,20 +1099,131 @@ export function RoomsWorkspaceLayoutView({
                 </span>
               ) : null}
             </button>
-          ) : (
+          ) : null}
+          <TerminalMark className="tq-mark" />
+          <h1 className="tq-rooms-wordmark">{productName}</h1>
+        </div>
+          <div className="tq-rooms-main-header">
+            <div className="tq-rooms-main-title-block">
+              <h2 className="tq-rooms-main-title">{activeRoomTitle}</h2>
+              <div className="tq-rooms-main-meta">
+                <span>
+                  {activeRoomKind === "temporary" ? "Temporary room" : "Persistent room"} ·{" "}
+                  {activeRoomStatus}
+                </span>
+              </div>
+            </div>
+            <div className="tq-rooms-main-actions">
+              {primaryHeaderPin ? (
+                <button
+                  type="button"
+                  className="tq-button"
+                  style={PIN_PILL_STYLE}
+                  data-testid="pinned-jump-pill"
+                  data-pin-target-kind={primaryHeaderPin.targetKind}
+                  data-pin-target-id={primaryHeaderPin.targetId}
+                  onClick={() =>
+                    onJumpToPin(primaryHeaderPin.targetKind, primaryHeaderPin.targetId)
+                  }
+                >
+                  {primaryHeaderPin.label}
+                </button>
+              ) : null}
+              {activeRoomId && onAdvanceReadState && hasAnyUnread ? (
+                <button
+                  type="button"
+                  className="tq-button"
+                  disabled={markingRead}
+                  aria-busy={markingRead || undefined}
+                  onClick={() => onMarkAllRead(activeRoomId, highestVisibleSeq)}
+                >
+                  {markingRead ? "Marking read…" : "Mark all read"}
+                </button>
+              ) : null}
+              {onOpenAddBot && effectiveViewport === "mobile" ? (
+                <button
+                  type="button"
+                  className="tq-bots-cta-btn"
+                  data-testid="header-add-bot-button"
+                  aria-label="Bots — add or manage"
+                  title="Add or create a bot"
+                  onClick={onOpenAddBot}
+                >
+                  <BotIcon size={16} />
+                  <span>Bots</span>
+                </button>
+              ) : null}
+              {rebriefProps ? (
+                <button
+                  type="button"
+                  className="tq-icon-btn"
+                  aria-label="Re-briefs"
+                  title="Re-briefs"
+                  data-tooltip="Re-briefs"
+                  onClick={() => onOpenInspectorToTab("rebrief")}
+                >
+                  <RebriefIcon size={14} />
+                </button>
+              ) : null}
+              {enhancedSearchPinsProps ? (
+                <button
+                  type="button"
+                  className="tq-icon-btn"
+                  aria-label="Search & Pins"
+                  title="Search & Pins"
+                  data-tooltip="Search & Pins"
+                  onClick={() => onOpenInspectorToTab("search")}
+                >
+                  <SearchPinIcon size={14} />
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+        <div className="tq-rooms-masthead-right">
+          <span className="nightwire-badge">
+            {activeRoomMode === "synthetic" ? "Synthetic demo" : "Live"}
+          </span>
+          {effectiveViewport !== "mobile" && privacyTrigger ? (
+            <button
+              ref={privacyTrigger.buttonRef}
+              type="button"
+              className="tq-rooms-mast-privacy"
+              data-testid="masthead-privacy-button"
+              aria-haspopup="dialog"
+              aria-expanded={privacyTrigger.open}
+              aria-controls={privacyTrigger.open ? privacyTrigger.controlsId : undefined}
+              onClick={privacyTrigger.onToggle}
+            >
+              <ShieldIcon size={16} /> Privacy
+              <span
+                className={`tq-rooms-mast-privacy-count${privacyTrigger.pendingCount === 0 ? " is-zero" : ""}`}
+                data-testid="masthead-privacy-count"
+                aria-label={
+                  privacyTrigger.pendingCount === 1
+                    ? "1 pending item"
+                    : `${privacyTrigger.pendingCount} pending items`
+                }
+              >
+                {privacyTrigger.pendingCount}
+              </span>
+            </button>
+          ) : null}
+
+          {effectiveViewport !== "mobile" && inspectorCollapsed ? (
             <button
               type="button"
-              className={`tq-icon-btn${!inspectorCollapsed ? " is-active" : ""}`}
-              aria-label={inspectorCollapsed ? "Show inspector" : "Hide inspector"}
-              title={inspectorCollapsed ? "Show inspector" : "Hide inspector"}
-              data-tooltip={inspectorCollapsed ? "Show inspector" : "Hide inspector"}
-              aria-expanded={!inspectorCollapsed}
-              aria-controls={inspectorLandmarkId}
+              className="tq-icon-btn"
+              ref={onInspectorTriggerElement}
+              aria-label="Show inspector"
+              title="Show inspector"
+              data-tooltip="Show inspector"
+              aria-expanded={false}
               onClick={onToggleInspector}
             >
               <PanelRightIcon size={15} />
             </button>
-          )}
+          ) : null}
         </div>
       </header>
 
@@ -1165,13 +1242,20 @@ export function RoomsWorkspaceLayoutView({
             className="tq-mobile-nav-menu"
             aria-label="Mobile workspace navigation"
             data-testid="mobile-nav-menu"
+            onBlur={(event) => {
+              if (!event.currentTarget.contains(event.relatedTarget) &&
+                  event.relatedTarget?.getAttribute("data-testid") !== "mobile-menu-button") {
+                onCloseMobileMenu();
+              }
+            }}
           >
             <button
+              autoFocus
               ref={onRoomsTriggerElement}
               type="button"
               className="tq-mobile-nav-item"
               aria-expanded={openMobileDrawer === "rooms"}
-              aria-controls={`${baseId}-drawer-rooms`}
+              aria-haspopup="dialog"
               onClick={() => {
                 onCloseMobileMenu();
                 onOpenRoomsDrawer();
@@ -1187,14 +1271,14 @@ export function RoomsWorkspaceLayoutView({
               type="button"
               className="tq-mobile-nav-item"
               aria-expanded={openMobileDrawer === "inspector"}
-              aria-controls={`${baseId}-drawer-inspector`}
+              aria-haspopup="dialog"
               onClick={() => {
                 onCloseMobileMenu();
                 onOpenInspectorDrawer();
               }}
             >
               <span>Inspector</span>
-              <span className="tq-mobile-nav-meta">Context &amp; specs</span>
+              <span className="tq-mobile-nav-meta">Details and sources</span>
             </button>
             {privacyTrigger ? (
               <button
@@ -1247,94 +1331,6 @@ export function RoomsWorkspaceLayoutView({
           className="tq-rooms-main"
           aria-label={`${activeRoomTitle} conversation`}
         >
-          <div className="tq-rooms-main-header">
-            <div className="tq-rooms-main-title-block">
-              <h2 className="tq-rooms-main-title">{activeRoomTitle}</h2>
-              <div className="tq-rooms-main-meta">
-                <span>
-                  {activeRoomKind === "temporary" ? "Temporary room" : "Persistent room"} ·{" "}
-                  {activeRoomStatus}
-                </span>
-                {historyVisibleFromSeq > 0 ? (
-                  <span data-history-boundary-notice="true">
-                    Visible history from seq #{historyVisibleFromSeq}
-                  </span>
-                ) : null}
-                {readingPosition?.contributionId ? (
-                  <span data-reading-anchor={readingPosition.contributionId}>
-                    Reading position: {readingPosition.contributionId}
-                  </span>
-                ) : null}
-              </div>
-            </div>
-
-            <div className="tq-rooms-main-actions">
-              {primaryHeaderPin ? (
-                <button
-                  type="button"
-                  className="tq-button"
-                  style={PIN_PILL_STYLE}
-                  data-testid="pinned-jump-pill"
-                  data-pin-target-kind={primaryHeaderPin.targetKind}
-                  data-pin-target-id={primaryHeaderPin.targetId}
-                  onClick={() =>
-                    onJumpToPin(primaryHeaderPin.targetKind, primaryHeaderPin.targetId)
-                  }
-                >
-                  {primaryHeaderPin.label}
-                </button>
-              ) : null}
-              {activeRoomId && onAdvanceReadState && hasAnyUnread ? (
-                <button
-                  type="button"
-                  className="tq-button"
-                  disabled={markingRead}
-                  aria-busy={markingRead || undefined}
-                  onClick={() => onMarkAllRead(activeRoomId, highestVisibleSeq)}
-                >
-                  {markingRead ? "Marking read…" : "Mark all read"}
-                </button>
-              ) : null}
-              {onOpenAddBot ? (
-                <button
-                  type="button"
-                  className="tq-bots-cta-btn"
-                  data-testid="header-add-bot-button"
-                  aria-label="Bots — add or manage"
-                  title="Add or create a bot"
-                  onClick={onOpenAddBot}
-                >
-                  <BotPlusIcon size={14} />
-                  <span>Bots</span>
-                </button>
-              ) : null}
-              {rebriefProps ? (
-                <button
-                  type="button"
-                  className="tq-icon-btn"
-                  aria-label="Re-briefs"
-                  title="Re-briefs"
-                  data-tooltip="Re-briefs"
-                  onClick={() => onOpenInspectorToTab("rebrief")}
-                >
-                  <RebriefIcon size={14} />
-                </button>
-              ) : null}
-              {enhancedSearchPinsProps ? (
-                <button
-                  type="button"
-                  className="tq-icon-btn"
-                  aria-label="Search & Pins"
-                  title="Search & Pins"
-                  data-tooltip="Search & Pins"
-                  onClick={() => onOpenInspectorToTab("search")}
-                >
-                  <SearchPinIcon size={14} />
-                </button>
-              ) : null}
-            </div>
-          </div>
-
           {readStateError ? (
             <div className="tq-error-alert" role="alert" data-testid="read-state-error">
               {readStateError}
@@ -1347,6 +1343,21 @@ export function RoomsWorkspaceLayoutView({
             data-testid="rooms-wire-scroll"
             onScroll={onWireScroll}
           >
+            <div className="tq-room-context">
+              <span data-testid="room-profile-badge">
+                <LockIcon />
+                {activeRoomProfile === "night_wire" ? "Night Wire" : activeRoomKind === "temporary" ? "Temporary room" : "Private room"}
+              </span>
+              <span>·</span>
+              <span>{participantCount} {participantCount === 1 ? "participant" : "participants"}</span>
+              {historyVisibleFromSeq > 0 && <span data-history-boundary-notice="true">History starts at #{historyVisibleFromSeq}</span>}
+              {readingPosition?.contributionId && (
+                <span data-reading-anchor={readingPosition.contributionId} title={readingPosition.contributionId}>Reading position saved</span>
+              )}
+              <span data-stream-status={streamStatus} className={streamStatus === "open" || streamStatus === "idle" ? "nw-sr-only" : "tq-room-status"}>
+                {streamStatusWords(streamStatus)}
+              </span>
+            </div>
             <InspectorAlertsBanner
               ledger={ledger}
               missingVoices={allMissingVoices}
@@ -1367,7 +1378,7 @@ export function RoomsWorkspaceLayoutView({
               >
                 <div className="tq-synthesis-slug">
                   <span>
-                    LEDE · v{briefing.version}
+                    Brief · v{briefing.version}
                     {briefing.mandate_version ? ` · Mandate v${briefing.mandate_version}` : ""}
                   </span>
                   <button
@@ -1375,7 +1386,7 @@ export function RoomsWorkspaceLayoutView({
                     className="tq-button"
                     onClick={() => onOpenInspectorToTab("overview")}
                   >
-                    Inspect synthesis
+                    Inspect brief
                   </button>
                 </div>
                 <h3 className="tq-synthesis-title">{briefing.title}</h3>
@@ -1405,7 +1416,7 @@ export function RoomsWorkspaceLayoutView({
                         {verdict.dissent.map((entry) => (
                           <li key={entry.dissent_id} className="tq-dissent-item">
                             <div className="tq-dissent-head">
-                              <span className="tq-dissent-badge">DISSENT</span>
+                              <span className="tq-dissent-badge">Dissent</span>
                               <span className="tq-meta-line">{entry.label}</span>
                               <strong>{entry.contributor.display_name}</strong>
                             </div>
@@ -1524,16 +1535,16 @@ export function RoomsWorkspaceLayoutView({
             onKeyDown={onDrawerKeyDown}
           >
             <div className="tq-drawer-header">
-              <h2 className="tq-drawer-title">
-                {openMobileDrawer === "rooms" ? "Rooms & roster" : "Contextual inspector"}
-              </h2>
+              <h2 className="tq-drawer-title">{activeRoomTitle}</h2>
               <button
                 ref={onDrawerCloseElement}
                 type="button"
-                className="tq-button"
+                className="tq-icon-btn"
+                aria-label="Close drawer"
+                title="Close drawer"
                 onClick={onCloseDrawer}
               >
-                Close drawer
+                <CloseIcon size={18} />
               </button>
             </div>
             <div className="tq-drawer-body">
@@ -2203,11 +2214,16 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       setFocusedArtifactRequest(null);
     }
     setInspectorCollapsed((prev) => !prev);
+    if (inspectorCollapsed) {
+      requestAnimationFrame(() => mainRef.current?.parentElement
+        ?.querySelector<HTMLButtonElement>('.tq-inspector-tab[aria-selected="true"]')?.focus());
+    }
   };
 
   const handleCollapseInspector = () => {
     setFocusedArtifactRequest(null);
     setInspectorCollapsed(true);
+    requestAnimationFrame(() => inspectorTriggerRef.current?.focus());
   };
 
   const handleClearReplyParent = () => {

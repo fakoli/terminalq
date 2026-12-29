@@ -151,11 +151,14 @@ export function DispatchCardView({
             ·
           </span>
           <span className="nw-slug-italic">{contribution.kind}</span>
-          {isDissent ? <span className="nw-dissent-tag">DISSENT</span> : null}
+          {isDissent ? <span className="nw-dissent-tag">Dissent</span> : null}
           {contribution.stance ? (
-            <span className="nw-stance-tag" data-stance-value={contribution.stance}>
-              {contribution.stance}
-            </span>
+            <>
+              <span className="nw-slug-sep" aria-hidden="true">·</span>
+              <span className="nw-stance-tag" data-stance-value={contribution.stance}>
+                {contribution.stance}
+              </span>
+            </>
           ) : null}
         </div>
         <span className="nw-dispatch-meta">

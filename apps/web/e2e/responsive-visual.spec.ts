@@ -43,14 +43,14 @@ test.describe("TerminalQ responsive visual and reflow qualification", () => {
           const desk = document.querySelector("aside.nw-desk-rail")?.getBoundingClientRect();
           const wire = document.querySelector("main#night-wire-main")?.getBoundingClientRect();
           const side = document.querySelector("aside.nw-side-rail")?.getBoundingClientRect();
-          const mastheadSub = document.querySelector(".nw-masthead-sub");
+          const mastheadMark = document.querySelector(".nw-masthead .tq-mark");
           return {
             scrollWidth: doc.scrollWidth,
             clientWidth: doc.clientWidth,
             desk: desk ? { x: desk.x, y: desk.y, width: desk.width } : null,
             wire: wire ? { x: wire.x, y: wire.y, width: wire.width } : null,
             side: side ? { x: side.x, y: side.y, width: side.width } : null,
-            mastheadSubDisplay: mastheadSub ? getComputedStyle(mastheadSub).display : "",
+            mastheadMarkDisplay: mastheadMark ? getComputedStyle(mastheadMark).display : "",
           };
         });
 
@@ -69,7 +69,7 @@ test.describe("TerminalQ responsive visual and reflow qualification", () => {
           // Conversation-first mobile reflow: wire -> desk -> side.
           expect(geometry.wire!.y).toBeLessThan(geometry.desk!.y);
           expect(geometry.desk!.y).toBeLessThan(geometry.side!.y);
-          expect(geometry.mastheadSubDisplay).toBe("none");
+          expect(geometry.mastheadMarkDisplay).toBe("none");
         }
 
         await expect(page).toHaveScreenshot(`night-wire-${viewport.width}.png`, {
@@ -135,7 +135,13 @@ test.describe("TerminalQ responsive visual and reflow qualification", () => {
 
       await expect(page.getByRole("heading", { name: "Saved briefing" })).toBeVisible();
       await expect(page.getByRole("heading", { name: "Dispatches filed" })).toBeVisible();
+      const fullText = page.locator(".nightwire-lede-body");
+      await expect(fullText).toBeHidden();
+      await page.getByRole("button", { name: "Read full analysis" }).click();
+      await expect(fullText).toBeVisible();
       await expect(page.locator("#night-wire-ask-input")).toBeVisible();
+      await expect(page.locator("button.nw-file-button")).toHaveAttribute("aria-disabled", "true");
+      await expect(page.locator(".nw-ask-hint")).toContainText("Draft only");
       await expect(page.locator("button.nw-file-button")).toBeVisible();
     } finally {
       await context.close();

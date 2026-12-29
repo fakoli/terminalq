@@ -40,11 +40,9 @@ export function RebriefDeltaTable({ summary, ariaLabel }: RebriefDeltaTableProps
         <thead>
           <tr>
             <th scope="col">Field</th>
-            <th scope="col">v{summary.previous_version} (Preserved)</th>
-            <th scope="col">v{summary.current_version} (Re-briefed)</th>
-            <th scope="col" aria-label="Delta">
-              Δ
-            </th>
+            <th scope="col">Previous · v{summary.previous_version}</th>
+            <th scope="col">Revised · v{summary.current_version}</th>
+            <th scope="col" className="nightwire-sr-only">Change</th>
           </tr>
         </thead>
         <tbody>
@@ -53,7 +51,7 @@ export function RebriefDeltaTable({ summary, ariaLabel }: RebriefDeltaTableProps
               row.delta_badge && row.delta_badge.trim().length > 0
                 ? row.delta_badge.trim()
                 : row.changed
-                  ? "CHG"
+                  ? "Changed"
                   : null;
             return (
               <tr
@@ -65,16 +63,10 @@ export function RebriefDeltaTable({ summary, ariaLabel }: RebriefDeltaTableProps
                 <th scope="row" className="nightwire-delta-key delta-key">
                   {row.field_label}
                 </th>
-                <td className={row.changed ? "nightwire-delta-old delta-old" : "nightwire-delta-new delta-new"}>
+                <td className="nightwire-delta-old" data-version={`v${summary.previous_version}`}>
                   {row.previous_value}
                 </td>
-                <td
-                  className={
-                    row.changed
-                      ? "nightwire-delta-new delta-new is-amber"
-                      : "nightwire-delta-new delta-new"
-                  }
-                >
+                <td className="nightwire-delta-new" data-version={`v${summary.current_version}`}>
                   {row.current_value}
                 </td>
                 <td className="nightwire-delta-badge-cell">
@@ -387,7 +379,7 @@ function renderVerdictSummary(
           {verdict.dissent.map((entry) => (
             <li key={entry.dissent_id} className="tq-dissent-item">
               <div className="tq-dissent-head">
-                <span className="tq-dissent-badge">DISSENT</span>
+                <span className="tq-dissent-badge">Dissent</span>
                 <span className="tq-meta-line">{entry.label}</span>
                 <strong>{entry.contributor.display_name}</strong>
               </div>

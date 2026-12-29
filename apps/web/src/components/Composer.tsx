@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, FormEventHandler } from "react";
+import { SendIcon } from "./Icons";
 
 export interface ComposerViewProps {
   readonly disabled: boolean;
@@ -8,6 +9,7 @@ export interface ComposerViewProps {
   readonly onInputElement?: (element: HTMLInputElement | null) => void;
   readonly onValueChange: (nextValue: string) => void;
   readonly onSubmit: FormEventHandler<HTMLElement>;
+  readonly canSend: boolean;
 }
 
 export function ComposerView({
@@ -17,6 +19,7 @@ export function ComposerView({
   onInputElement,
   onValueChange,
   onSubmit,
+  canSend,
 }: ComposerViewProps) {
   return (
     <div className="nw-ask-dock">
@@ -30,7 +33,7 @@ export function ComposerView({
           ref={onInputElement}
           type="text"
           className="nw-ask-input"
-          placeholder="Ask the desk — or @wire, @risk"
+          placeholder={canSend ? "Ask the desk…" : "Write a draft…"}
           autoComplete="off"
           value={value}
           disabled={disabled}
@@ -38,16 +41,17 @@ export function ComposerView({
           aria-describedby="night-wire-ask-hint"
           onChange={(event) => onValueChange(event.target.value)}
         />
-        <button type="submit" className="nw-file-button" disabled={disabled}>
-          File <span aria-hidden="true">↵</span>
+        <button type="submit" className="nw-file-button" disabled={disabled}
+          aria-disabled={disabled || !canSend} aria-label="Send" aria-describedby="night-wire-ask-hint"
+          title={canSend ? "Send (Enter)" : "Sending unavailable in this view"}>
+          <SendIcon size={18} />
         </button>
       </form>
       <div className="nw-ask-hint">
         <span id="night-wire-ask-hint">
-          <span aria-hidden="true">↵</span>
-          <span className="nw-sr-only">Enter</span> files · / focuses input · Esc clears filter
+          {canSend ? "Enter to send · / to focus · Esc to clear filter" : "Draft only · Sending is unavailable in this view."}
         </span>
-        <span>{statusLabel}</span>
+        <span className="nw-sr-only">{statusLabel}</span>
       </div>
     </div>
   );
@@ -108,6 +112,7 @@ export function Composer({
       onInputElement={handleInputElement}
       onValueChange={setDraft}
       onSubmit={handleSubmit}
+      canSend={Boolean(onSubmitDraft)}
     />
   );
 }

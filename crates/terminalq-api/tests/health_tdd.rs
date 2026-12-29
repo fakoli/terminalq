@@ -474,7 +474,7 @@ async fn local_server_serves_night_wire_css_and_allowlisted_fonts_only() {
 
     let index = get(addr, "/").await;
     assert!(index.starts_with("HTTP/1.1 200 OK\r\n"));
-    assert!(index.contains("meta name=\"theme-color\" content=\"#0E0C09\""));
+    assert!(index.contains("meta name=\"theme-color\" content=\"#FFFFFF\""));
     assert!(index.contains("href=\"/assets/index.css\""));
     assert!(index.contains("src=\"/assets/app.js\""));
 
@@ -483,10 +483,14 @@ async fn local_server_serves_night_wire_css_and_allowlisted_fonts_only() {
     let css_lower = css.to_ascii_lowercase();
     assert!(css_lower.contains("content-type: text/css; charset=utf-8"));
     assert!(css_lower.contains("x-content-type-options: nosniff"));
-    assert!(css.contains("--nw-carbon"));
+    assert!(css.contains("--nw-canvas"));
+    assert!(css.contains("/fonts/lato-400-latin.woff2"));
+    assert!(css.contains("/fonts/lato-700-latin.woff2"));
     assert!(css.contains("/fonts/spectral-400-latin.woff2"));
 
     for font_name in [
+        "lato-400-latin.woff2",
+        "lato-700-latin.woff2",
         "archivo-latin.woff2",
         "azeret-mono-latin.woff2",
         "spectral-400-latin.woff2",
@@ -494,6 +498,7 @@ async fn local_server_serves_night_wire_css_and_allowlisted_fonts_only() {
         "spectral-600-latin.woff2",
         "spectral-400-italic-latin.woff2",
         "spectral-500-italic-latin.woff2",
+        "spectral-600-italic-latin.woff2",
     ] {
         let raw = get_raw(addr, &format!("/fonts/{font_name}")).await;
         let split = raw

@@ -1,5 +1,7 @@
+import { CloseIcon } from "./Icons";
+import { ModalFrame } from "./ModalFrame";
 import { useEffect, useId, useRef, useState } from "react";
-import type { CSSProperties, FormEvent, FormEventHandler, KeyboardEvent, KeyboardEventHandler } from "react";
+import type { CSSProperties, FormEvent, FormEventHandler } from "react";
 
 export type RoomCreateKind = "persistent" | "temporary";
 
@@ -77,89 +79,23 @@ export interface RoomCreateDialogViewProps {
   readonly onEnableDurableMemoryChange: (checked: boolean) => void;
   readonly onTitleInputElement: (element: HTMLInputElement | null) => void;
   readonly onPromoteCheckboxElement: (element: HTMLInputElement | null) => void;
-  readonly onKeyDown: KeyboardEventHandler<HTMLElement>;
   readonly onClose: () => void;
   readonly onCreateSubmit: FormEventHandler<HTMLElement>;
   readonly onPromoteSubmit: FormEventHandler<HTMLElement>;
 }
 
-const BACKDROP_STYLE: CSSProperties = {
-  position: "fixed",
-  inset: 0,
-  zIndex: 200,
-  backgroundColor: "rgba(14, 12, 9, 0.82)",
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "center",
-  padding: "var(--nw-space-lg)",
-};
-
-const DIALOG_STYLE: CSSProperties = {
-  width: "min(560px, 100%)",
-  maxHeight: "90vh",
-  overflowY: "auto",
-  backgroundColor: "var(--nw-panel-bg)",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline-amber)",
-  padding: "var(--nw-space-lg)",
-  display: "flex",
-  flexDirection: "column",
-  gap: "var(--nw-space-md)",
-};
-
 const NOTICE_BOX_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-card-bg)",
-  border: "1px solid var(--nw-hairline-amber)",
+  backgroundColor: "var(--nw-hover-bg)",
+  borderRadius: "var(--nw-radius)",
   padding: "var(--nw-space-md)",
   fontSize: "var(--nw-size-compact)",
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
 };
 
 const FIELD_STYLE: CSSProperties = {
   display: "flex",
   flexDirection: "column",
   gap: "4px",
-};
-
-const INPUT_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-input-bg)",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline)",
-  padding: "8px 10px",
-  fontFamily: "var(--nw-font-ui)",
-  fontSize: "var(--nw-size-ui-base)",
-};
-
-const FOOTER_STYLE: CSSProperties = {
-  display: "flex",
-  justifyContent: "flex-end",
-  gap: "var(--nw-space-sm)",
-  paddingTop: "var(--nw-space-sm)",
-  borderTop: "1px solid var(--nw-hairline)",
-};
-
-const PRIMARY_BUTTON_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-amber)",
-  color: "var(--nw-masthead-ink)",
-  border: "1px solid var(--nw-mast-rule)",
-  padding: "8px 14px",
-  fontFamily: "var(--nw-font-mono)",
-  fontSize: "var(--nw-size-note)",
-  textTransform: "uppercase",
-  letterSpacing: "0.08em",
-  cursor: "pointer",
-};
-
-const SECONDARY_BUTTON_STYLE: CSSProperties = {
-  backgroundColor: "transparent",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline)",
-  padding: "8px 14px",
-  fontFamily: "var(--nw-font-mono)",
-  fontSize: "var(--nw-size-note)",
-  textTransform: "uppercase",
-  letterSpacing: "0.08em",
-  cursor: "pointer",
 };
 
 const EMPTY_PRESETS: readonly RoomRosterPreset[] = [];
@@ -221,7 +157,6 @@ export function RoomCreateDialogView({
   onEnableDurableMemoryChange,
   onTitleInputElement,
   onPromoteCheckboxElement,
-  onKeyDown,
   onClose,
   onCreateSubmit,
   onPromoteSubmit,
@@ -231,25 +166,22 @@ export function RoomCreateDialogView({
   }
 
   return (
-    <div style={BACKDROP_STYLE} onKeyDown={onKeyDown}>
+    <ModalFrame titleId={titleId} onDismiss={onClose}>
       <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        style={DIALOG_STYLE}
+        className="tq-modal tq-room-dialog"
         data-testid={mode === "promote" ? "room-promote-dialog" : "room-create-dialog"}
       >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <h2 id={titleId} style={{ margin: 0, fontFamily: "var(--nw-font-editorial)" }}>
-            {mode === "promote" ? "Promote Temporary Room" : "Create Room"}
+          <h2 id={titleId} style={{ margin: 0, fontFamily: "var(--nw-font-ui)" }}>
+            {mode === "promote" ? "Make room persistent" : "Create room"}
           </h2>
           <button
             type="button"
-            style={SECONDARY_BUTTON_STYLE}
+            className="tq-icon-btn"
             onClick={onClose}
             aria-label="Close dialog"
           >
-            Close
+            <CloseIcon size={20} />
           </button>
         </div>
 
@@ -307,13 +239,13 @@ export function RoomCreateDialogView({
               </span>
             </label>
 
-            <div style={FOOTER_STYLE}>
-              <button type="button" style={SECONDARY_BUTTON_STYLE} onClick={onClose}>
+            <div className="tq-modal-footer">
+              <button type="button" className="tq-button" onClick={onClose}>
                 Cancel
               </button>
               <button
                 type="submit"
-                style={PRIMARY_BUTTON_STYLE}
+                className="tq-button tq-button-primary"
                 disabled={submitting || !confirmPromotion || !promotionTarget}
                 data-testid="confirm-promotion-submit"
               >
@@ -328,7 +260,7 @@ export function RoomCreateDialogView({
           >
             <div style={FIELD_STYLE}>
               <label htmlFor="nw-room-title" className="nw-micro">
-                ROOM TITLE
+                Room title
               </label>
               <input
                 ref={onTitleInputElement}
@@ -337,14 +269,14 @@ export function RoomCreateDialogView({
                 value={title}
                 onChange={(event) => onTitleChange(event.target.value)}
                 placeholder="e.g. Q4 Earnings Scratchpad"
-                style={INPUT_STYLE}
+                className="tq-room-input"
                 required
               />
             </div>
 
             <div style={FIELD_STYLE}>
               <label htmlFor="nw-room-purpose" className="nw-micro">
-                PURPOSE (OPTIONAL)
+                Purpose (optional)
               </label>
               <input
                 id="nw-room-purpose"
@@ -352,13 +284,13 @@ export function RoomCreateDialogView({
                 value={purpose}
                 onChange={(event) => onPurposeChange(event.target.value)}
                 placeholder="Short description of the room's focus"
-                style={INPUT_STYLE}
+                className="tq-room-input"
               />
             </div>
 
             <div style={FIELD_STYLE}>
               <label htmlFor="nw-room-profile" className="nw-micro">
-                ROOM PROFILE
+                Room profile
               </label>
               <select
                 id="nw-room-profile"
@@ -366,7 +298,7 @@ export function RoomCreateDialogView({
                 onChange={(event) =>
                   onProfileChange(event.target.value === "night_wire" ? "night_wire" : "general")
                 }
-                style={INPUT_STYLE}
+                className="tq-room-input"
               >
                 <option value="general">General room</option>
                 <option value="night_wire">Night Wire desk</option>
@@ -376,7 +308,7 @@ export function RoomCreateDialogView({
             <fieldset
               style={{ border: "1px solid var(--nw-hairline)", padding: "10px 12px", margin: 0 }}
             >
-              <legend className="nw-micro">ROOM LIFETIME</legend>
+              <legend className="nw-micro">Room lifetime</legend>
               <div style={{ display: "flex", gap: "16px", flexWrap: "wrap" }}>
                 <label style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                   <input
@@ -403,15 +335,15 @@ export function RoomCreateDialogView({
 
             {roomKind === "temporary" ? (
               <div style={NOTICE_BOX_STYLE} data-testid="temporary-room-rules">
-                <p className="nw-micro" style={{ margin: "0 0 6px 0", color: "var(--nw-amber)" }}>
-                  TEMPORARY ROOM RETENTION &amp; EXPIRY RULES
+                <p className="nw-micro" style={{ margin: "0 0 6px 0", color: "var(--nw-accent)" }}>
+                  What happens after 24 hours
                 </p>
                 <ul style={{ margin: "0 0 10px 0", paddingLeft: "18px" }}>
                   <li>Expires after 24 hours (renewable or promotable by owner before expiry).</li>
                   <li>Excluded from workspace backups.</li>
-                  <li>Content is purged within ≤1 hour after expiry.</li>
-                  <li>Only a minimal non-content tombstone remains after purge.</li>
-                  <li>Durable memory is disabled by default until explicit owner promotion.</li>
+                  <li>Content is removed within one hour after expiry.</li>
+                  <li>Only a record of deletion remains, without room content.</li>
+                  <li>Saving memories is off by default until the owner makes the room persistent.</li>
                 </ul>
                 <label style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}>
                   <input
@@ -421,58 +353,60 @@ export function RoomCreateDialogView({
                     data-testid="acknowledge-temporary-checkbox"
                   />
                   <span>
-                    I understand the 24h expiry, backup exclusion, ≤1h purge, non-content
-                    tombstone, and durable-memory-disabled rules.
+                    I understand the 24h expiry, backup exclusion, one-hour removal window, deletion record and memory limits.
                   </span>
                 </label>
               </div>
             ) : null}
 
-            <fieldset
-              style={{ border: "1px solid var(--nw-hairline)", padding: "10px 12px", margin: 0 }}
-            >
-              <legend className="nw-micro">INITIAL ROSTER</legend>
-              <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-                <label style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}>
-                  <input
-                    type="radio"
-                    name="roster-preset"
-                    value="empty"
-                    checked={rosterChoice === "empty"}
-                    onChange={() => onRosterChoiceChange("empty")}
-                  />
-                  <span>
-                    <strong>Empty roster</strong> — start with only you as owner and invite
-                    participants later.
-                  </span>
-                </label>
-                {presets.map((preset) => (
-                  <label
-                    key={preset.preset_id}
-                    style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}
-                  >
+            {presets.length === 0 ? (
+              <p className="tq-modal-note">You’ll start as the only member. Invite people or add bots after creating the room.</p>
+            ) : (
+              <fieldset
+                style={{ border: "1px solid var(--nw-hairline)", padding: "10px 12px", margin: 0 }}
+              >
+                <legend className="nw-micro">Starting members</legend>
+                <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                  <label style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}>
                     <input
                       type="radio"
                       name="roster-preset"
-                      value={preset.preset_id}
-                      checked={rosterChoice === preset.preset_id}
-                      onChange={() => onRosterChoiceChange(preset.preset_id)}
+                      value="empty"
+                      checked={rosterChoice === "empty"}
+                      onChange={() => onRosterChoiceChange("empty")}
                     />
                     <span>
-                      <strong>{preset.label}</strong> — {preset.description}
+                      <strong>Only me</strong> · Invite participants later.
                     </span>
                   </label>
-                ))}
-              </div>
-            </fieldset>
+                  {presets.map((preset) => (
+                    <label
+                      key={preset.preset_id}
+                      style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}
+                    >
+                      <input
+                        type="radio"
+                        name="roster-preset"
+                        value={preset.preset_id}
+                        checked={rosterChoice === preset.preset_id}
+                        onChange={() => onRosterChoiceChange(preset.preset_id)}
+                      />
+                      <span>
+                        <strong>{preset.label}</strong> — {preset.description}
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+            )}
 
-            <div style={FOOTER_STYLE}>
-              <button type="button" style={SECONDARY_BUTTON_STYLE} onClick={onClose}>
+            <div className="tq-modal-footer">
+              <button type="button" className="tq-button" onClick={onClose}>
                 Cancel
               </button>
               <button
                 type="submit"
-                style={PRIMARY_BUTTON_STYLE}
+                className="tq-button tq-button-primary"
                 disabled={submitting || (roomKind === "temporary" && !acknowledgeTemporary)}
                 data-testid="create-room-submit"
               >
@@ -482,7 +416,7 @@ export function RoomCreateDialogView({
           </form>
         )}
       </div>
-    </div>
+    </ModalFrame>
   );
 }
 
@@ -500,7 +434,6 @@ export function RoomCreateDialog({
   const titleId = useId();
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const promoteCheckboxRef = useRef<HTMLInputElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
   const keyCounterRef = useRef(0);
   const pendingKeyRef = useRef<{ signature: string; key: string } | null>(null);
   const submitGenRef = useRef(0);
@@ -532,8 +465,6 @@ export function RoomCreateDialog({
       submitGenRef.current += 1;
       return;
     }
-    previousFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setLocalError(null);
     pendingKeyRef.current = null;
     submitGenRef.current += 1;
@@ -551,22 +482,7 @@ export function RoomCreateDialog({
       setAcknowledgeTemporary(false);
       titleInputRef.current?.focus();
     }
-
-    return () => {
-      const returnTarget = previousFocusRef.current;
-      previousFocusRef.current = null;
-      if (returnTarget && returnTarget.isConnected) {
-        returnTarget.focus();
-      }
-    };
   }, [mode, open, promotionTargetRoomId]);
-
-  const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      onClose();
-    }
-  };
 
   const handleRoomKindChange = (nextKind: RoomCreateKind) => {
     setRoomKind(nextKind);
@@ -709,7 +625,6 @@ export function RoomCreateDialog({
       onEnableDurableMemoryChange={setEnableDurableMemory}
       onTitleInputElement={handleTitleInputElement}
       onPromoteCheckboxElement={handlePromoteCheckboxElement}
-      onKeyDown={handleKeyDown}
       onClose={onClose}
       onCreateSubmit={handleCreateSubmit}
       onPromoteSubmit={handlePromoteSubmit}

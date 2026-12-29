@@ -242,16 +242,6 @@ function prefersReducedMotion(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
-function resolveHeaderSignature(mandate: MandateArtifactView): string {
-  const matchedRisk = mandate.options?.risk_bands.find(
-    (option) => option.value === mandate.risk_band,
-  );
-  if (matchedRisk) {
-    return `${matchedRisk.label} · ${matchedRisk.cap_pct}%`;
-  }
-  return `${mandate.risk_band} · ${mandate.cap.max_weight_pct}%`;
-}
-
 function renderInlineProblem(
   problem: WireProblem,
   id: string,
@@ -288,7 +278,7 @@ interface SelectFieldConfig {
   readonly id: string;
   readonly label: string;
   readonly value: string;
-  readonly options: readonly MandateSelectOptionView[];
+  readonly options: readonly (MandateSelectOptionView | MandateRiskBandOptionView)[];
 }
 
 export function MandatePanelView({
@@ -402,12 +392,7 @@ export function MandatePanelView({
         <h2 id={headingId} className="nightwire-micro nightwire-panel-title">
           Mandate
         </h2>
-        <span className="nightwire-micro nightwire-panel-meta">
-          {resolveHeaderSignature(mandate)}
-        </span>
       </div>
-
-      <p className="nightwire-panel-note">Changing it re-briefs the whole desk.</p>
 
       {fieldConfigs.map((config) => {
         const isDisabled = controlsDisabled || config.options.length === 0;
@@ -441,7 +426,7 @@ export function MandatePanelView({
                 ) : null}
                 {config.options.map((option) => (
                   <option key={option.value} value={option.value}>
-                    {option.label}
+                    {option.label}{"cap_pct" in option ? ` · ${option.cap_pct}%` : ""}
                   </option>
                 ))}
               </select>
@@ -461,6 +446,7 @@ export function MandatePanelView({
         >
           {summaryText}
         </div>
+        <p className="nightwire-panel-note">Changes request a new brief.</p>
       </div>
 
       {activeError ? renderInlineProblem(activeError, errorId, "alert") : null}
@@ -550,7 +536,7 @@ export function MandatePanel({
     setFlashState((current) => ({ active: false, token: current.token }));
   }, [currentRoomId, mandateChangeKey]);
 
-  // Flash live summary amber only on same-room mandate updates (never on mount or room switch).
+  // Highlight the updated summary only on same-room mandate updates (never on mount or room switch).
   useEffect(() => {
     if (mandateChangeKey === null) {
       previousMandateKeyRef.current = null;

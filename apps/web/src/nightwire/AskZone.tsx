@@ -1,6 +1,8 @@
+import { useState } from "react";
 import type { FormEventHandler, KeyboardEventHandler, MouseEvent } from "react";
 
-import { SendIcon } from "../components/Icons";
+import { BotAvatar } from "../components/BotAvatar";
+import { ChevronIcon, SendIcon } from "../components/Icons";
 
 import {
   useAskZoneController,
@@ -40,7 +42,7 @@ export interface AskInputRef {
 export interface AskZoneProps {
   /** Authoritative starter prompt chips rendered above the ask input. */
   readonly starters?: readonly WireStarterPrompt[];
-  /** Currently active starter_id highlighted with solid amber fill. */
+  /** Currently active starter_id highlighted as selected. */
   readonly activeStarterId?: string | null;
   /** Room participants used to resolve `@agent` mentions into `addressed_principal_ids`. */
   readonly participants?: readonly WireParticipant[];
@@ -94,7 +96,7 @@ export interface AskZoneProps {
   readonly error?: WireProblem | null;
   /** Maximum prompt length in Unicode scalar characters (defaults to 4000, matching OpenAPI/server). */
   readonly maxLength?: number;
-  /** Optional submit button label (defaults to `File` for backwards compatibility). */
+  /** Optional submit button label. */
   readonly submitLabel?: string;
   /** Optional input placeholder text. */
   readonly placeholder?: string;
@@ -120,6 +122,8 @@ export interface AskZoneViewProps {
   readonly mentionListboxId: string;
   readonly submitLabel: string;
   readonly placeholder: string;
+  readonly examplesOpen: boolean;
+  readonly onChangeExamples: (open: boolean) => void;
   readonly replyTarget: AskNormalizedReplyTarget | null;
   readonly mentionMenuOpen: boolean;
   readonly mentionOptions: readonly MentionAutocompleteOption[];
@@ -152,6 +156,8 @@ export function AskZoneView({
   mentionListboxId,
   submitLabel,
   placeholder,
+  examplesOpen,
+  onChangeExamples,
   replyTarget,
   mentionMenuOpen,
   mentionOptions,
@@ -196,8 +202,8 @@ export function AskZoneView({
           data-mention-popover="open"
         >
           <div className="nightwire-mention-pop-head mention-pop-head" aria-hidden="true">
-            <span className="nightwire-micro">ROUTE TO SPECIALIST · ↑/↓ ENTER</span>
-            <span className="nightwire-micro">ESC CLOSE</span>
+            <span className="nightwire-micro">Choose a specialist · ↑ ↓ Enter</span>
+            <span className="nightwire-micro">Esc closes</span>
           </div>
           <div
             id={mentionListboxId}
@@ -223,6 +229,7 @@ export function AskZoneView({
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => onSelectMention(option)}
                 >
+                  <BotAvatar displayName={option.handle} size={26} />
                   <span className="nightwire-mention-opt-handle">{option.handle}</span>
                   <span className="nightwire-mention-opt-role mention-opt-role">
                     {option.role}
@@ -279,14 +286,14 @@ export function AskZoneView({
         >
           <div className="nightwire-mention-preview-l mention-preview-l">
             <span className="nightwire-micro nightwire-mention-preview-label">
-              RESPONDERS:
+              Replies from
             </span>
             {responderPreview.deskConvened ? (
               <span
                 className="nightwire-mp-chip mp-chip is-desk"
                 data-desk-convened-chip="true"
               >
-                @DESK (THREAD + BRIEF)
+                @desk · thread and brief
               </span>
             ) : null}
             {responderPreview.responders.map((responder) => (
@@ -304,7 +311,7 @@ export function AskZoneView({
                 className="nightwire-mp-chip mp-chip is-warn"
                 data-unknown-mention={unknownHandle}
               >
-                UNKNOWN {unknownHandle} · IGNORED
+                Unknown {unknownHandle} · ignored
               </span>
             ))}
             {responderPreview.ambiguousMentions.map((ambiguousHandle) => (
@@ -313,7 +320,7 @@ export function AskZoneView({
                 className="nightwire-mp-chip mp-chip is-warn"
                 data-ambiguous-mention={ambiguousHandle}
               >
-                AMBIGUOUS {ambiguousHandle}
+                Ambiguous {ambiguousHandle}
               </span>
             ))}
           </div>
@@ -321,14 +328,34 @@ export function AskZoneView({
             className="nightwire-mp-filter mp-filter"
             data-display-filter-status="unchanged"
           >
-            FILTER UNCHANGED ({responderPreview.filterLabel})
+            Filter unchanged ({responderPreview.filterLabel})
           </span>
         </div>
       ) : null}
 
       {starters.length > 0 ? (
-        <div className="nightwire-chips starter-row" role="group" aria-label="Authored scenarios">
-          <span className="nightwire-micro nightwire-chips-label">Scenario</span>
+        <div
+          className="nightwire-chips starter-row"
+          role="group"
+          aria-label="Example questions"
+          data-open={examplesOpen}
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) onChangeExamples(false);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && examplesOpen) {
+              event.preventDefault();
+              onChangeExamples(false);
+              event.currentTarget.querySelector<HTMLButtonElement>(".nightwire-examples")?.focus();
+            }
+          }}
+        >
+          <span className="nightwire-micro nightwire-chips-label">{hasEditableStarters ? "Examples" : "Ask now"}</span>
+          <button type="button" className="nightwire-examples" aria-expanded={examplesOpen}
+            onClick={() => onChangeExamples(!examplesOpen)}>
+            Examples <ChevronIcon direction={examplesOpen ? "up" : "down"} />
+          </button>
+          <div className="nightwire-suggestions">
           {starters.map((starter) => {
             const isActive = activeStarterId === starter.starter_id;
             const actionMode = starter.action_mode ?? "submit";
@@ -357,13 +384,17 @@ export function AskZoneView({
                     ? "Populates an editable draft before sending"
                     : "Click to submit, or Shift+Click to edit before sending"
                 }
-                onClick={(event) => onStarterClick(starter, event)}
+                onClick={(event) => {
+                  onChangeExamples(false);
+                  onStarterClick(starter, event);
+                }}
               >
-                {isEditableStarter && !alreadyPrefixed ? "EDIT · " : null}
+                {isEditableStarter && !alreadyPrefixed ? "Edit · " : null}
                 {starter.label}
               </button>
             );
           })}
+          </div>
         </div>
       ) : null}
 
@@ -393,9 +424,10 @@ export function AskZoneView({
           aria-controls={mentionMenuOpen && mentionOptions.length > 0 ? mentionListboxId : undefined}
           aria-activedescendant={activeOptionDomId}
           aria-invalid={hasProblem || undefined}
-          aria-describedby={hasProblem ? errorId : undefined}
+          aria-describedby={hasProblem ? errorId : `${inputId}-help`}
           disabled={disabled}
         />
+        <span className="nightwire-ask-kbd" aria-hidden="true">Enter</span>
         <button
           type="submit"
           className="nightwire-ask-send"
@@ -405,12 +437,12 @@ export function AskZoneView({
           data-tooltip="Send"
           aria-busy={isSubmitting || undefined}
         >
-          <SendIcon size={15} />
+          <SendIcon size={18} />
         </button>
       </form>
 
-      <div className="nightwire-ask-hint">
-        <span>↵ sends · @agent addresses a specialist · / focuses this line</span>
+      <div id={`${inputId}-help`} className="nightwire-ask-hint nightwire-sr-only">
+        <span>Enter sends. Type @ to address a specialist. Press / to focus this field.</span>
         <span>{modeHint}</span>
       </div>
 
@@ -468,10 +500,11 @@ export function AskZone({
   disabled = false,
   error = null,
   maxLength = DEFAULT_MAX_PROMPT_LENGTH,
-  submitLabel = "File",
-  placeholder = "Ask the desk — or @desk, @VIGIL, @MARA, @QUILL",
+  submitLabel = "Send",
+  placeholder = "Ask the desk…",
   idPrefix = "nightwire",
 }: AskZoneProps) {
+  const [examplesOpen, setExamplesOpen] = useState(false);
   const controller = useAskZoneController({
     participants,
     value,
@@ -511,6 +544,8 @@ export function AskZone({
       mentionListboxId={`${idPrefix}-mention-listbox`}
       submitLabel={submitLabel}
       placeholder={placeholder}
+      examplesOpen={examplesOpen}
+      onChangeExamples={setExamplesOpen}
       replyTarget={controller.replyTarget}
       mentionMenuOpen={controller.mentionMenuOpen}
       mentionOptions={controller.mentionOptions}

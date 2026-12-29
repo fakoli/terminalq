@@ -444,7 +444,7 @@ describe("Night Wire keyboard navigation, focus preservation, reduced motion and
 
   it("submits drafts via Composer while preserving focus, named form landmark, and scoped shortcut description", () => {
     const onSubmitDraft = vi.fn();
-    render(
+    const { rerender } = render(
       <Composer
         disabled={false}
         statusLabel="synthetic demo"
@@ -456,13 +456,13 @@ describe("Night Wire keyboard navigation, focus preservation, reduced motion and
     const form = screen.getByRole("form", { name: "Desk composer" });
     expect(form).toBeTruthy();
     const input = screen.getByLabelText("Ask the desk") as HTMLInputElement;
-    const submit = screen.getByRole("button", { name: "File" });
+    const submit = screen.getByRole("button", { name: "Send" });
     expect(submit).toBeTruthy();
 
     const hintId = input.getAttribute("aria-describedby");
     expect(hintId).toBe("night-wire-ask-hint");
     const hintNode = document.getElementById(hintId!);
-    expect(hintNode?.textContent).toContain("Enter files · / focuses input · Esc clears filter");
+    expect(hintNode?.textContent).toContain("Enter to send · / to focus · Esc to clear filter");
     expect(hintNode?.textContent).not.toContain("synthetic demo");
 
     input.focus();
@@ -472,6 +472,9 @@ describe("Night Wire keyboard navigation, focus preservation, reduced motion and
     expect(onSubmitDraft).toHaveBeenCalledWith("Check sector weights");
     expect(input.value).toBe("");
     expect(document.activeElement).toBe(input);
+
+    rerender(<Composer disabled statusLabel="loading" roomId="room_night_wire" onSubmitDraft={onSubmitDraft} />);
+    expect(submit.getAttribute("aria-disabled")).toBe("true");
   });
 
   it("does not hijack focus on room switch, non-ready transitions, or after voluntary blur to whitespace (F2-F5, F10)", () => {
@@ -625,7 +628,7 @@ describe("Night Wire keyboard navigation, focus preservation, reduced motion and
     expect(document.activeElement).toBe(document.body);
   });
 
-  it("keeps PROFILE and REV revision tokens unbroken on narrow screens and satisfies reduced-motion and reflow CSS rules", () => {
+  it("keeps PROFILE and revision details unbroken on narrow screens and satisfies reduced-motion and reflow CSS rules", () => {
     render(
       <NightWireShell
         productName="TerminalQ"
@@ -639,9 +642,9 @@ describe("Night Wire keyboard navigation, focus preservation, reduced motion and
     );
 
     const revSpan = document.querySelector(".nw-wire-rev");
-    expect(revSpan?.textContent).toBe("REV 7");
+    expect(revSpan?.textContent).toBe("Revision 7");
     expect(document.querySelector(".nw-wire-thread-id")?.textContent).toBe(
-      "PROFILE night_wire · REV 7",
+      "Profile night_wire · Revision 7",
     );
 
     const globalCss = readFileSync(resolve(WEB_ROOT, "src/styles/global.css"), "utf8");
@@ -661,7 +664,7 @@ describe("Night Wire keyboard navigation, focus preservation, reduced motion and
     expect(globalCss).toContain("@media (forced-colors: active)");
     expect(globalCss).toContain("scroll-padding-bottom: 140px;");
     expect(globalCss).toContain("scroll-padding-bottom: 200px;");
-    expect(globalCss).toContain("min-height: 24px;");
+    expect(globalCss).toContain("min-height: var(--nw-touch-min);");
     expect(globalCss).toContain("@media (max-width: 880px)");
     expect(globalCss).toContain("@media (max-width: 560px)");
     expect(globalCss).toContain("@media (max-width: 360px)");

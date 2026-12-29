@@ -1,4 +1,7 @@
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
+import { ScopeSheetCard } from "./states";
+import { BotAvatar } from "../components/BotAvatar";
+import { AlertIcon, ChevronIcon, EvidenceIcon, PinIcon } from "../components/Icons";
 
 import {
   formatWireUtcTimestamp,
@@ -24,56 +27,44 @@ export type {
 };
 
 export interface WireTopBarProps {
-  /** Thread or room session handle rendered as `THREAD {threadId}`. */
-  readonly threadId: string;
-  /** Active presentation filter label (e.g. `VIGIL`); null/empty displays `Filter · All agents`. */
+  readonly roomName: string;
+  readonly pinnedVersion?: number;
   readonly activeFilterLabel?: string | null;
-  /** Optional server-authored pinned summary pill label (e.g. `PINNED · HOLD & TRIM (v1)`). */
   readonly pinnedLabel?: string | null;
-  /** Callback invoked when the reader clicks the header `PINNED` jump pill. */
   readonly onJumpToPinned?: () => void;
 }
 
 export function WireTopBar({
-  threadId,
+  roomName,
   activeFilterLabel,
   pinnedLabel,
+  pinnedVersion,
   onJumpToPinned,
 }: WireTopBarProps) {
-  const normalizedThread = threadId.trim();
-  const normalizedFilter = activeFilterLabel?.trim() ?? "";
-  const normalizedPin = pinnedLabel?.trim() ?? "";
-
   return (
     <div className="nightwire-wire-top">
-      <div className="nightwire-wire-top-left">
-        <span className="nightwire-micro">The wire</span>
-        <span className="nightwire-thread-id">
-          {normalizedThread ? `THREAD ${normalizedThread}` : "THREAD —"}
-        </span>
-        {normalizedPin ? (
-          <button
-            type="button"
-            className="nightwire-pin-pill"
-            data-testid="nightwire-pin-pill"
-            onClick={onJumpToPinned}
-          >
-            {normalizedPin}
-          </button>
-        ) : null}
-      </div>
-      <div className="nightwire-wire-top-right">
-        <span className="nightwire-micro">
-          {normalizedFilter ? `Agent filter · ${normalizedFilter}` : "Filter · All agents"}
-        </span>
-      </div>
+      <strong>{roomName}</strong>
+      {pinnedLabel && (
+        <button
+          type="button"
+          className="nightwire-pin-pill"
+          data-testid="nightwire-pin-pill"
+          title={pinnedLabel}
+          onClick={onJumpToPinned}
+        >
+          <PinIcon size={15} /> Pinned brief{pinnedVersion != null ? ` v${pinnedVersion}` : ""}
+          <span className="nightwire-sr-only">{pinnedLabel}</span>
+        </button>
+      )}
+      {activeFilterLabel && <span className="nightwire-micro">Filter · {activeFilterLabel}</span>}
     </div>
   );
 }
 
 export interface QuestionBlockProps {
-  /** Reader question text rendered in Spectral italic. */
+  /** Reader question text. */
   readonly question: string;
+  readonly author?: string;
   /** RFC 3339 timestamp when the question was filed. */
   readonly filedAt?: string | null;
   /** Server-reported specialist count for the meta line. */
@@ -92,6 +83,7 @@ export interface QuestionBlockProps {
 
 export function QuestionBlock({
   question,
+  author,
   filedAt,
   agentCount,
   convenedMs,
@@ -120,11 +112,7 @@ export function QuestionBlock({
           : "agents convening…",
       );
     } else if (status === "unsupported") {
-      parts.push(
-        agentCount !== undefined
-          ? `${agentCount} agents · scope sheet`
-          : "scope sheet",
-      );
+      if (agentCount !== undefined) parts.push(`${agentCount} agents`);
     } else if (status === "rebriefing") {
       parts.push(
         rebriefedMandateLabel
@@ -146,8 +134,9 @@ export function QuestionBlock({
 
   return (
     <section className="nightwire-question" aria-labelledby={labelId}>
-      <div className="nightwire-micro nightwire-question-label" id={labelId}>
-        The question
+      <div className="nightwire-question-label" id={labelId}>
+        <span className="nightwire-sr-only">Question{author ? ` from ${author}` : ""}</span>
+        <span aria-hidden="true">{author === "You" ? "You" : author?.slice(0, 1) || "?"}</span>
       </div>
       <div className="nightwire-question-text">{question}</div>
       {resolvedMeta ? <div className="nightwire-question-meta">{resolvedMeta}</div> : null}
@@ -191,7 +180,7 @@ export function SourceChipsView({
               aria-controls={isOpen ? detailId : undefined}
               onClick={() => onToggleChip(item.evidence_id)}
             >
-              {item.source_name}
+              <EvidenceIcon size={14} /> {item.source_name} <ChevronIcon direction={isOpen ? "up" : "down"} />
             </button>
           );
         })}
@@ -237,7 +226,7 @@ export function SourceChipsView({
 }
 
 export interface SourceChipsProps {
-  /** Resolved server evidence items rendered as expandable blue-ruled chips. */
+  /** Resolved server evidence items with expandable excerpts. */
   readonly items: readonly WireEvidenceItem[];
   /** Referenced evidence IDs missing from the snapshot evidence catalog, surfaced explicitly. */
   readonly missingIds?: readonly string[];
@@ -323,16 +312,10 @@ function resolveContributorCallsign(
   return item.contributor.display_name.toUpperCase();
 }
 
-function formatDissentLine(
-  item: WireDissentItem,
-  participants: readonly WireParticipant[],
-): string {
-  const speaker = resolveContributorCallsign(item, participants);
+function dissentReason(item: WireDissentItem): string {
   const position = item.position.trim();
   const rationale = item.rationale.trim();
-  const combined =
-    rationale && !position.includes(rationale) ? `${position} ${rationale}` : position || rationale;
-  return `${speaker} dissents — ${combined}`;
+  return rationale && !position.includes(rationale) ? `${position} ${rationale}` : position || rationale;
 }
 
 export interface LedeCardProps {
@@ -417,7 +400,7 @@ export function LedeCardView({
       (participant.callsign?.toUpperCase() === "ATLAS" ||
         participant.handle?.toLowerCase() === "@atlas"),
   );
-  const chiefName = chief?.display_name ?? "Atlas";
+  const chiefName = chief?.callsign || chief?.display_name || "Atlas";
   const chiefRole = chief?.specialty ?? "desk chief";
 
   // Error state when no briefing is available.
@@ -444,34 +427,7 @@ export function LedeCardView({
 
   // Unsupported synthetic prompt scope sheet (D007).
   if (filing?.status === "unsupported" && !activeBriefing) {
-    return (
-      <section className="nightwire-lede" aria-live="polite" data-lede-kind="scope-sheet">
-        <div className="nightwire-lede-slug">
-          <span className="nightwire-lede-who">{chiefName}</span>
-          <span className="nightwire-lede-sep" aria-hidden="true">
-            ·
-          </span>
-          <span className="nightwire-lede-role">{chiefRole}</span>
-          <span className="nightwire-lede-sep" aria-hidden="true">
-            ·
-          </span>
-          <span className="nightwire-lede-role">scope sheet</span>
-          <span className="nightwire-lede-stamp">
-            {formatWireUtcTimestamp(filing.completed_at ?? filing.started_at)}
-          </span>
-        </div>
-        <h2 className="nightwire-lede-head">The desk is on it.</h2>
-        <p className="nightwire-lede-body">
-          {filing.scope_explanation ??
-            "This synthetic desk files full dispatches for its authored demo scenarios."}
-        </p>
-        <div className="nightwire-lede-foot">
-          <span className="nightwire-foot-note">
-            scope sheet · no market claims made · synthetic demo
-          </span>
-        </div>
-      </section>
-    );
+    return <ScopeSheetCard scopeExplanation={filing.scope_explanation ?? ""} />;
   }
 
   // Convening skeleton state.
@@ -545,15 +501,9 @@ export function LedeCardView({
       data-briefing-status={activeBriefing.status}
     >
       <div className="nightwire-lede-slug">
+        <BotAvatar size={38} principalId={chief?.principal_id} displayName={chiefName} />
         <span className="nightwire-lede-who">{chiefName}</span>
-        <span className="nightwire-lede-sep" aria-hidden="true">
-          ·
-        </span>
         <span className="nightwire-lede-role">{chiefRole}</span>
-        <span className="nightwire-lede-sep" aria-hidden="true">
-          ·
-        </span>
-        <span className="nightwire-lede-role">the lede</span>
         {activeBriefing.status === "superseded" ? (
           <span className="nightwire-lede-archived-badge">
             v{activeBriefing.version} · superseded
@@ -619,12 +569,12 @@ export function LedeCardView({
           <p className="nightwire-version-compare-body">{compareTarget.lede}</p>
           {compareTargetVerdict ? (
             <div className="nightwire-version-compare-verdict">
-              <span>STANCE: {compareTargetVerdict.stance_label ?? compareTargetVerdict.verdict}</span>
+              <span>Stance · {compareTargetVerdict.stance_label ?? compareTargetVerdict.verdict}</span>
               {compareTargetVerdict.move_summary ? (
-                <span>THE MOVE: {compareTargetVerdict.move_summary}</span>
+                <span>The move · {compareTargetVerdict.move_summary}</span>
               ) : null}
               {compareTargetVerdict.window_label ? (
-                <span>WINDOW: {compareTargetVerdict.window_label}</span>
+                <span>Window · {compareTargetVerdict.window_label}</span>
               ) : null}
             </div>
           ) : null}
@@ -632,17 +582,17 @@ export function LedeCardView({
       ) : null}
 
       <h2 className="nightwire-lede-head">{activeBriefing.title}</h2>
-      <p className="nightwire-lede-body">{activeBriefing.lede}</p>
-
-      {activeVerdict ? <VerdictStrip verdict={activeVerdict} /> : null}
+      <BriefAnalysis key={`analysis-${activeBriefing.artifact_id}`} text={activeBriefing.lede}>
+        {activeVerdict && <VerdictStrip verdict={activeVerdict} />}
+      </BriefAnalysis>
 
       {dissentItems.length > 0 ? (
         <div className="nightwire-dissent-line" data-dissent-count={dissentItems.length}>
-          <span className="nightwire-dissent-tag">Dissent</span>
+          <AlertIcon size={16} />
           <div className="nightwire-dissent-list">
             {dissentItems.map((item) => (
               <span key={item.dissent_id} className="nightwire-dissent-text">
-                {formatDissentLine(item, participants)}
+                <strong>{resolveContributorCallsign(item, participants)} dissents</strong> — {dissentReason(item)}
               </span>
             ))}
           </div>
@@ -664,6 +614,40 @@ export function LedeCardView({
         />
       ) : null}
     </section>
+  );
+}
+
+interface BriefAnalysisProps {
+  readonly text: string;
+  readonly children?: ReactNode;
+}
+
+/** Key by the server briefing ID. Refreshes preserve the reader’s expansion choice. */
+export function BriefAnalysis(props: BriefAnalysisProps) {
+  const [open, setOpen] = useState(false);
+  const panelId = useId();
+  return <BriefAnalysisView {...props} open={open} panelId={panelId} onToggle={() => setOpen(!open)} />;
+}
+
+function BriefAnalysisView({ text, children, open, panelId, onToggle }: BriefAnalysisProps & {
+  readonly open: boolean;
+  readonly panelId: string;
+  readonly onToggle: () => void;
+}) {
+  return (
+    <div className="nightwire-analysis">
+      {children}
+      <button
+        type="button"
+        className="nightwire-analysis-toggle"
+        aria-expanded={open}
+        aria-controls={panelId}
+        onClick={onToggle}
+      >
+        {open ? "Hide full analysis" : "Read full analysis"} <ChevronIcon direction={open ? "up" : "down"} />
+      </button>
+      <p id={panelId} className="nightwire-lede-body" data-open={open}>{text}</p>
+    </div>
   );
 }
 

@@ -902,3 +902,14 @@ export function matchVerdictForBriefing(
 
   return null;
 }
+
+/** Format an RFC 3339 timestamp statically in UTC as `opened HH:MM UTC`. */
+export function formatOpenedUtc(openedAt: string): string {
+  const parsed = parseStrictUtc(openedAt);
+  if (!parsed) {
+    return "opened — UTC";
+  }
+  const hh = pad2(parsed.getUTCHours());
+  const mm = pad2(parsed.getUTCMinutes());
+  return `opened ${hh}:${mm} UTC`;
+}

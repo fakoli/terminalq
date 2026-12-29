@@ -3,9 +3,10 @@ import type { CSSProperties, FocusEvent, FocusEventHandler, KeyboardEvent, Keybo
 
 import { BotAvatar, type BotCharacterId } from "./BotAvatar";
 import {
-  BotPlusIcon,
+  BotIcon,
   ChevronIcon,
-  CpuSpecIcon,
+  InfoIcon,
+  LockIcon,
   GlobeIcon,
   HeartbeatIcon,
   PlusIcon,
@@ -130,35 +131,13 @@ const ZERO_UNREAD: RailUnreadCounts = {
   unread_approvals: 0,
 };
 
-const RAIL_STYLE: CSSProperties = {
-  display: "flex",
-  flexDirection: "column",
-  gap: "var(--nw-space-md)",
-  backgroundColor: "var(--nw-rail-bg)",
-  color: "var(--nw-bone)",
-  borderRight: "1px solid var(--nw-hairline)",
-  padding: "var(--nw-space-md)",
-  minWidth: 0,
-};
-
-const SECTION_HEADER_STYLE: CSSProperties = {
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "space-between",
-  gap: "var(--nw-space-sm)",
-  paddingBottom: "var(--nw-space-xs)",
-  borderBottom: "1px solid var(--nw-hairline)",
-};
-
 const ACTION_BUTTON_STYLE: CSSProperties = {
   backgroundColor: "transparent",
-  color: "var(--nw-amber)",
-  border: "1px solid var(--nw-hairline-amber)",
+  color: "var(--nw-accent)",
+  border: "1px solid var(--nw-hairline-accent)",
   padding: "2px 8px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  letterSpacing: "0.08em",
-  textTransform: "uppercase",
   cursor: "pointer",
 };
 
@@ -171,15 +150,6 @@ const LIST_STYLE: CSSProperties = {
   gap: "4px",
 };
 
-const BADGE_ROW_STYLE: CSSProperties = {
-  display: "flex",
-  flexWrap: "wrap",
-  gap: "6px",
-  marginTop: "4px",
-  fontFamily: "var(--nw-font-mono)",
-  fontSize: "var(--nw-size-label)",
-};
-
 function pluralWord(count: number, singular: string, plural: string): string {
   return `${count} ${count === 1 ? singular : plural}`;
 }
@@ -189,7 +159,7 @@ function formatHumanPresenceWords(entry: RailHumanPresenceEntry | undefined): {
   readonly text: string;
 } {
   if (!entry) {
-    return { status: "away", text: "Away (transient)" };
+    return { status: "away", text: "Away" };
   }
   if (entry.status === "online") {
     return {
@@ -394,16 +364,16 @@ export function RoomsRailView({
 
   const rosterSection = (
       <section aria-labelledby="nw-roster-rail-heading">
-        <div style={{ ...SECTION_HEADER_STYLE, flexWrap: "wrap", gap: "6px" }}>
-          <div style={{ minWidth: 0 }}>
-            <h2 id="nw-roster-rail-heading" className="nw-micro nw-rail-heading">
-              DESK &amp; ROSTER
+        <div className="tq-roster-head">
+          <div className="nw-sr-only">
+            <h2 id="nw-roster-rail-heading" className="tq-tree-heading">
+              Room members
             </h2>
             <span className="nw-micro" data-testid="roster-count">
               {pluralWord(activeMembers.length, "participant", "participants")}
             </span>
           </div>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
+          <div className="tq-roster-actions">
             {onOpenAddBot ? (
               <button
                 type="button"
@@ -413,7 +383,7 @@ export function RoomsRailView({
                 aria-label="Bots — add or manage"
                 title="Add or create a bot"
               >
-                <BotPlusIcon size={14} />
+                <BotIcon size={14} />
                 <span>Bots</span>
               </button>
             ) : null}
@@ -437,15 +407,6 @@ export function RoomsRailView({
           <p className="nw-desk-empty">No room participants loaded.</p>
         ) : (
           <ul ref={onRosterListElement} style={LIST_STYLE} onKeyDown={onRosterKeyDown}>
-            {humanMembers.length > 0 ? (
-              <li
-                aria-hidden="true"
-                className="nw-micro"
-                style={{ color: "var(--nw-dim)", paddingTop: "6px" }}
-              >
-                PEOPLE · TRANSIENT PRESENCE
-              </li>
-            ) : null}
             {humanMembers.map((member) => {
               const presenceInfo = formatHumanPresenceWords(
                 humanPresenceById.get(member.principal_id),
@@ -456,7 +417,7 @@ export function RoomsRailView({
                 <li key={member.principal_id} data-principal-id={member.principal_id}>
                   <button
                     type="button"
-                    className="nw-agent-row"
+                    className="tq-member"
                     data-roster-member={member.principal_id}
                     data-principal-kind="human"
                     data-human-presence={presenceInfo.status}
@@ -464,19 +425,8 @@ export function RoomsRailView({
                     onClick={() =>
                       onSelectPrincipal?.(isSelected ? null : member.principal_id)
                     }
-                    style={{
-                      width: "100%",
-                      textAlign: "left",
-                      padding: "6px 8px",
-                      backgroundColor: isSelected ? "var(--nw-agent-selected-bg)" : "transparent",
-                      border: isSelected
-                        ? "1px solid var(--nw-hairline-amber)"
-                        : "1px solid transparent",
-                      color: "var(--nw-bone)",
-                      cursor: "pointer",
-                    }}
                   >
-                    <span className="nw-agent-mark" aria-hidden="true">
+                    <span className="tq-human-portrait" aria-hidden="true">
                       {member.display_name
                         .trim()
                         .split(/\s+/)
@@ -484,14 +434,11 @@ export function RoomsRailView({
                         .map((part) => part.slice(0, 1).toUpperCase())
                         .join("") || "?"}
                     </span>
-                    <span className="nw-agent-body">
-                      <span className="nw-agent-callsign">
-                        {member.display_name}{" "}
-                        <span className="nw-micro" style={{ color: "var(--nw-dim)" }}>
-                          ({member.room_role})
-                        </span>
+                    <span className="tq-member-copy">
+                      <span className="tq-member-name">
+                        {member.display_name}
                       </span>
-                      <span className="nw-agent-status" style={{ color: "var(--nw-bone-2)" }}>
+                      <span className="tq-member-status">
                         <span
                           className={
                             presenceInfo.status === "online"
@@ -501,7 +448,7 @@ export function RoomsRailView({
                           aria-hidden="true"
                         />
                         <span data-testid={`human-presence-${member.principal_id}`}>
-                          Presence: {presenceInfo.text}
+                          {member.room_role} · {presenceInfo.text}
                         </span>
                       </span>
                     </span>
@@ -510,15 +457,6 @@ export function RoomsRailView({
               );
             })}
 
-            {botMembers.length > 0 ? (
-              <li
-                aria-hidden="true"
-                className="nw-micro"
-                style={{ color: "var(--nw-dim)", paddingTop: "8px" }}
-              >
-                BOTS · AVAILABILITY &amp; WORK
-              </li>
-            ) : null}
             {botMembers.map((member) => {
               const availability = resolveBotAvailability(
                 member,
@@ -548,34 +486,24 @@ export function RoomsRailView({
                 >
                   <button
                     type="button"
-                    className="nw-agent-row"
+                    className="tq-member"
                     data-roster-member={member.principal_id}
                     data-principal-kind="bot"
+                    title={member.handle}
                     data-bot-availability={availability.status}
                     aria-pressed={isSelected}
                     onClick={() =>
                       onSelectPrincipal?.(isSelected ? null : member.principal_id)
                     }
-                    style={{
-                      width: "100%",
-                      textAlign: "left",
-                      padding: "6px 8px",
-                      backgroundColor: isSelected ? "var(--nw-agent-selected-bg)" : "transparent",
-                      border: isSelected
-                        ? "1px solid var(--nw-hairline-amber)"
-                        : "1px solid transparent",
-                      color: "var(--nw-bone)",
-                      cursor: "pointer",
-                    }}
                   >
                     <BotAvatar
                       principalId={member.principal_id}
                       displayName={member.display_name}
                       characterId={botAvatarByPrincipalId?.[member.principal_id]}
-                      size={28}
+                      size={38}
                     />
-                    <span className="nw-agent-body">
-                      <span className="nw-agent-callsign">
+                    <span className="tq-member-copy">
+                      <span className="tq-member-name">
                         {member.display_name}
                         {loadoutBadges?.internet ? (
                           <span
@@ -589,28 +517,25 @@ export function RoomsRailView({
                         {loadoutBadges?.heartbeat ? (
                           <span
                             className="tq-rail-mini-flag is-heartbeat"
-                            title="Proactive heartbeat active"
-                            aria-label="Proactive heartbeat active"
+                            title="Scheduled check-ins active"
+                            aria-label="Scheduled check-ins active"
                           >
                             <HeartbeatIcon size={11} />
                           </span>
                         ) : null}
                         {member.handle ? (
-                          <span className="nw-micro" style={{ color: "var(--nw-dim)" }}>
-                            {" "}
-                            {member.handle}
-                          </span>
+                          <span className="nw-sr-only"> {member.handle}</span>
                         ) : null}
                       </span>
                       {member.specialty ? (
-                        <span className="nw-agent-role" style={{ color: "var(--nw-dim)" }}>
+                        <span className="tq-member-role">
                           {member.specialty}
                         </span>
                       ) : null}
-                      <span className="nw-agent-status" style={{ color: "var(--nw-bone-2)" }}>
+                      <span className="tq-member-status">
                         <span className={botDotClass(availability.status)} aria-hidden="true" />
                         <span data-testid={`bot-availability-${member.principal_id}`}>
-                          Availability: {availability.text}
+                          {availability.text}
                         </span>
                       </span>
                       {dissentNotes.length > 0 ? (
@@ -623,7 +548,7 @@ export function RoomsRailView({
                             display: "block",
                           }}
                         >
-                          DISSENT on {pluralWord(dissentNotes.length, "contribution", "contributions")} (does not affect availability)
+                          Dissent on {pluralWord(dissentNotes.length, "contribution", "contributions")} (does not affect availability)
                         </span>
                       ) : null}
                     </span>
@@ -633,28 +558,28 @@ export function RoomsRailView({
                       {onConfigureBot ? (
                         <button
                           type="button"
-                          className="nightwire-agent-spec-btn tq-icon-btn"
+                          className="tq-icon-btn"
                           data-testid={`configure-bot-${member.principal_id}`}
                           aria-label={`Configure ${member.display_name} settings`}
                           title={`Configure ${member.display_name} (prompt, tools, internet, heartbeat)`}
                           data-tooltip="Bot settings"
                           onClick={() => onConfigureBot(member.principal_id)}
                         >
-                          <SettingsGearIcon size={13} />
+                          <SettingsGearIcon size={16} />
                         </button>
                       ) : null}
                       {onInspectBotSpec ? (
                         <button
                           type="button"
-                          className="nightwire-agent-spec-btn tq-icon-btn"
+                          className="tq-icon-btn"
                           data-spec-principal-id={member.principal_id}
-                          aria-label={`Inspect ${member.display_name} bot spec`}
-                          title={`Inspect ${member.display_name} bot spec`}
-                          data-tooltip="Bot spec"
+                          aria-label={`Inspect ${member.display_name} bot details`}
+                          title={`Inspect ${member.display_name} bot details`}
+                          data-tooltip="Bot details"
                           aria-pressed={isSpecSelected}
                           onClick={() => onInspectBotSpec(member.principal_id)}
                         >
-                          <CpuSpecIcon size={13} />
+                          <InfoIcon size={16} />
                         </button>
                       ) : null}
                     </div>
@@ -669,13 +594,13 @@ export function RoomsRailView({
 
   const roomsSection = (
       <section aria-labelledby="nw-rooms-rail-heading">
-        <div style={SECTION_HEADER_STYLE}>
+        <div className="tq-room-tree-head">
           <div>
-            <h2 id="nw-rooms-rail-heading" className="nw-micro nw-rail-heading">
-              ROOMS
+            <h2 id="nw-rooms-rail-heading" className="tq-tree-heading">
+              Rooms
             </h2>
             <span className="nw-micro" data-testid="rooms-count">
-              {pluralWord(rooms.length, "room", "rooms")}
+              {rooms.length}
             </span>
           </div>
           {!dualModeTabs && onOpenCreateRoom ? (
@@ -715,23 +640,12 @@ export function RoomsRailView({
                 <li key={room.room_id}>
                   <button
                     type="button"
-                    className="nw-agent-row"
+                    className="tq-room-link"
                     data-room-id={room.room_id}
                     aria-current={isActive ? "page" : undefined}
                     aria-pressed={isActive}
                     aria-expanded={!dualModeTabs ? isActive : undefined}
                     onClick={() => onSelectRoom(room.room_id)}
-                    style={{
-                      width: "100%",
-                      textAlign: "left",
-                      padding: "8px 10px",
-                      backgroundColor: isActive ? "var(--nw-agent-selected-bg)" : "transparent",
-                      border: isActive
-                        ? "1px solid var(--nw-hairline-amber)"
-                        : "1px solid transparent",
-                      color: "var(--nw-bone)",
-                      cursor: "pointer",
-                    }}
                   >
                     <div
                       style={{
@@ -742,38 +656,35 @@ export function RoomsRailView({
                       }}
                     >
                       <span
-                        className="nw-agent-callsign"
+                        className="tq-member-name"
                         style={{
                           display: "inline-flex",
                           alignItems: "center",
                           gap: "6px",
-                          color: isActive ? "var(--nw-amber)" : "var(--nw-bone)",
+                          color: isActive ? "var(--nw-accent)" : "var(--nw-ink)",
                         }}
                       >
-                        {!dualModeTabs ? <ChevronIcon size={11} expanded={isActive} /> : null}
+                        {!dualModeTabs ? <ChevronIcon size={11} direction={isActive ? "down" : "right"} /> : null}
                         <span>{room.title}</span>
                       </span>
-                      <span
-                        className="nw-micro"
-                        style={{ color: "var(--nw-dim)", textTransform: "uppercase" }}
-                      >
+                      <span className="tq-room-kind">
                         {isExpired
                           ? "Expired"
                           : isArchived
                             ? "Archived"
                             : isTemporary
-                              ? "Temp"
-                              : "Private"}
+                              ? "Temporary"
+                              : <><LockIcon /><span className="nw-sr-only">Private</span></>}
                       </span>
                     </div>
 
-                    <div style={BADGE_ROW_STYLE}>
+                    <div className="tq-room-badges">
                       {hasDraft ? (
                         <span
                           data-testid={`room-draft-badge-${room.room_id}`}
                           style={{
-                            color: "var(--nw-amber)",
-                            border: "1px solid var(--nw-hairline-amber)",
+                            color: "var(--nw-accent)",
+                            border: "1px solid var(--nw-hairline-accent)",
                             padding: "0 4px",
                           }}
                         >
@@ -786,7 +697,7 @@ export function RoomsRailView({
                           data-unread-kind="replies"
                           data-testid={`unread-replies-${room.room_id}`}
                           style={{
-                            color: "var(--nw-bone)",
+                            color: "var(--nw-ink)",
                             border: "1px solid var(--nw-hairline)",
                             padding: "0 4px",
                           }}
@@ -800,8 +711,8 @@ export function RoomsRailView({
                           data-unread-kind="mentions"
                           data-testid={`unread-mentions-${room.room_id}`}
                           style={{
-                            color: "var(--nw-amber)",
-                            border: "1px solid var(--nw-hairline-amber)",
+                            color: "var(--nw-accent)",
+                            border: "1px solid var(--nw-hairline-accent)",
                             padding: "0 4px",
                           }}
                         >
@@ -857,10 +768,9 @@ export function RoomsRailView({
 
   return (
     <aside
-      className="nw-desk-rail nw-rooms-rail"
+      className="nw-rooms-rail"
       aria-label="Rooms and roster"
       aria-busy={loading || undefined}
-      style={RAIL_STYLE}
     >
       {dualModeTabs ? (
         <>
@@ -878,7 +788,7 @@ export function RoomsRailView({
                 onClick={() => handleChooseRailTab("desk")}
                 onKeyDown={handleRailTabKeyDown}
               >
-                DESK · {botMembers.length}
+                Desk <span>{botMembers.length}</span>
               </button>
               <button
                 id={`${railBaseId}-tab-rooms`}
@@ -892,7 +802,7 @@ export function RoomsRailView({
                 onClick={() => handleChooseRailTab("rooms")}
                 onKeyDown={handleRailTabKeyDown}
               >
-                ROOMS · {rooms.length}
+                Rooms <span>{rooms.length}</span>
               </button>
             </div>
             {onOpenCreateRoom ? (
@@ -903,7 +813,7 @@ export function RoomsRailView({
                 aria-label="Create new room"
                 onClick={onOpenCreateRoom}
               >
-                + NEW
+                <PlusIcon size={18} />
               </button>
             ) : null}
           </div>

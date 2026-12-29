@@ -15,8 +15,8 @@
       },
       "layout": "desktop",
       "state": "default",
-      "bytes": 210352,
-      "sha256": "14942b6a2c0b78ee6c796a00123077bdc53ef9ef66487b72b479e59bba486399",
+      "bytes": 213332,
+      "sha256": "23547b1c9cd56185c1b6ab11f21f7b704f35b81e1266a10388bb00d855a358aa",
       "scenario": "str_aapl_earnings",
       "risk_band": "balanced"
     },
@@ -29,8 +29,8 @@
       },
       "layout": "desktop",
       "state": "thread-expanded",
-      "bytes": 224737,
-      "sha256": "4149ad247a6f0615f14c3f47c8efac19892f5cd4e9c8f2a65bd953f8ab884c99",
+      "bytes": 227239,
+      "sha256": "f24263a526461b98d785a905ee2f0d24f39aeba29778beb1b7f53fd1d63b7d5e",
       "scenario": "str_aapl_earnings",
       "risk_band": "balanced"
     },
@@ -43,8 +43,8 @@
       },
       "layout": "desktop",
       "state": "privacy-drawer",
-      "bytes": 159536,
-      "sha256": "380511ab5bda3f22687e00de71cf0444000e242bf26f495e4f07f124435bcff3",
+      "bytes": 177040,
+      "sha256": "e9c4e50142ec52de2741f9cc2fe2a5cfa081e43db9345e99f0084c8e98017802",
       "scenario": "str_aapl_earnings",
       "risk_band": "balanced"
     },
@@ -57,8 +57,8 @@
       },
       "layout": "medium",
       "state": "default",
-      "bytes": 186134,
-      "sha256": "2325260fd76846678afc96b8719a1cb06672dba91ec6049c91359a00a05749ba",
+      "bytes": 205793,
+      "sha256": "6eae0406cc00f96045f8bc5d6a1e4d39378f0a57308d359ad17395b69b233481",
       "scenario": "str_aapl_earnings",
       "risk_band": "balanced"
     },
@@ -71,8 +71,8 @@
       },
       "layout": "mobile",
       "state": "default",
-      "bytes": 63932,
-      "sha256": "2938a5104b5c8414f16038dc7701d8273f3b8277c32134599137bc3e974ab7ec",
+      "bytes": 61208,
+      "sha256": "6e38cca92c7799c628a000163cfb4584aae963e89704a30aa81daf5931e77e22",
       "scenario": "str_aapl_earnings",
       "risk_band": "balanced"
     }

@@ -75,7 +75,7 @@ test.describe("TerminalQ browser accessibility qualification (WCAG 2.2 AA)", () 
       await expect(page.locator("header.nw-masthead")).toBeVisible();
       await expect(page.locator("main#night-wire-main")).toBeVisible();
       await expect(page.locator('aside[aria-label="The desk"]')).toBeVisible();
-      await expect(page.locator('aside[aria-label="Mandate, book and ledger"]')).toBeVisible();
+      await expect(page.locator('aside[aria-label="Mandate, portfolio, watchlist and ledger"]')).toBeVisible();
       await expect(page.locator("h1")).toHaveCount(1);
 
       await expectZeroAxeViolations(page, "desktop 1440x900 ready room");
@@ -128,7 +128,7 @@ test.describe("TerminalQ browser accessibility qualification (WCAG 2.2 AA)", () 
       await expect(privacyDrawer.getByRole("tab", { name: /^SERVICES/i })).toBeVisible();
       await expect(privacyDrawer.getByRole("tab", { name: /^MEMORY/i })).toBeVisible();
       await expect(privacyDrawer.getByRole("tab", { name: /^ROOM PRIVACY/i })).toBeVisible();
-      await expect(privacyDrawer.getByRole("tab", { name: /^EXPORTS & PURGE/i })).toBeVisible();
+      await expect(privacyDrawer.getByRole("tab", { name: /^EXPORTS & DELETION/i })).toBeVisible();
       await page.keyboard.press("Escape");
       await expect(privacyDrawer).toHaveCount(0);
       await expectVisibleFocusIndicator(privacyButton, "masthead PRIVACY button after Escape");
@@ -172,7 +172,7 @@ test.describe("TerminalQ browser accessibility qualification (WCAG 2.2 AA)", () 
       await page.keyboard.press("Escape");
       await expect(allButton).toHaveAttribute("aria-pressed", "true");
       await expect(secondParticipantButton).toHaveAttribute("aria-pressed", "false");
-      await expect(page.locator(".nw-wire-filter-label")).toHaveText("Filter · All participants");
+      await expect(page.locator(".nw-wire-filter-label")).toHaveCount(0);
       await expectVisibleFocusIndicator(
         secondParticipantButton,
         "second participant button after Escape filter reset",
@@ -303,7 +303,7 @@ test.describe("TerminalQ browser accessibility qualification (WCAG 2.2 AA)", () 
             }
             current = current.parentElement;
           }
-          let result: Rgba = { r: 14, g: 12, b: 9, a: 1 };
+          let result: Rgba = { r: 255, g: 255, b: 255, a: 1 };
           for (let i = layers.length - 1; i >= 0; i -= 1) {
             result = compositeOver(layers[i]!, result);
           }
@@ -336,7 +336,7 @@ test.describe("TerminalQ browser accessibility qualification (WCAG 2.2 AA)", () 
           ".nw-agent-callsign",
           ".nw-room-title",
           ".nw-lede-headline",
-          ".nw-lede-body",
+          ".nightwire-lede-body",
           ".nw-dissent-tag",
           ".nw-dissent-text",
           ".nw-dispatch-author",

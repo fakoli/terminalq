@@ -16,13 +16,13 @@ describe("Recovery and loading states (T129)", () => {
 
     expect(document.querySelector('[data-state="loading"][data-loading-variant="wire"]')).not.toBeNull();
     expect(screen.getByText("Restoring your saved room…")).toBeTruthy();
-    expect(screen.getByText("THE DESK IS READING…")).toBeTruthy();
-    expect(screen.getByText("DISPATCHES FILED")).toBeTruthy();
+    expect(screen.getByText("Loading brief…")).toBeTruthy();
+    expect(screen.getByText("Specialist replies")).toBeTruthy();
 
     rerender(
       <LoadingState
         variant="convening"
-        eyebrow="THE DESK IS READING…"
+        eyebrow="Loading brief…"
         detail="gathering dispatches"
         label="Convening briefing"
       />,
@@ -36,8 +36,8 @@ describe("Recovery and loading states (T129)", () => {
     expect(screen.getByText("Loading desk roster…")).toBeTruthy();
     expect(document.querySelectorAll(".nw-skeleton-row").length).toBe(3);
 
-    rerender(<LoadingState variant="panel" panelName="The book" barWidth="80" />);
-    expect(screen.getByText("Loading The book…")).toBeTruthy();
+    rerender(<LoadingState variant="panel" panelName="Portfolio" barWidth="80" />);
+    expect(screen.getByText("Loading Portfolio…")).toBeTruthy();
     expect(document.querySelectorAll(".nw-skeleton-bar.nw-skeleton-w-80").length).toBe(3);
   });
 
@@ -49,8 +49,7 @@ describe("Recovery and loading states (T129)", () => {
     let card = document.querySelector('[data-state="empty"]');
     expect(card).not.toBeNull();
     expect(card?.classList.contains("nw-state-card-amber")).toBe(true);
-    expect(screen.getByText("THE DESK IS IDLE")).toBeTruthy();
-    expect(screen.getByText("No saved room is selected.")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "No saved room is selected." })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Check again" }));
     expect(onRetry).toHaveBeenCalledTimes(1);
 
@@ -65,7 +64,7 @@ describe("Recovery and loading states (T129)", () => {
     card = document.querySelector('[data-state="interrupted"]');
     expect(card).not.toBeNull();
     expect(card?.classList.contains("nw-state-card-error")).toBe(true);
-    expect(screen.getByText("DESK INTERRUPTED")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Could not restore saved room" })).toBeTruthy();
     expect(screen.getByRole("status").textContent).toBe(
       "The room stream disconnected before the briefing completed.",
     );
@@ -84,7 +83,7 @@ describe("Recovery and loading states (T129)", () => {
     );
     card = document.querySelector('[data-state="unavailable"]');
     expect(card).not.toBeNull();
-    expect(screen.getByText("ROOM UNAVAILABLE")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Saved room unavailable" })).toBeTruthy();
     expect(screen.getByRole("status").textContent).toBe("The saved room was archived or removed.");
     fireEvent.click(screen.getByRole("button", { name: "Return to desk" }));
     expect(onSecondary).toHaveBeenCalledTimes(1);
@@ -99,7 +98,7 @@ describe("Recovery and loading states (T129)", () => {
     );
     card = document.querySelector('[data-state="unauthorized"]');
     expect(card?.getAttribute("aria-busy")).toBe("true");
-    expect(screen.getByText("SIGN-IN REQUIRED")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Session authorization required" })).toBeTruthy();
     const retryingButton = screen.getByRole("button", { name: "Retrying…" });
     expect(retryingButton.hasAttribute("disabled")).toBe(true);
 
@@ -107,7 +106,7 @@ describe("Recovery and loading states (T129)", () => {
     card = document.querySelector('[data-state="partial"]');
     expect(card).not.toBeNull();
     expect(card?.classList.contains("nw-state-card-amber")).toBe(true);
-    expect(screen.getByText("PARTIAL LOAD")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Some optional panels could not be loaded" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Retry failed panels" }));
     expect(onRetry).toHaveBeenCalledTimes(3);
   });
@@ -116,36 +115,36 @@ describe("Recovery and loading states (T129)", () => {
     const onRetry = vi.fn();
     const { rerender } = render(
       <PanelErrorState
-        panelName="The book"
+        panelName="Portfolio"
         title="Book unavailable"
         detail="Portfolio snapshot timed out."
         onRetry={onRetry}
       />,
     );
 
-    const region = screen.getByRole("region", { name: "The book error" });
+    const region = screen.getByRole("region", { name: "Portfolio error" });
     expect(region.getAttribute("data-panel-state")).toBe("error");
-    expect(region.getAttribute("data-panel-name")).toBe("The book");
-    expect(within(region).getByText("PANEL UNAVAILABLE")).toBeTruthy();
+    expect(region.getAttribute("data-panel-name")).toBe("Portfolio");
+    expect(within(region).getByText("Panel unavailable")).toBeTruthy();
     expect(within(region).getByText("Book unavailable")).toBeTruthy();
     expect(within(region).getByRole("status").textContent).toBe("Portfolio snapshot timed out.");
 
-    fireEvent.click(within(region).getByRole("button", { name: "Retry The book" }));
+    fireEvent.click(within(region).getByRole("button", { name: "Retry Portfolio" }));
     expect(onRetry).toHaveBeenCalledTimes(1);
 
     rerender(
       <PanelErrorState
-        panelName="The book"
+        panelName="Portfolio"
         title="Book unavailable"
         detail="Portfolio snapshot timed out."
         onRetry={onRetry}
         retrying
       />,
     );
-    const busyRegion = screen.getByRole("region", { name: "The book error" });
+    const busyRegion = screen.getByRole("region", { name: "Portfolio error" });
     expect(busyRegion.getAttribute("aria-busy")).toBe("true");
     expect(
-      within(busyRegion).getByRole("button", { name: "Retrying The book…" }).hasAttribute("disabled"),
+      within(busyRegion).getByRole("button", { name: "Retrying Portfolio…" }).hasAttribute("disabled"),
     ).toBe(true);
   });
 
@@ -181,28 +180,28 @@ describe("Recovery and loading states (T129)", () => {
     expect(screen.getByText("brief_0001")).toBeTruthy();
     expect(screen.getByText("Measured watch posture")).toBeTruthy();
     expect(screen.getByText("Synthetic filing pulse")).toBeTruthy();
-    expect(screen.getByText("evd_filing_001")).toBeTruthy();
+    expect(document.querySelector('[data-evidence-id="evd_filing_001"]')).toBeTruthy();
     expect(screen.getByLabelText("Ask the desk").hasAttribute("disabled")).toBe(false);
 
     // Non-blocking partial room notice is visible
     const partialNotice = screen.getByRole("status", { name: "Partial room notice" });
     expect(partialNotice.getAttribute("data-state")).toBe("partial");
-    expect(partialNotice.textContent).toContain("The book");
+    expect(partialNotice.textContent).toContain("Portfolio");
     expect(partialNotice.textContent).toContain("The wire remains visible.");
 
     // Sibling optional panels remain populated
     const mandatePanel = screen.getByRole("heading", { name: "Mandate" }).closest("section");
-    const bookPanel = screen.getByRole("heading", { name: "The book" }).closest("section");
+    const bookPanel = screen.getByRole("heading", { name: "Portfolio" }).closest("section");
     const ledgerPanel = screen.getByRole("heading", { name: "Ledger" }).closest("section");
 
     expect(mandatePanel?.getAttribute("data-panel-state")).toBe("ready");
     expect(bookPanel?.getAttribute("data-panel-state")).toBe("error");
     expect(ledgerPanel?.getAttribute("data-panel-state")).toBe("ready");
 
-    // Panel-specific error and retry inside The book without replacing the room
+    // Panel-specific error and retry inside Portfolio without replacing the room
     expect(within(bookPanel!).getByText("Book unavailable")).toBeTruthy();
     expect(within(bookPanel!).getByText("Portfolio snapshot timed out.")).toBeTruthy();
-    fireEvent.click(within(bookPanel!).getByRole("button", { name: "Retry The book" }));
+    fireEvent.click(within(bookPanel!).getByRole("button", { name: "Retry Portfolio" }));
 
     expect(onRetryPanel).toHaveBeenCalledTimes(1);
     expect(onRetryPanel).toHaveBeenCalledWith("book");
@@ -235,8 +234,8 @@ describe("Recovery and loading states (T129)", () => {
       />,
     );
 
-    // The book stays populated while Mandate and Ledger show panel-scoped errors
-    const bookPanel = screen.getByRole("heading", { name: "The book" }).closest("section");
+    // Portfolio stays populated while Mandate and Ledger show panel-scoped errors
+    const bookPanel = screen.getByRole("heading", { name: "Portfolio" }).closest("section");
     expect(bookPanel?.getAttribute("data-panel-state")).toBe("ready");
 
     // Mandate retry is disabled while retrying, Ledger retry stays clickable
@@ -265,7 +264,7 @@ describe("Recovery and loading states (T129)", () => {
     expect(screen.getByRole("main", { name: "The wire" }).getAttribute("data-room-state")).toBe(
       "empty",
     );
-    expect(screen.getByText("THE DESK IS IDLE")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "No saved room is selected." })).toBeTruthy();
     expect(screen.queryByText("Should not leak into empty state.")).toBeNull();
 
     rerender(
@@ -310,7 +309,7 @@ describe("Recovery and loading states (T129)", () => {
     expect(screen.getByRole("main", { name: "The wire" }).getAttribute("data-room-state")).toBe(
       "error",
     );
-    expect(screen.getByText("DESK INTERRUPTED")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Could not restore saved room" })).toBeTruthy();
 
     rerender(
       <NightWireShell
@@ -327,6 +326,6 @@ describe("Recovery and loading states (T129)", () => {
     expect(screen.getByRole("main", { name: "The wire" }).getAttribute("data-room-state")).toBe(
       "unavailable",
     );
-    expect(screen.getByText("ROOM UNAVAILABLE")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Saved room unavailable" })).toBeTruthy();
   });
 });
