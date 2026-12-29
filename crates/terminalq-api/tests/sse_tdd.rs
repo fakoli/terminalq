@@ -1,4 +1,3 @@
-use axum::Router;
 use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{Method, Request, StatusCode};
@@ -6,8 +5,7 @@ use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::str::FromStr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once, Weak};
 use std::time::Duration;
 use terminalq_api::auth::AuthState;
 use terminalq_api::config::{AppConfig, Mode};
@@ -25,8 +23,8 @@ use terminalq_store::dispatch::{DispatchFaultInjector, EventDispatcher};
 use terminalq_store::events::{EventStore, EventStoreError, ReplayReset};
 use terminalq_store::idempotency::RequestFingerprint;
 use terminalq_store::tx::{
-    AtomicMutationStore, CommittedEventPublisher, CreateResourceMutation, NewEvent,
-    UpdateResourceMutation,
+    AtomicMutationStore, CommittedEventPublisher, CreateResourceMutation, DispatchPublishResult,
+    NewEvent, UpdateResourceMutation,
 };
 use tower::ServiceExt;
 
@@ -111,7 +109,26 @@ async fn context() -> TestContext {
     }
 }
 
-async fn authenticated_public_sse(label: &str) -> (Router, SseService, String) {
+#[derive(Debug)]
+struct HandoffResetClock {
+    service: Weak<SseService>,
+    reset: fn(&SseService),
+    reset_sent: Arc<Once>,
+}
+
+impl UtcClock for HandoffResetClock {
+    fn now(&self) -> DateTime<Utc> {
+        // The second replay reads the clock between register and finish_handoff.
+        // Wait for a registered subscriber so earlier clock reads have no effect.
+        let service = self.service.upgrade().expect("SSE service during handoff");
+        if service.map_stats().active_subscribers == 1 {
+            self.reset_sent.call_once(|| (self.reset)(&service));
+        }
+        FixedClock.now()
+    }
+}
+
+async fn assert_public_handoff_reset(label: &str, reason: &str, reset: fn(&SseService)) {
     let context = context().await;
     commit_events(
         &context,
@@ -127,16 +144,23 @@ async fn authenticated_public_sse(label: &str) -> (Router, SseService, String) {
     ));
     let secret = "c".repeat(64);
     let auth = AuthState::from_bootstrap_secret(&secret, Mode::Synthetic);
-    let service = SseService::with_timing(
-        EventStore::new(context.pool.clone()),
-        Duration::from_millis(50),
-        Arc::new(FixedClock),
-    );
+    let reset_sent = Arc::new(Once::new());
+    let service = Arc::new_cyclic(|service| {
+        SseService::with_timing(
+            EventStore::new(context.pool.clone()),
+            Duration::from_millis(50),
+            Arc::new(HandoffResetClock {
+                service: service.clone(),
+                reset,
+                reset_sent: Arc::clone(&reset_sent),
+            }),
+        )
+    });
     let app = router_with_auth_and_sse(
         AppConfig::new(app_home, Mode::Synthetic),
         LiveDependencies::default(),
         auth,
-        service.clone(),
+        service.as_ref().clone(),
     );
     let bootstrap = app
         .clone()
@@ -163,7 +187,15 @@ async fn authenticated_public_sse(label: &str) -> (Router, SseService, String) {
         .next()
         .expect("cookie pair")
         .to_owned();
-    (app, service, cookie)
+    let response = app
+        .oneshot(public_sse_request(&cookie))
+        .await
+        .expect("public SSE response");
+    assert!(
+        reset_sent.is_completed(),
+        "subscription completed before the handoff reset"
+    );
+    assert_public_reset_response(response, reason).await;
 }
 
 fn public_sse_request(cookie: &str) -> Request<Body> {
@@ -2241,67 +2273,28 @@ async fn assert_public_reset_response(response: axum::response::Response, reason
 
 #[tokio::test]
 async fn public_http_sse_emits_authorization_reset_when_access_changes_mid_handoff() {
-    let (app, service, cookie) = authenticated_public_sse("mid_auth_reset").await;
-    let completed = Arc::new(AtomicBool::new(false));
-    let request_completed = Arc::clone(&completed);
-    let request = tokio::spawn(async move {
-        let response = app
-            .oneshot(public_sse_request(&cookie))
-            .await
-            .expect("public SSE response");
-        request_completed.store(true, Ordering::Release);
-        response
-    });
-
-    let signaling_service = service.clone();
-    let signaling_completed = Arc::clone(&completed);
-    let signal = tokio::spawn(async move {
-        while !signaling_completed.load(Ordering::Acquire) {
-            if signaling_service
-                .authorization_changed(&room("room_night_wire"), &principal("prn_owner_human"))
-                == 1
-            {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-        panic!("subscription completed before the mid-handoff authorization reset");
-    });
-
-    let response = request.await.expect("request task");
-    signal.await.expect("authorization reset task");
-    assert_public_reset_response(response, "authorization_changed").await;
+    assert_public_handoff_reset("mid_auth_reset", "authorization_changed", |service| {
+        assert_eq!(
+            service.authorization_changed(&room("room_night_wire"), &principal("prn_owner_human")),
+            1
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn public_http_sse_emits_room_reset_when_dispatch_resets_mid_handoff() {
-    let (app, service, cookie) = authenticated_public_sse("mid_room_reset").await;
-    let completed = Arc::new(AtomicBool::new(false));
-    let request_completed = Arc::clone(&completed);
-    let request = tokio::spawn(async move {
-        let response = app
-            .oneshot(public_sse_request(&cookie))
-            .await
-            .expect("public SSE response");
-        request_completed.store(true, Ordering::Release);
-        response
-    });
-
-    let signaling_completed = Arc::clone(&completed);
-    let signal = tokio::spawn(async move {
-        while !signaling_completed.load(Ordering::Acquire) {
-            let _ = CommittedEventPublisher::reset_room(
-                &service,
+    assert_public_handoff_reset("mid_room_reset", "sequence_gap", |service| {
+        assert_eq!(
+            CommittedEventPublisher::reset_room(
+                service,
                 &room("room_night_wire"),
                 ReplayReset::SequenceGap,
-            );
-            tokio::task::yield_now().await;
-        }
-    });
-
-    let response = request.await.expect("request task");
-    signal.await.expect("room reset task");
-    assert_public_reset_response(response, "sequence_gap").await;
+            ),
+            DispatchPublishResult::Accepted
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
