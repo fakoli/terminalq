@@ -88,7 +88,7 @@ def collect(archive):
 
 
 if __name__ == "__main__":
-    destination = ROOT / "target/terminalq-licenses.zip"
+    destination = ROOT / "dist/terminalq-licenses.zip"
     destination.parent.mkdir(exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as staging:
         candidate = Path(staging) / destination.name

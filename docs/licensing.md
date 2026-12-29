@@ -51,7 +51,7 @@ Review their terms separately if you bundle them.
    [section 4](https://www.apache.org/licenses/LICENSE-2.0).
 2. After a locked native build, run `./scripts/collect-licenses` with uv, cached
    Cargo sources and the matching Rust documentation installed. It works
-   offline and writes `target/terminalq-licenses.zip`. Use the archive from
+   offline and writes `dist/terminalq-licenses.zip`. Use the archive from
    a successful run for that build. It includes the license, browser and font
    notices, Rust library notices and an inventory of native runtime crates.
 3. Review the archive against the files actually delivered. The collector
