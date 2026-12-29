@@ -72,7 +72,17 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 const WEB_INDEX_HTML: &str = include_str!("../assets/web/index.html");
-const WEB_APP_JAVASCRIPT: &str = include_str!("../assets/web/assets/app.js");
+// Deliver notices with the code without adding routes to the static asset allowlist.
+const WEB_APP_JAVASCRIPT: &str = concat!(
+    include_str!("../assets/web/assets/app.js"),
+    "\n/*!\nTerminalQ — Apache License 2.0\n",
+    include_str!("../../../LICENSE"),
+    "\n",
+    include_str!("../assets/web/THIRD_PARTY_NOTICES.txt"),
+    "\n",
+    include_str!("../assets/web/fonts/OFL.txt"),
+    "\n*/\n",
+);
 const WEB_APP_STYLESHEET: &str = include_str!("../assets/web/assets/index.css");
 
 const FONT_LATO_400_LATIN: &[u8] = include_bytes!("../assets/web/fonts/lato-400-latin.woff2");

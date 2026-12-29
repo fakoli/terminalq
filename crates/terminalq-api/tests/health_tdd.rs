@@ -478,6 +478,21 @@ async fn local_server_serves_night_wire_css_and_allowlisted_fonts_only() {
     assert!(index.contains("href=\"/assets/index.css\""));
     assert!(index.contains("src=\"/assets/app.js\""));
 
+    let javascript = get(addr, "/assets/app.js").await;
+    let (_, body) = javascript.split_once("\r\n\r\n").expect("response body");
+    let notices = body
+        .strip_prefix(include_str!("../assets/web/assets/app.js"))
+        .and_then(|text| text.strip_prefix("\n/*!\n"))
+        .and_then(|text| text.strip_suffix("\n*/\n"))
+        .expect("unchanged application followed by a license comment");
+    assert!(
+        !notices.contains("*/"),
+        "notice must stay inside the comment"
+    );
+    assert!(notices.contains(include_str!("../../../LICENSE")));
+    assert!(notices.contains(include_str!("../assets/web/THIRD_PARTY_NOTICES.txt")));
+    assert!(notices.contains(include_str!("../assets/web/fonts/OFL.txt")));
+
     let css = get(addr, "/assets/index.css").await;
     assert!(css.starts_with("HTTP/1.1 200 OK\r\n"));
     let css_lower = css.to_ascii_lowercase();

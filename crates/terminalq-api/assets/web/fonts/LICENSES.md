@@ -1,6 +1,7 @@
 # Self-Hosted Typography Licenses & Checksums
 
-All webfont files in this directory are redistributed under the **SIL Open Font License 1.1 (OFL-1.1)** from official Google Fonts releases.
+All ten webfonts are redistributed under the [SIL Open Font License 1.1](OFL.txt).
+Keep the four copyright notices and the full license with copies of the fonts.
 
 | File | Family | Style | Weight | Bytes | SHA-256 | Upstream Source |
 | --- | --- | --- | --- | ---: | --- | --- |
@@ -17,7 +18,7 @@ All webfont files in this directory are redistributed under the **SIL Open Font 
 
 ## Upstream Projects
 
-- **Lato** — tyPoland Lukasz Dziedzic ([SIL Open Font License 1.1](Lato-OFL.txt))
-- **Spectral** — Production Type (SIL Open Font License 1.1)
-- **Archivo** — Omnibus-Type (SIL Open Font License 1.1)
-- **Azeret Mono** — Displaay (SIL Open Font License 1.1)
+- [Lato](https://github.com/google/fonts/blob/main/ofl/lato/OFL.txt) — tyPoland Lukasz Dziedzic. “Lato” is a Reserved Font Name.
+- [Spectral](https://github.com/google/fonts/blob/main/ofl/spectral/OFL.txt) — The Spectral Project Authors
+- [Archivo](https://github.com/google/fonts/blob/main/ofl/archivo/OFL.txt) — The Archivo Project Authors
+- [Azeret Mono](https://github.com/google/fonts/blob/main/ofl/azeretmono/OFL.txt) — The Azeret Project Authors
