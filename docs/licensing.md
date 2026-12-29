@@ -60,9 +60,10 @@ Review their terms separately if you bundle them.
    linked system libraries. Recheck dependencies and helpers after upgrades.
    Check cross-builds, non-default features, additional binaries, installers
    and container contents separately.
-4. Give recipients the notices with the binary. For hosted deployments, also
-   make the browser and font notices accessible to users receiving those
-   assets. The embedded server does not automatically expose the notice files.
+4. Give recipients the notices with the binary. The embedded server appends
+   the Apache license, browser notices and font license to `/assets/app.js`
+   in a comment. If you serve the web assets separately or strip comments,
+   supply [LICENSE](../LICENSE), the browser notices and the OFL with them.
 
 ## Live data requires separate permission
 
