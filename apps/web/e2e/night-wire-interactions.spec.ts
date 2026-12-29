@@ -171,15 +171,31 @@ test.describe("Night Wire v2 live interactive E2E journeys (real synthetic backe
 
         if (cell.riskBand !== currentBand) {
           const prevVersion = Number(await lede.getAttribute("data-briefing-version"));
+          const priorMandateId = await page
+            .locator(".nightwire-panel-mandate")
+            .getAttribute("data-mandate-id");
+          expect(priorMandateId).toBeTruthy();
           const patchResponsePromise = page.waitForResponse(
             (res) =>
-              res.url().endsWith(`/api/v1/rooms/${NIGHT_WIRE_ROOM_ID}/mandate`) &&
+              res.url() === `${liveSession.origin}/api/v1/rooms/${NIGHT_WIRE_ROOM_ID}/mandate` &&
               res.request().method() === "PATCH",
           );
           await riskSelect.selectOption(cell.riskBand);
           const patchResponse = await patchResponsePromise;
           expect(patchResponse.status()).toBe(200);
-          const patchJson = (await patchResponse.json()) as {
+          await expect(lede).toHaveAttribute("data-briefing-version", String(prevVersion + 1));
+
+          // Chromium can discard a no-store PATCH body before Playwright reads it.
+          // Once the UI has advanced, replay the exact keyed request for the stored result.
+          const request = patchResponse.request();
+          expect(request.postDataJSON().idempotency_key).toMatch(/\S/);
+          const replay = await context.request.patch(request.url(), {
+            headers: { Origin: liveSession.origin, "Content-Type": "application/json" },
+            data: request.postDataBuffer()!,
+            maxRedirects: 0,
+          });
+          expect(replay.status()).toBe(200);
+          const patchJson = (await replay.json()) as {
             changed: boolean;
             rebrief_status: string;
             superseded_artifact_id: string | null;
@@ -187,12 +203,9 @@ test.describe("Night Wire v2 live interactive E2E journeys (real synthetic backe
           };
           expect(patchJson.changed).toBe(true);
           expect(patchJson.rebrief_status).toBe("completed");
-          expect(patchJson.superseded_artifact_id).toBeTruthy();
+          expect(patchJson.superseded_artifact_id).toBe(priorMandateId);
           expect(patchJson.briefing_artifact_id).toBeTruthy();
-
-          await expect
-            .poll(async () => Number(await lede.getAttribute("data-briefing-version")))
-            .toBeGreaterThan(prevVersion);
+          expect(await lede.getAttribute("data-briefing-id")).toBe(patchJson.briefing_artifact_id);
           currentBand = cell.riskBand;
         }
 
