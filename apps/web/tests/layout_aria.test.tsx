@@ -157,13 +157,13 @@ describe("T1002: CSS consolidation onto nightwire/tokens.css (D002)", () => {
 
     expect(nightwireRoomsCss).not.toMatch(/:root\s*\{/);
     expect(nightwireRoomsCss).not.toMatch(/--(?:bg|surface|text|accent)\s*:/);
-    expect(nightwireRoomsCss).toContain("var(--nw-carbon)");
+    expect(nightwireRoomsCss).toContain("var(--nw-canvas)");
     expect(nightwireRoomsCss).toContain("var(--nw-masthead)");
-    expect(nightwireRoomsCss).toContain("var(--nw-amber)");
+    expect(nightwireRoomsCss).toContain("var(--nw-accent)");
     expect(layoutCss).toContain('@import "./rooms.css";');
   });
 
-  it("preserves flat ink-on-carbon geometry (0px radii, zero shadows/gradients/glass) across all consolidated Night Wire stylesheets", () => {
+  it("preserves flat ink-on-canvas geometry (0px radii, zero shadows/gradients/glass) across all consolidated Night Wire stylesheets", () => {
     for (const [name, content] of [
       ["tokens.css", tokensCss],
       ["layout.css", layoutCss],
@@ -197,84 +197,65 @@ describe("T1002: Night Wire v2 fold budgets, mobile <= 108px composer, >= 36px t
     expect(layoutCss).toMatch(/\.nightwire-app\s*\{[^}]*flex:\s*1 1 auto;[^}]*height:\s*100%;[^}]*min-height:\s*0;/s);
 
     // Natural wrapping on desk-rail status lines (no ellipsis truncation)
-    const agentActTextRule = /\.nightwire-agent-act-text\s*\{([^}]+)\}/.exec(deskRailCss)?.[1] ?? "";
+    const agentActTextRule = Array.from(deskRailCss.matchAll(/\.nightwire-agent-act-text\s*\{([^}]+)\}/g), match => match[1]).join(" ");
     expect(agentActTextRule).toContain("white-space: normal;");
     expect(agentActTextRule).toContain("overflow-wrap: anywhere;");
-    expect(agentActTextRule).not.toContain("white-space: nowrap;");
-    expect(agentActTextRule).not.toContain("text-overflow: ellipsis;");
+    expect(agentActTextRule).not.toMatch(/white-space:\s*nowrap|text-overflow:\s*ellipsis/);
 
-    // Single-line mandate status on desktop with 320px wrap fallback
-    const mandateRule = /\.nightwire-mandate-status\s*\{([^}]+)\}/.exec(sideRailCss)?.[1] ?? "";
-    expect(mandateRule).toContain("white-space: nowrap;");
-    expect(sideRailCss).toMatch(/@media\s*\(max-width:\s*350px\)\s*\{[\s\S]*\.nightwire-mandate-status\s*\{[^}]*white-space:\s*normal;/);
+    // A long mandate must be allowed to wrap at any width.
+    expect(sideRailCss).toMatch(/\.nightwire-mandate-status-wrap\s*\{[^}]*line-height: 1\.36/);
+    expect(sideRailCss).not.toMatch(/\.nightwire-mandate-status[^{]*\{[^}]*white-space:\s*nowrap/);
+    expect(layoutCss).toMatch(/\.nightwire-grid\s*\{[^}]*overflow-wrap:\s*anywhere;/);
 
     // Tightened right-rail panel and ledger row padding for 1440x900 fit
-    expect(sideRailCss).toMatch(/\.nightwire-panel\s*\{[^}]*padding:\s*8px 14px 8px;/s);
-    expect(sideRailCss).toMatch(/\.nightwire-ledger-row\s*\{[^}]*padding:\s*4px 0;/s);
+    expect(sideRailCss).toMatch(/\.nightwire-panel\s*\{[^}]*padding:\s*13px 0;/s);
+    expect(sideRailCss).toMatch(/\.nightwire-ledger-row\s*\{[^}]*padding:\s*3px 0;/s);
   });
 
-  it("enforces <= 108px (96px target) mobile sticky composer, >= 36px touch targets, 320px reflow, and top: 56px toasts", () => {
+  it("enforces <= 108px (96px target) mobile sticky composer, >= 36px touch targets, 320px reflow, and masthead-relative toasts", () => {
     expect(tokens.get("--nw-touch-min")).toBe("36px");
     expect(tokens.get("--nw-mobile-composer-max")).toBe("108px");
     expect(tokens.get("--nw-mobile-composer-target")).toBe("96px");
-    expect(tokens.get("--nw-toast-top")).toBe("56px");
+    expect(tokens.get("--nw-toast-top")).toBe("calc(var(--nw-masthead-height) + 8px)");
 
-    // Toast notifications anchor at top: 56px; right: 18px (never overlapping SEND button)
+    // Toast notifications anchor below the masthead, right: 18px (never overlapping SEND button)
     expect(layoutCss).toMatch(/\.nightwire-toast\s*\{[^}]*position:\s*fixed;[^}]*top:\s*var\(--nw-toast-top\);[^}]*right:\s*18px;/s);
     expect(roomsCss).toMatch(/\.tq-toast\s*\{[^}]*position:\s*fixed;[^}]*top:\s*var\(--nw-toast-top\);[^}]*right:\s*18px;/s);
 
-    // Mobile <= 880px composer geometry: naturally ~96px idle (<= 108px budget)
-    // via 1px border + 6px/8px padding + 36px single-row chips + 5px gap + 40px input/send,
-    // without a clipping max-height that would push error alerts or reply/mention previews off-screen.
-    const mobile880Start = layoutCss.indexOf("@media (max-width: 880px)");
-    const mobile680Start = layoutCss.indexOf("@media (max-width: 680px)");
-    const mobile880Block = layoutCss.slice(mobile880Start, mobile680Start);
-    const mobileAskZoneRule = /\.nightwire-ask-zone\s*\{([^}]+)\}/.exec(mobile880Block)?.[1] ?? "";
-    expect(mobileAskZoneRule).toContain("padding: 6px 10px 8px;");
-    expect(mobileAskZoneRule).not.toMatch(/\bmax-height\s*:/);
-    expect(mobile880Block).toContain("flex-wrap: nowrap;");
-    expect(mobile880Block).toContain("overflow-x: auto;");
-    expect(mobile880Block).toContain("min-height: var(--nw-touch-min);");
-    expect(mobile880Block).toMatch(/\.nightwire-ask-hint\s*\{[^}]*display:\s*none;/s);
-    expect(mobile880Block).toMatch(/\.nightwire-ask-input\s*\{[^}]*height:\s*40px;/s);
-    expect(mobile880Block).toMatch(/\.nightwire-ask-send\s*\{[^}]*height:\s*40px;/s);
+    // Collapsed examples share one row with the current starter. Never clamp alerts or mentions.
+    const deskMobile = layoutCss.slice(layoutCss.indexOf("@media (max-width: 880px)"));
+    expect(deskMobile).toContain(".nightwire-grid { grid-template-columns: 100%; }");
+    expect(deskMobile).toContain("grid-area: 2/1/3/-1;");
+    expect(deskMobile).toMatch(/\.nightwire-ask-zone\s*\{[^}]*padding: 2px 14px 8px;/);
+    expect(layoutCss).not.toMatch(/\.nightwire-ask-zone\s*\{[^}]*max-height:/);
+    expect(wireCss).toContain('.nightwire-chips[data-open="false"] .nightwire-chip:not(.is-on) { display: none; }');
+    expect(wireCss).toMatch(/\.nightwire-ask-input\s*\{[^}]*min-height: var\(--nw-touch-min\);/);
+    expect(wireCss).toMatch(/\.nightwire-ask-send\s*\{[^}]*min-width: 36px;[^}]*height: 36px;/);
 
-    // Rooms mobile <= 880px masthead wraps cleanly so Rooms/Inspector drawer triggers never clip
-    // across 361px-880px (including 390x844), and sticky composer dock never clamps RoomComposer with max-height.
-    const roomsMobile880Start = roomsCss.indexOf("@media (max-width: 880px)");
-    const roomsMobile768Start = roomsCss.indexOf("@media (max-width: 768px)");
-    const roomsMobile880Block = roomsCss.slice(roomsMobile880Start, roomsMobile768Start);
-    const roomsMastheadMobileRule =
-      /\.tq-rooms-masthead\s*\{([^}]+)\}/.exec(roomsMobile880Block)?.[1] ?? "";
-    expect(roomsMastheadMobileRule).toContain("height: auto;");
-    expect(roomsMastheadMobileRule).toContain("min-height: var(--nw-masthead-height);");
-    expect(roomsMastheadMobileRule).toContain("flex-wrap: wrap;");
-    expect(roomsMobile880Block).toMatch(
-      /\.tq-rooms-masthead-left,\s*\.tq-rooms-masthead-right\s*\{[^}]*flex-wrap:\s*wrap;/s,
-    );
-    const roomsDockMobileRule =
-      /\.tq-rooms-composer-dock\s*\{([^}]+)\}/.exec(roomsMobile880Block)?.[1] ?? "";
-    expect(roomsDockMobileRule).toContain("padding: 6px 10px 8px;");
-    expect(roomsDockMobileRule).not.toMatch(/\bmax-height\s*:/);
+    // Mobile room navigation and room name occupy independent rows.
+    const roomsMobile = roomsCss.slice(roomsCss.indexOf("@media (max-width: 768px)"));
+    expect(roomsMobile).toContain("grid-template-columns: 1fr auto;");
+    expect(roomsMobile).toContain("grid-area: 2/1/3/-1;");
+    expect(roomsMobile).toContain("min-width: 36px; min-height: 36px;");
+    expect(roomsMobile).toMatch(/\.tq-rooms-composer-dock\s*\{[^}]*padding: 8px 14px;/);
+    expect(roomsCss).not.toMatch(/\.tq-rooms-composer-dock\s*\{[^}]*max-height:/);
+    expect(roomsCss).toContain(".tq-rooms-grid--mobile { grid-template-columns: minmax(0, 1fr); }");
 
-    // 320px reflow guards: min-width: 0, overflow-x: clip, minmax(0, 1fr)
-    const reflow350Block = layoutCss.slice(layoutCss.indexOf("@media (max-width: 350px)"));
-    expect(reflow350Block).toContain("min-width: 0;");
-    expect(reflow350Block).toContain("overflow-x: clip;");
-    expect(reflow350Block).toContain("grid-template-columns: minmax(0, 1fr);");
-
-    // Long tool ID wrapping across receipts, approvals, and bot specs
-    expect(wireCss).toMatch(/\.nightwire-receipt-body dd,\s*\.nightwire-approval-scope dd\s*\{[^}]*overflow-wrap:\s*anywhere;/s);
-    expect(sideRailCss).toMatch(/\.nightwire-cap-name\s*\{[^}]*overflow-wrap:\s*anywhere;/s);
-    expect(roomsCss).toMatch(/\.tq-detail-row dd\s*\{[^}]*overflow-wrap:\s*anywhere;/s);
-    expect(roomsCss).toMatch(/\.tq-cap-name\s*\{[^}]*overflow-wrap:\s*anywhere;/s);
+    // Tool identifiers in receipts, approvals and bot details must wrap.
+    expect(roomsCss).toMatch(/\.tq-detail-row dd\s*\{[^}]*overflow-wrap:\s*anywhere;/);
+    for (const component of ["ToolReceiptCard", "ToolApprovalCard", "BotCapabilityBadge"]) {
+      const source = readFileSync(resolve(NIGHTWIRE_DIR, "../components", component + ".tsx"), "utf8");
+      expect(source).toContain('overflowWrap: "anywhere"');
+    }
   });
 
   it("provides Night Wire v2 chat stream, collapsed thread, jump pill, mention, rebrief delta, and visible PRIVACY classes", () => {
     for (const selector of [
       ".nightwire-masthead-privacy",
       ".nightwire-masthead-privacy-count",
-      ".nightwire-mobile-nav",
+      ".nightwire-menu-toggle",
+      ".nightwire-pin-pill",
+      ".nightwire-show-inspector",
     ]) {
       expect(layoutCss).toContain(selector);
     }
@@ -290,22 +271,24 @@ describe("T1002: Night Wire v2 fold budgets, mobile <= 108px composer, >= 36px t
 
     for (const selector of [
       ".nightwire-thread-bar",
-      ".nightwire-thread-progress",
-      ".nightwire-thread-panel",
-      ".nightwire-pin-pill",
+      ".nightwire-thread-count",
+      ".nightwire-thread-dissent",
       ".nightwire-new-reply-pill",
       ".nightwire-reply-preview",
       ".nightwire-mention-popover",
       ".nightwire-mention-preview",
       ".nightwire-delta-table",
-      ".nightwire-msg-action-btn",
+      ".nightwire-analysis-toggle",
     ]) {
       expect(wireCss).toContain(selector);
     }
 
-    // Action buttons (REPLY) render at opacity: 1 for WCAG 2.2 AA contrast
-    expect(wireCss).toMatch(/\.nightwire-msg-action-btn\s*\{[^}]*opacity:\s*1;/s);
-    expect(roomsCss).toMatch(/\.tq-msg-action-btn\s*\{[^}]*opacity:\s*1;/s);
+    expect(roomsCss).toContain(".tq-chat-reply-btn");
+    expect(roomsCss).not.toMatch(/\.(tq-icon-btn|tq-chat-reply-btn)\s*\{[^}]*opacity:\s*0?\./);
+    const reduced = layoutCss.slice(layoutCss.indexOf("@media (prefers-reduced-motion: reduce)"));
+    expect(reduced).toContain("animation-duration: 0.001ms !important;");
+    expect(reduced).toMatch(/\.nightwire-dispatch\s*\{[^}]*animation: none;/);
+    expect(reduced).toMatch(/\.nightwire-dot-reading\s*\{[^}]*animation: none;/);
   });
 
   it("proves WCAG 2.2 AA (>= 4.5:1) contrast on all Night Wire v2 color pairs in tokens.css", () => {
@@ -316,18 +299,18 @@ describe("T1002: Night Wire v2 fold budgets, mobile <= 108px composer, >= 36px t
     };
 
     const pairs: ReadonlyArray<readonly [string, Rgba, Rgba]> = [
-      ["--nw-bone on --nw-carbon", tokenColor("--nw-bone"), tokenColor("--nw-carbon")],
-      ["--nw-muted on --nw-carbon", tokenColor("--nw-muted"), tokenColor("--nw-carbon")],
+      ["--nw-ink on --nw-canvas", tokenColor("--nw-ink"), tokenColor("--nw-canvas")],
+      ["--nw-muted on --nw-canvas", tokenColor("--nw-muted"), tokenColor("--nw-canvas")],
       ["--nw-muted on --nw-rail-bg", tokenColor("--nw-muted"), tokenColor("--nw-rail-bg")],
       ["--nw-muted on --nw-panel-bg", tokenColor("--nw-muted"), tokenColor("--nw-panel-bg")],
       ["--nw-muted on --nw-card-bg", tokenColor("--nw-muted"), tokenColor("--nw-card-bg")],
       ["--nw-muted on --nw-agent-selected-bg", tokenColor("--nw-muted"), tokenColor("--nw-agent-selected-bg")],
       ["--nw-masthead-ink on --nw-masthead", tokenColor("--nw-masthead-ink"), tokenColor("--nw-masthead")],
-      ["--nw-amber on --nw-masthead-ink (PRIVACY active/hover)", tokenColor("--nw-amber"), tokenColor("--nw-masthead-ink")],
+      ["--nw-accent on --nw-mast-privacy-bg (Privacy hover)", tokenColor("--nw-accent"), tokenColor("--nw-mast-privacy-bg")],
       ["--nw-system-blue on --nw-blue-card-bg", tokenColor("--nw-system-blue"), tokenColor("--nw-blue-card-bg")],
       ["--nw-positive-green on --nw-green-card-bg", tokenColor("--nw-positive-green"), tokenColor("--nw-green-card-bg")],
       ["--nw-dissent-ink on --nw-red-card-bg", tokenColor("--nw-dissent-ink"), tokenColor("--nw-red-card-bg")],
-      ["--nw-bone on --nw-toast-bg", tokenColor("--nw-bone"), tokenColor("--nw-toast-bg")],
+      ["--nw-ink on --nw-toast-bg", tokenColor("--nw-ink"), tokenColor("--nw-toast-bg")],
       ["--nw-action-ink on --nw-positive-green", tokenColor("--nw-action-ink"), tokenColor("--nw-positive-green")],
     ];
 
@@ -446,11 +429,7 @@ describe("T1002: Structural ARIA integrity across masthead, rails, inspector, an
   it("renders Masthead, DeskRail, RoomsRail, RoomInspector, and BotCapabilityBadge with zero ARIA structural defects", () => {
     const { container } = render(
       <div>
-        <Masthead
-          sessionId="04-C7A"
-          openedAt="2026-12-22T22:41:12Z"
-          mode="synthetic"
-        />
+        <Masthead panel="wire" mode="synthetic" onChangePanel={vi.fn()} />
         <DeskRail
           participants={sampleParticipants}
           filedCount={4}

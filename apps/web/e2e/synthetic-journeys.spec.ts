@@ -55,7 +55,7 @@ test.describe("TerminalQ real synthetic backend journeys", () => {
       // 3. Default private room entry: fresh isolated synthetic home automatically opens the
       //    user's private Night Wire room with a visible left chat/rooms list and + NEW control.
       const main = page.locator("main#night-wire-main");
-      await expect(page.getByRole("tab", { name: /^ROOMS · 1$/ })).toHaveAttribute(
+      await expect(page.getByRole("tab", { name: /^Rooms 1$/ })).toHaveAttribute(
         "aria-selected",
         "true",
       );
@@ -88,8 +88,11 @@ test.describe("TerminalQ real synthetic backend journeys", () => {
       // 5. Happy journey: Night Wire room reopens automatically with full server-provided state.
       await expect(main).toHaveAttribute("data-room-state", "ready");
       await expect(main).toHaveAttribute("data-room-id", SEED_ROOM_ID);
-      await expect(page.locator(".nw-mode-badge")).toHaveText("SYNTHETIC DEMO");
-      await expect(page.locator(".nw-mast-session")).toHaveText(`ROOM ${SEED_ROOM_ID}`);
+      await expect(page.locator(".nw-mode-badge")).toHaveText("Synthetic demo");
+      await page.getByText("Session details").click();
+      await expect(page.locator(".nw-session-value")).toContainText(SEED_ROOM_ID);
+      await expect(page.locator(".nw-wire-thread-id")).toContainText("Revision");
+      await page.getByText("Session details").click();
       await expect(
         page.getByRole("heading", { name: "Night Wire", exact: true }),
       ).toBeVisible();
@@ -97,7 +100,7 @@ test.describe("TerminalQ real synthetic backend journeys", () => {
       await expect(page.getByRole("heading", { name: "Dispatches filed" })).toBeVisible();
       await expect(page.getByRole("heading", { name: "Evidence" })).toBeVisible();
       await expect(page.getByRole("heading", { name: "Mandate" })).toBeVisible();
-      await expect(page.getByRole("heading", { name: "The book" })).toBeVisible();
+      await expect(page.getByRole("heading", { name: "Portfolio" })).toBeVisible();
       await expect(page.getByRole("heading", { name: "Ledger" })).toBeVisible();
 
       const dispatchCards = page.locator("article.nw-dispatch-card");
@@ -131,9 +134,9 @@ test.describe("TerminalQ real synthetic backend journeys", () => {
         };
       });
       expect(stylingCheck.styleSheetCount).toBeGreaterThan(0);
-      expect(stylingCheck.shellBg).toBe("rgb(14, 12, 9)");
+      expect(stylingCheck.shellBg).toBe("rgb(255, 255, 255)");
       expect(stylingCheck.loadedFamilies).toEqual(
-        expect.arrayContaining(["Spectral", "Archivo", "Azeret Mono"]),
+        expect.arrayContaining(["Lato"]),
       );
 
       // Optional full-window desktop screenshot capture for review/timeline evidence.
@@ -184,7 +187,7 @@ test.describe("TerminalQ real synthetic backend journeys", () => {
       await page.keyboard.press("Escape");
       await expect(allDispatchesButton).toHaveAttribute("aria-pressed", "true");
       await expect(riskDeskButton).toHaveAttribute("aria-pressed", "false");
-      await expect(page.locator(".nw-wire-filter-label")).toHaveText("Filter · All participants");
+      await expect(page.locator(".nw-wire-filter-label")).toHaveCount(0);
       await expect(dispatchCards).toHaveCount(totalDispatches);
       expect(apiRequestsDuringFilter).toEqual([]);
 
@@ -215,7 +218,7 @@ test.describe("TerminalQ real synthetic backend journeys", () => {
       await expect(main).toHaveAttribute("data-room-state", "loading");
       await expect(main).toHaveAttribute("aria-busy", "true");
       await expect(page.getByText("Restoring your saved room…")).toBeVisible();
-      await expect(page.getByText("THE DESK IS READING…")).toBeVisible();
+      await expect(page.getByText("Loading brief…")).toBeVisible();
 
       await cdp.send("Network.emulateNetworkConditions", {
         offline: false,
@@ -233,7 +236,7 @@ test.describe("TerminalQ real synthetic backend journeys", () => {
       await expect(main).toHaveAttribute("data-room-state", "ready");
       const assetNotice = page.locator('[data-asset-status="degraded"]');
       await expect(assetNotice).toBeVisible();
-      await expect(assetNotice).toContainText("ASSET FALLBACK");
+      await expect(assetNotice).toContainText("Simplified view");
       await expect(assetNotice).toContainText("The reading surface remains usable.");
       await expect(page.getByRole("heading", { name: "Saved briefing" })).toBeVisible();
       await assetNotice.getByRole("button", { name: "Dismiss" }).click();
@@ -244,11 +247,11 @@ test.describe("TerminalQ real synthetic backend journeys", () => {
       await cdp.send("Network.setBlockedURLs", { urls: ["*/api/v1/preferences"] });
       await page.reload({ waitUntil: "domcontentloaded" });
       await expect(main).toHaveAttribute("data-room-state", "error");
-      await expect(page.getByText("DESK INTERRUPTED")).toBeVisible();
+      await expect(main.locator('[data-state="interrupted"]')).toBeVisible();
       await expect(
         page.getByRole("heading", { name: "Could not restore saved room" }),
       ).toBeVisible();
-      await expect(page.getByText("The saved room could not be restored.")).toBeVisible();
+      await expect(main.locator('[data-state="interrupted"] [role="status"]')).toHaveText("The saved room could not be restored.");
 
       await cdp.send("Network.setBlockedURLs", { urls: [] });
       await page.reload({ waitUntil: "networkidle" });

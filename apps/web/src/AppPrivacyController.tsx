@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useId, useRef } from "react";
 import type { CSSProperties, KeyboardEvent } from "react";
+import { CloseIcon, RebriefIcon } from "./components/Icons";
+import "./nightwire/privacy.css";
 
 import {
   DeletionStatusPanel,
@@ -18,7 +20,7 @@ import {
 import {
   MemoryCitationChip,
   MemoryPanel,
-  type PanelMemoryCaptureMode,
+  RoomMemorySettings,
   type PanelMemoryCitation,
   type PanelMemoryConfirmationStatus,
   type PanelMemoryConflictNotice,
@@ -184,117 +186,34 @@ const PRIVACY_TABS: ReadonlyArray<{
   readonly id: PrivacyDrawerTab;
   readonly label: string;
 }> = [
-  { id: "services", label: "SERVICES" },
-  { id: "memory", label: "MEMORY" },
-  { id: "room_privacy", label: "ROOM PRIVACY" },
-  { id: "deletions", label: "EXPORTS & PURGE" },
+  { id: "services", label: "Services" },
+  { id: "memory", label: "Memory" },
+  { id: "room_privacy", label: "Room privacy" },
+  { id: "deletions", label: "Exports & deletion" },
 ];
-
-const OVERLAY_STYLE: CSSProperties = {
-  position: "fixed",
-  inset: 0,
-  zIndex: 130,
-  backgroundColor: "rgba(14, 12, 9, 0.72)",
-  display: "flex",
-  justifyContent: "flex-end",
-};
-
-const DRAWER_CONTAINER_STYLE: CSSProperties = {
-  width: "min(760px, 100vw)",
-  maxWidth: "100%",
-  height: "100%",
-  minWidth: 0,
-  backgroundColor: "var(--nw-carbon)",
-  color: "var(--nw-bone)",
-  borderLeft: "1px solid var(--nw-hairline-amber)",
-  borderRadius: "var(--nw-radius)",
-  display: "flex",
-  flexDirection: "column",
-  boxSizing: "border-box",
-  overflowWrap: "anywhere",
-  fontFamily: "var(--nw-font-ui)",
-  fontSize: "var(--nw-size-ui-base)",
-};
-
-const DRAWER_HEADER_STYLE: CSSProperties = {
-  display: "flex",
-  flexWrap: "wrap",
-  alignItems: "center",
-  justifyContent: "space-between",
-  gap: "var(--nw-space-sm)",
-  padding: "var(--nw-space-md) var(--nw-space-lg)",
-  backgroundColor: "var(--nw-panel-bg)",
-  borderBottom: "1px solid var(--nw-hairline-amber)",
-  minWidth: 0,
-};
-
-const DRAWER_TITLE_STYLE: CSSProperties = {
-  margin: 0,
-  fontFamily: "var(--nw-font-editorial)",
-  fontSize: "var(--nw-size-question)",
-  fontWeight: 600,
-  color: "var(--nw-bone)",
-  lineHeight: 1.25,
-};
-
-const DRAWER_SCOPE_STYLE: CSSProperties = {
-  marginTop: "4px",
-  fontFamily: "var(--nw-font-mono)",
-  fontSize: "var(--nw-size-label)",
-  letterSpacing: "0.06em",
-  textTransform: "uppercase",
-  color: "var(--nw-amber)",
-  overflowWrap: "anywhere",
-};
-
-const DRAWER_TABLIST_STYLE: CSSProperties = {
-  display: "flex",
-  flexWrap: "wrap",
-  gap: "6px",
-  padding: "var(--nw-space-sm) var(--nw-space-lg)",
-  backgroundColor: "var(--nw-rail-bg)",
-  borderBottom: "1px solid var(--nw-hairline)",
-  minWidth: 0,
-};
-
-const DRAWER_BODY_STYLE: CSSProperties = {
-  flex: "1 1 auto",
-  minHeight: 0,
-  minWidth: 0,
-  overflowY: "auto",
-  padding: "var(--nw-space-lg)",
-  display: "flex",
-  flexDirection: "column",
-  gap: "var(--nw-space-md)",
-  boxSizing: "border-box",
-};
 
 const SECONDARY_BUTTON_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-card-bg)",
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   border: "1px solid var(--nw-hairline)",
   borderRadius: "var(--nw-radius)",
   padding: "8px 12px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
   cursor: "pointer",
 };
 
 const PRIMARY_BUTTON_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-amber)",
-  color: "var(--nw-masthead-ink)",
+  backgroundColor: "var(--nw-accent)",
+  color: "var(--nw-action-ink)",
   border: "1px solid var(--nw-mast-rule)",
   borderRadius: "var(--nw-radius)",
   padding: "8px 12px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
   fontWeight: 600,
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
   cursor: "pointer",
 };
 
@@ -312,41 +231,11 @@ const SECTION_BOX_STYLE: CSSProperties = {
   overflowWrap: "anywhere",
 };
 
-const SELECT_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-input-bg)",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline)",
-  borderRadius: "var(--nw-radius)",
-  padding: "6px 10px",
-  minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
-  fontSize: "var(--nw-size-note)",
-};
-
 const LABEL_STYLE: CSSProperties = {
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
   color: "var(--nw-dim)",
 };
-
-function tabButtonStyle(selected: boolean): CSSProperties {
-  return {
-    backgroundColor: selected ? "var(--nw-amber)" : "var(--nw-card-bg)",
-    color: selected ? "var(--nw-masthead-ink)" : "var(--nw-bone)",
-    border: selected ? "1px solid var(--nw-mast-rule)" : "1px solid var(--nw-hairline)",
-    borderRadius: "var(--nw-radius)",
-    padding: "6px 10px",
-    minHeight: "36px",
-    fontFamily: "var(--nw-font-mono)",
-    fontSize: "var(--nw-size-label)",
-    fontWeight: selected ? 600 : 400,
-    textTransform: "uppercase",
-    letterSpacing: "0.06em",
-    cursor: "pointer",
-  };
-}
 
 function buildCitationFromMemory(memory: PanelMemoryItem): PanelMemoryCitation {
   return {
@@ -367,7 +256,7 @@ function buildCitationFromMemory(memory: PanelMemoryItem): PanelMemoryCitation {
 }
 
 const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
+  'a[href], summary, button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
 
 function isVisibleFocusable(element: HTMLElement): boolean {
   if (element.hasAttribute("disabled")) {
@@ -500,14 +389,12 @@ function AppPrivacyDrawerInner({
 
   const effectiveRevision = promotedRoomRevision ?? roomRevision;
   const effectiveExpiresAt = promotedRoomExpiresAt ?? roomExpiresAt;
-  const scopeLabel = activeRoomId
-    ? `SCOPED TO: ${(activeRoomTitle?.trim() || activeRoomId).toUpperCase()} (ROOM ${activeRoomId} · REV ${effectiveRevision})`
-    : "SCOPED TO: NO ACTIVE ROOM";
+  const scopeLabel = activeRoomId ? activeRoomTitle?.trim() || activeRoomId : "No active room";
 
   return (
     <aside
       aria-label="Privacy and memory controls"
-      style={OVERLAY_STYLE}
+      className="tq-privacy-backdrop"
       data-testid="privacy-drawer-backdrop"
       onClick={(event) => {
         if (event.target === event.currentTarget) {
@@ -524,30 +411,28 @@ function AppPrivacyDrawerInner({
         data-testid="privacy-drawer"
         data-scoped-room-id={activeRoomId ?? ""}
         data-scoped-room-revision={String(effectiveRevision)}
-        style={DRAWER_CONTAINER_STYLE}
+        className="tq-privacy"
         onKeyDown={onDrawerKeyDown}
       >
-        <div style={DRAWER_HEADER_STYLE}>
-          <div style={{ minWidth: 0 }}>
-            <h2 id={drawerHeadingId} style={DRAWER_TITLE_STYLE}>
-              Privacy, Memory &amp; Services
-            </h2>
-            <div style={DRAWER_SCOPE_STYLE} data-testid="privacy-scope-banner">
-              {scopeLabel}
-            </div>
-          </div>
+        <div className="tq-privacy-heading">
+          <h2 id={drawerHeadingId}>Privacy</h2>
+          <span data-testid="privacy-scope-banner" title={activeRoomId ?? undefined}>
+            {scopeLabel}
+            {activeRoomId && <span className="nw-sr-only"> · {activeRoomId} · Revision {effectiveRevision}</span>}
+          </span>
           <button
             ref={onCloseButtonRef}
             type="button"
             data-testid="privacy-drawer-close"
-            style={SECONDARY_BUTTON_STYLE}
+            aria-label="Close privacy"
+            title="Close privacy (Esc)"
             onClick={onCloseDrawer}
           >
-            Close · Esc
+            <CloseIcon size={21} />
           </button>
         </div>
 
-        <div role="tablist" aria-label="Privacy control sections" style={DRAWER_TABLIST_STYLE}>
+        <div role="tablist" aria-label="Privacy control sections" className="tq-privacy-tabs">
           {PRIVACY_TABS.map((tab, index) => {
             const selected = activeTab === tab.id;
             const tabId = `${baseId}-tab-${tab.id}`;
@@ -563,7 +448,6 @@ function AppPrivacyDrawerInner({
                 aria-selected={selected}
                 aria-controls={panelId}
                 tabIndex={selected ? 0 : -1}
-                style={tabButtonStyle(selected)}
                 onClick={() => onSelectTab(tab.id)}
                 onKeyDown={onTabKeyDown(index)}
               >
@@ -579,7 +463,7 @@ function AppPrivacyDrawerInner({
           })}
         </div>
 
-        <div style={DRAWER_BODY_STYLE}>
+        <div className="tq-privacy-body" key={activeTab}>
           <div
             id={`${baseId}-panel-services`}
             role="tabpanel"
@@ -622,7 +506,7 @@ function AppPrivacyDrawerInner({
                     style={SECTION_BOX_STYLE}
                     data-testid="active-memory-citations"
                   >
-                    <strong style={LABEL_STYLE}>Recall provenance citations</strong>
+                    <strong style={LABEL_STYLE}>Memory sources</strong>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", minWidth: 0 }}>
                       {citationsToRender.map((citation) => (
                         <MemoryCitationChip key={citation.citation_id} citation={citation} />
@@ -685,39 +569,30 @@ function AppPrivacyDrawerInner({
             hidden={activeTab !== "room_privacy"}
           >
             {activeTab === "room_privacy" ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: "var(--nw-space-md)" }}>
-                <section
-                  aria-label="Room privacy policy"
-                  data-testid="room-privacy-section"
-                  style={SECTION_BOX_STYLE}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      flexWrap: "wrap",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: "var(--nw-space-sm)",
-                    }}
-                  >
-                    <div>
-                      <strong style={LABEL_STYLE}>Room Privacy Policy</strong>
-                      <p style={{ margin: "4px 0 0", color: "var(--nw-bone)", fontSize: "var(--nw-size-compact)" }}>
-                        {activeRoomId
-                          ? `Room ${activeRoomId} · Revision ${effectiveRevision}`
-                          : "Select an active room to inspect or update room privacy controls."}
-                      </p>
-                    </div>
+              <div className="tq-room-privacy">
+                <section aria-label="Room privacy policy" data-testid="room-privacy-section">
+                  <div className="tq-privacy-row">
+                    <h3>Room policy</h3>
                     <button
                       type="button"
-                      style={SECONDARY_BUTTON_STYLE}
+                      aria-label="Refresh policy"
                       disabled={!activeRoomId || memoryLoading}
                       onClick={() => void onRefreshPolicy()}
                     >
-                      Refresh policy
+                      <RebriefIcon size={16} /> Refresh
                     </button>
                   </div>
-
+                  {activeRoomId ? (
+                    <div className="tq-privacy-version">
+                      {roomPrivacyPolicy && (
+                        <>
+                          <span>{roomPrivacyPolicy.room_kind === "temporary" ? "Temporary" : "Persistent"} room</span>
+                          <span>Policy v{roomPrivacyPolicy.policy_version}</span>
+                        </>
+                      )}
+                      <span>Revision {effectiveRevision}</span>
+                    </div>
+                  ) : <p>Select a room to check its privacy settings.</p>}
                   {policyConflict ? (
                     <div
                       role="alert"
@@ -734,135 +609,53 @@ function AppPrivacyDrawerInner({
                   ) : null}
 
                   {roomPrivacyPolicy ? (
-                    <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-                      <div
-                        style={{
-                          display: "flex",
-                          flexWrap: "wrap",
-                          gap: "12px",
-                          fontFamily: "var(--nw-font-mono)",
-                          fontSize: "var(--nw-size-label)",
-                          color: "var(--nw-dim)",
-                        }}
-                      >
-                        <span>KIND: {roomPrivacyPolicy.room_kind.toUpperCase()}</span>
-                        <span>POLICY v{roomPrivacyPolicy.policy_version}</span>
-                        <span>
-                          PROCESSING: {roomPrivacyPolicy.local_only_processing ? "LOCAL ONLY" : "BROKERED"}
-                        </span>
-                        <span>PAID AI: DISABLED IN V1</span>
-                        <span>
-                          DISCLOSURE APPROVAL: REQUIRED
-                        </span>
-                      </div>
-
-                      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "12px" }}>
-                        <label
-                          style={{
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: "4px",
-                            fontFamily: "var(--nw-font-mono)",
-                            fontSize: "var(--nw-size-label)",
-                            color: "var(--nw-dim)",
-                          }}
-                        >
-                          <span>Memory capture mode</span>
-                          <select
-                            aria-label="Room privacy capture mode"
-                            value={roomPrivacyPolicy.memory_capture_mode}
-                            disabled={updatingPolicy}
-                            style={SELECT_STYLE}
-                            onChange={(event) => {
-                              const nextMode = event.target.value as PanelMemoryCaptureMode;
-                              void onUpdateRoomPrivacyPolicy({
-                                memory_capture_mode: nextMode,
-                                memory_recall_enabled: roomPrivacyPolicy.memory_recall_enabled,
-                                allow_service_invocations:
-                                  roomPrivacyPolicy.allow_service_invocations,
-                                allowed_service_providers: [
-                                  ...roomPrivacyPolicy.allowed_service_providers,
-                                ],
-                                expected_policy_version: roomPrivacyPolicy.policy_version,
-                              });
-                            }}
-                          >
-                            <option value="disabled">Disabled</option>
-                            <option value="explicit_only">Explicit saves only</option>
-                            <option value="suggest_only">Bot suggestions (confirm required)</option>
-                          </select>
-                        </label>
-
-                        <label
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: "8px",
-                            minHeight: "36px",
-                            color: "var(--nw-bone)",
-                            fontSize: "var(--nw-size-compact)",
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={roomPrivacyPolicy.memory_recall_enabled}
-                            disabled={updatingPolicy}
-                            onChange={(event) => {
-                              void onUpdateRoomPrivacyPolicy({
-                                memory_capture_mode: roomPrivacyPolicy.memory_capture_mode,
-                                memory_recall_enabled: event.target.checked,
-                                allow_service_invocations:
-                                  roomPrivacyPolicy.allow_service_invocations,
-                                allowed_service_providers: [
-                                  ...roomPrivacyPolicy.allowed_service_providers,
-                                ],
-                                expected_policy_version: roomPrivacyPolicy.policy_version,
-                              });
-                            }}
-                          />
-                          <span>Allow authorized memory recall in this room</span>
-                        </label>
-                      </div>
-
-                      <p style={{ margin: 0, fontSize: "var(--nw-size-note)", color: "var(--nw-dim)" }}>
-                        Service invocations:{" "}
-                        <strong style={{ color: "var(--nw-bone)" }}>
-                          {roomPrivacyPolicy.allow_service_invocations ? "Allowed" : "Disabled"}
-                        </strong>
+                    <>
+                      <dl>
+                        <dt>Processing</dt>
+                        <dd>{roomPrivacyPolicy.local_only_processing ? "Local only" : "Brokered"}</dd>
+                        <dt>Paid AI</dt>
+                        <dd>Disabled in v1</dd>
+                        <dt>Approval before sharing</dt>
+                        <dd>Required</dd>
+                        <dt>Service access</dt>
+                        <dd>{roomPrivacyPolicy.allow_service_invocations ? "Allowed" : "Disabled"}</dd>
+                      </dl>
+                      <p className="tq-privacy-providers">
                         {roomPrivacyPolicy.allowed_service_providers.length > 0
-                          ? ` · Providers: ${roomPrivacyPolicy.allowed_service_providers.join(", ")}`
-                          : " · No external providers allowed"}
+                          ? `Allowed providers · ${roomPrivacyPolicy.allowed_service_providers.join(", ")}`
+                          : "No external providers allowed"}
                       </p>
 
+                      <div className="tq-privacy-memory">
+                        <h3>Memory</h3>
+                        <RoomMemorySettings
+                          policy={roomPrivacyPolicy}
+                          disabled={updatingPolicy || Boolean(policyConflict)}
+                          onUpdate={onUpdateRoomPrivacyPolicy}
+                        />
+                      </div>
+
                       {roomPrivacyPolicy.temporary_room_rules ? (
-                        <p style={{ margin: 0, fontSize: "var(--nw-size-note)", color: "var(--nw-amber)" }}>
+                        <p style={{ margin: 0, fontSize: "var(--nw-size-note)", color: "var(--nw-accent)" }}>
                           {roomPrivacyPolicy.temporary_room_rules.survival_notice}
                         </p>
                       ) : null}
-                    </div>
-                  ) : (
-                    <p style={{ margin: 0, color: "var(--nw-dim)", fontSize: "var(--nw-size-compact)" }}>
-                      {memoryLoading
-                        ? "Loading active room privacy policy…"
-                        : "No room privacy policy loaded for the current selection."}
-                    </p>
-                  )}
+                    </>
+                  ) : activeRoomId ? (
+                    <p>{memoryLoading ? "Loading room policy…" : "Room policy unavailable."}</p>
+                  ) : null}
                 </section>
 
                 <section
                   aria-label="Disclosure approval requests"
-                  style={{ display: "flex", flexDirection: "column", gap: "var(--nw-space-md)" }}
                   data-testid="disclosures-section"
                 >
-                  <strong style={LABEL_STYLE}>
-                    Disclosure approvals ({pendingDisclosureCount} pending)
-                  </strong>
+                  <div className="tq-privacy-row">
+                    <h3>Sharing requests</h3>
+                    <span>{pendingDisclosureCount} pending</span>
+                  </div>
                   {disclosures.length === 0 ? (
-                    <div style={SECTION_BOX_STYLE}>
-                      <p style={{ margin: 0, color: "var(--nw-dim)" }}>
-                        No pending or recorded disclosure approval requests for this room.
-                      </p>
-                    </div>
+                    <p>No pending or recorded disclosure approval requests for this room.</p>
                   ) : (
                     disclosures.map((proposal) => (
                       <DisclosureApprovalCard
@@ -877,6 +670,12 @@ function AppPrivacyDrawerInner({
                     ))
                   )}
                 </section>
+                {activeRoomId && (
+                  <details>
+                    <summary>Room details</summary>
+                    <p>Room ID · {activeRoomId}</p>
+                  </details>
+                )}
               </div>
             ) : null}
           </div>
@@ -892,12 +691,11 @@ function AppPrivacyDrawerInner({
                 <section
                   aria-label="Privacy exports"
                   data-testid="privacy-exports-section"
-                  style={SECTION_BOX_STYLE}
+                  className="tq-privacy-exports"
                 >
-                  <strong style={LABEL_STYLE}>Portable Memory Exports</strong>
+                  <h3>Export memories</h3>
                   <p style={{ margin: 0, fontSize: "var(--nw-size-compact)", color: "var(--nw-dim)" }}>
-                    Export saved memories and lineage in JSON or JSON + Markdown. Vault secrets and
-                    forgotten entries are strictly excluded.
+                    Includes saved memories and their history. Excludes forgotten entries and vault secrets.
                   </p>
                   <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
                     <button
@@ -931,11 +729,11 @@ function AppPrivacyDrawerInner({
                       data-testid="privacy-export-receipt"
                       style={{
                         padding: "8px 10px",
-                        border: "1px solid var(--nw-hairline-amber)",
+                        border: "1px solid var(--nw-hairline-accent)",
                         backgroundColor: "var(--nw-card-bg)",
-                        fontFamily: "var(--nw-font-mono)",
+                        fontFamily: "var(--nw-font-ui)",
                         fontSize: "var(--nw-size-note)",
-                        color: "var(--nw-bone)",
+                        color: "var(--nw-ink)",
                       }}
                     >
                       Export {lastExport.export_id} · {lastExport.memory_count} items · Vault values

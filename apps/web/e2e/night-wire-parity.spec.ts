@@ -76,8 +76,9 @@ async function expectZeroAxeViolations(page: Page, contextLabel: string): Promis
 async function expectVisibleFocusIndicator(locator: Locator, label: string): Promise<void> {
   await expect(locator, `${label} should be focused`).toBeFocused();
   const metrics = await locator.evaluate((element) => {
-    const style = getComputedStyle(element);
-    const rect = element.getBoundingClientRect();
+    const focusSurface = element.matches(".nightwire-ask-input") ? element.closest(".nightwire-ask")! : element;
+    const style = getComputedStyle(focusSurface);
+    const rect = focusSurface.getBoundingClientRect();
     return {
       outlineStyle: style.outlineStyle,
       outlineWidthPx: Number.parseFloat(style.outlineWidth),
@@ -100,6 +101,28 @@ async function expectVisibleFocusIndicator(locator: Locator, label: string): Pro
   expect(metrics.inViewport, `${label} must be visible inside the viewport when focused`).toBe(
     true,
   );
+}
+
+async function expectPhoneBrief(page: Page): Promise<void> {
+  const toggle = page.getByRole("button", { name: "Read full analysis" });
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator(".nightwire-lede-body")).toBeHidden();
+  const composer = await page.locator(".nightwire-ask-zone").boundingBox();
+  expect(composer!.height).toBeLessThanOrEqual(MOBILE_COMPOSER_MAX_HEIGHT_PX);
+  expect(composer!.y + composer!.height).toBeLessThanOrEqual(page.viewportSize()!.height + 1);
+  for (const selector of [".nightwire-verdict", ".nightwire-analysis-toggle", ".nightwire-dissent-line",
+    ".nightwire-lede .nightwire-src-chip", ".nightwire-thread-bar"]) {
+    const items = page.locator(selector);
+    await expect(items.first()).toBeVisible();
+    for (const item of await items.all()) {
+      const box = await item.boundingBox();
+      expect(box!.y, selector).toBeGreaterThanOrEqual(0);
+      expect(box!.y + box!.height, selector).toBeLessThanOrEqual(composer!.y);
+      if (await item.evaluate(el => el.tagName === "BUTTON")) {
+        expect(box!.height, selector).toBeGreaterThanOrEqual(MOBILE_TOUCH_TARGET_MIN_PX);
+      }
+    }
+  }
 }
 
 test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, accessibility, reduced motion, and reflow", () => {
@@ -199,7 +222,7 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
           ?.getBoundingClientRect();
         const bookTable = document.querySelector(".nightwire-book-table");
 
-        const nonZeroRadii: string[] = [];
+        const unexpectedRadii: string[] = [];
         const boxShadows: string[] = [];
         const gradients: string[] = [];
         const backdropFilters: string[] = [];
@@ -208,13 +231,9 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
         const allNodes = root ? [root, ...root.querySelectorAll("*")] : [];
         for (const el of allNodes) {
           const style = getComputedStyle(el);
-          if (
-            style.borderTopLeftRadius !== "0px" ||
-            style.borderTopRightRadius !== "0px" ||
-            style.borderBottomRightRadius !== "0px" ||
-            style.borderBottomLeftRadius !== "0px"
-          ) {
-            nonZeroRadii.push(`${el.tagName}.${el.className}: ${style.borderRadius}`);
+          const radii = [style.borderTopLeftRadius, style.borderTopRightRadius, style.borderBottomRightRadius, style.borderBottomLeftRadius];
+          if (radii.some(radius => !["0px", "4px", "6px", "8px", "12px", "50%"].includes(radius))) {
+            unexpectedRadii.push(`${el.tagName}.${el.className}: ${style.borderRadius}`);
           }
           if (style.boxShadow !== "none") {
             boxShadows.push(`${el.tagName}.${el.className}: ${style.boxShadow}`);
@@ -259,7 +278,7 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
           ledeBg: lede ? getComputedStyle(lede).backgroundColor : "",
           askSendBg: askSend ? getComputedStyle(askSend).backgroundColor : "",
           wordmarkFont: wordmark ? getComputedStyle(wordmark).fontFamily : "",
-          bookMonoFont: bookTable ? getComputedStyle(bookTable).fontFamily : "",
+          bookFont: bookTable ? getComputedStyle(bookTable).fontFamily : "",
           questionBox: toBox(questionRect),
           ledeBox: toBox(ledeRect),
           threadToggleBox: toBox(threadToggleRect),
@@ -269,7 +288,7 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
           ledgerRowBoxes: ledgerRows.map((row) => toBox(row.getBoundingClientRect())),
           ledgerToggleBox: toBox(ledgerToggleRect),
           disclaimerBox: toBox(disclaimerRect),
-          nonZeroRadii,
+          unexpectedRadii,
           boxShadows,
           gradients,
           backdropFilters,
@@ -285,21 +304,21 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
         height: 0,
       });
 
-      // Masthead flush at y === 0, 46px tall, #E89842 with dark ink.
+      // Masthead flush at y === 0, 68px tall, white with dark ink.
       expect(audit.mastheadBox?.y, "Masthead must sit flush at y = 0").toBe(0);
-      expect(audit.mastheadBox?.h, "Desktop masthead must be 46px tall").toBe(46);
-      expect(audit.appBg).toBe("rgb(14, 12, 9)");
-      expect(audit.mastheadBg).toBe("rgb(232, 152, 66)");
-      expect(audit.mastheadColor).toBe("rgb(24, 17, 10)");
-      expect(audit.ledeBg).toBe("rgb(25, 20, 12)");
-      expect(audit.askSendBg).toBe("rgb(89, 192, 127)");
+      expect(audit.mastheadBox?.h, "Desktop masthead must be 68px tall").toBe(68);
+      expect(audit.appBg).toBe("rgb(255, 255, 255)");
+      expect(audit.mastheadBg).toBe("rgb(255, 255, 255)");
+      expect(audit.mastheadColor).toBe("rgb(25, 41, 65)");
+      expect(audit.ledeBg).toBe("rgba(0, 0, 0, 0)");
+      expect(audit.askSendBg).toBe("rgb(40, 81, 170)");
 
-      // Visible masthead PRIVACY [N] control never off-screen.
+      // The desktop privacy action stays inside the header.
       expect(audit.privacyBox).not.toBeNull();
       expect(audit.privacyBox!.x).toBeGreaterThanOrEqual(0);
       expect(audit.privacyBox!.y).toBeGreaterThanOrEqual(0);
       expect(audit.privacyBox!.right).toBeLessThanOrEqual(1440);
-      expect(audit.privacyBox!.bottom).toBeLessThanOrEqual(46);
+      expect(audit.privacyBox!.bottom).toBeLessThanOrEqual(68);
       expect(audit.privacyBox!.w).toBeGreaterThan(50);
 
       // Desktop 1440x900 fold budgets: Question, Brief, and collapsed thread bar visible above askTop.
@@ -317,7 +336,7 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
       ).toBeLessThanOrEqual(askTop);
 
       // Single-line mandate summary & all 3 Ledger rows + toggle + disclaimer <= 900px.
-      expect(audit.mandateSummaryWhiteSpace).toBe("nowrap");
+      expect(audit.mandateSummaryWhiteSpace).toBe("normal");
       expect(
         audit.mandateSummaryBox!.h,
         "Mandate summary must stay single-line",
@@ -338,18 +357,18 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
         "Ledger synthetic disclaimer must fit <= 900px",
       ).toBeLessThanOrEqual(900);
 
-      // Self-hosted fonts & zero rounded/shadow/gradient/glass violations.
+      // Self-hosted type, approved radii and flat surfaces.
       expect(audit.loadedFamilies).toEqual(
-        expect.arrayContaining(["Spectral", "Archivo", "Azeret Mono"]),
+        expect.arrayContaining(["Lato"]),
       );
-      expect(audit.wordmarkFont).toContain("Spectral");
-      expect(audit.bookMonoFont).toContain("Azeret Mono");
-      expect(audit.nonZeroRadii, "All corners must remain sharp 0px").toEqual([]);
+      expect(audit.wordmarkFont).toContain("Lato");
+      expect(audit.bookFont).toContain("Lato");
+      expect(audit.unexpectedRadii, "Only approved corner radii and round portraits or dots").toEqual([]);
       expect(audit.boxShadows, "Zero box-shadows allowed in Night Wire").toEqual([]);
       expect(audit.gradients, "Zero CSS gradients allowed in Night Wire").toEqual([]);
       expect(audit.backdropFilters, "Zero backdrop-filter/glass allowed in Night Wire").toEqual([]);
 
-      // Clicking thread bar expands inline specialist dispatches cleanly and confirms Archivo body font.
+      // Clicking the thread bar expands inline specialist dispatches cleanly and confirms Lato body font.
       await threadToggle.click();
       await expect(threadToggle).toHaveAttribute("aria-expanded", "true");
       await expect(page.locator(".nightwire-dispatch")).toHaveCount(5);
@@ -357,7 +376,7 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
         .locator(".nightwire-dispatch-text")
         .first()
         .evaluate((el) => getComputedStyle(el).fontFamily);
-      expect(dispatchFont).toContain("Archivo");
+      expect(dispatchFont).toContain("Lato");
 
       // Masthead PRIVACY button opens room-scoped 4-tab drawer and restores focus on Escape.
       const privacyButton = page.getByTestId("masthead-privacy-button");
@@ -366,7 +385,7 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
       await expect(drawer).toBeVisible();
       await expect(drawer).toHaveAttribute("data-scoped-room-id", NIGHT_WIRE_ROOM_ID);
       await expect(page.getByTestId("privacy-scope-banner")).toContainText(NIGHT_WIRE_ROOM_ID);
-      for (const tabName of [/^SERVICES/i, /^MEMORY/i, /^ROOM PRIVACY/i, /^EXPORTS & PURGE/i]) {
+      for (const tabName of [/^SERVICES/i, /^MEMORY/i, /^ROOM PRIVACY/i, /^EXPORTS & DELETION/i]) {
         const tab = drawer.getByRole("tab", { name: tabName });
         await expect(tab).toBeVisible();
         await tab.click();
@@ -399,7 +418,7 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
         expect(pageErrors).toEqual([]);
 
         // Assert real session identifiers rendered unmasked.
-        await expect(page.locator(".nightwire-thread-id")).toHaveText(/^THREAD ses_[0-9a-f]+$/);
+        await expect(page.locator(".nightwire-session-meta")).toContainText(nightWireSession.sessionId);
         await expect(page.locator(".nightwire-session-meta")).toHaveText(
           /^ses_[0-9a-f]+ · opened \d{2}:\d{2} UTC$/,
         );
@@ -410,13 +429,8 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
           await toggle.click();
           await expect(toggle).toHaveAttribute("aria-expanded", "true");
           await expect(page.locator(".nightwire-dispatch")).toHaveCount(5);
-          // Scroll wire slightly so the expanded amber rail, MARA, and VIGIL dissent are clearly visible.
-          await page.evaluate(() => {
-            const scroller = document.querySelector(".nightwire-wire-scroll");
-            if (scroller) {
-              scroller.scrollTop = 320;
-            }
-          });
+          // Capture exactly where opening the thread takes a reader.
+          await expect(page.locator(".nightwire-dispatch").first()).toBeInViewport();
         } else if (baseline.state === "privacy-drawer") {
           await page.getByTestId("masthead-privacy-button").click();
           const drawer = page.getByTestId("privacy-drawer");
@@ -437,9 +451,6 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
           const doc = document.documentElement;
           const masthead = document.querySelector("header.nightwire-masthead");
           const mastheadRect = masthead?.getBoundingClientRect();
-          const mastheadSub = document.querySelector(".nightwire-masthead-sub");
-          const mastheadSession = document.querySelector(".nightwire-session");
-          const mastheadClock = document.querySelector(".nightwire-clock");
           const privacyRect = document
             .querySelector('[data-testid="masthead-privacy-button"]')
             ?.getBoundingClientRect();
@@ -456,9 +467,6 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
             clientWidth: doc.clientWidth,
             mastheadY: mastheadRect ? Math.round(mastheadRect.y) : -1,
             mastheadHeight: mastheadRect ? Math.round(mastheadRect.height) : 0,
-            mastheadSubDisplay: mastheadSub ? getComputedStyle(mastheadSub).display : "",
-            mastheadSessionDisplay: mastheadSession ? getComputedStyle(mastheadSession).display : "",
-            mastheadClockDisplay: mastheadClock ? getComputedStyle(mastheadClock).display : "",
             privacyHeight: privacyRect ? Math.round(privacyRect.height) : 0,
             privacyRight: privacyRect ? Math.round(privacyRect.right) : -1,
             ledeFontSize: ledeHead ? getComputedStyle(ledeHead).fontSize : "",
@@ -490,32 +498,29 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
         expect(geometry.wire).not.toBeNull();
         expect(geometry.side).not.toBeNull();
 
-        if (baseline.layout === "desktop") {
+        if (baseline.layout !== "mobile") {
           expect(geometry.desk!.x).toBeLessThan(geometry.wire!.x);
           expect(geometry.wire!.x).toBeLessThan(geometry.side!.x);
-          expect(geometry.desk!.w).toBe(236);
-          expect(geometry.side!.w).toBe(290);
-          expect(geometry.mastheadHeight).toBe(46);
-          expect(geometry.ledeFontSize).toBe("24px");
-        } else if (baseline.layout === "medium") {
-          expect(geometry.desk!.x).toBeLessThan(geometry.wire!.x);
-          expect(geometry.wire!.x).toBeLessThan(geometry.side!.x);
-          expect(geometry.desk!.w).toBe(204);
-          expect(geometry.side!.w).toBe(262);
-          expect(geometry.ledeFontSize).toBe("21px");
-        } else {
-          // Mobile 390x844 conversation-first stack: wire -> desk -> side, <= 108px idle sticky composer, >= 36px touch targets.
-          expect(geometry.wire!.y).toBeLessThan(geometry.desk!.y);
-          expect(geometry.desk!.y).toBeLessThan(geometry.side!.y);
-          expect(geometry.mastheadHeight).toBe(40);
-          expect(geometry.mastheadSubDisplay).toBe("none");
-          expect(geometry.mastheadSessionDisplay).toBe("none");
-          expect(geometry.mastheadClockDisplay).toBe("none");
-          expect(
-            geometry.askZoneHeight,
-            `Mobile idle sticky composer height (${geometry.askZoneHeight}px) must stay <= ${MOBILE_COMPOSER_MAX_HEIGHT_PX}px`,
-          ).toBeLessThanOrEqual(MOBILE_COMPOSER_MAX_HEIGHT_PX);
+          expect(geometry.desk!.w).toBe(baseline.layout === "desktop" ? 245 : 207);
+          expect(geometry.side!.w).toBe(baseline.layout === "desktop" ? 347 : 268);
+          expect(geometry.mastheadHeight).toBe(68);
+          expect(geometry.ledeFontSize).toBe("25px");
           expect(geometry.privacyHeight).toBeGreaterThanOrEqual(MOBILE_TOUCH_TARGET_MIN_PX);
+          await expect(page.locator(".nightwire-lede-body")).toBeVisible();
+          await expect(page.locator(".nightwire-analysis-toggle")).toBeHidden();
+          if (baseline.state === "default") {
+            await expect(page.locator(".nightwire-synth-note")).toBeInViewport({ ratio: 1 });
+            await expect(page.getByTestId("nightwire-thread-toggle")).toBeInViewport({ ratio: 1 });
+          }
+        } else {
+          expect(geometry.desk!.w).toBe(0);
+          expect(geometry.side!.w).toBe(0);
+          expect(geometry.wire!.w).toBe(baseline.width);
+          expect(geometry.mastheadHeight).toBe(102);
+          expect(geometry.ledeFontSize).toBe("23px");
+          expect(geometry.privacyHeight).toBe(0);
+          await expectPhoneBrief(page);
+          expect(geometry.askZoneHeight).toBeLessThanOrEqual(MOBILE_COMPOSER_MAX_HEIGHT_PX);
           expect(geometry.firstChipHeight).toBeGreaterThanOrEqual(MOBILE_TOUCH_TARGET_MIN_PX);
           expect(geometry.askInputHeight).toBeGreaterThanOrEqual(MOBILE_TOUCH_TARGET_MIN_PX);
           expect(geometry.askSendHeight).toBeGreaterThanOrEqual(MOBILE_TOUCH_TARGET_MIN_PX);
@@ -561,8 +566,8 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
       expect(compactMetrics.scrollWidth).toBeLessThanOrEqual(compactMetrics.clientWidth);
       expect(compactMetrics.deskX).toBeLessThan(compactMetrics.wireX);
       expect(compactMetrics.wireX).toBeLessThan(compactMetrics.sideX);
-      expect(compactMetrics.deskW).toBe(204);
-      expect(compactMetrics.sideW).toBe(262);
+      expect(compactMetrics.deskW).toBe(207);
+      expect(compactMetrics.sideW).toBe(268);
     } finally {
       await compact.context.close();
     }
@@ -574,65 +579,52 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
     });
     try {
       const { page } = reflow;
-      const assertZeroPageOverflow = async (stateLabel: string) => {
-        const metrics = await page.evaluate(() => {
-          const doc = document.documentElement;
-          const selectors = [
-            "header.nightwire-masthead",
-            "main#night-wire-main",
-            "aside.nightwire-desk",
-            "aside.nightwire-side",
-            "#nightwire-ask-input",
-            "button.nightwire-ask-send",
-          ];
-          const boxes = selectors.map((selector) => {
-            const el = document.querySelector(selector);
-            const rect = el?.getBoundingClientRect();
-            return {
-              selector,
-              found: Boolean(el),
-              width: rect ? Math.round(rect.width) : 0,
-              right: rect ? Math.round(rect.right) : -1,
-            };
-          });
-          return {
-            scrollWidth: doc.scrollWidth,
-            clientWidth: doc.clientWidth,
-            boxes,
-          };
-        });
-
-        expect(
-          metrics.scrollWidth,
-          `320px page scrollWidth must be <= clientWidth (${stateLabel})`,
-        ).toBeLessThanOrEqual(metrics.clientWidth);
-        for (const box of metrics.boxes) {
-          expect(box.found, `Expected ${box.selector} at 320px (${stateLabel})`).toBe(true);
-          expect(box.width, `${box.selector} width > 0 at 320px (${stateLabel})`).toBeGreaterThan(0);
-          expect(
-            box.right,
-            `${box.selector} must stay within 320px (${stateLabel})`,
-          ).toBeLessThanOrEqual(NIGHT_WIRE_REFLOW_WIDTH_PX + 1);
+      const assertZeroPageOverflow = async (state: string, ...selectors: string[]) => {
+        const width = await page.evaluate(() => document.documentElement.scrollWidth);
+        expect(width, state).toBeLessThanOrEqual(NIGHT_WIRE_REFLOW_WIDTH_PX);
+        for (const selector of ["header.nightwire-masthead", ...selectors]) {
+          const item = page.locator(selector).first();
+          await expect(item, state).toBeVisible();
+          const box = await item.boundingBox();
+          expect(box!.x, selector).toBeGreaterThanOrEqual(0);
+          expect(box!.x + box!.width, selector).toBeLessThanOrEqual(NIGHT_WIRE_REFLOW_WIDTH_PX + 1);
+          expect(await item.evaluate(el => el.scrollWidth - el.clientWidth), selector).toBeLessThanOrEqual(1);
         }
       };
 
-      await assertZeroPageOverflow("ready state");
+      const wire = ["main#night-wire-main", ".nightwire-wire-scroll", "#nightwire-ask-input", "button.nightwire-ask-send"];
+      await assertZeroPageOverflow("ready state", ...wire);
+      await expectPhoneBrief(page);
+      const analysis = page.locator(".nightwire-analysis-toggle");
+      await analysis.focus();
+      await page.keyboard.press("Enter");
+      await expect(analysis).toHaveAttribute("aria-expanded", "true");
+      await expect(page.locator(".nightwire-lede-body")).toBeVisible();
+      await assertZeroPageOverflow("full analysis", ...wire, ".nightwire-lede-body");
+      await page.keyboard.press("Space");
+      await expect(analysis).toHaveAttribute("aria-expanded", "false");
 
-      // Expand collapsed thread, source chip, <pre> query block, and full ledger at 320px.
       await page.getByTestId("nightwire-thread-toggle").click();
       await expect(page.locator(".nightwire-dispatch")).toHaveCount(5);
+      await expect(page.locator(".nightwire-dispatch").first()).toBeInViewport();
       await page.locator(".nightwire-lede .nightwire-src-chip").first().click();
       await page.locator(".nightwire-query-toggle").first().click();
       await expect(page.locator("pre.nightwire-query-block").first()).toBeVisible();
+      await assertZeroPageOverflow("expanded thread, citation and query", ...wire, ".nightwire-src-details");
+
+      await page.getByRole("button", { name: "Open desk and rooms" }).click();
+      await assertZeroPageOverflow("desk and rooms", "aside.nightwire-desk");
+      await page.getByRole("button", { name: "Inspector" }).click();
       await page.locator(".nightwire-ledger-toggle").click();
-      await assertZeroPageOverflow("expanded thread + source chip + <pre> query block + full ledger");
+      await assertZeroPageOverflow("full ledger", "aside.nightwire-side", ".nightwire-book-table", ".nightwire-ledger-list");
 
       // Open room-scoped Privacy Drawer at 320px and verify drawer + page stay <= 320px with zero overflow.
       const privacyButton = page.getByTestId("masthead-privacy-button");
+      expect((await privacyButton.boundingBox())!.height).toBeGreaterThanOrEqual(MOBILE_TOUCH_TARGET_MIN_PX);
       await privacyButton.click();
       const drawer = page.getByTestId("privacy-drawer");
       await expect(drawer).toBeVisible();
-      await assertZeroPageOverflow("privacy drawer open");
+      await assertZeroPageOverflow("privacy drawer open", ".tq-privacy");
       const drawerRect = await drawer.evaluate((el) => {
         const rect = el.getBoundingClientRect();
         return {
@@ -644,6 +636,15 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
       expect(drawerRect.left).toBeGreaterThanOrEqual(0);
       expect(drawerRect.width).toBeGreaterThan(0);
       expect(drawerRect.right).toBeLessThanOrEqual(NIGHT_WIRE_REFLOW_WIDTH_PX + 1);
+      for (const [tab, action] of [["services", "Connect service"], ["memory", "Save memory"]] as const) {
+        await drawer.locator(`[data-privacy-tab="${tab}"]`).click();
+        const trigger = drawer.getByRole("button", { name: action, exact: true });
+        await trigger.press("Enter");
+        await expectZeroAxeViolations(page, `320px ${action}`);
+        await assertZeroPageOverflow(action, ".tq-privacy");
+        await page.keyboard.press("Escape");
+        await expectVisibleFocusIndicator(trigger, action);
+      }
       await page.keyboard.press("Escape");
       await expect(drawer).toHaveCount(0);
       await expect(privacyButton).toBeFocused();
@@ -665,7 +666,7 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
       await expect(page.locator("header.nightwire-masthead")).toBeVisible();
       await expect(page.locator("main#night-wire-main")).toBeVisible();
       await expect(page.locator('aside[aria-label="The desk"]')).toBeVisible();
-      await expect(page.locator('aside[aria-label="Mandate, book and ledger"]')).toBeVisible();
+      await expect(page.locator('aside[aria-label="Mandate, portfolio and sources"]')).toBeVisible();
       await expect(page.locator("h1")).toHaveCount(1);
 
       await expectZeroAxeViolations(page, "desktop 1440x900 default collapsed thread state");
@@ -735,6 +736,9 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
 
         // Verify scope-sheet also reflows cleanly at 320x844 with zero horizontal overflow.
         await page.setViewportSize({ width: NIGHT_WIRE_REFLOW_WIDTH_PX, height: 844 });
+        await page.locator(".nightwire-scope summary").press("Enter");
+        await expect(page.locator(".nightwire-scope details")).toHaveAttribute("open", "");
+        await expectZeroAxeViolations(page, "320px expanded scope explanation");
         const scopeOverflow = await page.evaluate(() => ({
           scrollWidth: document.documentElement.scrollWidth,
           clientWidth: document.documentElement.clientWidth,
@@ -745,6 +749,96 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
       }
     } finally {
       await statefulSession.stop();
+    }
+  });
+
+  test("the first synthetic question is an editable draft until sent at 320px", async ({ browser }) => {
+    const session = await launchNightWireSyntheticSession(browser, { label: "first-question", seedScenario: false });
+    try {
+      const { context, page, externalRequests, pageErrors } = await openNightWirePage(
+        browser, session, { viewport: { width: NIGHT_WIRE_REFLOW_WIDTH_PX, height: 844 } }, "idle",
+      );
+      try {
+        await expectZeroAxeViolations(page, "320px empty desk");
+        await page.getByRole("button", { name: /Try a draft/ }).press("Enter");
+        const input = page.locator("#nightwire-ask-input");
+        await expect(input).toHaveValue("How exposed am I to AAPL earnings?");
+        await expect(input).toBeFocused();
+        await expect(page.locator('[data-nightwire-state="idle"]')).toBeVisible();
+        await page.keyboard.press("Enter");
+        await expect(page.locator(".nightwire-verdict")).toContainText("HOLD & TRIM");
+        await expectPhoneBrief(page);
+        expect(externalRequests).toEqual([]);
+        expect(pageErrors).toEqual([]);
+      } finally {
+        await context.close();
+      }
+    } finally {
+      await session.stop();
+    }
+  });
+
+  test("room chat, inspector and bot settings remain keyboard accessible on desktop and at 320px", async ({ browser }) => {
+    const session = await launchNightWireSyntheticSession(browser, { label: "room-controls" });
+    try {
+      const { context, page, externalRequests, pageErrors } = await openNightWirePage(browser, session);
+      try {
+        await page.locator(".nightwire-rail-new-btn").press("Enter");
+        const createRoom = page.getByRole("dialog", { name: /Create room/i });
+        await createRoom.getByLabel(/Room title/i).fill("Earnings research");
+        await createRoom.getByRole("button", { name: /Create room/i }).press("Enter");
+        await page.getByTestId("open-add-bot-button").first().press("Enter");
+        await page.getByTestId("open-character-creator-tab").press("Enter");
+        await page.getByTestId("archetype-risk_sentinel").press("Enter");
+        await page.getByTestId("sheet-bot-name").fill("Sentinel");
+        await page.getByTestId("sheet-save-button").press("Enter");
+        const settings = page.getByTestId("bot-character-sheet-modal");
+        await expect(settings).toBeHidden();
+        const composer = page.locator(".tq-rooms-composer-dock textarea");
+        const question = "Which assumptions should we revisit?";
+        await composer.fill(question);
+        await composer.press("Control+Enter");
+        await expect(page.getByRole("article").filter({ hasText: question })).toBeVisible();
+        await expect(page.getByRole("heading", { name: "Room overview" })).toBeVisible();
+        await page.getByRole("button", { name: "Inspect Sentinel bot details" }).press("Enter");
+        await expect(page.getByRole("tab", { name: "Bot details" })).toHaveAttribute("aria-selected", "true");
+        await expectZeroAxeViolations(page, "desktop chat with bot inspector");
+        const configure = page.getByRole("button", { name: "Configure Sentinel settings" });
+        await configure.press("Enter");
+        await expect(settings).toBeVisible();
+        await expectZeroAxeViolations(page, "desktop bot profile");
+        await page.keyboard.press("Escape");
+        await expectVisibleFocusIndicator(configure, "configure bot");
+
+        await page.setViewportSize({ width: NIGHT_WIRE_REFLOW_WIDTH_PX, height: 844 });
+        const menu = page.getByTestId("mobile-menu-button");
+        await menu.press("Enter");
+        await expect(page.getByRole("button", { name: /^Rooms \d/ })).toBeFocused();
+        await page.keyboard.press("Enter");
+        await configure.press("Enter");
+        await expect(settings).toBeVisible();
+        await page.getByTestId("sheet-tab-identity").focus();
+        for (const name of ["internet", "loadout", "plugins"]) {
+          await page.keyboard.press("ArrowRight");
+          await expectVisibleFocusIndicator(page.getByTestId(`sheet-tab-${name}`), name);
+        }
+        const controls = settings.getByRole("checkbox");
+        await expect(controls).toHaveCount(5);
+        for (const control of await controls.all()) await expect(control).toHaveAccessibleName(/\S/);
+        await expectZeroAxeViolations(page, "320px plugin and MCP controls");
+        expect(await settings.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+        await page.keyboard.press("Escape");
+        await expectVisibleFocusIndicator(menu, "mobile room menu");
+        await expect(page.locator('[data-stream-status="open"]')).toBeAttached();
+        await expectZeroAxeViolations(page, "320px chat");
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(NIGHT_WIRE_REFLOW_WIDTH_PX);
+        expect(externalRequests).toEqual([]);
+        expect(pageErrors).toEqual([]);
+      } finally {
+        await context.close();
+      }
+    } finally {
+      await session.stop();
     }
   });
 
@@ -762,13 +856,15 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
       });
       try {
         // 1. Keyboard-only tab walkthrough from fresh top-of-document focus:
-        //    Skip Link -> PRIVACY -> DESK tab -> + NEW -> ALL DISPATCHES -> ATLAS -> ATLAS SPEC -> MARA -> Escape -> '/'.
+        //    Skip link -> pinned brief -> Privacy -> DESK tab -> + NEW -> ALL DISPATCHES -> ATLAS -> ATLAS SPEC -> MARA -> Escape -> '/'.
         await page.bringToFront();
 
         const skipLink = page.locator("a.nightwire-skip-link");
         await page.keyboard.press("Tab");
         await expectVisibleFocusIndicator(skipLink, "skip link");
 
+        await page.keyboard.press("Tab");
+        await expectVisibleFocusIndicator(page.getByTestId("nightwire-pin-pill"), "pinned brief");
         const privacyButton = page.getByTestId("masthead-privacy-button");
         await page.keyboard.press("Tab");
         await expectVisibleFocusIndicator(privacyButton, "masthead PRIVACY button");

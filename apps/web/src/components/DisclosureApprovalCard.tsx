@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 
 export type CardDisclosureStatus =
@@ -115,8 +115,8 @@ function formatProcessingDestination(destination: CardProcessingDestination): st
 
 const ARTICLE_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-card-bg)",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline-amber)",
+  color: "var(--nw-ink)",
+  border: "1px solid var(--nw-hairline-accent)",
   borderRadius: "var(--nw-radius)",
   padding: "var(--nw-space-lg)",
   display: "flex",
@@ -143,18 +143,16 @@ const HEADER_STYLE: CSSProperties = {
 
 const TITLE_STYLE: CSSProperties = {
   margin: 0,
-  fontFamily: "var(--nw-font-editorial)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-dispatch-head)",
-  fontWeight: 600,
-  color: "var(--nw-bone)",
+  fontWeight: 700,
+  color: "var(--nw-ink)",
   lineHeight: 1.25,
 };
 
 const META_LABEL_STYLE: CSSProperties = {
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  letterSpacing: "0.06em",
-  textTransform: "uppercase",
   color: "var(--nw-dim)",
 };
 
@@ -168,8 +166,8 @@ const DL_STYLE: CSSProperties = {
 
 const DD_STYLE: CSSProperties = {
   margin: 0,
-  color: "var(--nw-bone)",
-  fontSize: "var(--nw-size-body)",
+  color: "var(--nw-ink)",
+  fontSize: "var(--nw-size-ui-base)",
   overflowWrap: "anywhere",
 };
 
@@ -177,13 +175,9 @@ const SUMMARY_BOX_STYLE: CSSProperties = {
   margin: 0,
   padding: "var(--nw-space-md)",
   backgroundColor: "var(--nw-rail-bg)",
-  borderLeft: "3px solid var(--nw-amber)",
-  borderTop: "1px solid var(--nw-hairline)",
-  borderRight: "1px solid var(--nw-hairline)",
-  borderBottom: "1px solid var(--nw-hairline)",
   borderRadius: "var(--nw-radius)",
-  color: "var(--nw-bone)",
-  fontFamily: "var(--nw-font-editorial)",
+  color: "var(--nw-ink)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-ui-base)",
   lineHeight: 1.55,
   whiteSpace: "pre-wrap",
@@ -191,11 +185,9 @@ const SUMMARY_BOX_STYLE: CSSProperties = {
 };
 
 const BOUNDARY_NOTICE_STYLE: CSSProperties = {
-  padding: "var(--nw-space-md)",
-  backgroundColor: "var(--nw-panel-bg)",
-  border: "1px solid var(--nw-hairline-amber)",
-  borderRadius: "var(--nw-radius)",
-  color: "var(--nw-bone)",
+  paddingTop: "var(--nw-space-md)",
+  borderTop: "1px solid var(--nw-hairline)",
+  color: "var(--nw-ink)",
   fontSize: "var(--nw-size-compact)",
   display: "flex",
   flexDirection: "column",
@@ -227,17 +219,15 @@ const ACTION_ROW_STYLE: CSSProperties = {
 };
 
 const APPROVE_BUTTON_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-positive-green)",
+  backgroundColor: "var(--nw-accent)",
   color: "var(--nw-action-ink)",
-  border: "1px solid var(--nw-positive-border)",
+  border: "1px solid transparent",
   borderRadius: "var(--nw-radius)",
   padding: "8px 14px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
-  fontWeight: 600,
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
+  fontWeight: 700,
   cursor: "pointer",
 };
 
@@ -248,31 +238,27 @@ const DENY_BUTTON_STYLE: CSSProperties = {
   borderRadius: "var(--nw-radius)",
   padding: "8px 14px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
   cursor: "pointer",
 };
 
 const REFRESH_BUTTON_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-amber)",
-  color: "var(--nw-masthead-ink)",
+  backgroundColor: "var(--nw-accent)",
+  color: "var(--nw-action-ink)",
   border: "1px solid var(--nw-mast-rule)",
   borderRadius: "var(--nw-radius)",
   padding: "8px 14px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
   cursor: "pointer",
 };
 
 const INPUT_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-input-bg)",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline)",
+  color: "var(--nw-ink)",
+  border: "1px solid var(--nw-field-edge)",
   borderRadius: "var(--nw-radius)",
   padding: "8px 10px",
   minHeight: "36px",
@@ -287,10 +273,8 @@ function statusBadgeStyle(status: CardDisclosureStatus): CSSProperties {
   const base: CSSProperties = {
     display: "inline-block",
     padding: "2px 6px",
-    fontFamily: "var(--nw-font-mono)",
+    fontFamily: "var(--nw-font-ui)",
     fontSize: "var(--nw-size-label)",
-    letterSpacing: "0.06em",
-    textTransform: "uppercase",
     borderRadius: "var(--nw-radius)",
     border: "1px solid var(--nw-hairline)",
     backgroundColor: "var(--nw-rail-bg)",
@@ -301,7 +285,7 @@ function statusBadgeStyle(status: CardDisclosureStatus): CSSProperties {
   if (status === "denied" || status === "invalidated" || status === "expired") {
     return { ...base, borderColor: "var(--nw-dissent-red)", color: "var(--nw-dissent-red)" };
   }
-  return { ...base, borderColor: "var(--nw-amber)", color: "var(--nw-amber)" };
+  return { ...base, borderColor: "var(--nw-accent)", color: "var(--nw-accent)" };
 }
 
 export interface DisclosureApprovalCardViewProps {
@@ -357,7 +341,7 @@ export function DisclosureApprovalCardView({
       <div style={HEADER_STYLE}>
         <div style={{ minWidth: 0 }}>
           <h3 id={headingId} style={TITLE_STYLE}>
-            Disclosure Approval Request
+            Sharing request
           </h3>
           <p style={{ ...META_LABEL_STYLE, margin: "4px 0 0 0" }}>
             Requested by {proposal.requester_display_name} ({proposal.requester_bot_id})
@@ -388,14 +372,10 @@ export function DisclosureApprovalCardView({
         </div>
       ) : null}
 
+      <blockquote aria-label="Exact proposed summary" style={SUMMARY_BOX_STYLE}>
+        {proposal.proposed_summary}
+      </blockquote>
       <dl style={DL_STYLE}>
-        <div>
-          <dt style={META_LABEL_STYLE}>Requester</dt>
-          <dd style={DD_STYLE}>
-            {proposal.requester_display_name} ({proposal.requester_bot_id})
-          </dd>
-        </div>
-
         <div>
           <dt style={META_LABEL_STYLE}>Destination room</dt>
           <dd style={DD_STYLE}>
@@ -421,19 +401,16 @@ export function DisclosureApprovalCardView({
           <dt style={META_LABEL_STYLE}>Expires at</dt>
           <dd style={DD_STYLE}>{proposal.expires_at}</dd>
         </div>
+        <div>
+          <dt style={META_LABEL_STYLE}>Summary reference</dt>
+          <dd style={{ ...DD_STYLE, fontSize: "var(--nw-size-note)" }}>
+            SHA-256 · {proposal.content_sha256.slice(0, 12)}…
+          </dd>
+        </div>
       </dl>
 
-      <div style={{ display: "flex", flexDirection: "column", gap: "6px", minWidth: 0 }}>
-        <div style={META_LABEL_STYLE}>
-          Exact proposed summary (SHA-256: {proposal.content_sha256.slice(0, 12)}…)
-        </div>
-        <blockquote aria-label="Exact proposed summary" style={SUMMARY_BOX_STYLE}>
-          {proposal.proposed_summary}
-        </blockquote>
-      </div>
-
-      <div role="note" aria-label="Non-recallable sharing boundary" style={BOUNDARY_NOTICE_STYLE}>
-        <strong style={{ color: "var(--nw-amber)" }}>Non-recallable sharing boundary</strong>
+      <div role="note" aria-label="Sharing cannot be undone" style={BOUNDARY_NOTICE_STYLE}>
+        <strong>Sharing cannot be undone</strong>
         <span>{proposal.non_recallable_notice}</span>
         {isPending ? (
           <label
@@ -478,7 +455,6 @@ export function DisclosureApprovalCardView({
               style={INPUT_STYLE}
               value={note}
               disabled={controlsDisabled}
-              placeholder="Optional note recorded with your decision"
               onChange={(event) => onNoteChange(event.target.value)}
             />
           </label>
@@ -488,7 +464,7 @@ export function DisclosureApprovalCardView({
               type="button"
               style={{
                 ...APPROVE_BUTTON_STYLE,
-                opacity: controlsDisabled || !acknowledged ? 0.65 : 1,
+                backgroundColor: controlsDisabled || !acknowledged ? "var(--nw-dim)" : "var(--nw-accent)",
               }}
               disabled={controlsDisabled}
               aria-disabled={controlsDisabled || !acknowledged}
@@ -513,7 +489,7 @@ export function DisclosureApprovalCardView({
           style={{
             borderTop: "1px solid var(--nw-hairline)",
             paddingTop: "var(--nw-space-sm)",
-            color: "var(--nw-bone-2)",
+            color: "var(--nw-copy)",
             fontSize: "var(--nw-size-compact)",
           }}
         >
@@ -567,14 +543,13 @@ export function DisclosureApprovalCard({
   const [validationError, setValidationError] = useState<string | null>(null);
   const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
 
-  // Reset acknowledgement whenever the proposal digest or revision changes
-  useEffect(() => {
+  // Clear the old decision before a replacement proposal can be seen or clicked.
+  useLayoutEffect(() => {
     setAcknowledged(false);
     setValidationError(null);
   }, [proposal.disclosure_id, proposal.content_sha256, proposal.revision]);
 
-  // Clear decision note when switching to a different disclosure proposal (prevents carryover)
-  useEffect(() => {
+  useLayoutEffect(() => {
     setNote("");
   }, [proposal.disclosure_id]);
 

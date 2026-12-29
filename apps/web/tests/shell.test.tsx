@@ -51,40 +51,47 @@ afterEach(() => {
 
 describe("Night Wire visual shell and first paint (T128)", () => {
   it("defines exact Night Wire tokens, flat geometry, responsive grid rules, and valid self-hosted woff2 fonts", () => {
-    const tokensCss = readFileSync(resolve(WEB_ROOT, "src/styles/tokens.css"), "utf8");
+    const imports = readFileSync(resolve(WEB_ROOT, "src/styles/tokens.css"), "utf8");
+    expect(imports).toContain('@import "../nightwire/tokens.css";');
+    expect(imports).toContain('@import "../nightwire/fonts.css";');
+    const tokensCss = readFileSync(resolve(WEB_ROOT, "src/nightwire/tokens.css"), "utf8");
+    const fontsCss = readFileSync(resolve(WEB_ROOT, "src/nightwire/fonts.css"), "utf8");
     const globalCss = readFileSync(resolve(WEB_ROOT, "src/styles/global.css"), "utf8");
 
     for (const token of [
-      "--nw-carbon: #0E0C09;",
-      "--nw-rail-bg: #120F0B;",
-      "--nw-panel-bg: #161208;",
-      "--nw-card-bg: #19140C;",
-      "--nw-masthead: #E89842;",
-      "--nw-masthead-ink: #18110A;",
-      "--nw-amber: #F0A44C;",
-      "--nw-bone: #E9DECB;",
-      "--nw-bone-2: #D2C6B2;",
-      "--nw-dim: #B6A790;",
-      "--nw-micro: #B3A288;",
-      "--nw-positive-green: #59C07F;",
-      "--nw-dissent-red: #F07A64;",
-      "--nw-system-blue: #8FB2D6;",
-      "--nw-radius: 0px;",
-      "--nw-col-desk: 236px;",
-      "--nw-col-side: 290px;",
+      "--nw-canvas: #FFFFFF;",
+      "--nw-rail-bg: #F1F4F8;",
+      "--nw-panel-bg: #FCFDFF;",
+      "--nw-card-bg: #FFFFFF;",
+      "--nw-masthead: #FFFFFF;",
+      "--nw-masthead-ink: #192941;",
+      "--nw-accent: #2851AA;",
+      "--nw-ink: #192941;",
+      "--nw-copy: #2D3E53;",
+      "--nw-dim: #506177;",
+      "--nw-micro: #52657B;",
+      "--nw-positive-green: #146A51;",
+      "--nw-dissent-red: #9E383B;",
+      "--nw-system-blue: #2851AA;",
+      "--nw-radius: 8px;",
+      "--nw-col-desk: clamp(225px, 17vw, 274px);",
+      "--nw-col-side: clamp(314px, 24.1vw, 402px);",
     ]) {
       expect(tokensCss).toContain(token);
     }
 
     expect(globalCss).toContain('grid-template-areas: "desk wire side";');
-    expect(globalCss).toContain("@media (max-width: 1120px)");
+    expect(tokensCss).toContain("@media (max-width: 1120px)");
     expect(globalCss).toContain("@media (max-width: 880px)");
     expect(globalCss).toContain('"wire"\n      "desk"\n      "side"');
     expect(globalCss).toContain("@media (max-width: 560px)");
     expect(globalCss).toContain("@media (prefers-reduced-motion: reduce)");
-    expect(globalCss).toContain("outline: 2px solid var(--nw-amber);");
+    expect(globalCss).toContain("outline: 2px solid var(--nw-accent);");
 
     const fontFiles = [
+      "lato-400-latin.woff2",
+      "lato-700-latin.woff2",
+      "spectral-600-italic-latin.woff2",
       "spectral-400-latin.woff2",
       "spectral-500-latin.woff2",
       "spectral-600-latin.woff2",
@@ -95,7 +102,7 @@ describe("Night Wire visual shell and first paint (T128)", () => {
     ];
 
     for (const fontFile of fontFiles) {
-      expect(tokensCss).toContain(`/fonts/${fontFile}`);
+      expect(fontsCss).toContain(`/fonts/${fontFile}`);
       const fullPath = resolve(WEB_ROOT, "public/fonts", fontFile);
       expect(existsSync(fullPath)).toBe(true);
       const header = readFileSync(fullPath).subarray(0, 4).toString("ascii");
@@ -103,16 +110,16 @@ describe("Night Wire visual shell and first paint (T128)", () => {
     }
 
     const tokenPairs: ReadonlyArray<readonly [string, string]> = [
-      ["#E9DECB", "#0E0C09"],
-      ["#D2C6B2", "#19140C"],
-      ["#B3A288", "#120F0B"],
-      ["#B6A790", "#161208"],
-      ["#8B7C64", "#0B0906"],
-      ["#F0A44C", "#19140C"],
-      ["#18110A", "#E89842"],
-      ["#402A10", "#E89842"],
-      ["#0C1F14", "#59C07F"],
-      ["#E8C9BF", "#19140C"],
+      ["#192941", "#FFFFFF"],
+      ["#2D3E53", "#FFFFFF"],
+      ["#52657B", "#F1F4F8"],
+      ["#506177", "#FCFDFF"],
+      ["#5A6B80", "#FFFFFF"],
+      ["#2851AA", "#FFFFFF"],
+      ["#192941", "#FFFFFF"],
+      ["#52657B", "#FFFFFF"],
+      ["#FFFFFF", "#146A51"],
+      ["#733034", "#FFFFFF"],
     ];
 
     for (const [fg, bg] of tokenPairs) {
@@ -132,11 +139,11 @@ describe("Night Wire visual shell and first paint (T128)", () => {
       "#night-wire-main",
     );
     expect(screen.getByRole("heading", { level: 1, name: "TerminalQ" })).toBeTruthy();
-    expect(screen.getByText("PRIVATE WIRE")).toBeTruthy();
+    expect(document.querySelector(".nw-masthead .tq-mark")).toBeTruthy();
 
     const desk = screen.getByRole("complementary", { name: "The desk" });
     const wire = screen.getByRole("main", { name: "The wire" });
-    const side = screen.getByRole("complementary", { name: "Mandate, book and ledger" });
+    const side = screen.getByRole("complementary", { name: "Mandate, portfolio, watchlist and ledger" });
 
     expect(desk.getAttribute("aria-busy")).toBe("true");
     expect(wire.getAttribute("aria-busy")).toBe("true");
@@ -144,7 +151,7 @@ describe("Night Wire visual shell and first paint (T128)", () => {
     expect(side.getAttribute("aria-busy")).toBe("true");
 
     expect(screen.getByText("Restoring your saved room…")).toBeTruthy();
-    expect(screen.getByText("THE DESK IS READING…")).toBeTruthy();
+    expect(screen.getByText("Loading brief…")).toBeTruthy();
     expect(screen.getByText("Loading desk roster…")).toBeTruthy();
     expect(screen.getByLabelText("Ask the desk").hasAttribute("disabled")).toBe(true);
   });
@@ -338,7 +345,7 @@ describe("Night Wire visual shell and first paint (T128)", () => {
       />,
     );
 
-    expect(screen.getByText("SYNTHETIC DEMO")).toBeTruthy();
+    expect(screen.getByText("Synthetic demo")).toBeTruthy();
     expect(screen.getByText("3 filed · 1 dissent")).toBeTruthy();
     expect(screen.getByText("1 cited · 1 room total")).toBeTruthy();
     expect(screen.getByText("Synthetic filing pulse")).toBeTruthy();
@@ -378,7 +385,8 @@ describe("Night Wire visual shell and first paint (T128)", () => {
     fireEvent.keyDown(shell!, { key: "Escape" });
 
     expect(riskButton.getAttribute("aria-pressed")).toBe("false");
-    expect(screen.getByText("Filter · All participants")).toBeTruthy();
+    expect(document.querySelector(".nw-wire-filter-label")).toBeNull();
+    expect(screen.getByRole("button", { name: /All dispatches/i }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByText("Synthetic filing pulse")).toBeTruthy();
 
     fireEvent.keyDown(shell!, { key: "/" });
@@ -395,8 +403,7 @@ describe("Night Wire visual shell and first paint (T128)", () => {
       />,
     );
 
-    expect(screen.getByText("THE DESK IS IDLE")).toBeTruthy();
-    expect(screen.getByText("No saved room is selected.")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "No saved room is selected." })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Check again" }));
     expect(onRetry).toHaveBeenCalledTimes(1);
 
@@ -413,7 +420,7 @@ describe("Night Wire visual shell and first paint (T128)", () => {
       />,
     );
 
-    expect(screen.getByText("ROOM UNAVAILABLE")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Saved room unavailable" })).toBeTruthy();
     expect(screen.getByRole("status").textContent).toBe("The saved room is no longer available.");
     fireEvent.click(screen.getByRole("button", { name: "Retry restore" }));
     expect(onRetry).toHaveBeenCalledTimes(2);
@@ -431,7 +438,7 @@ describe("Night Wire visual shell and first paint (T128)", () => {
       />,
     );
 
-    expect(screen.getByText("SIGN-IN REQUIRED")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Session authorization required" })).toBeTruthy();
     expect(screen.getByRole("status").textContent).toBe("Sign in to reopen your saved room.");
     fireEvent.click(screen.getByRole("button", { name: "Retry restore" }));
     expect(onRetry).toHaveBeenCalledTimes(3);
@@ -443,14 +450,14 @@ describe("Night Wire visual shell and first paint (T128)", () => {
           status: "error",
           roomId: null,
           snapshot: null,
-          notice: "The saved room could not be restored.",
+          notice: "Check your connection and try opening the room again.",
         }}
         onRetry={onRetry}
       />,
     );
 
-    expect(screen.getByText("DESK INTERRUPTED")).toBeTruthy();
-    expect(screen.getByRole("status").textContent).toBe("The saved room could not be restored.");
+    expect(screen.getByRole("heading", { name: "Could not restore saved room" })).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toBe("Check your connection and try opening the room again.");
     fireEvent.click(screen.getByRole("button", { name: "Retry restore" }));
     expect(onRetry).toHaveBeenCalledTimes(4);
   });

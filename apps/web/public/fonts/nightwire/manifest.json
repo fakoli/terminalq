@@ -5,8 +5,34 @@
   "license_doc": "apps/web/public/fonts/LICENSES.md",
   "base_url": "/fonts",
   "remote_requests_allowed": false,
-  "notes": "Tracks all eight verified SIL OFL-1.1 self-hosted WOFF2 faces (Spectral 400/500/600 normal and italic, Archivo 400-600, Azeret Mono 400-500) served from /fonts/ and embedded in crates/terminalq-api/assets/web/fonts/ with zero duplication and zero remote requests.",
+  "notes": "Lato is the workspace typeface. Retain the original Night Wire faces for local compatibility. All faces are served from the embedded font allowlist.",
   "faces": [
+    {
+      "family": "Lato",
+      "style": "normal",
+      "weight": "400",
+      "weights": [400],
+      "file": "lato-400-latin.woff2",
+      "public_path": "fonts/lato-400-latin.woff2",
+      "url": "/fonts/lato-400-latin.woff2",
+      "format": "woff2",
+      "bytes": 23580,
+      "sha256": "918b7dc3e2e2d015c16ce08b57bcb64d2253bafc1707658f361e72865498e537",
+      "license": "OFL-1.1"
+    },
+    {
+      "family": "Lato",
+      "style": "normal",
+      "weight": "700",
+      "weights": [700],
+      "file": "lato-700-latin.woff2",
+      "public_path": "fonts/lato-700-latin.woff2",
+      "url": "/fonts/lato-700-latin.woff2",
+      "format": "woff2",
+      "bytes": 23040,
+      "sha256": "c447dd7677b419db7b21dbdfc6277c7816a913ffda76fd2e52702df538de0e49",
+      "license": "OFL-1.1"
+    },
     {
       "family": "Spectral",
       "style": "normal",

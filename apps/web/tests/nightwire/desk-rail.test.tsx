@@ -157,7 +157,7 @@ afterEach(() => {
 });
 
 describe("Night Wire DeskRail component & flat CSS contract (AC 2 & AC 3 / R013)", () => {
-  it("renders THE DESK, {n} AGENTS, ALL DISPATCHES, 5 specialist rows with dots + visible/SR status text, legend, and pinned SESSION footer", () => {
+  it("renders Desk, specialist count, All specialists, 5 specialist rows with dots + visible/SR status text, legend, and expandable session details", () => {
     const snapshot = loadGoldenSnapshot();
     const onSelectAgent = vi.fn();
 
@@ -175,7 +175,7 @@ describe("Night Wire DeskRail component & flat CSS contract (AC 2 & AC 3 / R013)
 
     const aside = screen.getByRole("complementary", { name: "The desk" });
     expect(aside.getAttribute("data-filter-agent")).toBe("ALL");
-    expect(screen.getByRole("heading", { level: 2, name: "THE DESK" })).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 2, name: "Desk" })).toBeTruthy();
     expect(screen.getByText("5 AGENTS")).toBeTruthy();
 
     const rosterGroup = screen.getByRole("group", { name: "Desk agents" });
@@ -187,15 +187,12 @@ describe("Night Wire DeskRail component & flat CSS contract (AC 2 & AC 3 / R013)
     expect(allBtn.getAttribute("data-agent")).toBe("ALL");
     expect(allBtn.getAttribute("aria-pressed")).toBe("true");
     expect(allBtn.classList.contains("is-selected")).toBe(true);
-    expect(allBtn.querySelector(".nightwire-agent-mark")?.textContent).toBe("all");
-    expect(allBtn.textContent).toContain("ALL DISPATCHES");
-    expect(allBtn.textContent).toContain("the full thread");
-    expect(allBtn.textContent).toContain("5 filed");
+    expect(allBtn.textContent).toBe("All specialists");
+    expect(aside.querySelector('[data-server-count="filed"]')?.textContent).toBe("5 filed");
 
     const expectedAgents = [
       {
         callsign: "ATLAS",
-        mark: "A",
         role: "desk chief",
         activity: "wrote the lede",
         dotClass: "nightwire-dot-ready",
@@ -203,7 +200,6 @@ describe("Night Wire DeskRail component & flat CSS contract (AC 2 & AC 3 / R013)
       },
       {
         callsign: "MARA",
-        mark: "M",
         role: "macro strategist",
         activity: "3 FRED series",
         dotClass: "nightwire-dot-ready",
@@ -211,7 +207,6 @@ describe("Night Wire DeskRail component & flat CSS contract (AC 2 & AC 3 / R013)
       },
       {
         callsign: "VIGIL",
-        mark: "V",
         role: "risk officer",
         activity: "over cap +7.1 pts",
         dotClass: "nightwire-dot-dissent",
@@ -219,7 +214,6 @@ describe("Night Wire DeskRail component & flat CSS contract (AC 2 & AC 3 / R013)
       },
       {
         callsign: "QUILL",
-        mark: "Q",
         role: "research analyst",
         activity: "10-K p.14",
         dotClass: "nightwire-dot-ready",
@@ -227,7 +221,6 @@ describe("Night Wire DeskRail component & flat CSS contract (AC 2 & AC 3 / R013)
       },
       {
         callsign: "LEDGER",
-        mark: "L",
         role: "data steward",
         activity: "12 sources",
         dotClass: "nightwire-dot-ready",
@@ -240,7 +233,7 @@ describe("Night Wire DeskRail component & flat CSS contract (AC 2 & AC 3 / R013)
       expect(btn.getAttribute("data-agent")).toBe(expected.callsign);
       expect(btn.getAttribute("aria-pressed")).toBe("false");
       expect(btn.classList.contains("is-selected")).toBe(false);
-      expect(btn.querySelector(".nightwire-agent-mark")?.textContent).toBe(expected.mark);
+      expect(btn.querySelector(".tq-bot-avatar")?.getAttribute("data-bot-character")).toBe(expected.callsign.toLowerCase());
       expect(btn.querySelector(".nightwire-agent-name")?.textContent).toBe(expected.callsign);
       expect(btn.querySelector(".nightwire-agent-role")?.textContent).toBe(expected.role);
       const dot = btn.querySelector(".nightwire-dot");
@@ -251,14 +244,14 @@ describe("Night Wire DeskRail component & flat CSS contract (AC 2 & AC 3 / R013)
     });
 
     // Legend
-    expect(screen.getByText("READING THE DOTS")).toBeTruthy();
+    fireEvent.click(screen.getByText("Session details"));
     const legend = screen.getByLabelText("Status dot legend");
     expect(legend.textContent).toContain("ready");
     expect(legend.textContent).toContain("reading");
     expect(legend.textContent).toContain("dissent");
 
     // Pinned SESSION footer
-    expect(screen.getByText("SESSION")).toBeTruthy();
+    expect(aside.querySelector("details")?.open).toBe(true);
     expect(aside.textContent).toContain("04-C7A · opened 22:41 UTC");
     const footerTime = screen.getByText("opened 22:41 UTC");
     expect(footerTime.tagName).toBe("TIME");
@@ -348,9 +341,9 @@ describe("Night Wire DeskRail component & flat CSS contract (AC 2 & AC 3 / R013)
     );
 
     const aside = screen.getByRole("complementary", { name: "The desk" });
-    expect(aside.textContent).toContain("convening…");
+    expect(aside.textContent).toContain("Convening…");
     const readingDots = aside.querySelectorAll(".nightwire-roster .nightwire-dot-reading");
-    expect(readingDots).toHaveLength(6);
+    expect(readingDots).toHaveLength(5);
 
     rerender(
       <DeskRail
@@ -373,11 +366,11 @@ describe("Night Wire DeskRail component & flat CSS contract (AC 2 & AC 3 / R013)
     const cssSource = readFileSync(DESK_RAIL_CSS_PATH, "utf8");
 
     expect(componentSource).not.toMatch(/\bfetch\b|\bEventSource\b|\bWebSocket\b/);
-    expect(cssSource).toContain("border-radius: 0;");
+    expect(cssSource).toContain("border-radius: var(--nw-radius);");
     expect(cssSource).not.toMatch(/box-shadow|text-shadow|drop-shadow/i);
     expect(cssSource).not.toMatch(/(?:linear|radial|conic)-gradient\s*\(/i);
     expect(cssSource).not.toMatch(/backdrop-filter/i);
-    expect(cssSource).toContain("@media (prefers-reduced-motion: reduce)");
+    expect(cssSource).toContain("animation: nightwire-pulse");
     // Responsive <= 880px and <= 350px overrides stay consolidated in layout.css
     expect(cssSource).not.toContain("@media (max-width: 880px)");
     expect(cssSource).not.toContain("@media (max-width: 350px)");

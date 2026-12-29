@@ -386,11 +386,11 @@ describe("AskZone — @mention autocomplete, live RESPONDERS preview, Reply bann
     const previewStrip = screen.getByRole("status", { name: "Addressing preview" });
     expect(previewStrip.getAttribute("data-preview-source")).toBe("local-fallback");
     expect(previewStrip.getAttribute("data-display-filter-ignored")).toBe("true");
-    expect(previewStrip.textContent).toContain("RESPONDERS:");
+    expect(previewStrip.textContent).toContain("Replies from");
     expect(previewStrip.textContent).toContain("@VIGIL");
-    expect(previewStrip.textContent).toContain("UNKNOWN @macro_typo · IGNORED");
+    expect(previewStrip.textContent).toContain("Unknown @macro_typo · ignored");
     expect(previewStrip.textContent).not.toContain("example.test");
-    expect(previewStrip.textContent).toContain("FILTER UNCHANGED (MARA)");
+    expect(previewStrip.textContent).toContain("Filter unchanged (MARA)");
     expect(onPreviewAddressing).not.toHaveBeenCalled();
 
     // 3. After debounce elapses, server preview resolves and updates source to "server"
@@ -411,7 +411,7 @@ describe("AskZone — @mention autocomplete, live RESPONDERS preview, Reply bann
     });
     expect(previewStrip.getAttribute("data-preview-source")).toBe("server");
     expect(previewStrip.textContent).toContain("@VIGIL");
-    expect(previewStrip.textContent).toContain("UNKNOWN @macro_typo · IGNORED");
+    expect(previewStrip.textContent).toContain("Unknown @macro_typo · ignored");
     expect(onClearFilter).not.toHaveBeenCalled();
 
     // 4. Changing presentation-only display filter does NOT re-query preview or alter responders
@@ -435,8 +435,8 @@ describe("AskZone — @mention autocomplete, live RESPONDERS preview, Reply bann
 
     expect(onPreviewAddressing).toHaveBeenCalledTimes(1);
     expect(previewStrip.textContent).toContain("@VIGIL");
-    expect(previewStrip.textContent).toContain("UNKNOWN @macro_typo · IGNORED");
-    expect(previewStrip.textContent).toContain("FILTER UNCHANGED (ALL MESSAGES)");
+    expect(previewStrip.textContent).toContain("Unknown @macro_typo · ignored");
+    expect(previewStrip.textContent).toContain("Filter unchanged (ALL MESSAGES)");
   });
 
   it("opens accessible role=listbox autocomplete on `@` with keyboard navigation for `@desk` and `@VIGIL`", () => {
@@ -476,7 +476,7 @@ describe("AskZone — @mention autocomplete, live RESPONDERS preview, Reply bann
 
     const deskPreview = screen.getByRole("status", { name: "Addressing preview" });
     expect(deskPreview.getAttribute("data-desk-convened")).toBe("true");
-    expect(deskPreview.textContent).toContain("@DESK (THREAD + BRIEF)");
+    expect(deskPreview.textContent).toContain("@desk · thread and brief");
     expect(deskPreview.textContent).toContain("@ATLAS");
     expect(deskPreview.textContent).toContain("@MARA");
     expect(deskPreview.textContent).toContain("@VIGIL");
@@ -556,8 +556,8 @@ describe("AskZone — @mention autocomplete, live RESPONDERS preview, Reply bann
     const preview = screen.getByRole("status", { name: "Addressing preview" });
     expect(preview.getAttribute("data-preview-source")).toBe("server");
     expect(preview.getAttribute("data-desk-convened")).toBe("true");
-    expect(preview.textContent).toContain("@DESK (THREAD + BRIEF)");
-    expect(preview.textContent).toContain("UNKNOWN @macro_typo · IGNORED");
+    expect(preview.textContent).toContain("@desk · thread and brief");
+    expect(preview.textContent).toContain("Unknown @macro_typo · ignored");
   });
 
   it("renders authoritative server preview verbatim without fabricating @desk or activeBotRoster when server returns convened_via_desk=false and empty responders (F1)", () => {
@@ -602,7 +602,7 @@ describe("AskZone — @mention autocomplete, live RESPONDERS preview, Reply bann
     expect(preview.getAttribute("data-desk-convened")).toBe("false");
     expect(preview.querySelector("[data-desk-convened-chip]")).toBeNull();
     expect(preview.querySelectorAll("[data-responder-chip]")).toHaveLength(0);
-    expect(preview.textContent).toContain("UNKNOWN @typo · IGNORED");
+    expect(preview.textContent).toContain("Unknown @typo · ignored");
   });
 
   it("clears stale server preview when disabled becomes true and ignores trailing-whitespace-only edits (F2)", async () => {
@@ -876,9 +876,9 @@ describe("RebriefComparison & BriefingHistoryBar — row-aligned v1 -> v2 delta 
     const headers = within(table).getAllByRole("columnheader");
     expect(headers.map((h) => h.textContent)).toEqual([
       "Field",
-      "v1 (Preserved)",
-      "v2 (Re-briefed)",
-      "Δ",
+      "Previous · v1",
+      "Revised · v2",
+      "Change",
     ]);
 
     // Every schema field_key renders verbatim from server payload
@@ -913,11 +913,11 @@ describe("RebriefComparison & BriefingHistoryBar — row-aligned v1 -> v2 delta 
 
     const historyBar = screen.getByRole("region", { name: "Briefing version history" });
     expect(historyBar.getAttribute("data-has-delta-summary")).toBe("true");
-    expect(historyBar.textContent).toContain("RE-BRIEF · v1 PRESERVED");
+    expect(within(historyBar).getByRole("button", { name: /changes from v1 to v2/ })).toBeTruthy();
 
     // Both v2 (active) and v1 (preserved) pills are selectable
-    const v2Pill = within(historyBar).getByRole("button", { name: "v2 · current" });
-    const v1Pill = within(historyBar).getByRole("button", { name: "v1 · prior" });
+    const v2Pill = within(historyBar).getByRole("button", { name: "Version 2 · current" });
+    const v1Pill = within(historyBar).getByRole("button", { name: "Version 1" });
     expect(v2Pill.getAttribute("aria-pressed")).toBe("true");
     expect(v1Pill.getAttribute("aria-pressed")).toBe("false");
 
@@ -935,11 +935,11 @@ describe("RebriefComparison & BriefingHistoryBar — row-aligned v1 -> v2 delta 
     );
 
     // Toggle delta table closed and back open
-    const toggleBtn = within(historyBar).getByRole("button", { name: "Hide Δ v1 → v2" });
+    const toggleBtn = within(historyBar).getByRole("button", { name: "Hide changes from v1 to v2" });
     fireEvent.click(toggleBtn);
     expect(within(historyBar).queryByRole("table")).toBeNull();
 
-    fireEvent.click(within(historyBar).getByRole("button", { name: "Δ diff v1 → v2" }));
+    fireEvent.click(within(historyBar).getByRole("button", { name: "Show changes from v1 to v2" }));
     expect(within(historyBar).getByRole("table")).toBeTruthy();
 
     // Selecting v1 invokes callback and preserves v1 cleanly with Return to current (v2)
@@ -957,10 +957,10 @@ describe("RebriefComparison & BriefingHistoryBar — row-aligned v1 -> v2 delta 
     );
 
     expect(
-      within(historyBar).getByRole("button", { name: "v1 · prior" }).getAttribute("aria-pressed"),
+      within(historyBar).getByRole("button", { name: "Version 1" }).getAttribute("aria-pressed"),
     ).toBe("true");
     expect(
-      within(historyBar).getByRole("button", { name: "Return to current (v2)" }),
+      within(historyBar).getByRole("button", { name: /Return to current \(v2\)/ }),
     ).toBeTruthy();
   });
 
@@ -1038,11 +1038,11 @@ describe("RebriefComparison & BriefingHistoryBar — row-aligned v1 -> v2 delta 
     const historyBar = screen.getByRole("region", { name: "Briefing version history" });
     // On v3 (no v2->v3 comparison exists), must NOT misattribute v1->v2 delta table
     expect(historyBar.getAttribute("data-has-delta-summary")).toBe("false");
-    expect(historyBar.textContent).toContain("Briefing history");
+    expect(within(historyBar).getByRole("button", { name: "Version 3 · current" }).getAttribute("aria-pressed")).toBe("true");
     expect(within(historyBar).queryByRole("table")).toBeNull();
     expect(within(historyBar).getByRole("button", { name: "Compare v2" })).toBeTruthy();
 
-    // On v2 (which matches v1->v2 comparison), kicker must say v1 PRESERVED (not v2 PRESERVED)
+    // On v2 (which matches v1->v2 comparison), the toggle must announce the supplied pair
     rerender(
       <BriefingHistoryBar
         briefings={briefingsV1ToV3}
@@ -1054,9 +1054,9 @@ describe("RebriefComparison & BriefingHistoryBar — row-aligned v1 -> v2 delta 
     );
 
     expect(historyBar.getAttribute("data-has-delta-summary")).toBe("true");
-    expect(historyBar.textContent).toContain("RE-BRIEF · v1 PRESERVED");
-    expect(historyBar.textContent).not.toContain("RE-BRIEF · v2 PRESERVED");
-    expect(within(historyBar).getByRole("button", { name: "Δ diff v1 → v2" })).toBeTruthy();
+    expect(within(historyBar).getByRole("button", { name: /changes from v1 to v2/ })).toBeTruthy();
+    expect(within(historyBar).queryByRole("button", { name: /changes from v2 to v3/ })).toBeNull();
+    expect(within(historyBar).getByRole("button", { name: "Show changes from v1 to v2" })).toBeTruthy();
 
     // Viewing v1 with v1->v2 comparison resolves missing provenance from paired v2 (NOT v3)
     const briefingsWithMissingEvidence: readonly WireBriefingArtifact[] = [
@@ -1087,7 +1087,7 @@ describe("RebriefComparison & BriefingHistoryBar — row-aligned v1 -> v2 delta 
       />,
     );
 
-    fireEvent.click(within(historyBar).getByRole("button", { name: "Δ diff v1 → v2" }));
+    fireEvent.click(within(historyBar).getByRole("button", { name: "Show changes from v1 to v2" }));
     const deltaV1V2Region = within(historyBar).getByRole("region", {
       name: "Re-brief delta v1 to v2",
     });

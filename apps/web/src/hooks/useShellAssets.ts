@@ -11,7 +11,7 @@ export interface ShellAssetState {
   readonly failures: readonly ShellAssetFailure[];
 }
 
-const REQUIRED_FONT_FAMILIES: readonly string[] = ["Spectral", "Archivo", "Azeret Mono"];
+const REQUIRED_FONT_FAMILIES: readonly string[] = ["Lato", "Spectral", "Archivo", "Azeret Mono"];
 const REQUIRED_FONT_FAMILY_SET: ReadonlySet<string> = new Set(
   REQUIRED_FONT_FAMILIES.map((family) => family.toLowerCase()),
 );

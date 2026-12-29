@@ -97,7 +97,6 @@ export interface ToolApprovalCardProps {
 }
 
 interface ApprovalStatusMeta {
-  readonly symbol: string;
   readonly label: string;
   readonly color: string;
   readonly borderColor: string;
@@ -106,42 +105,36 @@ interface ApprovalStatusMeta {
 
 const APPROVAL_STATUS_META: Readonly<Record<CardApprovalStatus, ApprovalStatusMeta>> = {
   pending: {
-    symbol: "◈",
     label: "Pending approval",
-    color: "var(--nw-amber)",
-    borderColor: "var(--nw-hairline-amber)",
+    color: "var(--nw-accent)",
+    borderColor: "var(--nw-hairline-accent)",
     backgroundColor: "var(--nw-panel-bg)",
   },
   approved: {
-    symbol: "✓",
     label: "Approved once",
     color: "var(--nw-positive-green)",
     borderColor: "var(--nw-positive-border)",
     backgroundColor: "var(--nw-rail-bg)",
   },
   denied: {
-    symbol: "✕",
     label: "Denied",
     color: "var(--nw-dissent-red)",
     borderColor: "var(--nw-dissent-red)",
     backgroundColor: "var(--nw-dissent-tint)",
   },
   cancelled: {
-    symbol: "⊘",
     label: "Cancelled",
     color: "var(--nw-dim)",
     borderColor: "var(--nw-hairline)",
     backgroundColor: "var(--nw-rail-bg)",
   },
   expired: {
-    symbol: "◷",
     label: "Expired",
     color: "var(--nw-dissent-red)",
     borderColor: "var(--nw-dissent-red)",
     backgroundColor: "var(--nw-dissent-tint)",
   },
   consumed: {
-    symbol: "●",
     label: "Consumed (1/1 use)",
     color: "var(--nw-system-blue)",
     borderColor: "var(--nw-hairline)",
@@ -192,8 +185,8 @@ function isExpiredAt(expiresAt: string, nowIso?: string | null): boolean {
 
 const ARTICLE_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-card-bg)",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline-amber)",
+  color: "var(--nw-ink)",
+  border: "1px solid var(--nw-hairline-accent)",
   borderRadius: "var(--nw-radius)",
   padding: "var(--nw-space-lg)",
   display: "flex",
@@ -220,10 +213,10 @@ const HEADER_STYLE: CSSProperties = {
 
 const TITLE_STYLE: CSSProperties = {
   margin: 0,
-  fontFamily: "var(--nw-font-editorial)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-dispatch-head)",
-  fontWeight: 600,
-  color: "var(--nw-bone)",
+  fontWeight: 700,
+  color: "var(--nw-ink)",
   lineHeight: 1.25,
 };
 
@@ -233,42 +226,35 @@ const STATUS_BADGE_STYLE: CSSProperties = {
   gap: "4px",
   padding: "3px 8px",
   borderRadius: "var(--nw-radius)",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  letterSpacing: "0.05em",
-  textTransform: "uppercase",
 };
 
 const DL_STYLE: CSSProperties = {
   margin: 0,
   display: "grid",
-  gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))",
   gap: "var(--nw-space-sm) var(--nw-space-md)",
   minWidth: 0,
 };
 
 const DT_STYLE: CSSProperties = {
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  letterSpacing: "0.06em",
-  textTransform: "uppercase",
   color: "var(--nw-dim)",
   marginBottom: "2px",
 };
 
 const DD_STYLE: CSSProperties = {
   margin: 0,
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   fontSize: "var(--nw-size-body)",
   overflowWrap: "anywhere",
 };
 
-const BINDING_BOX_STYLE: CSSProperties = {
-  padding: "var(--nw-space-md)",
-  backgroundColor: "var(--nw-panel-bg)",
-  border: "1px solid var(--nw-hairline)",
-  borderLeft: "3px solid var(--nw-amber)",
-  borderRadius: "var(--nw-radius)",
+const APPROVAL_LIMITS_STYLE: CSSProperties = {
+  paddingTop: "var(--nw-space-md)",
+  borderTop: "1px solid var(--nw-hairline)",
   display: "flex",
   flexDirection: "column",
   gap: "var(--nw-space-xs)",
@@ -293,8 +279,8 @@ const NOTE_TEXTAREA_STYLE: CSSProperties = {
   minHeight: "64px",
   padding: "var(--nw-space-sm)",
   backgroundColor: "var(--nw-input-bg)",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline)",
+  color: "var(--nw-ink)",
+  border: "1px solid var(--nw-field-edge)",
   borderRadius: "var(--nw-radius)",
   fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-compact)",
@@ -309,17 +295,15 @@ const ACTION_ROW_STYLE: CSSProperties = {
 };
 
 const APPROVE_BUTTON_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-positive-green)",
+  backgroundColor: "var(--nw-accent)",
   color: "var(--nw-action-ink)",
-  border: "1px solid var(--nw-positive-border)",
+  border: "1px solid transparent",
   borderRadius: "var(--nw-radius)",
   padding: "8px 14px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
-  fontWeight: 600,
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
+  fontWeight: 700,
   cursor: "pointer",
 };
 
@@ -330,25 +314,21 @@ const DENY_BUTTON_STYLE: CSSProperties = {
   borderRadius: "var(--nw-radius)",
   padding: "8px 14px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
-  fontWeight: 600,
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
+  fontWeight: 700,
   cursor: "pointer",
 };
 
 const REFRESH_BUTTON_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-panel-bg)",
-  color: "var(--nw-amber)",
-  border: "1px solid var(--nw-hairline-amber)",
+  color: "var(--nw-accent)",
+  border: "1px solid var(--nw-hairline-accent)",
   borderRadius: "var(--nw-radius)",
   padding: "6px 12px",
   minHeight: "34px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  textTransform: "uppercase",
-  letterSpacing: "0.05em",
   cursor: "pointer",
   alignSelf: "flex-start",
 };
@@ -402,11 +382,12 @@ function ToolApprovalCardView({
       <header style={HEADER_STYLE}>
         <div>
           <h3 id={headingId} style={TITLE_STYLE}>
-            Tool Approval: {approval.action_summary}
+            {approval.action_summary}
           </h3>
           <p style={{ margin: "4px 0 0", color: "var(--nw-dim)", fontSize: "var(--nw-size-note)" }}>
-            Requested by <strong style={{ color: "var(--nw-bone)" }}>{approval.requester_display_name}</strong>{" "}
-            (<code>{approval.requester_bot_id}</code> v{approval.requester_bot_version})
+            Requested by <strong style={{ color: "var(--nw-ink)" }}>{approval.requester_display_name}</strong>{" "}
+            (<code>{approval.requester_bot_id}</code> v{approval.requester_bot_version}) · acting for{" "}
+            <code>{approval.binding.acting_principal_id}</code>
           </p>
         </div>
         <span
@@ -417,31 +398,20 @@ function ToolApprovalCardView({
             backgroundColor: statusMeta.backgroundColor,
           }}
         >
-          <span aria-hidden="true">{statusMeta.symbol}</span>
           <span>{statusMeta.label}</span>
         </span>
       </header>
 
       <dl style={DL_STYLE}>
         <div>
-          <dt style={DT_STYLE}>Requester</dt>
-          <dd style={DD_STYLE}>
-            {approval.requester_display_name} (<code>{approval.requester_bot_id}</code> v
-            {approval.requester_bot_version}) · acting for{" "}
-            <code>{approval.binding.acting_principal_id}</code>
-          </dd>
-        </div>
-
-        <div>
           <dt style={DT_STYLE}>Purpose</dt>
           <dd style={DD_STYLE}>{approval.purpose}</dd>
         </div>
 
         <div>
-          <dt style={DT_STYLE}>Action &amp; tool version</dt>
+          <dt style={DT_STYLE}>Tool and version</dt>
           <dd style={DD_STYLE}>
-            {approval.action_summary} (<code>{approval.binding.tool_id}</code> v
-            {approval.binding.tool_version})
+            <code>{approval.binding.tool_id}</code> v{approval.binding.tool_version}
           </dd>
         </div>
 
@@ -453,7 +423,7 @@ function ToolApprovalCardView({
         </div>
 
         <div>
-          <dt style={DT_STYLE}>Disclosure audience</dt>
+          <dt style={DT_STYLE}>Who can see the result</dt>
           <dd style={DD_STYLE}>
             {formatDisclosureAudience(approval.binding.disclosure_audience, roomTitle)}
           </dd>
@@ -473,20 +443,20 @@ function ToolApprovalCardView({
         </div>
 
         <div>
-          <dt style={DT_STYLE}>Safe input summary</dt>
+          <dt style={DT_STYLE}>Inputs</dt>
           <dd style={DD_STYLE}>{approval.safe_input_summary}</dd>
         </div>
       </dl>
 
-      <section aria-label="Single-use invocation binding" style={BINDING_BOX_STYLE}>
-        <div style={DT_STYLE}>Single-use binding</div>
+      <section aria-label="Single-use invocation binding" style={APPROVAL_LIMITS_STYLE}>
+        <div style={DT_STYLE}>Approval limits</div>
         <div>
           <strong>Single-use only (max {approval.binding.max_uses} use)</strong> · uses consumed:{" "}
           {approval.uses_consumed}/{approval.binding.max_uses} · policy revision{" "}
           <code>v{approval.binding.policy_revision}</code>
         </div>
         <div style={{ color: "var(--nw-dim)" }}>
-          Binding ref <code>{approval.binding.binding_ref}</code> · args digest{" "}
+          Reference <code>{approval.binding.binding_ref}</code> · input fingerprint{" "}
           <code title={approval.binding.canonical_args_digest}>
             {approval.binding.canonical_args_digest.slice(0, 16)}…
           </code>
@@ -553,7 +523,6 @@ function ToolApprovalCardView({
               value={note}
               onChange={(event) => onNoteChange(event.target.value)}
               disabled={busy || !isPendingAndActionable}
-              placeholder="Optional audit note explaining why this invocation was approved or denied"
               style={NOTE_TEXTAREA_STYLE}
             />
           </div>

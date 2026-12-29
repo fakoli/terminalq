@@ -158,59 +158,29 @@ const RETENTION_POLICY_LABELS: Readonly<Record<PanelPromotionRetentionPolicy, st
 const DEFAULT_BACKUP_NOTICE =
   "Encrypted local backups follow a 14-day rolling retention window and reconcile the content-free deletion journal before restored state becomes accessible.";
 
-const SECTION_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-panel-bg)",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline)",
-  borderRadius: "var(--nw-radius)",
-  padding: "var(--nw-space-lg)",
-  display: "flex",
-  flexDirection: "column",
-  gap: "var(--nw-space-md)",
-  maxWidth: "100%",
-  minWidth: 0,
-  boxSizing: "border-box",
-  overflowWrap: "anywhere",
-  fontFamily: "var(--nw-font-ui)",
-  fontSize: "var(--nw-size-ui-base)",
-};
-
-const HEADER_STYLE: CSSProperties = {
-  display: "flex",
-  flexWrap: "wrap",
-  alignItems: "center",
-  justifyContent: "space-between",
-  gap: "var(--nw-space-sm)",
-  paddingBottom: "var(--nw-space-sm)",
-  borderBottom: "1px solid var(--nw-hairline)",
-  minWidth: 0,
-};
-
 const TITLE_STYLE: CSSProperties = {
   margin: 0,
-  fontFamily: "var(--nw-font-editorial)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-question)",
-  fontWeight: 600,
-  color: "var(--nw-bone)",
+  fontWeight: 700,
+  color: "var(--nw-ink)",
   lineHeight: 1.25,
 };
 
 const SUBHEAD_STYLE: CSSProperties = {
   margin: 0,
-  fontFamily: "var(--nw-font-editorial)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-dispatch-head)",
-  fontWeight: 600,
-  color: "var(--nw-bone)",
+  fontWeight: 700,
+  color: "var(--nw-ink)",
   lineHeight: 1.25,
 };
 
 const SUBTITLE_STYLE: CSSProperties = {
   margin: 0,
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
   color: "var(--nw-dim)",
-  letterSpacing: "0.06em",
-  textTransform: "uppercase",
 };
 
 const CARD_STYLE: CSSProperties = {
@@ -230,13 +200,6 @@ const CARD_STYLE: CSSProperties = {
 };
 
 const NOTICE_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-rail-bg)",
-  borderTop: "1px solid var(--nw-hairline-amber)",
-  borderRight: "1px solid var(--nw-hairline-amber)",
-  borderBottom: "1px solid var(--nw-hairline-amber)",
-  borderLeft: "3px solid var(--nw-amber)",
-  borderRadius: "var(--nw-radius)",
-  padding: "var(--nw-space-md)",
   display: "flex",
   flexDirection: "column",
   gap: "var(--nw-space-xs)",
@@ -267,17 +230,15 @@ const ACTION_ROW_STYLE: CSSProperties = {
 };
 
 const PRIMARY_BUTTON_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-amber)",
-  color: "var(--nw-masthead-ink)",
+  backgroundColor: "var(--nw-accent)",
+  color: "var(--nw-action-ink)",
   border: "1px solid var(--nw-mast-rule)",
   borderRadius: "var(--nw-radius)",
   padding: "8px 12px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
-  fontWeight: 600,
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
+  fontWeight: 700,
   cursor: "pointer",
 };
 
@@ -288,32 +249,28 @@ const POSITIVE_BUTTON_STYLE: CSSProperties = {
   borderRadius: "var(--nw-radius)",
   padding: "8px 12px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
-  fontWeight: 600,
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
+  fontWeight: 700,
   cursor: "pointer",
 };
 
 const SECONDARY_BUTTON_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-card-bg)",
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   border: "1px solid var(--nw-hairline)",
   borderRadius: "var(--nw-radius)",
   padding: "8px 12px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
   cursor: "pointer",
 };
 
 const INPUT_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-input-bg)",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline)",
+  color: "var(--nw-ink)",
+  border: "1px solid var(--nw-field-edge)",
   borderRadius: "var(--nw-radius)",
   padding: "8px 10px",
   minHeight: "36px",
@@ -327,15 +284,13 @@ const INPUT_STYLE: CSSProperties = {
 const BADGE_BASE_STYLE: CSSProperties = {
   display: "inline-block",
   padding: "2px 6px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  letterSpacing: "0.06em",
-  textTransform: "uppercase",
   borderRadius: "var(--nw-radius)",
   borderWidth: "1px",
   borderStyle: "solid",
   borderColor: "var(--nw-hairline)",
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   backgroundColor: "var(--nw-rail-bg)",
 };
 
@@ -348,17 +303,15 @@ const DL_STYLE: CSSProperties = {
 };
 
 const DT_STYLE: CSSProperties = {
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
   color: "var(--nw-dim)",
   marginBottom: "2px",
 };
 
 const DD_STYLE: CSSProperties = {
   margin: 0,
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   fontSize: "var(--nw-size-body)",
   overflowWrap: "anywhere",
 };
@@ -390,8 +343,8 @@ function jobStatusBadgeStyle(status: PanelDeletionJobStatus): CSSProperties {
   }
   return {
     ...BADGE_BASE_STYLE,
-    borderColor: "var(--nw-amber)",
-    color: "var(--nw-amber)",
+    borderColor: "var(--nw-accent)",
+    color: "var(--nw-accent)",
   };
 }
 
@@ -413,8 +366,8 @@ function surfaceStatusBadgeStyle(status: PanelDeletionSurfaceStatus): CSSPropert
   if (status === "pending") {
     return {
       ...BADGE_BASE_STYLE,
-      borderColor: "var(--nw-amber)",
-      color: "var(--nw-amber)",
+      borderColor: "var(--nw-accent)",
+      color: "var(--nw-accent)",
     };
   }
   return {
@@ -519,16 +472,16 @@ export function DeletionStatusPanelView({
   return (
     <section
       aria-labelledby={headingId}
-      style={SECTION_STYLE}
+      className="tq-privacy-section"
       data-testid="deletion-status-panel"
     >
-      <div style={HEADER_STYLE}>
+      <div className="tq-privacy-section-header">
         <div style={{ minWidth: 0 }}>
           <h2 id={headingId} style={TITLE_STYLE}>
-            Deletion Status &amp; Temporary Room Rules
+            Deletion status
           </h2>
           <p style={SUBTITLE_STYLE}>
-            Content-free deletion journal · Tracked &le;1h cross-surface purge
+            {outstandingCount} outstanding · {completedCount} completed
           </p>
         </div>
         <div style={ACTION_ROW_STYLE}>
@@ -545,7 +498,7 @@ export function DeletionStatusPanelView({
         </div>
       </div>
 
-      <div aria-live="polite" role="status" style={SUBTITLE_STYLE}>
+      <div aria-live="polite" role="status" className={announcement?.endsWith("state refreshed.") ? "nw-sr-only" : undefined} style={SUBTITLE_STYLE}>
         {announcement ?? ""}
       </div>
 
@@ -562,14 +515,10 @@ export function DeletionStatusPanelView({
         style={NOTICE_STYLE}
         data-testid="deletion-history-distinction"
       >
-        <strong style={{ color: "var(--nw-amber)" }}>
-          Saved memory deletion is separate from conversation history
-        </strong>
-        <p style={{ margin: 0, color: "var(--nw-bone-2)", fontSize: "var(--nw-size-compact)" }}>
-          Forgetting a saved memory immediately stops all recall and purges primary memory rows,
-          FTS5 search indexes, embeddings, summaries, caches, derived artifacts, and replay
-          payloads within 1 hour. <strong>Conversation history is retained independently</strong>{" "}
-          and is not erased when you forget a saved memory.
+        <strong>What happens when you forget a memory?</strong>
+        <p style={{ margin: 0, color: "var(--nw-copy)", fontSize: "var(--nw-size-compact)" }}>
+          Recall stops immediately. Removal from active storage, search, summaries, caches and
+          replay takes up to one hour. <strong>Conversation history is retained independently.</strong>
         </p>
       </div>
 
@@ -584,9 +533,9 @@ export function DeletionStatusPanelView({
           <span style={{ ...BADGE_BASE_STYLE, borderColor: "var(--nw-system-blue)", color: "var(--nw-system-blue)" }}>
             {backupRetentionDays}-day backup exception
           </span>
-          <span style={BADGE_BASE_STYLE}>Restore reconciles deletion journal</span>
+          <span style={BADGE_BASE_STYLE}>Deletions are reapplied on restore</span>
         </div>
-        <p style={{ margin: 0, color: "var(--nw-bone-2)", fontSize: "var(--nw-size-compact)" }}>
+        <p style={{ margin: 0, color: "var(--nw-copy)", fontSize: "var(--nw-size-compact)" }}>
           {backupRetentionNotice}
         </p>
       </div>
@@ -609,7 +558,7 @@ export function DeletionStatusPanelView({
             <span style={BADGE_BASE_STYLE}>Immediately unavailable: Yes</span>
             <span style={BADGE_BASE_STYLE}>Conversation history unaffected: Yes</span>
           </div>
-          <p style={{ margin: 0, color: "var(--nw-bone-2)", fontSize: "var(--nw-size-compact)" }}>
+          <p style={{ margin: 0, color: "var(--nw-copy)", fontSize: "var(--nw-size-compact)" }}>
             Memory {lastForgetResult.memory_id} forgotten (deletion {lastForgetResult.deletion_id})
             at {lastForgetResult.requested_at}. Backup window:{" "}
             {lastForgetResult.backup_retention_days} days.
@@ -619,24 +568,12 @@ export function DeletionStatusPanelView({
 
       {/* Tracked Per-Surface Deletion Progress */}
       <div role="region" aria-label="Tracked deletion progress" style={CARD_STYLE}>
-        <div style={HEADER_STYLE}>
+        <div className="tq-privacy-section-header">
           <div style={{ minWidth: 0 }}>
-            <h3 style={SUBHEAD_STYLE}>Tracked Cross-Surface Deletions</h3>
+            <h3 style={SUBHEAD_STYLE}>Deletion progress</h3>
             <p style={SUBTITLE_STYLE}>
-              Content-free SHA-256 digests · Zero forgotten text stored
+              Records contain identifiers and status, never forgotten text.
             </p>
-          </div>
-          <div style={ACTION_ROW_STYLE}>
-            <span style={BADGE_BASE_STYLE}>Outstanding: {outstandingCount}</span>
-            <span
-              style={{
-                ...BADGE_BASE_STYLE,
-                borderColor: "var(--nw-positive-green)",
-                color: "var(--nw-positive-green)",
-              }}
-            >
-              Completed: {completedCount}
-            </span>
           </div>
         </div>
 
@@ -666,7 +603,7 @@ export function DeletionStatusPanelView({
                     gap: "6px",
                   }}
                 >
-                  <strong style={{ color: "var(--nw-bone)" }}>
+                  <strong style={{ color: "var(--nw-ink)" }}>
                     {TARGET_KIND_LABELS[record.target_kind]} ({record.deletion_id})
                   </strong>
                   <span style={jobStatusBadgeStyle(record.status)}>
@@ -682,14 +619,14 @@ export function DeletionStatusPanelView({
                       : "Temporary room content purged on expiry"}
                   </span>
                   <span style={BADGE_BASE_STYLE}>
-                    Target SLA: &le;{Math.ceil(record.purge_target_seconds / 60)}m
+                    Removal target &le;{Math.ceil(record.purge_target_seconds / 60)}m
                   </span>
                 </div>
 
                 <dl style={DL_STYLE}>
                   <div>
                     <dt style={DT_STYLE}>Content-free target digest</dt>
-                    <dd style={{ ...DD_STYLE, fontFamily: "var(--nw-font-mono)", fontSize: "var(--nw-size-data)" }}>
+                    <dd style={{ ...DD_STYLE, fontFamily: "var(--nw-font-ui)", fontSize: "var(--nw-size-data)" }}>
                       sha256:{record.target_id_digest.slice(0, 16)}…
                     </dd>
                   </div>
@@ -720,7 +657,7 @@ export function DeletionStatusPanelView({
                           border: "1px solid var(--nw-hairline)",
                         }}
                       >
-                        <span style={{ color: "var(--nw-bone)", fontSize: "var(--nw-size-compact)" }}>
+                        <span style={{ color: "var(--nw-ink)", fontSize: "var(--nw-size-compact)" }}>
                           {SURFACE_LABELS[surfaceItem.surface]}
                         </span>
                         <div style={ACTION_ROW_STYLE}>
@@ -747,13 +684,13 @@ export function DeletionStatusPanelView({
         aria-label="Temporary room expiry and promotion rules"
         style={{
           ...CARD_STYLE,
-          borderColor: isTemporaryRoom ? "var(--nw-hairline-amber)" : "var(--nw-hairline)",
+          borderColor: isTemporaryRoom ? "var(--nw-hairline-accent)" : "var(--nw-hairline)",
         }}
         data-testid="temporary-room-rules-section"
       >
-        <div style={HEADER_STYLE}>
+        <div className="tq-privacy-section-header">
           <div style={{ minWidth: 0 }}>
-            <h3 style={SUBHEAD_STYLE}>Temporary Room 24h Expiry &amp; Promotion Rules</h3>
+            <h3 style={SUBHEAD_STYLE}>Temporary rooms</h3>
             <p style={SUBTITLE_STYLE}>
               {isTemporaryRoom
                 ? `Active temporary room (${roomPolicy?.room_id})`
@@ -763,13 +700,13 @@ export function DeletionStatusPanelView({
           <span
             style={
               isTemporaryRoom
-                ? { ...BADGE_BASE_STYLE, borderColor: "var(--nw-amber)", color: "var(--nw-amber)" }
+                ? { ...BADGE_BASE_STYLE, borderColor: "var(--nw-accent)", color: "var(--nw-accent)" }
                 : BADGE_BASE_STYLE
             }
           >
             {isTemporaryRoom
               ? `${tempRules?.default_ttl_hours ?? 24}h temporary room`
-              : "24h default TTL"}
+              : "24 hours by default"}
           </span>
         </div>
 
@@ -783,7 +720,7 @@ export function DeletionStatusPanelView({
             </dd>
           </div>
           <div>
-            <dt style={DT_STYLE}>Backup exclusion &amp; purge SLA</dt>
+            <dt style={DT_STYLE}>Backups and removal time</dt>
             <dd style={DD_STYLE}>
               Excluded from encrypted backups: Yes · Purge target: &le;
               {tempRules?.purge_target_minutes ?? 60} minutes after expiry · Content-free tombstone
@@ -853,7 +790,7 @@ export function DeletionStatusPanelView({
             style={{
               ...CARD_STYLE,
               backgroundColor: "var(--nw-rail-bg)",
-              borderColor: "var(--nw-hairline-amber)",
+              borderColor: "var(--nw-hairline-accent)",
             }}
             onSubmit={onPromoteSubmit}
             onKeyDown={(event) => {

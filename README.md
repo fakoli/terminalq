@@ -29,8 +29,9 @@ verification commands, contract rules, and design provenance boundaries.
   harness adapters, operator-approved tool manifests, exact-action approvals,
   user/room/bot memory scopes, and user-owned service bindings (portfolio,
   market data, watchlists, notifications) with consent-separated disclosure.
-- **Night Wire identity carried forward.** Amber-on-carbon, editorial/mono
-  typography, evidence inspection, visible dissent, versioned syntheses.
+- **Quiet professional workspace.** A shared conversation layout for every
+  room. Night Wire keeps specialist research, visible dissent, inspectable
+  evidence and versioned briefings. [DESIGN.md](DESIGN.md) governs appearance.
 - **Deterministic qualification.** Synthetic mode exercises the real database,
   migrations, authorization, scheduler, event log, and SSE with blocked
   external networking and no credentials.
@@ -109,9 +110,10 @@ Owner decisions recorded under `## Decisions` in the PRDs:
   not enabled at launch.
 - **Routing:** selected recipients and resolved @mentions by default;
   coordinator-led replies opt-in by the owner.
-- **Brand & UX:** one shared amber-on-carbon editorial shell for all rooms;
-  finance panels profile-specific; bot contributions as dispatch cards, human
-  messages as compact rows.
+- **Room layout.** The owner refreshed the visual system after PRDs 06 and 10.
+  Follow the [current component rules](DESIGN.md#components) and
+  [browser checks](docs/night-wire-parity.md). Keep finance panels specific to
+  Night Wire and each contribution attributable to its author.
 - **Runtime:** deterministic synthetic bots first; first live adapter is the
   self-hosted local Anvil router model over OpenAI-compatible HTTP; initial
   tools are read-only (documents, permissioned portfolio inspection,

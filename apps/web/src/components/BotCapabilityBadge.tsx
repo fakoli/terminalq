@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { CSSProperties } from "react";
+import { BotAvatar, type BotCharacterId } from "./BotAvatar";
+import { CheckIcon } from "./Icons";
 
 export type BadgeBotCapability =
   | "read_room_context"
@@ -92,6 +94,7 @@ export interface BadgeCancelConflictNotice {
 
 export interface BotCapabilityBadgeProps {
   readonly bot: BadgeBotSummary;
+  readonly characterId?: BotCharacterId;
   readonly activeRuns?: readonly BadgeRuntimeBotRun[];
   readonly busyRunIds?: ReadonlySet<string>;
   readonly cancelConflictByRunId?: Readonly<Record<string, BadgeCancelConflictNotice>>;
@@ -130,71 +133,22 @@ function formatDestination(destination: BadgeProcessingDestination): string {
   return "Paid API (disabled in v1)";
 }
 
-const CARD_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-card-bg)",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline)",
-  borderRadius: "var(--nw-radius)",
-  padding: "var(--nw-space-md)",
-  display: "flex",
-  flexDirection: "column",
-  gap: "var(--nw-space-sm)",
-  maxWidth: "100%",
-  minWidth: 0,
-  boxSizing: "border-box",
-  overflowWrap: "anywhere",
-  fontFamily: "var(--nw-font-ui)",
-  fontSize: "var(--nw-size-ui-base)",
-};
-
-const HEADER_STYLE: CSSProperties = {
-  display: "flex",
-  flexWrap: "wrap",
-  alignItems: "center",
-  justifyContent: "space-between",
-  gap: "var(--nw-space-sm)",
-};
-
-const CHIP_LIST_STYLE: CSSProperties = {
-  margin: 0,
-  padding: 0,
-  listStyle: "none",
-  display: "flex",
-  flexWrap: "wrap",
-  gap: "var(--nw-space-xs)",
-};
-
-const CHIP_STYLE: CSSProperties = {
-  display: "inline-flex",
-  alignItems: "center",
-  gap: "4px",
-  padding: "2px 8px",
-  borderRadius: "var(--nw-radius)",
-  fontFamily: "var(--nw-font-mono)",
-  fontSize: "var(--nw-size-label)",
-  letterSpacing: "0.03em",
-};
-
 const SECTION_LABEL_STYLE: CSSProperties = {
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  letterSpacing: "0.06em",
-  textTransform: "uppercase",
   color: "var(--nw-dim)",
   marginBottom: "4px",
 };
 
 const TOGGLE_BUTTON_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-panel-bg)",
-  color: "var(--nw-amber)",
-  border: "1px solid var(--nw-hairline-amber)",
+  color: "var(--nw-accent)",
+  border: "1px solid var(--nw-hairline-accent)",
   borderRadius: "var(--nw-radius)",
   padding: "5px 10px",
   minHeight: "30px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  textTransform: "uppercase",
-  letterSpacing: "0.05em",
   cursor: "pointer",
 };
 
@@ -205,11 +159,9 @@ const CANCEL_BUTTON_STYLE: CSSProperties = {
   borderRadius: "var(--nw-radius)",
   padding: "5px 10px",
   minHeight: "32px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  fontWeight: 600,
-  textTransform: "uppercase",
-  letterSpacing: "0.05em",
+  fontWeight: 700,
   cursor: "pointer",
 };
 
@@ -226,6 +178,7 @@ const RUN_ROW_STYLE: CSSProperties = {
 
 interface BotCapabilityBadgeViewProps {
   readonly bot: BadgeBotSummary;
+  readonly characterId?: BotCharacterId;
   readonly activeRuns: readonly BadgeRuntimeBotRun[];
   readonly busyRunIds?: ReadonlySet<string>;
   readonly cancelConflictByRunId?: Readonly<Record<string, BadgeCancelConflictNotice>>;
@@ -240,6 +193,7 @@ interface BotCapabilityBadgeViewProps {
 
 function BotCapabilityBadgeView({
   bot,
+  characterId,
   activeRuns,
   busyRunIds,
   cancelConflictByRunId,
@@ -260,218 +214,104 @@ function BotCapabilityBadgeView({
   const botRuns = activeRuns.filter((run) => run.bot_id === bot.bot_id);
   const cancellableRuns = botRuns.filter((run) => CANCELLABLE_RUN_STATUSES.has(run.status));
 
+  const declared = bot.definition.declared_capabilities;
+  const capabilities = new Set([
+    ...declared,
+    ...(effective?.granted_capabilities ?? []),
+    ...(effective?.denied_capabilities ?? []),
+  ]);
+
   return (
     <section
       aria-labelledby={headingId}
       data-bot-id={bot.bot_id}
       data-bot-status={bot.status}
-      style={CARD_STYLE}
+      className="tq-bot-permissions"
     >
-      <header style={HEADER_STYLE}>
-        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "var(--nw-space-sm)" }}>
-          <h3
-            id={headingId}
-            style={{
-              margin: 0,
-              fontFamily: "var(--nw-font-editorial)",
-              fontSize: "var(--nw-size-dispatch-head)",
-              fontWeight: 600,
-              color: "var(--nw-bone)",
-            }}
-          >
-            {bot.definition.display_name}
-          </h3>
-          <span
-            style={{
-              ...CHIP_STYLE,
-              color: bot.status === "active" ? "var(--nw-positive-green)" : "var(--nw-dim)",
-              border:
-                bot.status === "active"
-                  ? "1px solid var(--nw-positive-border)"
-                  : "1px solid var(--nw-hairline)",
-              backgroundColor: "var(--nw-rail-bg)",
-            }}
-          >
-            <span aria-hidden="true">{bot.status === "active" ? "●" : "○"}</span>
-            <span>{bot.status === "active" ? "Active" : "Disabled"}</span>
-          </span>
-          <span
-            style={{
-              ...CHIP_STYLE,
-              color: "var(--nw-amber)",
-              border: "1px solid var(--nw-hairline-amber)",
-              backgroundColor: "var(--nw-panel-bg)",
-            }}
-          >
-            <span aria-hidden="true">⌖</span>
-            <span>{effectiveDestination ?? declaredDestination}</span>
-          </span>
+      <header>
+        <BotAvatar principalId={bot.principal_id} characterId={characterId}
+          displayName={bot.definition.display_name} size={54} />
+        <div>
+          <h3 id={headingId}>{bot.definition.display_name}</h3>
+          {bot.definition.role}
         </div>
-
-        <button
-          type="button"
-          aria-expanded={expanded}
-          aria-controls={detailsId}
-          onClick={onToggleExpanded}
-          style={TOGGLE_BUTTON_STYLE}
-        >
-          {expanded ? "Hide capabilities" : "Inspect capabilities"}
-        </button>
       </header>
+      <div className="tq-permission-row">
+        <span>{bot.status === "active" ? "Active" : "Disabled"}</span>
+        <span>Version {bot.current_version}</span>
+      </div>
+      {!expanded && <p>{effectiveDestination ?? declaredDestination}</p>}
 
-      <p style={{ margin: 0, color: "var(--nw-dim)", fontSize: "var(--nw-size-compact)" }}>
-        {bot.definition.role} · <code>{bot.bot_id}</code> v{bot.current_version} · harness{" "}
-        <code>{bot.definition.harness_id}</code> · model{" "}
-        <code>{bot.definition.model_selection.model_id}</code>
-      </p>
-
-      {expanded ? (
-        <div
-          id={detailsId}
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: "var(--nw-space-md)",
-            paddingTop: "var(--nw-space-sm)",
-            borderTop: "1px solid var(--nw-hairline)",
-          }}
-        >
-          <div>
-            <div style={SECTION_LABEL_STYLE}>Processing destination</div>
-            <p style={{ margin: 0, fontSize: "var(--nw-size-compact)", color: "var(--nw-bone)" }}>
-              Declared default: <strong>{declaredDestination}</strong>
-              {effectiveDestination ? (
-                <>
-                  {" · "}Effective in room: <strong>{effectiveDestination}</strong>
-                </>
-              ) : null}
-              {" · "}Paid APIs disabled in v1
-            </p>
-          </div>
-
-          <div>
-            <div style={SECTION_LABEL_STYLE}>Declared capabilities</div>
-            <ul style={CHIP_LIST_STYLE} aria-label="Declared capabilities">
-              {bot.definition.declared_capabilities.map((capability) => (
-                <li
-                  key={capability}
-                  style={{
-                    ...CHIP_STYLE,
-                    color: "var(--nw-bone)",
-                    border: "1px solid var(--nw-hairline)",
-                    backgroundColor: "var(--nw-rail-bg)",
-                  }}
-                >
-                  {CAPABILITY_LABELS[capability]}
-                </li>
-              ))}
-            </ul>
-          </div>
-
-          <div>
-            <div style={SECTION_LABEL_STYLE}>Effective room permissions</div>
-            {effective ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: "var(--nw-space-xs)" }}>
-                <div style={{ fontSize: "var(--nw-size-note)", color: "var(--nw-dim)" }}>
-                  Room <code>{effective.room_id}</code> · policy{" "}
-                  <code>v{effective.policy_revision}</code> · Personal resource access:{" "}
-                  <strong style={{ color: "var(--nw-bone)" }}>
-                    {effective.personal_resource_access_granted ? "Granted" : "Denied"}
-                  </strong>{" "}
-                  · Private publish:{" "}
-                  <strong style={{ color: "var(--nw-bone)" }}>
-                    {effective.private_publish_permission_granted ? "Granted" : "Denied"}
-                  </strong>
-                </div>
-
-                <div>
-                  <span style={{ fontSize: "var(--nw-size-note)", color: "var(--nw-positive-green)" }}>
-                    Granted in room:
-                  </span>
-                  <ul
-                    style={{ ...CHIP_LIST_STYLE, marginTop: "4px" }}
-                    aria-label="Effective granted capabilities"
-                  >
-                    {effective.granted_capabilities.length > 0 ? (
-                      effective.granted_capabilities.map((capability) => (
-                        <li
-                          key={capability}
-                          style={{
-                            ...CHIP_STYLE,
-                            color: "var(--nw-positive-green)",
-                            border: "1px solid var(--nw-positive-border)",
-                            backgroundColor: "var(--nw-rail-bg)",
-                          }}
-                        >
-                          <span aria-hidden="true">✓</span>
-                          <span>{CAPABILITY_LABELS[capability]}</span>
-                        </li>
-                      ))
-                    ) : (
-                      <li style={{ fontSize: "var(--nw-size-note)", color: "var(--nw-dim)" }}>
-                        None granted
-                      </li>
-                    )}
-                  </ul>
-                </div>
-
-                {effective.denied_capabilities.length > 0 ? (
-                  <div>
-                    <span style={{ fontSize: "var(--nw-size-note)", color: "var(--nw-dissent-red)" }}>
-                      Narrowed / denied in room:
-                    </span>
-                    <ul
-                      style={{ ...CHIP_LIST_STYLE, marginTop: "4px" }}
-                      aria-label="Effective denied capabilities"
-                    >
-                      {effective.denied_capabilities.map((capability) => (
-                        <li
-                          key={capability}
-                          style={{
-                            ...CHIP_STYLE,
-                            color: "var(--nw-dissent-red)",
-                            border: "1px solid var(--nw-dissent-red)",
-                            backgroundColor: "var(--nw-dissent-tint)",
-                          }}
-                        >
-                          <span aria-hidden="true">✕</span>
-                          <span>{CAPABILITY_LABELS[capability]}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ) : null}
-
-                {effective.allowed_tool_ids.length > 0 ? (
-                  <div
-                    style={{
-                      fontSize: "var(--nw-size-note)",
-                      color: "var(--nw-dim)",
-                      overflowWrap: "anywhere",
-                      wordBreak: "break-word",
-                      minWidth: 0,
-                    }}
-                  >
-                    Allowed tools:{" "}
-                    {effective.allowed_tool_ids.map((toolId, index) => (
-                      <span key={toolId}>
-                        {index > 0 ? ", " : ""}
-                        <code style={{ overflowWrap: "anywhere", wordBreak: "break-word" }}>
-                          {toolId}
-                        </code>
-                      </span>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
-            ) : (
-              <p style={{ margin: 0, fontSize: "var(--nw-size-note)", color: "var(--nw-dim)" }}>
-                Room-narrowed permissions unavailable until a room context is selected.
-              </p>
+      <div id={detailsId} hidden={!expanded}>
+        <h4>Processing</h4>
+        <dl>
+          <dt>Default</dt><dd>{declaredDestination}</dd>
+          {effectiveDestination && <><dt>In this room</dt><dd>{effectiveDestination}</dd></>}
+        </dl>
+        <p>Paid APIs disabled in v1</p>
+        <h4 className="tq-permission-row">
+          Room permissions
+          {effective && <span>Policy v{effective.policy_revision}</span>}
+        </h4>
+        {effective ? (
+          <dl>
+            <dt>Personal resources</dt>
+            <dd>{effective.personal_resource_access_granted ? "Granted" : "Denied"}</dd>
+            <dt>Private publishing</dt>
+            <dd>{effective.private_publish_permission_granted ? "Granted" : "Denied"}</dd>
+            {effective.allowed_tool_ids.length > 0 && (
+              <>
+                <dt>Allowed tools</dt>
+                <dd className="tq-allowed-tools">
+                  {effective.allowed_tool_ids.map((toolId) => (
+                    <code key={toolId} style={{ overflowWrap: "anywhere" }}>{toolId}</code>
+                  ))}
+                </dd>
+              </>
             )}
-          </div>
-        </div>
-      ) : null}
+          </dl>
+        ) : <p>Room permissions unavailable. Select a room to check access.</p>}
+
+        <h4>Capabilities</h4>
+        {capabilities.size > 0 ? (
+          <table aria-label="Declared capabilities and room permissions">
+            <thead>
+              <tr><th scope="col">Declared</th><th scope="col">In this room</th></tr>
+            </thead>
+            <tbody>
+              {Array.from(capabilities, (capability) => {
+                const granted = effective?.granted_capabilities.includes(capability);
+                const denied = effective?.denied_capabilities.includes(capability);
+                return (
+                  <tr key={capability}>
+                    <th scope="row">
+                      {CAPABILITY_LABELS[capability]}
+                      {!declared.includes(capability) && " (not declared)"}
+                    </th>
+                    <td>
+                      {granted && <span className="tq-grant"><CheckIcon size={14} /> Granted</span>}
+                      {denied && <span className="tq-denial">Denied</span>}
+                      {!granted && !denied && (effective ? "Unspecified" : "Unavailable")}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        ) : <p>No capabilities declared</p>}
+        <details>
+          <summary>Technical details</summary>
+          <dl>
+            <dt>Bot</dt><dd>{bot.bot_id}</dd>
+            <dt>Harness</dt><dd>{bot.definition.harness_id}</dd>
+            <dt>Model</dt><dd>{bot.definition.model_selection.model_id}</dd>
+            {effective && <><dt>Room</dt><dd>{effective.room_id}</dd></>}
+          </dl>
+        </details>
+      </div>
+      <button type="button" aria-expanded={expanded} aria-controls={detailsId} onClick={onToggleExpanded}>
+        {expanded ? "Hide capabilities" : "Inspect capabilities"}
+      </button>
 
       {cancellableRuns.length > 0 ? (
         <div
@@ -550,6 +390,7 @@ function BotCapabilityBadgeView({
 
 export function BotCapabilityBadge({
   bot,
+  characterId,
   activeRuns = [],
   busyRunIds,
   cancelConflictByRunId,
@@ -578,6 +419,7 @@ export function BotCapabilityBadge({
   return (
     <BotCapabilityBadgeView
       bot={bot}
+      characterId={characterId}
       activeRuns={activeRuns}
       busyRunIds={busyRunIds}
       cancelConflictByRunId={cancelConflictByRunId}

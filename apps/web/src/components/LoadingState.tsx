@@ -79,11 +79,11 @@ export function LoadingState({
       >
         <div className="nw-lede-slug">
           <div className="nw-lede-slug-left">
-            <span className="nw-lede-heading">{eyebrow ?? "THE DESK IS READING…"}</span>
+            <span className="nw-lede-heading">{eyebrow ?? "Loading brief…"}</span>
             <span className="nw-slug-sep" aria-hidden="true">
               ·
             </span>
-            <span className="nw-slug-italic">{detail ?? "convening dispatches"}</span>
+            <span className="nw-slug-italic">{detail ?? "waiting for replies"}</span>
           </div>
           <span className="nw-micro">UTC</span>
         </div>
@@ -94,15 +94,15 @@ export function LoadingState({
         </div>
         <div className="nw-verdict-strip" aria-hidden="true">
           <div className="nw-verdict-cell">
-            <span className="nw-micro">VERDICT</span>
+            <span className="nw-micro">Verdict</span>
             <span className="nw-skeleton-bar nw-skeleton-w-65" />
           </div>
           <div className="nw-verdict-cell">
-            <span className="nw-micro">POSTURE</span>
+            <span className="nw-micro">Posture</span>
             <span className="nw-skeleton-bar nw-skeleton-w-45" />
           </div>
           <div className="nw-verdict-cell">
-            <span className="nw-micro">CONFIDENCE</span>
+            <span className="nw-micro">Confidence</span>
             <span className="nw-skeleton-bar nw-skeleton-w-65" />
           </div>
         </div>
@@ -117,7 +117,7 @@ export function LoadingState({
       data-loading-variant="wire"
     >
       <section className="nw-room-header" aria-label={label ?? "Restoring room"}>
-        <span className="nw-micro">{eyebrow ?? "THE QUESTION"}</span>
+        <span className="nw-micro">{eyebrow ?? "Question"}</span>
         <p className="nw-question-meta">{detail ?? "Restoring your saved room…"}</p>
         <div className="nw-skeleton-stack" aria-hidden="true">
           <span className="nw-skeleton-bar nw-skeleton-bar-lg nw-skeleton-w-80" />
@@ -128,11 +128,11 @@ export function LoadingState({
       <section className="nw-lede-card" aria-label="Loading briefing">
         <div className="nw-lede-slug">
           <div className="nw-lede-slug-left">
-            <span className="nw-lede-heading">THE DESK IS READING…</span>
+            <span className="nw-lede-heading">Loading brief…</span>
             <span className="nw-slug-sep" aria-hidden="true">
               ·
             </span>
-            <span className="nw-slug-italic">awaiting snapshot</span>
+            <span className="nw-slug-italic">restoring your room</span>
           </div>
           <span className="nw-micro">UTC</span>
         </div>
@@ -143,15 +143,15 @@ export function LoadingState({
         </div>
         <div className="nw-verdict-strip" aria-hidden="true">
           <div className="nw-verdict-cell">
-            <span className="nw-micro">VERDICT</span>
+            <span className="nw-micro">Verdict</span>
             <span className="nw-skeleton-bar nw-skeleton-w-65" />
           </div>
           <div className="nw-verdict-cell">
-            <span className="nw-micro">POSTURE</span>
+            <span className="nw-micro">Posture</span>
             <span className="nw-skeleton-bar nw-skeleton-w-45" />
           </div>
           <div className="nw-verdict-cell">
-            <span className="nw-micro">CONFIDENCE</span>
+            <span className="nw-micro">Confidence</span>
             <span className="nw-skeleton-bar nw-skeleton-w-65" />
           </div>
         </div>
@@ -159,7 +159,7 @@ export function LoadingState({
 
       <section className="nw-dispatch-section" aria-label="Loading dispatches">
         <div className="nw-section-head">
-          <h2 className="nw-section-heading">DISPATCHES FILED</h2>
+          <h2 className="nw-section-heading">Specialist replies</h2>
           <span className="nw-micro">loading rail…</span>
         </div>
         <div className="nw-dispatch-stack" aria-hidden="true">

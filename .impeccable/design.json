@@ -1,0 +1,1001 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-29T00:22:11.900069Z",
+  "title": "Design System: TerminalQ",
+  "extensions": {
+    "colorMeta": {
+      "canvas": {
+        "role": "neutral",
+        "displayName": "Canvas",
+        "canonical": "#FFFFFF",
+        "tonalRamp": [
+          "oklch(15% 0.0000 0.0)",
+          "oklch(26% 0.0000 0.0)",
+          "oklch(38% 0.0000 0.0)",
+          "oklch(49% 0.0000 0.0)",
+          "oklch(61% 0.0000 0.0)",
+          "oklch(72% 0.0000 0.0)",
+          "oklch(84% 0.0000 0.0)",
+          "oklch(95% 0.0000 0.0)"
+        ]
+      },
+      "rail-bg": {
+        "role": "neutral",
+        "displayName": "Rail Bg",
+        "canonical": "#F1F4F8",
+        "tonalRamp": [
+          "oklch(15% 0.0014 255.5)",
+          "oklch(26% 0.0031 255.5)",
+          "oklch(38% 0.0050 255.5)",
+          "oklch(49% 0.0062 255.5)",
+          "oklch(61% 0.0059 255.5)",
+          "oklch(72% 0.0042 255.5)",
+          "oklch(84% 0.0025 255.5)",
+          "oklch(95% 0.0007 255.5)"
+        ]
+      },
+      "panel-bg": {
+        "role": "neutral",
+        "displayName": "Panel Bg",
+        "canonical": "#FCFDFF",
+        "tonalRamp": [
+          "oklch(15% 0.0006 264.5)",
+          "oklch(26% 0.0014 264.5)",
+          "oklch(38% 0.0023 264.5)",
+          "oklch(49% 0.0029 264.5)",
+          "oklch(61% 0.0027 264.5)",
+          "oklch(72% 0.0019 264.5)",
+          "oklch(84% 0.0011 264.5)",
+          "oklch(95% 0.0003 264.5)"
+        ]
+      },
+      "card-bg": {
+        "role": "neutral",
+        "displayName": "Card Bg",
+        "canonical": "#FFFFFF",
+        "tonalRamp": [
+          "oklch(15% 0.0000 0.0)",
+          "oklch(26% 0.0000 0.0)",
+          "oklch(38% 0.0000 0.0)",
+          "oklch(49% 0.0000 0.0)",
+          "oklch(61% 0.0000 0.0)",
+          "oklch(72% 0.0000 0.0)",
+          "oklch(84% 0.0000 0.0)",
+          "oklch(95% 0.0000 0.0)"
+        ]
+      },
+      "ask-bg": {
+        "role": "neutral",
+        "displayName": "Ask Bg",
+        "canonical": "#FFFFFF",
+        "tonalRamp": [
+          "oklch(15% 0.0000 0.0)",
+          "oklch(26% 0.0000 0.0)",
+          "oklch(38% 0.0000 0.0)",
+          "oklch(49% 0.0000 0.0)",
+          "oklch(61% 0.0000 0.0)",
+          "oklch(72% 0.0000 0.0)",
+          "oklch(84% 0.0000 0.0)",
+          "oklch(95% 0.0000 0.0)"
+        ]
+      },
+      "input-bg": {
+        "role": "neutral",
+        "displayName": "Input Bg",
+        "canonical": "#FFFFFF",
+        "tonalRamp": [
+          "oklch(15% 0.0000 0.0)",
+          "oklch(26% 0.0000 0.0)",
+          "oklch(38% 0.0000 0.0)",
+          "oklch(49% 0.0000 0.0)",
+          "oklch(61% 0.0000 0.0)",
+          "oklch(72% 0.0000 0.0)",
+          "oklch(84% 0.0000 0.0)",
+          "oklch(95% 0.0000 0.0)"
+        ]
+      },
+      "hover-bg": {
+        "role": "neutral",
+        "displayName": "Hover Bg",
+        "canonical": "#EDF2FA",
+        "tonalRamp": [
+          "oklch(15% 0.0026 259.8)",
+          "oklch(26% 0.0060 259.8)",
+          "oklch(38% 0.0096 259.8)",
+          "oklch(49% 0.0120 259.8)",
+          "oklch(61% 0.0113 259.8)",
+          "oklch(72% 0.0080 259.8)",
+          "oklch(84% 0.0048 259.8)",
+          "oklch(95% 0.0014 259.8)"
+        ]
+      },
+      "agent-hover-bg": {
+        "role": "neutral",
+        "displayName": "Agent Hover Bg",
+        "canonical": "#E6EDF7",
+        "tonalRamp": [
+          "oklch(15% 0.0034 257.2)",
+          "oklch(26% 0.0077 257.2)",
+          "oklch(38% 0.0124 257.2)",
+          "oklch(49% 0.0154 257.2)",
+          "oklch(61% 0.0145 257.2)",
+          "oklch(72% 0.0103 257.2)",
+          "oklch(84% 0.0062 257.2)",
+          "oklch(95% 0.0019 257.2)"
+        ]
+      },
+      "agent-selected-bg": {
+        "role": "primary",
+        "displayName": "Agent Selected Bg",
+        "canonical": "#DEE8FA",
+        "tonalRamp": [
+          "oklch(15% 0.0059 262.3)",
+          "oklch(26% 0.0134 262.3)",
+          "oklch(38% 0.0214 262.3)",
+          "oklch(49% 0.0267 262.3)",
+          "oklch(61% 0.0251 262.3)",
+          "oklch(72% 0.0179 262.3)",
+          "oklch(84% 0.0107 262.3)",
+          "oklch(95% 0.0032 262.3)"
+        ]
+      },
+      "mark-bg": {
+        "role": "neutral",
+        "displayName": "Mark Bg",
+        "canonical": "#E7ECF4",
+        "tonalRamp": [
+          "oklch(15% 0.0027 259.8)",
+          "oklch(26% 0.0060 259.8)",
+          "oklch(38% 0.0096 259.8)",
+          "oklch(49% 0.0121 259.8)",
+          "oklch(61% 0.0113 259.8)",
+          "oklch(72% 0.0081 259.8)",
+          "oklch(84% 0.0048 259.8)",
+          "oklch(95% 0.0014 259.8)"
+        ]
+      },
+      "skeleton-fill": {
+        "role": "neutral",
+        "displayName": "Skeleton Fill",
+        "canonical": "#E6EBF2",
+        "tonalRamp": [
+          "oklch(15% 0.0024 256.7)",
+          "oklch(26% 0.0054 256.7)",
+          "oklch(38% 0.0087 256.7)",
+          "oklch(49% 0.0109 256.7)",
+          "oklch(61% 0.0102 256.7)",
+          "oklch(72% 0.0073 256.7)",
+          "oklch(84% 0.0043 256.7)",
+          "oklch(95% 0.0013 256.7)"
+        ]
+      },
+      "skeleton-stroke": {
+        "role": "neutral",
+        "displayName": "Skeleton Stroke",
+        "canonical": "#CBD5E0",
+        "tonalRamp": [
+          "oklch(15% 0.0041 250.6)",
+          "oklch(26% 0.0094 250.6)",
+          "oklch(38% 0.0150 250.6)",
+          "oklch(49% 0.0187 250.6)",
+          "oklch(61% 0.0176 250.6)",
+          "oklch(72% 0.0125 250.6)",
+          "oklch(84% 0.0075 250.6)",
+          "oklch(95% 0.0022 250.6)"
+        ]
+      },
+      "masthead": {
+        "role": "neutral",
+        "displayName": "Masthead",
+        "canonical": "#FFFFFF",
+        "tonalRamp": [
+          "oklch(15% 0.0000 0.0)",
+          "oklch(26% 0.0000 0.0)",
+          "oklch(38% 0.0000 0.0)",
+          "oklch(49% 0.0000 0.0)",
+          "oklch(61% 0.0000 0.0)",
+          "oklch(72% 0.0000 0.0)",
+          "oklch(84% 0.0000 0.0)",
+          "oklch(95% 0.0000 0.0)"
+        ]
+      },
+      "masthead-ink": {
+        "role": "neutral",
+        "displayName": "Masthead Ink",
+        "canonical": "#192941",
+        "tonalRamp": [
+          "oklch(15% 0.0109 258.3)",
+          "oklch(26% 0.0248 258.3)",
+          "oklch(38% 0.0397 258.3)",
+          "oklch(49% 0.0496 258.3)",
+          "oklch(61% 0.0466 258.3)",
+          "oklch(72% 0.0332 258.3)",
+          "oklch(84% 0.0198 258.3)",
+          "oklch(95% 0.0060 258.3)"
+        ]
+      },
+      "mast-rule": {
+        "role": "neutral",
+        "displayName": "Mast Rule",
+        "canonical": "#DFE5EC",
+        "tonalRamp": [
+          "oklch(15% 0.0025 252.1)",
+          "oklch(26% 0.0058 252.1)",
+          "oklch(38% 0.0092 252.1)",
+          "oklch(49% 0.0115 252.1)",
+          "oklch(61% 0.0108 252.1)",
+          "oklch(72% 0.0077 252.1)",
+          "oklch(84% 0.0046 252.1)",
+          "oklch(95% 0.0014 252.1)"
+        ]
+      },
+      "mast-ink-dim": {
+        "role": "neutral",
+        "displayName": "Mast Ink Dim",
+        "canonical": "#52657B",
+        "tonalRamp": [
+          "oklch(15% 0.0093 252.4)",
+          "oklch(26% 0.0211 252.4)",
+          "oklch(38% 0.0337 252.4)",
+          "oklch(49% 0.0422 252.4)",
+          "oklch(61% 0.0396 252.4)",
+          "oklch(72% 0.0283 252.4)",
+          "oklch(84% 0.0169 252.4)",
+          "oklch(95% 0.0051 252.4)"
+        ]
+      },
+      "mast-badge-rule": {
+        "role": "neutral",
+        "displayName": "Mast Badge Rule",
+        "canonical": "#BDCCE0",
+        "tonalRamp": [
+          "oklch(15% 0.0071 255.6)",
+          "oklch(26% 0.0162 255.6)",
+          "oklch(38% 0.0259 255.6)",
+          "oklch(49% 0.0324 255.6)",
+          "oklch(61% 0.0305 255.6)",
+          "oklch(72% 0.0217 255.6)",
+          "oklch(84% 0.0130 255.6)",
+          "oklch(95% 0.0039 255.6)"
+        ]
+      },
+      "mast-ink-soft": {
+        "role": "neutral",
+        "displayName": "Mast Ink Soft",
+        "canonical": "#2D3E53",
+        "tonalRamp": [
+          "oklch(15% 0.0094 254.1)",
+          "oklch(26% 0.0214 254.1)",
+          "oklch(38% 0.0343 254.1)",
+          "oklch(49% 0.0428 254.1)",
+          "oklch(61% 0.0402 254.1)",
+          "oklch(72% 0.0287 254.1)",
+          "oklch(84% 0.0171 254.1)",
+          "oklch(95% 0.0051 254.1)"
+        ]
+      },
+      "mast-privacy-bg": {
+        "role": "neutral",
+        "displayName": "Mast Privacy Bg",
+        "canonical": "#EDF2FA",
+        "tonalRamp": [
+          "oklch(15% 0.0026 259.8)",
+          "oklch(26% 0.0060 259.8)",
+          "oklch(38% 0.0096 259.8)",
+          "oklch(49% 0.0120 259.8)",
+          "oklch(61% 0.0113 259.8)",
+          "oklch(72% 0.0080 259.8)",
+          "oklch(84% 0.0048 259.8)",
+          "oklch(95% 0.0014 259.8)"
+        ]
+      },
+      "accent": {
+        "role": "primary",
+        "displayName": "Accent",
+        "canonical": "#2851AA",
+        "tonalRamp": [
+          "oklch(15% 0.0331 263.1)",
+          "oklch(26% 0.0752 263.1)",
+          "oklch(38% 0.1204 263.1)",
+          "oklch(49% 0.1505 263.1)",
+          "oklch(61% 0.1414 263.1)",
+          "oklch(72% 0.1008 263.1)",
+          "oklch(84% 0.0602 263.1)",
+          "oklch(95% 0.0181 263.1)"
+        ]
+      },
+      "profile-bg": {
+        "role": "neutral",
+        "displayName": "Profile Bg",
+        "canonical": "#F8FAFD",
+        "tonalRamp": [
+          "oklch(15% 0.0010 258.3)",
+          "oklch(26% 0.0023 258.3)",
+          "oklch(38% 0.0036 258.3)",
+          "oklch(49% 0.0045 258.3)",
+          "oklch(61% 0.0043 258.3)",
+          "oklch(72% 0.0030 258.3)",
+          "oklch(84% 0.0018 258.3)",
+          "oklch(95% 0.0005 258.3)"
+        ]
+      },
+      "accent-hover": {
+        "role": "primary",
+        "displayName": "Accent Hover",
+        "canonical": "#1B408D",
+        "tonalRamp": [
+          "oklch(15% 0.0297 262.6)",
+          "oklch(26% 0.0675 262.6)",
+          "oklch(38% 0.1081 262.6)",
+          "oklch(49% 0.1351 262.6)",
+          "oklch(61% 0.1270 262.6)",
+          "oklch(72% 0.0905 262.6)",
+          "oklch(84% 0.0540 262.6)",
+          "oklch(95% 0.0162 262.6)"
+        ]
+      },
+      "accent-dim": {
+        "role": "primary",
+        "displayName": "Accent Dim",
+        "canonical": "#345591",
+        "tonalRamp": [
+          "oklch(15% 0.0233 261.4)",
+          "oklch(26% 0.0529 261.4)",
+          "oklch(38% 0.0846 261.4)",
+          "oklch(49% 0.1058 261.4)",
+          "oklch(61% 0.0994 261.4)",
+          "oklch(72% 0.0709 261.4)",
+          "oklch(84% 0.0423 261.4)",
+          "oklch(95% 0.0127 261.4)"
+        ]
+      },
+      "accent-tint": {
+        "role": "primary",
+        "displayName": "Accent Tint",
+        "canonical": "#EDF2FA",
+        "tonalRamp": [
+          "oklch(15% 0.0026 259.8)",
+          "oklch(26% 0.0060 259.8)",
+          "oklch(38% 0.0096 259.8)",
+          "oklch(49% 0.0120 259.8)",
+          "oklch(61% 0.0113 259.8)",
+          "oklch(72% 0.0080 259.8)",
+          "oklch(84% 0.0048 259.8)",
+          "oklch(95% 0.0014 259.8)"
+        ]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Ink",
+        "canonical": "#192941",
+        "tonalRamp": [
+          "oklch(15% 0.0109 258.3)",
+          "oklch(26% 0.0248 258.3)",
+          "oklch(38% 0.0397 258.3)",
+          "oklch(49% 0.0496 258.3)",
+          "oklch(61% 0.0466 258.3)",
+          "oklch(72% 0.0332 258.3)",
+          "oklch(84% 0.0198 258.3)",
+          "oklch(95% 0.0060 258.3)"
+        ]
+      },
+      "copy": {
+        "role": "neutral",
+        "displayName": "Copy",
+        "canonical": "#2D3E53",
+        "tonalRamp": [
+          "oklch(15% 0.0094 254.1)",
+          "oklch(26% 0.0214 254.1)",
+          "oklch(38% 0.0343 254.1)",
+          "oklch(49% 0.0428 254.1)",
+          "oklch(61% 0.0402 254.1)",
+          "oklch(72% 0.0287 254.1)",
+          "oklch(84% 0.0171 254.1)",
+          "oklch(95% 0.0051 254.1)"
+        ]
+      },
+      "dim": {
+        "role": "neutral",
+        "displayName": "Dim",
+        "canonical": "#506177",
+        "tonalRamp": [
+          "oklch(15% 0.0091 255.0)",
+          "oklch(26% 0.0206 255.0)",
+          "oklch(38% 0.0330 255.0)",
+          "oklch(49% 0.0412 255.0)",
+          "oklch(61% 0.0387 255.0)",
+          "oklch(72% 0.0276 255.0)",
+          "oklch(84% 0.0165 255.0)",
+          "oklch(95% 0.0049 255.0)"
+        ]
+      },
+      "micro": {
+        "role": "neutral",
+        "displayName": "Micro",
+        "canonical": "#52657B",
+        "tonalRamp": [
+          "oklch(15% 0.0093 252.4)",
+          "oklch(26% 0.0211 252.4)",
+          "oklch(38% 0.0337 252.4)",
+          "oklch(49% 0.0422 252.4)",
+          "oklch(61% 0.0396 252.4)",
+          "oklch(72% 0.0283 252.4)",
+          "oklch(84% 0.0169 252.4)",
+          "oklch(95% 0.0051 252.4)"
+        ]
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "Muted",
+        "canonical": "#506177",
+        "tonalRamp": [
+          "oklch(15% 0.0091 255.0)",
+          "oklch(26% 0.0206 255.0)",
+          "oklch(38% 0.0330 255.0)",
+          "oklch(49% 0.0412 255.0)",
+          "oklch(61% 0.0387 255.0)",
+          "oklch(72% 0.0276 255.0)",
+          "oklch(84% 0.0165 255.0)",
+          "oklch(95% 0.0049 255.0)"
+        ]
+      },
+      "dim-strong": {
+        "role": "neutral",
+        "displayName": "Dim Strong",
+        "canonical": "#344762",
+        "tonalRamp": [
+          "oklch(15% 0.0114 257.2)",
+          "oklch(26% 0.0260 257.2)",
+          "oklch(38% 0.0416 257.2)",
+          "oklch(49% 0.0520 257.2)",
+          "oklch(61% 0.0489 257.2)",
+          "oklch(72% 0.0349 257.2)",
+          "oklch(84% 0.0208 257.2)",
+          "oklch(95% 0.0062 257.2)"
+        ]
+      },
+      "placeholder": {
+        "role": "neutral",
+        "displayName": "Placeholder",
+        "canonical": "#5A6B80",
+        "tonalRamp": [
+          "oklch(15% 0.0086 253.9)",
+          "oklch(26% 0.0196 253.9)",
+          "oklch(38% 0.0313 253.9)",
+          "oklch(49% 0.0391 253.9)",
+          "oklch(61% 0.0368 253.9)",
+          "oklch(72% 0.0262 253.9)",
+          "oklch(84% 0.0157 253.9)",
+          "oklch(95% 0.0047 253.9)"
+        ]
+      },
+      "hairline": {
+        "role": "neutral",
+        "displayName": "Hairline",
+        "canonical": "#DFE5EC",
+        "tonalRamp": [
+          "oklch(15% 0.0025 252.1)",
+          "oklch(26% 0.0058 252.1)",
+          "oklch(38% 0.0092 252.1)",
+          "oklch(49% 0.0115 252.1)",
+          "oklch(61% 0.0108 252.1)",
+          "oklch(72% 0.0077 252.1)",
+          "oklch(84% 0.0046 252.1)",
+          "oklch(95% 0.0014 252.1)"
+        ]
+      },
+      "hairline-subtle": {
+        "role": "neutral",
+        "displayName": "Hairline Subtle",
+        "canonical": "#E8EDF3",
+        "tonalRamp": [
+          "oklch(15% 0.0021 252.8)",
+          "oklch(26% 0.0049 252.8)",
+          "oklch(38% 0.0078 252.8)",
+          "oklch(49% 0.0097 252.8)",
+          "oklch(61% 0.0091 252.8)",
+          "oklch(72% 0.0065 252.8)",
+          "oklch(84% 0.0039 252.8)",
+          "oklch(95% 0.0012 252.8)"
+        ]
+      },
+      "hairline-accent": {
+        "role": "neutral",
+        "displayName": "Hairline Accent",
+        "canonical": "#A5BBE3",
+        "tonalRamp": [
+          "oklch(15% 0.0137 262.3)",
+          "oklch(26% 0.0311 262.3)",
+          "oklch(38% 0.0497 262.3)",
+          "oklch(49% 0.0621 262.3)",
+          "oklch(61% 0.0584 262.3)",
+          "oklch(72% 0.0416 262.3)",
+          "oklch(84% 0.0248 262.3)",
+          "oklch(95% 0.0075 262.3)"
+        ]
+      },
+      "field-edge": {
+        "role": "neutral",
+        "displayName": "Field Edge",
+        "canonical": "#788CA3",
+        "tonalRamp": [
+          "oklch(15% 0.0092 252.1)",
+          "oklch(26% 0.0209 252.1)",
+          "oklch(38% 0.0334 252.1)",
+          "oklch(49% 0.0417 252.1)",
+          "oklch(61% 0.0392 252.1)",
+          "oklch(72% 0.0280 252.1)",
+          "oklch(84% 0.0167 252.1)",
+          "oklch(95% 0.0050 252.1)"
+        ]
+      },
+      "system-blue": {
+        "role": "primary",
+        "displayName": "System Blue",
+        "canonical": "#2851AA",
+        "tonalRamp": [
+          "oklch(15% 0.0331 263.1)",
+          "oklch(26% 0.0752 263.1)",
+          "oklch(38% 0.1204 263.1)",
+          "oklch(49% 0.1505 263.1)",
+          "oklch(61% 0.1414 263.1)",
+          "oklch(72% 0.1008 263.1)",
+          "oklch(84% 0.0602 263.1)",
+          "oklch(95% 0.0181 263.1)"
+        ]
+      },
+      "system-blue-border": {
+        "role": "primary",
+        "displayName": "System Blue Border",
+        "canonical": "#839FCE",
+        "tonalRamp": [
+          "oklch(15% 0.0168 260.6)",
+          "oklch(26% 0.0381 260.6)",
+          "oklch(38% 0.0610 260.6)",
+          "oklch(49% 0.0763 260.6)",
+          "oklch(61% 0.0717 260.6)",
+          "oklch(72% 0.0511 260.6)",
+          "oklch(84% 0.0305 260.6)",
+          "oklch(95% 0.0092 260.6)"
+        ]
+      },
+      "blue-card-bg": {
+        "role": "neutral",
+        "displayName": "Blue Card Bg",
+        "canonical": "#F5F8FF",
+        "tonalRamp": [
+          "oklch(15% 0.0022 267.4)",
+          "oklch(26% 0.0049 267.4)",
+          "oklch(38% 0.0079 267.4)",
+          "oklch(49% 0.0099 267.4)",
+          "oklch(61% 0.0093 267.4)",
+          "oklch(72% 0.0066 267.4)",
+          "oklch(84% 0.0039 267.4)",
+          "oklch(95% 0.0012 267.4)"
+        ]
+      },
+      "positive-green": {
+        "role": "status",
+        "displayName": "Positive Green",
+        "canonical": "#146A51",
+        "tonalRamp": [
+          "oklch(15% 0.0194 168.1)",
+          "oklch(26% 0.0440 168.1)",
+          "oklch(38% 0.0705 168.1)",
+          "oklch(49% 0.0881 168.1)",
+          "oklch(61% 0.0828 168.1)",
+          "oklch(72% 0.0590 168.1)",
+          "oklch(84% 0.0352 168.1)",
+          "oklch(95% 0.0106 168.1)"
+        ]
+      },
+      "positive-green-hover": {
+        "role": "status",
+        "displayName": "Positive Green Hover",
+        "canonical": "#0F573F",
+        "tonalRamp": [
+          "oklch(15% 0.0174 165.2)",
+          "oklch(26% 0.0396 165.2)",
+          "oklch(38% 0.0634 165.2)",
+          "oklch(49% 0.0792 165.2)",
+          "oklch(61% 0.0744 165.2)",
+          "oklch(72% 0.0531 165.2)",
+          "oklch(84% 0.0317 165.2)",
+          "oklch(95% 0.0095 165.2)"
+        ]
+      },
+      "positive-border": {
+        "role": "status",
+        "displayName": "Positive Border",
+        "canonical": "#80B4A2",
+        "tonalRamp": [
+          "oklch(15% 0.0134 171.1)",
+          "oklch(26% 0.0305 171.1)",
+          "oklch(38% 0.0487 171.1)",
+          "oklch(49% 0.0609 171.1)",
+          "oklch(61% 0.0572 171.1)",
+          "oklch(72% 0.0408 171.1)",
+          "oklch(84% 0.0244 171.1)",
+          "oklch(95% 0.0073 171.1)"
+        ]
+      },
+      "green-card-bg": {
+        "role": "status",
+        "displayName": "Green Card Bg",
+        "canonical": "#EBF7F1",
+        "tonalRamp": [
+          "oklch(15% 0.0033 164.7)",
+          "oklch(26% 0.0075 164.7)",
+          "oklch(38% 0.0119 164.7)",
+          "oklch(49% 0.0149 164.7)",
+          "oklch(61% 0.0140 164.7)",
+          "oklch(72% 0.0100 164.7)",
+          "oklch(84% 0.0060 164.7)",
+          "oklch(95% 0.0018 164.7)"
+        ]
+      },
+      "action-ink": {
+        "role": "neutral",
+        "displayName": "Action Ink",
+        "canonical": "#FFFFFF",
+        "tonalRamp": [
+          "oklch(15% 0.0000 0.0)",
+          "oklch(26% 0.0000 0.0)",
+          "oklch(38% 0.0000 0.0)",
+          "oklch(49% 0.0000 0.0)",
+          "oklch(61% 0.0000 0.0)",
+          "oklch(72% 0.0000 0.0)",
+          "oklch(84% 0.0000 0.0)",
+          "oklch(95% 0.0000 0.0)"
+        ]
+      },
+      "dissent-red": {
+        "role": "status",
+        "displayName": "Dissent Red",
+        "canonical": "#9E383B",
+        "tonalRamp": [
+          "oklch(15% 0.0299 22.0)",
+          "oklch(26% 0.0679 22.0)",
+          "oklch(38% 0.1087 22.0)",
+          "oklch(49% 0.1358 22.0)",
+          "oklch(61% 0.1277 22.0)",
+          "oklch(72% 0.0910 22.0)",
+          "oklch(84% 0.0543 22.0)",
+          "oklch(95% 0.0163 22.0)"
+        ]
+      },
+      "dissent-ink": {
+        "role": "status",
+        "displayName": "Dissent Ink",
+        "canonical": "#733034",
+        "tonalRamp": [
+          "oklch(15% 0.0208 18.7)",
+          "oklch(26% 0.0473 18.7)",
+          "oklch(38% 0.0757 18.7)",
+          "oklch(49% 0.0947 18.7)",
+          "oklch(61% 0.0890 18.7)",
+          "oklch(72% 0.0634 18.7)",
+          "oklch(84% 0.0379 18.7)",
+          "oklch(95% 0.0114 18.7)"
+        ]
+      },
+      "dissent-detent-ink": {
+        "role": "status",
+        "displayName": "Dissent Detent Ink",
+        "canonical": "#FFFFFF",
+        "tonalRamp": [
+          "oklch(15% 0.0000 0.0)",
+          "oklch(26% 0.0000 0.0)",
+          "oklch(38% 0.0000 0.0)",
+          "oklch(49% 0.0000 0.0)",
+          "oklch(61% 0.0000 0.0)",
+          "oklch(72% 0.0000 0.0)",
+          "oklch(84% 0.0000 0.0)",
+          "oklch(95% 0.0000 0.0)"
+        ]
+      },
+      "dissent-tint": {
+        "role": "status",
+        "displayName": "Dissent Tint",
+        "canonical": "#FFF5F3",
+        "tonalRamp": [
+          "oklch(15% 0.0024 31.1)",
+          "oklch(26% 0.0056 31.1)",
+          "oklch(38% 0.0089 31.1)",
+          "oklch(49% 0.0111 31.1)",
+          "oklch(61% 0.0104 31.1)",
+          "oklch(72% 0.0074 31.1)",
+          "oklch(84% 0.0044 31.1)",
+          "oklch(95% 0.0013 31.1)"
+        ]
+      },
+      "dissent-card-tint": {
+        "role": "status",
+        "displayName": "Dissent Card Tint",
+        "canonical": "#FFF5F3",
+        "tonalRamp": [
+          "oklch(15% 0.0024 31.1)",
+          "oklch(26% 0.0056 31.1)",
+          "oklch(38% 0.0089 31.1)",
+          "oklch(49% 0.0111 31.1)",
+          "oklch(61% 0.0104 31.1)",
+          "oklch(72% 0.0074 31.1)",
+          "oklch(84% 0.0044 31.1)",
+          "oklch(95% 0.0013 31.1)"
+        ]
+      },
+      "dissent-card-hover": {
+        "role": "status",
+        "displayName": "Dissent Card Hover",
+        "canonical": "#FFEEEB",
+        "tonalRamp": [
+          "oklch(15% 0.0042 29.5)",
+          "oklch(26% 0.0095 29.5)",
+          "oklch(38% 0.0152 29.5)",
+          "oklch(49% 0.0189 29.5)",
+          "oklch(61% 0.0178 29.5)",
+          "oklch(72% 0.0127 29.5)",
+          "oklch(84% 0.0076 29.5)",
+          "oklch(95% 0.0023 29.5)"
+        ]
+      },
+      "dissent-border": {
+        "role": "status",
+        "displayName": "Dissent Border",
+        "canonical": "#C68382",
+        "tonalRamp": [
+          "oklch(15% 0.0183 20.4)",
+          "oklch(26% 0.0416 20.4)",
+          "oklch(38% 0.0666 20.4)",
+          "oklch(49% 0.0832 20.4)",
+          "oklch(61% 0.0782 20.4)",
+          "oklch(72% 0.0558 20.4)",
+          "oklch(84% 0.0333 20.4)",
+          "oklch(95% 0.0100 20.4)"
+        ]
+      },
+      "dissent-flag-border": {
+        "role": "status",
+        "displayName": "Dissent Flag Border",
+        "canonical": "#C68382",
+        "tonalRamp": [
+          "oklch(15% 0.0183 20.4)",
+          "oklch(26% 0.0416 20.4)",
+          "oklch(38% 0.0666 20.4)",
+          "oklch(49% 0.0832 20.4)",
+          "oklch(61% 0.0782 20.4)",
+          "oklch(72% 0.0558 20.4)",
+          "oklch(84% 0.0333 20.4)",
+          "oklch(95% 0.0100 20.4)"
+        ]
+      },
+      "red-card-bg": {
+        "role": "status",
+        "displayName": "Red Card Bg",
+        "canonical": "#FFF5F3",
+        "tonalRamp": [
+          "oklch(15% 0.0024 31.1)",
+          "oklch(26% 0.0056 31.1)",
+          "oklch(38% 0.0089 31.1)",
+          "oklch(49% 0.0111 31.1)",
+          "oklch(61% 0.0104 31.1)",
+          "oklch(72% 0.0074 31.1)",
+          "oklch(84% 0.0044 31.1)",
+          "oklch(95% 0.0013 31.1)"
+        ]
+      },
+      "watching": {
+        "role": "neutral",
+        "displayName": "Watching",
+        "canonical": "#52657B",
+        "tonalRamp": [
+          "oklch(15% 0.0093 252.4)",
+          "oklch(26% 0.0211 252.4)",
+          "oklch(38% 0.0337 252.4)",
+          "oklch(49% 0.0422 252.4)",
+          "oklch(61% 0.0396 252.4)",
+          "oklch(72% 0.0283 252.4)",
+          "oklch(84% 0.0169 252.4)",
+          "oklch(95% 0.0051 252.4)"
+        ]
+      },
+      "scroll-thumb": {
+        "role": "neutral",
+        "displayName": "Scroll Thumb",
+        "canonical": "#7F90A3",
+        "tonalRamp": [
+          "oklch(15% 0.0076 251.3)",
+          "oklch(26% 0.0173 251.3)",
+          "oklch(38% 0.0277 251.3)",
+          "oklch(49% 0.0346 251.3)",
+          "oklch(61% 0.0325 251.3)",
+          "oklch(72% 0.0232 251.3)",
+          "oklch(84% 0.0138 251.3)",
+          "oklch(95% 0.0042 251.3)"
+        ]
+      },
+      "scrim": {
+        "role": "neutral",
+        "displayName": "Scrim",
+        "canonical": "rgba(25, 41, 65, 0.38)",
+        "tonalRamp": [
+          "oklch(15% 0.0109 258.3)",
+          "oklch(26% 0.0248 258.3)",
+          "oklch(38% 0.0397 258.3)",
+          "oklch(49% 0.0496 258.3)",
+          "oklch(61% 0.0466 258.3)",
+          "oklch(72% 0.0332 258.3)",
+          "oklch(84% 0.0198 258.3)",
+          "oklch(95% 0.0060 258.3)"
+        ]
+      },
+      "toast-bg": {
+        "role": "neutral",
+        "displayName": "Toast Bg",
+        "canonical": "#FFFFFF",
+        "tonalRamp": [
+          "oklch(15% 0.0000 0.0)",
+          "oklch(26% 0.0000 0.0)",
+          "oklch(38% 0.0000 0.0)",
+          "oklch(49% 0.0000 0.0)",
+          "oklch(61% 0.0000 0.0)",
+          "oklch(72% 0.0000 0.0)",
+          "oklch(84% 0.0000 0.0)",
+          "oklch(95% 0.0000 0.0)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "lede": {
+        "displayName": "Lede",
+        "purpose": "Brief headline"
+      },
+      "question": {
+        "displayName": "Question",
+        "purpose": "Room question"
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Analysis and specialist replies"
+      },
+      "ui-base": {
+        "displayName": "Ui Base",
+        "purpose": "Room text"
+      },
+      "note": {
+        "displayName": "Note",
+        "purpose": "Tabs and roles"
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Times and references"
+      },
+      "query": {
+        "displayName": "Query",
+        "purpose": "Exact query text"
+      }
+    },
+    "shadows": [],
+    "motion": [
+      {
+        "name": "control",
+        "value": "120ms ease",
+        "purpose": "Room control feedback"
+      },
+      {
+        "name": "reading",
+        "value": "1200ms ease-in-out infinite",
+        "purpose": "Reading status pulse"
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "desk-gutters",
+        "value": "1340px"
+      },
+      {
+        "name": "narrow-rails",
+        "value": "1120px"
+      },
+      {
+        "name": "single-pane",
+        "value": "880px"
+      },
+      {
+        "name": "room-menu",
+        "value": "768px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Button Primary",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Run the current search.",
+      "html": "<button type=\"button\" class=\"ds-button-primary\">Search room</button>",
+      "css": ".ds-button-primary{min-height:36px;cursor:pointer;border-radius:8px;padding:4px 10px;font:13px var(--nw-font-ui, \"Lato\", system-ui, -apple-system, \"Segoe UI\", sans-serif);border:1px solid var(--nw-accent, #2851AA);color:var(--nw-action-ink, #FFFFFF);background:var(--nw-accent, #2851AA)}.ds-button-primary:hover:enabled,.ds-button-primary:active:enabled{background:var(--nw-accent-dim, #345591)}.ds-button-primary:focus-visible{outline:2px solid var(--nw-accent, #2851AA);outline-offset:2px}.ds-button-primary:disabled{opacity:.55;cursor:not-allowed}"
+    },
+    {
+      "name": "Button Secondary",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Reset the search filters.",
+      "html": "<button type=\"button\" class=\"ds-button-secondary\">Clear filters</button>",
+      "css": ".ds-button-secondary{min-height:36px;cursor:pointer;border-radius:8px;padding:4px 10px;font:13px var(--nw-font-ui, \"Lato\", system-ui, -apple-system, \"Segoe UI\", sans-serif);border:1px solid var(--nw-hairline-accent, #A5BBE3);color:var(--nw-accent, #2851AA);background:transparent}.ds-button-secondary:hover:enabled,.ds-button-secondary:active:enabled{background:var(--nw-hover-bg, #EDF2FA)}.ds-button-secondary:focus-visible{outline:2px solid var(--nw-accent, #2851AA);outline-offset:2px}.ds-button-secondary:disabled{opacity:.55;cursor:not-allowed}"
+    },
+    {
+      "name": "Button Danger",
+      "kind": "button",
+      "refersTo": "button-danger",
+      "description": "Name the scope of removal.",
+      "html": "<button type=\"button\" class=\"ds-button-danger\">Unpin from room</button>",
+      "css": ".ds-button-danger{min-height:36px;cursor:pointer;border-radius:8px;padding:4px 10px;font:13px var(--nw-font-ui, \"Lato\", system-ui, -apple-system, \"Segoe UI\", sans-serif);border:1px solid var(--nw-dissent-red, #9E383B);color:var(--nw-dissent-red, #9E383B);background:transparent}.ds-button-danger:hover:enabled,.ds-button-danger:active:enabled{background:var(--nw-hover-bg, #EDF2FA)}.ds-button-danger:focus-visible{outline:2px solid var(--nw-accent, #2851AA);outline-offset:2px}.ds-button-danger:disabled{opacity:.55;cursor:not-allowed}"
+    },
+    {
+      "name": "Room Selected",
+      "kind": "nav",
+      "refersTo": "room-selected",
+      "description": "Mark the current room.",
+      "html": "<button type=\"button\" class=\"ds-room-selected\" aria-current=\"page\">Night Wire</button>",
+      "css": ".ds-room-selected{min-height:36px;cursor:pointer;border-radius:8px;padding:10px 8px;font:700 14px var(--nw-font-ui, \"Lato\", system-ui, -apple-system, \"Segoe UI\", sans-serif);text-align:left;width:100%;border:0;color:var(--nw-accent, #2851AA);background:var(--nw-agent-selected-bg, #DEE8FA)}.ds-room-selected:hover:enabled,.ds-room-selected:active:enabled{background:var(--nw-agent-selected-bg, #DEE8FA)}.ds-room-selected:focus-visible{outline:2px solid var(--nw-accent, #2851AA);outline-offset:2px}.ds-room-selected:disabled{opacity:.55;cursor:not-allowed}"
+    },
+    {
+      "name": "Desk composer",
+      "kind": "input",
+      "refersTo": "ask",
+      "description": "Keep Send beside the draft.",
+      "html": "<div class=\"ds-ask\"><input class=\"ds-input\" aria-label=\"Ask the desk\" placeholder=\"Ask the desk…\"><button class=\"ds-send\" type=\"button\" aria-label=\"Send\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\" stroke-linecap=\"round\" aria-hidden=\"true\"><path d=\"M13.5 2.5L7.25 8.75M13.5 2.5L9.5 13.5L7.25 8.75L2.5 6.5L13.5 2.5Z\"/></svg></button></div>",
+      "css": ".ds-ask{display:flex;align-items:center;gap:14px;border:1px solid var(--nw-field-edge, #788CA3);background:var(--nw-input-bg, #FFFFFF);border-radius:12px;padding:8px 10px 8px 15px}.ds-input{min-width:0;flex:1;color:var(--nw-ink, #192941);font:16px var(--nw-font-ui, \"Lato\", system-ui, -apple-system, \"Segoe UI\", sans-serif);background:transparent;border:0;padding:0;min-height:36px}.ds-input::placeholder{color:var(--nw-placeholder, #5A6B80)}.ds-ask:has(.ds-input:focus){outline:2px solid var(--nw-accent, #2851AA);border-color:var(--nw-accent, #2851AA)}.ds-input:focus{outline:none}.ds-send{display:grid;place-items:center;width:36px;height:36px;border:none;border-radius:8px;color:var(--nw-action-ink, #FFFFFF);background:var(--nw-accent, #2851AA);cursor:pointer}.ds-send:hover,.ds-send:active{background:var(--nw-accent-dim, #345591)}.ds-send:focus-visible{outline:2px solid var(--nw-accent, #2851AA);outline-offset:2px}"
+    },
+    {
+      "name": "Source reference",
+      "kind": "chip",
+      "refersTo": "source",
+      "description": "Open the cited source.",
+      "html": "<button class=\"ds-toggle\" type=\"button\" aria-expanded=\"false\">LOCAL · POSITIONS<svg width=\"12\" height=\"12\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\" stroke-linecap=\"round\" aria-hidden=\"true\"><path d=\"M3.5 6L8 10.5L12.5 6\"/></svg></button>",
+      "css": ".ds-toggle{display:inline-flex;align-items:center;gap:5px;background:transparent;border:0;border-radius:4px;padding:0;min-height:36px;color:var(--nw-accent, #2851AA);font:700 13px var(--nw-font-ui, \"Lato\", system-ui, -apple-system, \"Segoe UI\", sans-serif);cursor:pointer}.ds-toggle:hover,.ds-toggle:active,.ds-toggle[aria-expanded=true]{text-decoration:underline;text-underline-offset:3px}.ds-toggle:focus-visible{outline:2px solid var(--nw-accent, #2851AA);outline-offset:2px}"
+    },
+    {
+      "name": "Analysis disclosure",
+      "kind": "button",
+      "refersTo": "analysis-toggle",
+      "description": "Reveal the complete rationale on phones.",
+      "html": "<button class=\"ds-toggle\" type=\"button\" aria-expanded=\"false\">Read full analysis<svg width=\"12\" height=\"12\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\" stroke-linecap=\"round\" aria-hidden=\"true\"><path d=\"M3.5 6L8 10.5L12.5 6\"/></svg></button>",
+      "css": ".ds-toggle{display:inline-flex;align-items:center;gap:5px;background:transparent;border:0;border-radius:4px;padding:0;min-height:42px;color:var(--nw-accent, #2851AA);font:700 14px var(--nw-font-ui, \"Lato\", system-ui, -apple-system, \"Segoe UI\", sans-serif);cursor:pointer}.ds-toggle:hover,.ds-toggle:active,.ds-toggle[aria-expanded=true]{text-decoration:underline;text-underline-offset:3px}.ds-toggle:focus-visible{outline:2px solid var(--nw-accent, #2851AA);outline-offset:2px}"
+    },
+    {
+      "name": "Signed dissent",
+      "kind": "card",
+      "refersTo": "dissent",
+      "description": "Keep the objection outside the collapsed analysis.",
+      "html": "<div class=\"ds-dissent\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\" stroke-linecap=\"round\" aria-hidden=\"true\"><path d=\"M7.1 2.4a1 1 0 0 1 1.8 0l6 10.3a1 1 0 0 1-.9 1.5H2a1 1 0 0 1-.9-1.5ZM8 6v3m0 2.4v.1\"/></svg><span><strong>VIGIL dissents</strong> — 22.1% weight, 24.6% 30-day realized vol: a 2σ month is ≈ 3.1% of the book. A cap shift changes the arithmetic, not the single-thesis risk.</span></div>",
+      "css": ".ds-dissent{display:flex;gap:10px;padding:12px 16px;border-radius:8px;background:var(--nw-dissent-tint, #FFF5F3);color:var(--nw-copy, #2D3E53);font:16px/1.46 var(--nw-font-ui, \"Lato\", system-ui, -apple-system, \"Segoe UI\", sans-serif)}.ds-dissent svg{flex:none;margin-top:3px}.ds-dissent svg,.ds-dissent strong{color:var(--nw-dissent-red, #9E383B)}"
+    }
+  ],
+  "narrative": {
+    "northStar": "Quiet professional workspace",
+    "overview": "Read a room as one conversation. A portrait in the margin identifies the speaker, a heading carries the conclusion and the inspector holds the evidence. Read down from the question to the brief, the disagreement and its sources.\n\nThis guide governs the appearance of both room shells and supersedes the visual styling in PRDs 06 and 10. Their behavior, accessibility and evidence requirements remain in force. Keep the checksummed archive in `docs/provenance/` unchanged.",
+    "keyCharacteristics": [
+      "One reading column between navigation and inspection.",
+      "Three unboxed decision fields and a signed objection.",
+      "A composer with Send beside the text at every width."
+    ],
+    "rules": [
+      {
+        "name": "The Attribution Rule",
+        "body": "Keep each conclusion, objection and receipt attached to its author even when the reader closes the thread.",
+        "section": "typography"
+      }
+    ],
+    "dos": [
+      "Do render server values, statuses, counts, judgments, mandate text and evidence verbatim through the typed API hooks.",
+      "Do maintain 4.5∶1 text contrast, 3∶1 essential control and focus contrast, a visible 2px focus indicator and mobile targets of at least 36px.",
+      "Do preserve audience, history grants, authorization and exact-action approvals through every layout change."
+    ],
+    "donts": [
+      "Don't calculate financial results in the browser, infer permission from capability or present synthetic results as live.",
+      "Don't hide dissent or sources inside the analysis, clip a warning or force horizontal page scrolling."
+    ]
+  }
+}

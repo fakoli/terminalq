@@ -147,7 +147,7 @@ export interface TurnActivityBarProps {
   /** Controlled expanded state for preserving manual expand toggles across SSE/turn updates (D001). */
   readonly expanded?: boolean;
   readonly onToggleExpand?: (turnId: string) => void;
-  /** Tucked specialist dispatch contributions and interleaved handoffs rendered inside the expanded amber rail. */
+  /** Tucked specialist dispatch contributions and interleaved handoffs rendered inside the expanded thread. */
   readonly threadContent?: ReactNode;
   readonly threadReplyCount?: number;
   readonly threadHandoffCount?: number;
@@ -161,7 +161,7 @@ export interface TurnActivityBarProps {
 
 const CONTAINER_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-panel-bg)",
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   border: "1px solid var(--nw-hairline)",
   borderRadius: "var(--nw-radius)",
   padding: "var(--nw-space-md)",
@@ -176,7 +176,7 @@ const COLLAPSED_WRAP_STYLE: CSSProperties = {
   display: "flex",
   flexDirection: "column",
   gap: "8px",
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-compact)",
   minWidth: 0,
@@ -195,7 +195,7 @@ const THREAD_BAR_BUTTON_STYLE: CSSProperties = {
   minHeight: "36px",
   padding: "7px 10px",
   backgroundColor: "var(--nw-panel-bg)",
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   border: "1px solid var(--nw-hairline)",
   borderRadius: "var(--nw-radius)",
   display: "flex",
@@ -230,27 +230,27 @@ const SIGIL_MARK_STYLE: CSSProperties = {
   display: "inline-flex",
   alignItems: "center",
   justifyContent: "center",
-  backgroundColor: "var(--nw-mark-bg, var(--nw-rail-bg, #141009))",
-  color: "var(--nw-bone-2)",
+  backgroundColor: "var(--nw-mark-bg)",
+  color: "var(--nw-copy)",
   border: "1px solid var(--nw-hairline)",
   borderRadius: "var(--nw-radius)",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  fontWeight: 600,
+  fontWeight: 700,
   lineHeight: 1,
 };
 
 const SIGIL_MARK_DISSENT_STYLE: CSSProperties = {
   ...SIGIL_MARK_STYLE,
   color: "var(--nw-dissent-red)",
-  border: "1px solid var(--nw-dissent-border, var(--nw-dissent-red, #F07A64))",
+  border: "1px solid var(--nw-dissent-border)",
   backgroundColor: "var(--nw-dissent-tint)",
 };
 
 const THREAD_PANEL_STYLE: CSSProperties = {
   marginLeft: "10px",
   paddingLeft: "14px",
-  borderLeft: "2px solid var(--nw-amber)",
+  borderLeft: "1px solid var(--nw-hairline)",
   display: "flex",
   flexDirection: "column",
   gap: "var(--nw-space-sm)",
@@ -290,15 +290,13 @@ const RUN_ROW_STYLE: CSSProperties = {
 
 const STOP_BRANCH_BUTTON_STYLE: CSSProperties = {
   backgroundColor: "transparent",
-  color: "var(--nw-amber)",
-  border: "1px solid var(--nw-hairline-amber)",
+  color: "var(--nw-accent)",
+  border: "1px solid var(--nw-hairline-accent)",
   borderRadius: "var(--nw-radius)",
   padding: "3px 8px",
   minHeight: "28px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
   cursor: "pointer",
 };
 
@@ -309,16 +307,14 @@ const CANCEL_TURN_BUTTON_STYLE: CSSProperties = {
   borderRadius: "var(--nw-radius)",
   padding: "4px 10px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
   cursor: "pointer",
   flexShrink: 0,
 };
 
 const MISSING_BOX_STYLE: CSSProperties = {
-  border: "1px solid var(--nw-hairline-amber)",
+  border: "1px solid var(--nw-hairline-accent)",
   backgroundColor: "var(--nw-dissent-tint)",
   borderRadius: "var(--nw-radius)",
   padding: "var(--nw-space-sm)",
@@ -410,7 +406,7 @@ function turnStatusColor(status: TurnActivityStatus): string {
     case "awaiting_approval":
     case "running":
     case "queued":
-      return "var(--nw-amber)";
+      return "var(--nw-accent)";
   }
 }
 
@@ -622,10 +618,10 @@ export function TurnActivityBarView({
               data-run-status={run.status}
             >
               <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" }}>
-                <strong style={{ color: "var(--nw-bone)" }}>{run.bot_display_name}</strong>
+                <strong style={{ color: "var(--nw-ink)" }}>{run.bot_display_name}</strong>
                 <span
                   style={{
-                    fontFamily: "var(--nw-font-mono)",
+                    fontFamily: "var(--nw-font-ui)",
                     fontSize: "var(--nw-size-label)",
                     color:
                       run.status === "completed"
@@ -636,7 +632,7 @@ export function TurnActivityBarView({
                           ? "var(--nw-dissent-red)"
                           : run.status === "cancelled"
                             ? "var(--nw-dim)"
-                            : "var(--nw-amber)",
+                            : "var(--nw-accent)",
                   }}
                 >
                   {runStatusLabel}
@@ -646,7 +642,7 @@ export function TurnActivityBarView({
                 run.status === "queued" ? (
                   <span
                     style={{
-                      fontFamily: "var(--nw-font-mono)",
+                      fontFamily: "var(--nw-font-ui)",
                       fontSize: "var(--nw-size-label)",
                       color: "var(--nw-dim)",
                     }}
@@ -657,7 +653,7 @@ export function TurnActivityBarView({
                 {run.hop_depth > 0 ? (
                   <span
                     style={{
-                      fontFamily: "var(--nw-font-mono)",
+                      fontFamily: "var(--nw-font-ui)",
                       fontSize: "var(--nw-size-label)",
                       color: "var(--nw-micro)",
                     }}
@@ -700,11 +696,9 @@ export function TurnActivityBarView({
       >
         <span
           style={{
-            fontFamily: "var(--nw-font-mono)",
+            fontFamily: "var(--nw-font-ui)",
             fontSize: "var(--nw-size-label)",
-            textTransform: "uppercase",
-            letterSpacing: "0.08em",
-            color: "var(--nw-amber)",
+            color: "var(--nw-accent)",
           }}
         >
           Missing voices ({turn.missing_contributions.length})
@@ -770,7 +764,7 @@ export function TurnActivityBarView({
             onClick={onToggle}
             style={{
               ...THREAD_BAR_BUTTON_STYLE,
-              borderColor: isExpanded ? "var(--nw-hairline-amber)" : "var(--nw-hairline)",
+              borderColor: isExpanded ? "var(--nw-hairline-accent)" : "var(--nw-hairline)",
             }}
           >
             <span style={THREAD_BAR_LEFT_STYLE}>
@@ -795,10 +789,10 @@ export function TurnActivityBarView({
                   <span
                     data-thread-live-progress="true"
                     style={{
-                      fontFamily: "var(--nw-font-mono)",
+                      fontFamily: "var(--nw-font-ui)",
                       fontSize: "var(--nw-size-note)",
-                      color: "var(--nw-bone)",
-                      fontWeight: 500,
+                      color: "var(--nw-ink)",
+                      fontWeight: 400,
                     }}
                   >
                     {liveProgress}
@@ -806,10 +800,8 @@ export function TurnActivityBarView({
                   <span
                     data-turn-status-label={turn.status}
                     style={{
-                      fontFamily: "var(--nw-font-mono)",
+                      fontFamily: "var(--nw-font-ui)",
                       fontSize: "var(--nw-size-label)",
-                      letterSpacing: "0.06em",
-                      textTransform: "uppercase",
                       color: statusColor,
                       border: `1px solid ${statusColor}`,
                       padding: "1px 6px",
@@ -825,8 +817,8 @@ export function TurnActivityBarView({
                     style={{
                       fontFamily: "var(--nw-font-ui)",
                       fontSize: "var(--nw-size-compact)",
-                      fontWeight: 600,
-                      color: "var(--nw-bone)",
+                      fontWeight: 700,
+                      color: "var(--nw-ink)",
                     }}
                   >
                     {summaryLabel}
@@ -836,7 +828,7 @@ export function TurnActivityBarView({
                     <span
                       data-thread-wall-time="true"
                       style={{
-                        fontFamily: "var(--nw-font-mono)",
+                        fontFamily: "var(--nw-font-ui)",
                         fontSize: "var(--nw-size-label)",
                         color: "var(--nw-dim)",
                       }}
@@ -849,18 +841,16 @@ export function TurnActivityBarView({
                     <span
                       data-thread-dissent-badge="true"
                       style={{
-                        fontFamily: "var(--nw-font-mono)",
+                        fontFamily: "var(--nw-font-ui)",
                         fontSize: "var(--nw-size-label)",
-                        letterSpacing: "0.06em",
-                        textTransform: "uppercase",
                         color: "var(--nw-dissent-red)",
-                        border: "1px solid var(--nw-dissent-flag-border, var(--nw-dissent-red, #F07A64))",
+                        border: "1px solid var(--nw-dissent-flag-border)",
                         backgroundColor: "var(--nw-dissent-tint)",
                         padding: "1px 6px",
-                        fontWeight: 600,
+                        fontWeight: 700,
                       }}
                     >
-                      {dissentCount} DISSENT
+                      {dissentCount} dissent
                     </span>
                   ) : null}
 
@@ -868,10 +858,8 @@ export function TurnActivityBarView({
                     <span
                       data-turn-status-label={turn.status}
                       style={{
-                        fontFamily: "var(--nw-font-mono)",
+                        fontFamily: "var(--nw-font-ui)",
                         fontSize: "var(--nw-size-label)",
-                        letterSpacing: "0.06em",
-                        textTransform: "uppercase",
                         color: statusColor,
                         border: `1px solid ${statusColor}`,
                         padding: "1px 6px",
@@ -887,11 +875,9 @@ export function TurnActivityBarView({
             <span
               data-thread-toggle-cta="true"
               style={{
-                fontFamily: "var(--nw-font-mono)",
+                fontFamily: "var(--nw-font-ui)",
                 fontSize: "var(--nw-size-label)",
-                letterSpacing: "0.08em",
-                textTransform: "uppercase",
-                color: "var(--nw-amber)",
+                color: "var(--nw-accent)",
                 whiteSpace: "nowrap",
               }}
             >
@@ -953,6 +939,8 @@ export function TurnActivityBarView({
       "Bot";
     const missing = turn.missing_contributions[0];
     const failureText = missing?.detail ?? primaryRun?.failure_reason ?? null;
+    const needsLocalRuntime = failureText ===
+      "silent harness substitution rejected: selected local_anvil, actual synthetic";
     const isError =
       turn.status === "failed" ||
       turn.status === "partial" ||
@@ -968,36 +956,34 @@ export function TurnActivityBarView({
         className={`tq-compact-turn${isError ? " is-error" : ""}`}
       >
         <div className="tq-compact-turn-main">
-          {botId ? (
+          {botId && (
             <BotAvatar
               principalId={botId}
               displayName={botName}
               characterId={botAvatarByPrincipalId?.[botId]}
-              size={24}
+              size={38}
             />
-          ) : null}
-          {turnActive ? (
-            <span className="tq-compact-turn-text" aria-live="polite">
-              <strong>{botName}</strong>{" "}
-              {turn.status === "awaiting_approval"
-                ? "is awaiting approval…"
-                : turn.status === "queued"
-                  ? "is queued…"
-                  : "is thinking…"}
-            </span>
-          ) : (
-            <span className="tq-compact-turn-text">
-              <strong>{botName}</strong>
-              {failureText ? ` — ${failureText}` : ` (${statusLabel.toLowerCase()})`}
-            </span>
           )}
-          <span
-            className="tq-compact-turn-badge"
-            style={{ color: statusColor, borderColor: statusColor }}
-            data-turn-status-label={turn.status}
-          >
-            {statusLabel}
-          </span>
+          <div className="tq-compact-turn-text" aria-live="polite">
+            <strong>{botName}</strong>
+            <span
+              className="tq-compact-turn-badge"
+              style={{ color: statusColor }}
+              data-turn-status-label={turn.status}
+            >
+              {statusLabel}
+            </span>
+            {turnActive && turn.status === "running" && <span> · Thinking…</span>}
+            {needsLocalRuntime ? (
+              <>
+                <p>{botName} needs a different local runtime for this request. The room is in synthetic mode.</p>
+                <details>
+                  <summary>Technical details</summary>
+                  {failureText}
+                </details>
+              </>
+            ) : !turnActive && failureText ? <p>{failureText}</p> : null}
+          </div>
         </div>
 
         {canCancel && turnActive && onCancelTurn ? (
@@ -1028,10 +1014,8 @@ export function TurnActivityBarView({
         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
           <span
             style={{
-              fontFamily: "var(--nw-font-mono)",
+              fontFamily: "var(--nw-font-ui)",
               fontSize: "var(--nw-size-label)",
-              letterSpacing: "0.08em",
-              textTransform: "uppercase",
               color: statusColor,
               border: `1px solid ${statusColor}`,
               padding: "1px 6px",
@@ -1043,7 +1027,7 @@ export function TurnActivityBarView({
           </span>
           <span
             style={{
-              fontFamily: "var(--nw-font-mono)",
+              fontFamily: "var(--nw-font-ui)",
               fontSize: "var(--nw-size-label)",
               color: "var(--nw-dim)",
             }}

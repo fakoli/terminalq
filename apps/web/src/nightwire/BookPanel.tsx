@@ -1,3 +1,4 @@
+import { ChevronIcon } from "../components/Icons";
 import type { MouseEvent } from "react";
 
 import type { components } from "../api/schema";
@@ -236,7 +237,7 @@ export function BookPanel({
       >
         <div className="nightwire-panel-head">
           <h2 id={headingId} className="nightwire-micro nightwire-panel-title">
-            The book
+            Portfolio
           </h2>
         </div>
         {isLoading ? (
@@ -280,16 +281,16 @@ export function BookPanel({
     >
       <div className="nightwire-panel-head">
         <h2 id={headingId} className="nightwire-micro nightwire-panel-title">
-          The book
+          Portfolio
         </h2>
         <span className="nightwire-micro nightwire-panel-meta">
           {formattedAsOf ? (
             <>
               <time dateTime={book.as_of}>{formattedAsOf}</time>
-              {totalDisplay ? ` · ${totalDisplay}` : ""}
+              {totalDisplay && <strong>{totalDisplay}</strong>}
             </>
           ) : (
-            totalDisplay
+            <strong>{totalDisplay}</strong>
           )}
         </span>
       </div>
@@ -298,7 +299,7 @@ export function BookPanel({
         <p className="nightwire-panel-empty">No holdings recorded.</p>
       ) : (
         <table className="nightwire-book-table" aria-label="Holdings">
-          <caption className="nightwire-sr-only">The book</caption>
+          <caption className="nightwire-sr-only">Portfolio</caption>
           <thead>
             <tr>
               <th scope="col">Symbol</th>
@@ -309,7 +310,7 @@ export function BookPanel({
                 Last
               </th>
               <th scope="col" className="nightwire-book-num">
-                Chg
+                Change
               </th>
             </tr>
           </thead>
@@ -338,7 +339,7 @@ export function BookPanel({
                       aria-label={rowLabel}
                       onClick={() => handleRowActivate(position.symbol)}
                     >
-                      {position.symbol}
+                      {position.symbol}<ChevronIcon size={12} />
                     </button>
                   </td>
                   <td className="nightwire-book-num">

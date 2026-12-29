@@ -1,3 +1,4 @@
+import { AlertIcon, CheckIcon, ChevronIcon } from "../components/Icons";
 import { useEffect, useState } from "react";
 
 import type { components } from "../api/schema";
@@ -151,11 +152,11 @@ export function LedgerPanelView({
       >
         <div className="nightwire-panel-head">
           <h2 id={headingId} className="nightwire-micro nightwire-panel-title">
-            Ledger
+            Sources
           </h2>
         </div>
         {isPending ? (
-          <p className="nightwire-panel-empty">Ledger pending…</p>
+          <p className="nightwire-panel-empty">Waiting for sources…</p>
         ) : isLoading ? (
           <div className="nightwire-side-skeleton" aria-hidden="true">
             <div className="nightwire-side-skeleton-bar nightwire-side-skeleton-bar-wide" />
@@ -204,7 +205,7 @@ export function LedgerPanelView({
     >
       <div className="nightwire-panel-head">
         <h2 id={headingId} className="nightwire-micro nightwire-panel-title">
-          Ledger
+          Sources
         </h2>
         {countsLabel ? (
           <span className="nightwire-micro nightwire-panel-meta">{countsLabel}</span>
@@ -222,7 +223,10 @@ export function LedgerPanelView({
               data-entry-id={entry.entry_id}
               data-status={entry.status}
             >
-              <span className={resolveTagClass(entry.status)}>{entry.tag}</span>
+              <span className={resolveTagClass(entry.status)}>
+                {entry.status === "ok" ? <CheckIcon size={14} /> : <AlertIcon size={14} />}
+                {entry.tag}
+              </span>
               <span className="nightwire-ledger-text">
                 <span className="nightwire-sr-only">
                   {resolveStatusAnnouncement(entry.status)}{" "}
@@ -242,7 +246,7 @@ export function LedgerPanelView({
           aria-controls={listId}
           onClick={onToggleExpanded}
         >
-          {expanded ? "Collapse ledger" : "Show full ledger"}
+          {expanded ? "Collapse ledger" : "Show full ledger"} <ChevronIcon direction={expanded ? "up" : "down"} />
         </button>
       ) : null}
 

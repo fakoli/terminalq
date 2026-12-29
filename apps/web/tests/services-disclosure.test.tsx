@@ -526,7 +526,7 @@ describe("ServicesPanel workflows, zero-credential guarantee, and WCAG 2.2 AA", 
     const connectTrigger = screen.getByRole("button", { name: "Connect service" });
     fireEvent.click(connectTrigger);
     const connectForm = screen.getByRole("form", { name: "Connect read-only service" });
-    const labelInput = within(connectForm).getByLabelText("Safe account label");
+    const labelInput = within(connectForm).getByLabelText("Account nickname");
     expect(document.activeElement).toBe(labelInput);
 
     // Escape closes form and restores focus to connect trigger
@@ -536,13 +536,13 @@ describe("ServicesPanel workflows, zero-credential guarantee, and WCAG 2.2 AA", 
     // Re-open and submit valid read-only connection
     fireEvent.click(connectTrigger);
     const reopenedForm = screen.getByRole("form", { name: "Connect read-only service" });
-    fireEvent.change(within(reopenedForm).getByLabelText("Safe account label"), {
+    fireEvent.change(within(reopenedForm).getByLabelText("Account nickname"), {
       target: { value: "Synthetic Market Feed" },
     });
-    fireEvent.change(within(reopenedForm).getByLabelText("Safe account reference"), {
+    fireEvent.change(within(reopenedForm).getByLabelText("Account reference"), {
       target: { value: "acct_demo_mkt_03" },
     });
-    fireEvent.change(within(reopenedForm).getByLabelText("Opaque vault handle (vlt_*)"), {
+    fireEvent.change(within(reopenedForm).getByLabelText("Vault reference (starts with vlt_)"), {
       target: { value: "vlt_demo_market_003" },
     });
     await act(async () => {
@@ -618,6 +618,21 @@ describe("DisclosureApprovalCard workflows and WCAG 2.2 AA", () => {
     });
   });
 
+  it("requires a fresh acknowledgement for every changed summary or revision", () => {
+    const onDecide = vi.fn();
+    const proposal = makeDisclosureProposal();
+    const { rerender } = render(<DisclosureApprovalCard proposal={proposal} onDecide={onDecide} />);
+    for (const update of [{ ...proposal, revision: 2 }, { ...proposal, revision: 2, content_sha256: DIGEST_V2 }]) {
+      const checkbox = screen.getByRole("checkbox") as HTMLInputElement;
+      fireEvent.click(checkbox);
+      expect(checkbox.checked).toBe(true);
+      rerender(<DisclosureApprovalCard proposal={update} onDecide={onDecide} />);
+      expect(checkbox.checked).toBe(false);
+      fireEvent.click(screen.getByRole("button", { name: "Approve once" }));
+      expect(onDecide).not.toHaveBeenCalled();
+    }
+  });
+
   it("verifies WCAG 2.2 AA contrast ratios, reduced-motion safety, and 320px narrow-viewport reflow", () => {
     // 1. Contrast ratio verification against Night Wire tokens.css (>= 4.5:1 AA)
     const tokensCss = readFileSync(TOKENS_CSS_PATH, "utf8");
@@ -653,15 +668,15 @@ describe("DisclosureApprovalCard workflows and WCAG 2.2 AA", () => {
     };
 
     const pairs: ReadonlyArray<readonly [string, string]> = [
-      ["--nw-bone", "--nw-panel-bg"],
-      ["--nw-bone", "--nw-card-bg"],
-      ["--nw-bone", "--nw-rail-bg"],
-      ["--nw-bone-2", "--nw-rail-bg"],
+      ["--nw-ink", "--nw-panel-bg"],
+      ["--nw-ink", "--nw-card-bg"],
+      ["--nw-ink", "--nw-rail-bg"],
+      ["--nw-copy", "--nw-rail-bg"],
       ["--nw-dim", "--nw-panel-bg"],
       ["--nw-dim", "--nw-card-bg"],
-      ["--nw-amber", "--nw-panel-bg"],
-      ["--nw-amber", "--nw-card-bg"],
-      ["--nw-masthead-ink", "--nw-amber"],
+      ["--nw-accent", "--nw-panel-bg"],
+      ["--nw-accent", "--nw-card-bg"],
+      ["--nw-action-ink", "--nw-accent"],
       ["--nw-positive-green", "--nw-rail-bg"],
       ["--nw-action-ink", "--nw-positive-green"],
       ["--nw-dissent-red", "--nw-rail-bg"],
@@ -683,9 +698,12 @@ describe("DisclosureApprovalCard workflows and WCAG 2.2 AA", () => {
     const servicesSection = screen.getByTestId("services-panel");
     const disclosureCard = screen.getByTestId("disclosure-card-dsc_demo_01");
 
-    expect(servicesSection.style.maxWidth).toBe("100%");
-    expect(servicesSection.style.minWidth).toBe("0px");
-    expect(servicesSection.style.overflowWrap).toBe("anywhere");
+    expect(servicesSection.classList.contains("tq-privacy-section")).toBe(true);
+    const privacyCss = readFileSync(resolve(WEB_ROOT, "src/nightwire/privacy.css"), "utf8");
+    const sectionRule = privacyCss.match(/\.tq-privacy-section,[^{]+\{([^}]+)\}/)?.[1];
+    expect(sectionRule).toContain("max-width: 100%");
+    expect(sectionRule).toContain("min-width: 0");
+    expect(sectionRule).toContain("overflow-wrap: anywhere");
     expect(disclosureCard.style.maxWidth).toBe("100%");
     expect(disclosureCard.style.minWidth).toBe("0px");
     expect(disclosureCard.style.overflowWrap).toBe("anywhere");
@@ -711,9 +729,9 @@ describe("Round 1 review regression guards (F1-F12)", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Connect service" }));
     const connectForm = screen.getByRole("form", { name: "Connect read-only service" });
-    const labelInput = within(connectForm).getByLabelText("Safe account label") as HTMLInputElement;
-    const refInput = within(connectForm).getByLabelText("Safe account reference") as HTMLInputElement;
-    const vaultInput = within(connectForm).getByLabelText("Opaque vault handle (vlt_*)") as HTMLInputElement;
+    const labelInput = within(connectForm).getByLabelText("Account nickname") as HTMLInputElement;
+    const refInput = within(connectForm).getByLabelText("Account reference") as HTMLInputElement;
+    const vaultInput = within(connectForm).getByLabelText("Vault reference (starts with vlt_)") as HTMLInputElement;
 
     expect(document.activeElement).toBe(labelInput);
     fireEvent.change(labelInput, { target: { value: "My Desk" } });

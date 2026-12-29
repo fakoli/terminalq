@@ -1,3 +1,4 @@
+import { ChevronIcon } from "../components/Icons";
 import { useEffect, useState } from "react";
 
 import { RebriefDeltaTable } from "../components/RebriefComparison";
@@ -161,14 +162,8 @@ export function BriefingHistoryBarView({
     currentBriefing !== null &&
     currentBriefing.artifact_id !== activeBriefing.artifact_id;
 
-  const headerKicker = matchedComparison
-    ? `RE-BRIEF · v${matchedComparison.previous_version} PRESERVED`
-    : "Briefing history";
-
   const compareButtonLabel = matchedComparison
-    ? comparing
-      ? `Hide Δ v${matchedComparison.previous_version} → v${matchedComparison.current_version}`
-      : `Δ diff v${matchedComparison.previous_version} → v${matchedComparison.current_version}`
+    ? comparing ? "Hide changes" : "Show changes"
     : compareTarget
       ? comparing
         ? `Hide v${compareTarget.version}`
@@ -194,10 +189,9 @@ export function BriefingHistoryBarView({
         role="group"
         aria-label="Briefing versions"
       >
-        <span className="nightwire-micro">{headerKicker}</span>
-        {sortedBriefings.map((item) => {
+        {[...sortedBriefings].reverse().map((item) => {
           const isSelected = item.artifact_id === activeBriefing.artifact_id;
-          const statusTag = item.status === "current" ? "current" : "prior";
+          const isCurrent = item.status === "current";
           return (
             <button
               key={item.artifact_id}
@@ -210,20 +204,11 @@ export function BriefingHistoryBarView({
               data-briefing-id={item.artifact_id}
               onClick={() => onSelectBriefing(item.artifact_id)}
             >
-              v{item.version} · {statusTag}
+              Version {item.version}{isCurrent ? " · current" : ""}
+              {isCurrent && isViewingPrior && <span className="nightwire-sr-only">Return to current (v{item.version})</span>}
             </button>
           );
         })}
-
-        {isViewingPrior && currentBriefing ? (
-          <button
-            type="button"
-            className="nightwire-version-btn"
-            onClick={() => onSelectBriefing(currentBriefing.artifact_id)}
-          >
-            Return to current (v{currentBriefing.version})
-          </button>
-        ) : null}
 
         {compareButtonLabel ? (
           <button
@@ -231,10 +216,14 @@ export function BriefingHistoryBarView({
             className="nightwire-version-compare-btn"
             aria-expanded={comparing}
             aria-controls={comparing ? comparePanelId : undefined}
+            aria-label={matchedComparison
+              ? `${compareButtonLabel} from v${matchedComparison.previous_version} to v${matchedComparison.current_version}`
+              : undefined}
             data-toggle-delta={matchedComparison ? "true" : undefined}
             onClick={onToggleCompare}
           >
             {compareButtonLabel}
+            {matchedComparison && <ChevronIcon direction={comparing ? "up" : "down"} />}
           </button>
         ) : null}
       </div>
@@ -283,21 +272,21 @@ export function BriefingHistoryBarView({
           {compareTargetVerdict ? (
             <div className="nightwire-version-compare-verdict">
               <span>
-                STANCE: {compareTargetVerdict.stance_label ?? compareTargetVerdict.verdict}
+                Stance · {compareTargetVerdict.stance_label ?? compareTargetVerdict.verdict}
               </span>
               {compareTargetVerdict.move_summary ? (
-                <span>THE MOVE: {compareTargetVerdict.move_summary}</span>
+                <span>The move · {compareTargetVerdict.move_summary}</span>
               ) : null}
               {compareTargetVerdict.window_label ? (
-                <span>WINDOW: {compareTargetVerdict.window_label}</span>
+                <span>Window · {compareTargetVerdict.window_label}</span>
               ) : null}
             </div>
           ) : null}
 
           <div className="nightwire-version-compare-verdict">
-            <span>DISPATCHES: {compareDispatchCount} preserved</span>
+            <span>Replies · {compareDispatchCount} preserved</span>
             {compareEvidenceNames.length > 0 ? (
-              <span>EVIDENCE: {compareEvidenceNames.join(" · ")}</span>
+              <span>Sources · {compareEvidenceNames.join(" · ")}</span>
             ) : null}
             {compareMissingEvidenceIds.map((missingId) => (
               <span

@@ -209,6 +209,8 @@ interface SharedRoomsBridgeProps {
 }
 
 interface SharedRuntimeBridgeProps {
+  readonly runtimeStreamStatus: WorkspaceStreamStatus;
+  readonly workspaceMode?: "synthetic" | "live";
   readonly bots: readonly BadgeBotSummary[];
   readonly activeRuns: readonly BadgeRuntimeBotRun[];
   readonly receipts: readonly InspectorToolReceipt[];
@@ -889,6 +891,7 @@ function RoomsWorkspaceRoomView({
   currentLedger,
   currentBook,
   streamStatus,
+  workspaceMode,
   feedContributions,
   feedTurns,
   feedHistoryVisibleFromSeq,
@@ -1001,7 +1004,7 @@ function RoomsWorkspaceRoomView({
       activeRoomProfile={activeRoomProfile}
       activeRoomKind={activeRoomKind}
       activeRoomStatus={activeRoomStatus}
-      activeRoomMode={deskSnapshot?.mode ?? deskSession?.mode ?? "synthetic"}
+      activeRoomMode={deskSnapshot?.mode ?? deskSession?.mode ?? workspaceMode}
       historyVisibleFromSeq={feedHistoryVisibleFromSeq}
       unreadByRoomId={unreadByRoomId}
       hasUnsentDraftByRoomId={hasUnsentDraftByRoomId}
@@ -1042,8 +1045,8 @@ function RoomsWorkspaceRoomView({
           onRecordCreatedMessage(result);
           void onRefreshFeed().catch(() => undefined);
         }
-        void onClearDraft(activeRoomId).catch(() => undefined);
         void onRefreshDesk().catch(() => undefined);
+        void onClearDraft(activeRoomId).catch(() => undefined);
       }}
       readingPosition={activeReadingPosition}
       onSaveReadingPosition={onSaveReadingPosition}
@@ -1085,6 +1088,12 @@ interface RoomsWorkspaceRoomHostProps extends SharedRoomsBridgeProps, SharedRunt
 }
 
 function RoomsWorkspaceRoomHost(props: RoomsWorkspaceRoomHostProps) {
+  const activeSummary = props.rooms.find((room) => room.room_id === props.activeRoomId) ?? null;
+  const activeProfile =
+    (props.activeRoomDetail?.room.room_id === props.activeRoomId ? props.activeRoomDetail.room.profile : undefined) ??
+    activeSummary?.profile ??
+    props.fallbackRoom.profile;
+
   const desk = useNightWireDesk({
     roomId: props.activeRoomId,
     principalId: props.principalId,
@@ -1096,12 +1105,6 @@ function RoomsWorkspaceRoomHost(props: RoomsWorkspaceRoomHostProps) {
     reconnectDelaysMs: props.nightWireOptions?.reconnectDelaysMs,
     onAuthorizationLost: props.onAuthorizationLost,
   });
-
-  const activeSummary = props.rooms.find((room) => room.room_id === props.activeRoomId) ?? null;
-  const activeProfile =
-    props.activeRoomDetail?.room.profile ??
-    activeSummary?.profile ??
-    props.fallbackRoom.profile;
 
   const feed = useRoomConversationFeed({
     roomId: props.activeRoomId,
@@ -1119,7 +1122,7 @@ function RoomsWorkspaceRoomHost(props: RoomsWorkspaceRoomHostProps) {
       currentVerdict={desk.currentVerdict}
       currentLedger={desk.currentLedger}
       currentBook={desk.currentBook}
-      streamStatus={desk.streamStatus}
+      streamStatus={activeProfile === "general" ? props.runtimeStreamStatus : desk.streamStatus}
       feedContributions={feed.contributions as readonly ThreadContribution[]}
       feedTurns={feed.turns as readonly TurnActivityData[]}
       feedHistoryVisibleFromSeq={feed.historyVisibleFromSeq}
@@ -1245,6 +1248,8 @@ function MultiRoomWorkspaceView({
   onCreateInvitation,
   onAttachBotToRoom,
   bots,
+  runtimeStreamStatus,
+  workspaceMode,
   activeRuns,
   receipts,
   approvals,
@@ -1672,6 +1677,8 @@ function MultiRoomWorkspaceView({
           onCreateInvitation={onCreateInvitation}
           onAttachBotToRoom={onAttachBotToRoom}
           bots={bots}
+          runtimeStreamStatus={runtimeStreamStatus}
+          workspaceMode={workspaceMode}
           activeRuns={activeRuns}
           receipts={receipts}
           approvals={approvals}
@@ -1815,7 +1822,7 @@ function MultiRoomRuntimeHost(props: MultiRoomRuntimeHostProps) {
   const activeRoomId = props.activeRoomId ?? props.initialRoomId;
   const activeSummary = props.rooms.find((room) => room.room_id === activeRoomId);
   const activeProfile =
-    props.activeRoomDetail?.room.profile ??
+    (props.activeRoomDetail?.room.room_id === props.activeRoomId ? props.activeRoomDetail.room.profile : undefined) ??
     activeSummary?.profile ??
     (activeRoomId !== null && activeRoomId === props.initialRoomId && props.initialSnapshot
       ? props.initialSnapshot.room.profile
@@ -1836,6 +1843,10 @@ function MultiRoomRuntimeHost(props: MultiRoomRuntimeHostProps) {
     <MultiRoomWorkspaceView
       {...props}
       bots={runtimeState.bots}
+      runtimeStreamStatus={runtimeState.streamStatus}
+      workspaceMode={props.nightWireOptions?.initialSession?.mode ??
+        (props.initialSnapshot?.mode === "live" || props.initialSnapshot?.mode === "synthetic"
+          ? props.initialSnapshot.mode : undefined)}
       activeRuns={runtimeState.runs}
       receipts={runtimeState.receipts}
       approvals={runtimeState.approvals}

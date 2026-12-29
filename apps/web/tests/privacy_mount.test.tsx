@@ -558,12 +558,12 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
 
     const mastheadPrivacyBtn = screen.getByTestId("masthead-privacy-button");
     expect(mastheadPrivacyBtn.closest("header")).not.toBeNull();
-    expect(mastheadPrivacyBtn.textContent).toContain("PRIVACY");
+    expect(mastheadPrivacyBtn.textContent).toContain("Privacy");
     expect(mastheadPrivacyBtn.style.left).not.toBe("-9999px");
 
-    // 2. Dual-mode left rail (DESK · 5 / ROOMS · 2) + external + NEW button + split SPEC trigger
-    const deskTab = screen.getByRole("tab", { name: /DESK · 5/i });
-    const roomsTab = screen.getByRole("tab", { name: /ROOMS · 2/i });
+    // 2. Dual-mode left rail (Desk 5 / Rooms 2) + external + NEW button + split SPEC trigger
+    const deskTab = screen.getByRole("tab", { name: /Desk 5/i });
+    const roomsTab = screen.getByRole("tab", { name: /Rooms 2/i });
     const newRoomBtn = screen.getByTestId("rail-new-room-button");
     expect(deskTab.closest('[role="tablist"]')).not.toBeNull();
     expect(roomsTab.closest('[role="tablist"]')).not.toBeNull();
@@ -571,9 +571,9 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
     assertTablistIntegrity(container);
 
     // Clicking split SPEC opens right-rail BOT SPEC inspector WITHOUT changing chat filter!
-    const allDispatchesBtn = screen.getByRole("button", { name: /ALL DISPATCHES/i });
+    const allDispatchesBtn = screen.getByRole("button", { name: /All specialists/i });
     expect(allDispatchesBtn.getAttribute("aria-pressed")).toBe("true");
-    const vigilSpecBtn = screen.getByRole("button", { name: "Inspect VIGIL bot spec" });
+    const vigilSpecBtn = screen.getByRole("button", { name: "Inspect VIGIL bot details" });
     fireEvent.click(vigilSpecBtn);
 
     const botSpecPanel = await screen.findByTestId("nightwire-bot-spec-panel");
@@ -594,14 +594,14 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
     const drawer = await screen.findByTestId("privacy-drawer");
     expect(drawer.getAttribute("data-scoped-room-id")).toBe("room_night_wire");
     expect(drawer.getAttribute("data-scoped-room-revision")).toBe("8");
-    expect(screen.getByTestId("privacy-scope-banner").textContent).toContain("NIGHT WIRE");
+    expect(screen.getByTestId("privacy-scope-banner").textContent).toContain("Night Wire");
     expect(screen.getByTestId("privacy-scope-banner").textContent).toContain("room_night_wire");
-    expect(screen.getByTestId("privacy-scope-banner").textContent).toContain("REV 8");
+    expect(screen.getByTestId("privacy-scope-banner").textContent).toContain("Revision 8");
 
     expect(screen.getByRole("tab", { name: /^SERVICES/i })).toBeTruthy();
     expect(screen.getByRole("tab", { name: /^MEMORY/i })).toBeTruthy();
     expect(screen.getByRole("tab", { name: /^ROOM PRIVACY/i })).toBeTruthy();
-    expect(screen.getByRole("tab", { name: /^EXPORTS & PURGE/i })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /^Exports & deletion/i })).toBeTruthy();
     assertTablistIntegrity(container);
 
     // Navigate all 4 tabs cleanly
@@ -610,11 +610,11 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
 
     fireEvent.click(screen.getByRole("tab", { name: /^ROOM PRIVACY/i }));
     await waitFor(() => {
-      expect(screen.getByTestId("room-privacy-section").textContent).toContain("room_night_wire");
+      expect(screen.getByTestId("privacy-drawer").getAttribute("data-scoped-room-id")).toBe("room_night_wire");
       expect(screen.getByTestId("disclosures-section")).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("tab", { name: /^EXPORTS & PURGE/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /^Exports & deletion/i }));
     await waitFor(() => {
       expect(screen.getByTestId("privacy-exports-section")).toBeTruthy();
       expect(screen.getByTestId("deletion-status-panel")).toBeTruthy();
@@ -647,9 +647,9 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
       expect(warRoomDrawer.getAttribute("data-scoped-room-id")).toBe("room_war_room");
       expect(warRoomDrawer.getAttribute("data-scoped-room-revision")).toBe("12");
       expect(screen.getByTestId("privacy-scope-banner").textContent).toContain(
-        "NVDA PRINT WAR-ROOM",
+        "NVDA Print War-Room",
       );
-      expect(screen.getByTestId("privacy-scope-banner").textContent).toContain("REV 12");
+      expect(screen.getByTestId("privacy-scope-banner").textContent).toContain("Revision 12");
     });
     expect(privacyPolicyRequests.some((u) => u.includes("/rooms/room_night_wire/privacy-policy"))).toBe(
       true,
@@ -663,7 +663,7 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
     expect(document.activeElement).toBe(warRoomPrivacyBtn);
 
     // 5. Inside RoomsWorkspaceLayout, split SPEC opens RoomInspector BOT SPEC tab without altering chat filter
-    const warSpecBtn = screen.getByRole("button", { name: "Inspect Vigil bot spec" });
+    const warSpecBtn = screen.getByRole("button", { name: "Inspect Vigil bot details" });
     fireEvent.click(warSpecBtn);
     const roomsBotSpecPanel = await screen.findByTestId("inspector-bot-spec-panel");
     expect(
@@ -946,7 +946,7 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
     });
 
     // Switch to the 404 room via the ROOMS tab
-    fireEvent.click(await screen.findByRole("tab", { name: /ROOMS · 2/i }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Rooms 2/i }));
     fireEvent.click(await screen.findByRole("button", { name: /Archived Desk/i }));
 
     // 404 notifies onAuthorizationLost("not_found") WITHOUT triggering unauthorized sign-in lockout
@@ -956,7 +956,7 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
     expect(screen.queryByText("Sign in to reopen your saved room.")).toBeNull();
 
     // User can immediately switch back to the healthy Night Wire room from the left rail
-    fireEvent.click(screen.getByRole("tab", { name: /ROOMS · 2/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /Rooms 2/i }));
     fireEvent.click(await screen.findByRole("button", { name: /Night Wire/i }));
     await waitFor(() => {
       expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
@@ -1132,7 +1132,7 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
     expect(activeContexts.some((ctx) => ctx.principalId === "prn_owner_human")).toBe(false);
 
     // Switch into general room and verify RoomsWorkspaceRoomView also reports memberPrincipalId, never owner_principal_id
-    fireEvent.click(screen.getByRole("tab", { name: /ROOMS · 2/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /Rooms 2/i }));
     fireEvent.click(await screen.findByRole("button", { name: /NVDA Print War-Room/i }));
     await screen.findByTestId("rooms-workspace-layout");
 
@@ -1329,8 +1329,8 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
     });
 
     // F5 (DeskRail): ArrowRight/Home/End move both selection and DOM focus between DESK and ROOMS tabs
-    const deskTab = await screen.findByRole("tab", { name: /DESK · 5/i });
-    const roomsTab = await screen.findByRole("tab", { name: /ROOMS · 2/i });
+    const deskTab = await screen.findByRole("tab", { name: /Desk 5/i });
+    const roomsTab = await screen.findByRole("tab", { name: /Rooms 2/i });
     deskTab.focus();
     fireEvent.keyDown(deskTab, { key: "ArrowRight" });
     expect(roomsTab.getAttribute("aria-selected")).toBe("true");
@@ -1350,7 +1350,7 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
 
     // F5 (NightWireWorkspace right inspector): ArrowRight/Home/End move both selection and DOM focus
     const briefTab = screen.getByRole("tab", { name: /^BRIEF$/i });
-    const botSpecTab = screen.getByRole("tab", { name: /^BOT SPEC$/i });
+    const botSpecTab = screen.getByRole("tab", { name: /^Bot details$/i });
     briefTab.focus();
     fireEvent.keyDown(briefTab, { key: "ArrowRight" });
     expect(botSpecTab.getAttribute("aria-selected")).toBe("true");
@@ -1361,7 +1361,7 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
     expect(document.activeElement).toBe(briefTab);
 
     // F7 (NightWireWorkspace): clicking SPEC for ATLAS (no runtime spec loaded) must NOT fall back to VIGIL's spec
-    const atlasSpecBtn = screen.getByRole("button", { name: "Inspect ATLAS bot spec" });
+    const atlasSpecBtn = screen.getByRole("button", { name: "Inspect ATLAS bot details" });
     fireEvent.click(atlasSpecBtn);
     const nightwireSpecPanel = await screen.findByTestId("nightwire-bot-spec-panel");
     expect(within(nightwireSpecPanel).getByText("ATLAS")).toBeTruthy();
@@ -1404,10 +1404,10 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
     expect(screen.getByTestId("open-add-bot-button")).toBeTruthy();
 
     // F7 (RoomInspector): clicking SPEC for Atlas (missing runtime spec) shows targeted empty notice without falling back to Vigil
-    fireEvent.click(screen.getByRole("button", { name: "Inspect Atlas bot spec" }));
+    fireEvent.click(screen.getByRole("button", { name: "Inspect Atlas bot details" }));
     const roomsSpecPanel = await screen.findByTestId("inspector-bot-spec-panel");
     expect(
-      within(roomsSpecPanel).getByText("No runtime capability spec loaded for prn_atlas_bot."),
+      within(roomsSpecPanel).getByText("Permissions unavailable for this bot."),
     ).toBeTruthy();
     expect(
       within(roomsSpecPanel).queryByText("connector.brokerage_lots.read_tax_basis"),
@@ -1647,7 +1647,7 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
 
     render(<App productName="TerminalQ" />);
 
-    const roomsTab = await screen.findByRole("tab", { name: /^ROOMS · 1$/ });
+    const roomsTab = await screen.findByRole("tab", { name: /^Rooms 1$/ });
     await waitFor(() => {
       expect(roomsTab.getAttribute("aria-selected")).toBe("true");
     });
@@ -1697,6 +1697,6 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
     await screen.findByTestId("rooms-workspace-layout");
     expect(screen.queryByText("No saved room is selected.")).toBeNull();
     expect(screen.getByTestId("open-create-room-button")).toBeTruthy();
-    expect(screen.getByTestId("rooms-count").textContent).toBe("0 rooms");
+    expect(screen.getByTestId("rooms-count").textContent).toBe("0");
   });
 });

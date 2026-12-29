@@ -367,19 +367,18 @@ describe("Night Wire workspace integration, version history, and recovery states
     // Wait for unmocked useLastRoom + /api/v1/session hydration to mount NightWireWorkspace
     await waitFor(() => {
       expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
-      expect(screen.getByText(`SESS ${goldenSession.session_id}`)).toBeTruthy();
+      expect(document.querySelector(".nightwire-session-meta")?.textContent?.includes(goldenSession.session_id)).toBeTruthy();
     });
 
-    // Masthead & WireTopBar & DeskRail display the authoritative session_id (F2)
+    // Show the session identifier once in session details (F2).
     expect(screen.getByRole("heading", { level: 1, name: "TerminalQ" })).toBeTruthy();
-    expect(screen.getByText("PRIVATE WIRE")).toBeTruthy();
-    expect(screen.getByText("SYNTHETIC DEMO")).toBeTruthy();
-    expect(screen.getByText(`THREAD ${goldenSession.session_id}`)).toBeTruthy();
+    expect(screen.getByText("Synthetic demo")).toBeTruthy();
+    expect(screen.getAllByText(new RegExp(goldenSession.session_id))).toHaveLength(1);
 
     // DeskRail
     const deskRail = screen.getByRole("complementary", { name: "The desk" });
     expect(within(deskRail).getByText("5 AGENTS")).toBeTruthy();
-    expect(within(deskRail).getByText("ALL DISPATCHES")).toBeTruthy();
+    expect(within(deskRail).getByText("All specialists")).toBeTruthy();
     expect(within(deskRail).getByText("VIGIL")).toBeTruthy();
     expect(within(deskRail).getByText("MARA")).toBeTruthy();
     expect(deskRail.textContent).toContain(goldenSession.session_id);
@@ -397,7 +396,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(within(wire).getByText("5 filed · 1 dissent")).toBeTruthy();
 
     // Right Rail: MandatePanel, BookPanel, LedgerPanel
-    const sideRail = screen.getByRole("complementary", { name: "Mandate, book and ledger" });
+    const sideRail = screen.getByRole("complementary", { name: "Mandate, portfolio and sources" });
     expect(within(sideRail).getByText("Balanced · 15% cap · 10Y · US+DM")).toBeTruthy();
     expect(within(sideRail).getByText("AAPL 22.1% — 7.1 pts over the 15% single-name cap")).toBeTruthy();
     expect(within(sideRail).getByText("Target 84% eq · 15% FI · 1% cash")).toBeTruthy();
@@ -410,7 +409,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     fireEvent.click(vigilRow);
 
     expect(vigilRow.getAttribute("aria-pressed")).toBe("true");
-    expect(within(wire).getByText("Agent filter · VIGIL")).toBeTruthy();
+    expect(within(screen.getByRole("banner")).getByText("Filter · VIGIL")).toBeTruthy();
     expect(within(wire).getByText("5 filed · 1 dissent")).toBeTruthy();
     expect(
       within(wire).getByText("22.1% is not a position size; it is a thesis with no brake."),
@@ -441,7 +440,8 @@ describe("Night Wire workspace integration, version history, and recovery states
     fireEvent.change(askInput, { target: { value: "keep my draft" } });
     fireEvent.keyDown(document, { key: "Escape" });
     expect(vigilRow.getAttribute("aria-pressed")).toBe("false");
-    expect(within(wire).getByText("Filter · All agents")).toBeTruthy();
+    expect(screen.queryByText("Filter · VIGIL")).toBeNull();
+    expect(within(deskRail).getByRole("button", { name: "All specialists" }).getAttribute("aria-pressed")).toBe("true");
     expect(askInput.value).toBe("keep my draft");
 
     // Scenario chip submits with starter_id
@@ -468,6 +468,7 @@ describe("Night Wire workspace integration, version history, and recovery states
 
     expect(screen.getByRole("heading", { name: "Night Wire" })).toBeTruthy();
     expect(screen.getByText("brief_0001")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Provenance" }));
     expect(screen.getByText("evd_filing_001")).toBeTruthy();
   });
 
@@ -544,7 +545,7 @@ describe("Night Wire workspace integration, version history, and recovery states
         "rebriefing",
       );
     });
-    expect(screen.getByText("RE-BRIEFING THE DESK…")).toBeTruthy();
+    expect(screen.getByText("Updating the brief…")).toBeTruthy();
     expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
 
     // Server commits v2 and emits live SSE mandate.updated + artifact.published frames
@@ -623,7 +624,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(compareRegion.textContent).toContain("Missing source · evd_missing_hist_001");
 
     // Switching to preserved v1 restores historical v1 lede, verdict, dispatches, and evidence
-    fireEvent.click(within(historyBar).getByRole("button", { name: "v1 · prior" }));
+    fireEvent.click(within(historyBar).getByRole("button", { name: "Version 1" }));
     expect(screen.getByText("v1 · superseded")).toBeTruthy();
     expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
     expect(screen.getByText("Rates are not the headwind; the dollar is the quiet one.")).toBeTruthy();
@@ -637,7 +638,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(screen.getByText(/10-year Treasury 4\.02%/)).toBeTruthy();
 
     // Return to current v2
-    fireEvent.click(within(historyBar).getByRole("button", { name: "Return to current (v2)" }));
+    fireEvent.click(within(historyBar).getByRole("button", { name: /Return to current \(v2\)/ }));
     expect(screen.getByText("CAP NOW")).toBeTruthy();
     expect(screen.getByText("Conservative 10% cap puts both AAPL and MSFT over limit.")).toBeTruthy();
 
@@ -683,9 +684,9 @@ describe("Night Wire workspace integration, version history, and recovery states
     });
     rerender(<NightWireWorkspaceView productName="TerminalQ" desk={idleDesk} />);
     expect(wire.getAttribute("data-workspace-state")).toBe("idle");
-    expect(screen.getByText("THE DESK IS IDLE")).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Idle desk" })).toBeTruthy();
     expect(
-      screen.getByText("Ask the desk a question, or pick a scenario below."),
+      screen.getByText("What would you like to research?"),
     ).toBeTruthy();
 
     // Focus the ask input and verify subsequent state transitions & polite live announcements NEVER steal focus
@@ -693,7 +694,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     askInput.focus();
     expect(document.activeElement).toBe(askInput);
 
-    // 3. Convening state ("THE DESK IS READING…") + Ledger pending
+    // 3. Convening state ("Reviewing your question…") + Ledger pending
     const conveningDesk = makeDeskState({
       ...idleDesk,
       isSubmitting: true,
@@ -702,8 +703,8 @@ describe("Night Wire workspace integration, version history, and recovery states
     rerender(<NightWireWorkspaceView productName="TerminalQ" desk={conveningDesk} />);
     expect(wire.getAttribute("data-workspace-state")).toBe("convening");
     expect(document.querySelector('[data-nightwire-state="convening"]')).not.toBeNull();
-    expect(screen.getAllByText("THE DESK IS READING…").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText("Ledger pending…")).toBeTruthy();
+    expect(screen.getAllByText("Reviewing your question…").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("Waiting for sources…")).toBeTruthy();
     expect(document.activeElement).toBe(askInput);
 
     const liveRegion = document.querySelector('[data-nightwire-live-region="workspace"]');
@@ -744,9 +745,9 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(wire.getAttribute("data-workspace-state")).toBe("scope-sheet");
     expect(document.querySelector('[data-nightwire-state="scope-sheet"]')).not.toBeNull();
     expect(screen.getByText(scopeExplanation)).toBeTruthy();
-    expect(screen.getByText("scope sheet · no market claims made · synthetic demo")).toBeTruthy();
+    expect(screen.getByText(/No market analysis was generated\./)).toBeTruthy();
     await waitFor(() => {
-      expect(liveRegion?.textContent).toContain("scope sheet");
+      expect(liveRegion?.textContent).toContain("outside the demo");
     });
     expect(document.activeElement).toBe(askInput);
 
@@ -765,7 +766,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     rerender(<NightWireWorkspaceView productName="TerminalQ" desk={failedDesk} />);
     expect(wire.getAttribute("data-workspace-state")).toBe("failed");
     expect(document.querySelector('[data-nightwire-state="failed"]')).not.toBeNull();
-    expect(screen.getByText("DESK ERROR")).toBeTruthy();
+    expect(screen.getByText("Brief unavailable")).toBeTruthy();
     expect(screen.getByText("Desk filing failed")).toBeTruthy();
     expect(
       screen.getByText("Synthetic desk worker timed out before filing dispatches."),
@@ -818,7 +819,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     const bookErrorPanel = document.querySelector('[data-nightwire-state="panel-error"][data-panel="book"]');
     expect(bookErrorPanel).not.toBeNull();
     expect(within(bookErrorPanel as HTMLElement).getByText("Holdings snapshot failed to hydrate.")).toBeTruthy();
-    fireEvent.click(within(bookErrorPanel as HTMLElement).getByRole("button", { name: "Retry The book" }));
+    fireEvent.click(within(bookErrorPanel as HTMLElement).getByRole("button", { name: "Retry Portfolio" }));
     expect(onRetryPanel).toHaveBeenCalledTimes(1);
     expect(onRetryPanel).toHaveBeenCalledWith("book");
   });
@@ -1095,7 +1096,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(screen.queryByText("Stale unsupported explanation.")).toBeNull();
 
     // Start an in-flight panel retry in room A, then switch to room B before it settles (F4)
-    fireEvent.click(screen.getByRole("button", { name: "Retry The book" }));
+    fireEvent.click(screen.getByRole("button", { name: "Retry Portfolio" }));
     expect(onRetryPanel).toHaveBeenCalledWith("book");
 
     const roomBSnapshot = structuredClone(golden);
@@ -1200,7 +1201,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(screen.getByRole("main", { name: "The wire" }).getAttribute("data-workspace-state")).toBe(
       "ready",
     );
-    expect(screen.queryByText("RE-BRIEFING THE DESK…")).toBeNull();
+    expect(screen.queryByText("Updating the brief…")).toBeNull();
     expect(screen.queryByRole("region", { name: "Briefing version history" })).toBeNull();
 
     // 2. 409 conflict: reverts select to balanced, surfaces inline problem, preserves focus on select
@@ -1350,7 +1351,7 @@ describe("Night Wire workspace integration, version history, and recovery states
       />,
     );
 
-    expect(screen.getByText("Ask the desk a question, or pick a scenario below.")).toBeTruthy();
+    expect(screen.getByText("What would you like to research?")).toBeTruthy();
 
     // 1. Idle-room filing failure renders Dismiss button and returns cleanly to IdleDeskState (F9)
     const askInput = screen.getByRole("textbox", { name: "Ask the desk" }) as HTMLInputElement;
@@ -1362,7 +1363,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     });
     const dismissButton = screen.getByRole("button", { name: "Dismiss" });
     fireEvent.click(dismissButton);
-    expect(screen.getByText("Ask the desk a question, or pick a scenario below.")).toBeTruthy();
+    expect(screen.getByText("What would you like to research?")).toBeTruthy();
 
     // 2. Filing succeeds and refreshes snapshot to revision 5 inside submitPrompt:
     // pendingQuestion must NOT stay stuck overriding the authoritative server question (F1),
@@ -1476,7 +1477,7 @@ describe("Night Wire workspace integration, version history, and recovery states
       screen.getByRole("region", { name: "Preserved briefing v1 comparison" }),
     ).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /v1 · prior/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Version 1/ }));
     expect(screen.queryByRole("region", { name: /comparison/ })).toBeNull();
 
     // Re-open compare drawer, then switch rooms -> drawer must reset closed on room B (F5)

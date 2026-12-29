@@ -601,7 +601,7 @@ describe("RoomInspector — claims, evidence, verdict/DISSENT, conflicts, book, 
     const dissentSection = within(overviewPanel).getByRole("list", {
       name: "Dissent beside conclusion",
     });
-    expect(within(dissentSection).getByText("DISSENT")).toBeTruthy();
+    expect(within(dissentSection).getByText("Dissent")).toBeTruthy();
     expect(within(dissentSection).getByText("objection")).toBeTruthy();
     expect(within(dissentSection).getByText("Risk Desk")).toBeTruthy();
 
@@ -609,7 +609,7 @@ describe("RoomInspector — claims, evidence, verdict/DISSENT, conflicts, book, 
     const ledgerSection = screen.getByTestId("inspector-ledger");
     const ledgerItems = ledgerSection.querySelectorAll<HTMLLIElement>("li[data-ledger-status]");
     expect(ledgerItems[0]?.getAttribute("data-ledger-status")).toBe("flag");
-    expect(ledgerItems[0]?.textContent).toContain("CONFLICT");
+    expect(ledgerItems[0]?.textContent).toContain("Conflict");
     expect(ledgerItems[0]?.textContent).toContain("EPS differs $0.04");
 
     // Authorized Night Wire book snapshot rendered verbatim
@@ -685,12 +685,12 @@ describe("RoomInspector — claims, evidence, verdict/DISSENT, conflicts, book, 
     );
 
     // Server conflict_count=1 is used consistently in banner (F20)
-    expect(screen.getByTestId("inspector-alerts-banner").textContent).toContain("1 ledger conflict");
+    expect(screen.getByTestId("inspector-alerts-banner").textContent).toContain("1 source conflict");
 
     // Empty claims never invents claim_art_briefing_v1 (F21)
     expect(document.querySelector('li[data-claim-id]')).toBeNull();
     expect(
-      screen.getByText("No server-authored claim-level links provided for this selection."),
+      screen.getByText("No sources are linked to individual claims in this selection."),
     ).toBeTruthy();
 
     // Controlled highlight active initially, then cleared when parent passes explicit null (F07)
@@ -1355,10 +1355,10 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
 
     const banner = screen.getByTestId("inspector-alerts-banner");
     expect(banner.getAttribute("data-inspector-collapsed")).toBe("true");
-    expect(banner.textContent).toContain("CONFLICT");
-    expect(banner.textContent).toContain("MISSING VOICE");
+    expect(banner.textContent).toContain("Conflict");
+    expect(banner.textContent).toContain("1 missing reply");
 
-    fireEvent.click(within(banner).getByRole("button", { name: "Open inspector: conflicts" }));
+    fireEvent.click(within(banner).getByRole("button", { name: "Inspect conflicts" }));
     expect(screen.getByTestId("room-inspector")).toBeTruthy();
     expect(screen.getByTestId("inspector-book-panel")).toBeTruthy();
 
@@ -1378,7 +1378,7 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
       />,
     );
 
-    expect(screen.getByTestId("room-profile-badge").textContent).toBe("General Room");
+    expect(screen.getByTestId("room-profile-badge").textContent).toBe("Private room");
     expect(screen.queryByTestId("inspector-book-panel")).toBeNull();
   });
 
@@ -1751,7 +1751,7 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
     const failedKey = onTriggerRebrief.mock.calls[0]?.[0]?.idempotencyKey as string;
 
     // Collapse desktop inspector (unmounts RoomInspector/RebriefComparison) and reopen
-    fireEvent.click(screen.getByRole("button", { name: "Hide inspector" }));
+    fireEvent.click(screen.getByRole("button", { name: "Collapse inspector" }));
     expect(screen.queryByTestId("room-inspector")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Show inspector" }));
     expect(screen.getByTestId("room-inspector")).toBeTruthy();
@@ -1940,7 +1940,7 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
     const keyA = onTriggerRebrief.mock.calls[0]?.[0]?.idempotencyKey as string;
 
     // Collapse & reopen inspector (unmounts A's RebriefComparison instance), submit B (v2) which rejects
-    fireEvent.click(screen.getByRole("button", { name: "Hide inspector" }));
+    fireEvent.click(screen.getByRole("button", { name: "Collapse inspector" }));
     fireEvent.click(screen.getByRole("button", { name: "Show inspector" }));
     fireEvent.click(screen.getByRole("button", { name: /Re-brief v2/ }));
     await waitFor(() => {
@@ -2336,7 +2336,8 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
     expect(roomsCss).toContain("transition: none !important;");
     expect(roomsCss).toContain(":focus-visible");
     expect(roomsCss).toContain("@media (forced-colors: active)");
-    expect(roomsCss).toMatch(/@media\s*\(max-width:\s*360px\)/);
+    expect(roomsCss).toMatch(/@media\s*\(max-width:\s*768px\)/);
+    expect(roomsCss).toMatch(/\.tq-rooms-grid--mobile\s*\{\s*grid-template-columns: minmax\(0, 1fr\)/);
     expect(roomsCss).toContain("overflow-x: clip;");
     expect(roomsCss).toContain("max-width: 100%;");
     expect(roomsCss).not.toMatch(/box-shadow\s*:/);

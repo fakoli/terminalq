@@ -1,3 +1,4 @@
+import { ChevronIcon, EvidenceIcon, ReplyIcon } from "./Icons";
 import { Fragment, useEffect, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, KeyboardEventHandler } from "react";
 
@@ -125,44 +126,15 @@ const MENTION_SPLIT_RE = /(@[A-Za-z0-9_-]+)/g;
 const LIST_CONTAINER_STYLE: CSSProperties = {
   display: "flex",
   flexDirection: "column",
-  gap: "6px",
-  color: "var(--nw-bone)",
+  gap: "12px",
+  color: "var(--nw-ink)",
   fontFamily: "var(--nw-font-ui)",
 };
 
 const GROUP_STYLE: CSSProperties = {
   display: "flex",
   flexDirection: "column",
-  gap: "4px",
-};
-
-const HUMAN_ROW_STYLE: CSSProperties = {
-  display: "grid",
-  gridTemplateColumns: "36px minmax(0, 1fr)",
   gap: "12px",
-  alignItems: "start",
-  padding: "10px 12px",
-  backgroundColor: "transparent",
-  border: "1px solid transparent",
-  borderRadius: "var(--nw-radius)",
-};
-
-const DISPATCH_CARD_STYLE: CSSProperties = {
-  display: "grid",
-  gridTemplateColumns: "36px minmax(0, 1fr)",
-  gap: "12px",
-  alignItems: "start",
-  padding: "10px 12px",
-  backgroundColor: "rgba(255, 255, 255, 0.018)",
-  border: "1px solid transparent",
-  borderRadius: "var(--nw-radius)",
-};
-
-const DISSENT_CARD_STYLE: CSSProperties = {
-  ...DISPATCH_CARD_STYLE,
-  border: "1px solid var(--nw-hairline)",
-  borderLeft: "3px solid var(--nw-dissent-red)",
-  backgroundColor: "var(--nw-dissent-card-tint)",
 };
 
 const BRIEF_TURN_CARD_STYLE: CSSProperties = {
@@ -171,13 +143,12 @@ const BRIEF_TURN_CARD_STYLE: CSSProperties = {
   gap: "10px",
   padding: "var(--nw-space-md)",
   backgroundColor: "var(--nw-card-bg)",
-  border: "1px solid var(--nw-hairline-amber)",
-  borderLeft: "3px solid var(--nw-amber)",
+  border: "1px solid var(--nw-hairline-accent)",
   borderRadius: "var(--nw-radius)",
 };
 
 const HIGHLIGHT_OUTLINE_STYLE: CSSProperties = {
-  borderColor: "var(--nw-amber)",
+  borderColor: "var(--nw-accent)",
   backgroundColor: "var(--nw-agent-selected-bg)",
 };
 
@@ -194,7 +165,7 @@ const REPLY_LIST_STYLE: CSSProperties = {
   listStyle: "none",
   margin: "2px 0 6px 18px",
   paddingLeft: "14px",
-  borderLeft: "2px solid var(--nw-hairline)",
+  borderLeft: "1px solid var(--nw-hairline)",
   display: "flex",
   flexDirection: "column",
   gap: "4px",
@@ -204,8 +175,8 @@ const PARENT_LINK_STYLE: CSSProperties = {
   backgroundColor: "transparent",
   border: "none",
   padding: 0,
-  color: "var(--nw-amber)",
-  fontFamily: "var(--nw-font-mono)",
+  color: "var(--nw-accent)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
   textDecoration: "underline",
   cursor: "pointer",
@@ -213,10 +184,9 @@ const PARENT_LINK_STYLE: CSSProperties = {
 };
 
 const RESTRICTED_PARENT_STYLE: CSSProperties = {
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
   color: "var(--nw-dim)",
-  fontStyle: "italic",
 };
 
 const ACTION_BUTTON_STYLE: CSSProperties = {
@@ -225,28 +195,11 @@ const ACTION_BUTTON_STYLE: CSSProperties = {
   border: "1px solid transparent",
   borderRadius: "var(--nw-radius)",
   padding: "2px 7px",
-  minHeight: "24px",
-  fontFamily: "var(--nw-font-mono)",
+  minHeight: "var(--nw-touch-min)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  textTransform: "uppercase",
-  letterSpacing: "0.05em",
   cursor: "pointer",
   opacity: 0.9,
-};
-
-const EVIDENCE_BUTTON_STYLE: CSSProperties = {
-  backgroundColor: "transparent",
-  color: "var(--nw-amber)",
-  border: "1px solid var(--nw-hairline-amber)",
-  borderRadius: "var(--nw-radius)",
-  padding: "2px 8px",
-  minHeight: "26px",
-  fontFamily: "var(--nw-font-mono)",
-  fontSize: "var(--nw-size-label)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
-  cursor: "pointer",
-  opacity: 1,
 };
 
 const SIGIL_STYLE: CSSProperties = {
@@ -256,13 +209,13 @@ const SIGIL_STYLE: CSSProperties = {
   display: "inline-flex",
   alignItems: "center",
   justifyContent: "center",
-  backgroundColor: "var(--nw-mark-bg, var(--nw-rail-bg, #141009))",
-  color: "var(--nw-bone)",
+  backgroundColor: "var(--nw-mark-bg)",
+  color: "var(--nw-ink)",
   border: "1px solid var(--nw-hairline)",
   borderRadius: "var(--nw-radius)",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
-  fontWeight: 600,
+  fontWeight: 700,
   lineHeight: 1,
 };
 
@@ -274,18 +227,8 @@ const CHAT_ROW_CONTENT_STYLE: CSSProperties = {
 };
 
 const CHAT_BOT_TAG_STYLE: CSSProperties = {
-  display: "inline-flex",
-  alignItems: "center",
-  padding: "1px 5px",
-  backgroundColor: "var(--nw-amber-tint)",
-  color: "var(--nw-amber)",
-  border: "1px solid var(--nw-hairline-amber)",
-  fontFamily: "var(--nw-font-mono)",
-  fontSize: "10px",
-  fontWeight: 600,
-  letterSpacing: "0.06em",
-  textTransform: "uppercase",
-  lineHeight: 1.2,
+  color: "var(--nw-dim)",
+  fontSize: "var(--nw-size-note)",
 };
 
 const RECEIPT_BUTTON_STYLE: CSSProperties = {
@@ -297,10 +240,10 @@ const RECEIPT_BUTTON_STYLE: CSSProperties = {
   gap: "8px",
   padding: "6px 8px",
   backgroundColor: "var(--nw-rail-bg)",
-  color: "var(--nw-bone-2)",
+  color: "var(--nw-copy)",
   border: "1px solid var(--nw-hairline)",
   borderRadius: "var(--nw-radius)",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
   cursor: "pointer",
   textAlign: "left",
@@ -316,7 +259,7 @@ const RECEIPT_DL_STYLE: CSSProperties = {
   display: "grid",
   gridTemplateColumns: "auto minmax(0, 1fr)",
   gap: "4px 12px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
 };
 
@@ -404,23 +347,8 @@ function renderFormattedText(text: string) {
     if (!part.startsWith("@")) {
       return <Fragment key={index}>{part}</Fragment>;
     }
-    const isDesk = part.toLowerCase() === "@desk";
     return (
-      <span
-        key={index}
-        data-mention-token={part}
-        style={{
-          fontFamily: "var(--nw-font-mono)",
-          fontSize: "var(--nw-size-compact)",
-          color: isDesk ? "var(--nw-amber)" : "var(--nw-system-blue)",
-          border: `1px solid ${
-            isDesk
-              ? "var(--nw-hairline-amber)"
-              : "var(--nw-system-blue-border, rgba(143, 178, 214, 0.4))"
-          }`,
-          padding: "0 4px",
-        }}
-      >
+      <span key={index} data-mention-token={part}>
         {part}
       </span>
     );
@@ -708,8 +636,8 @@ export function MessageThreadListView({
                 onClick={() => onToggleReceiptExpand?.(receiptKey)}
               >
                 <span style={{ display: "inline-flex", flexWrap: "wrap", gap: "8px" }}>
-                  <span style={{ color: "var(--nw-dim)" }}>RECEIPT</span>
-                  <span style={{ color: "var(--nw-bone)", overflowWrap: "anywhere" }}>
+                  <span style={{ color: "var(--nw-dim)" }}>Receipt</span>
+                  <span style={{ color: "var(--nw-ink)", overflowWrap: "anywhere" }}>
                     {receipt.tool_id}
                   </span>
                   <span
@@ -717,8 +645,7 @@ export function MessageThreadListView({
                       color:
                         receipt.status === "completed"
                           ? "var(--nw-positive-green)"
-                          : "var(--nw-amber)",
-                      textTransform: "uppercase",
+                          : "var(--nw-accent)",
                     }}
                   >
                     {receipt.status}
@@ -731,8 +658,8 @@ export function MessageThreadListView({
                     <span
                       data-receipt-redacted="true"
                       style={{
-                        color: "var(--nw-amber)",
-                        border: "1px solid var(--nw-hairline-amber)",
+                        color: "var(--nw-accent)",
+                        border: "1px solid var(--nw-hairline-accent)",
                         padding: "0 5px",
                       }}
                     >
@@ -744,7 +671,7 @@ export function MessageThreadListView({
                       data-receipt-limit-exceeded="true"
                       style={{
                         color: "var(--nw-dissent-red)",
-                        border: "1px solid var(--nw-dissent-border, var(--nw-dissent-red, #F07A64))",
+                        border: "1px solid var(--nw-dissent-border)",
                         padding: "0 5px",
                       }}
                     >
@@ -755,7 +682,7 @@ export function MessageThreadListView({
                     <span
                       data-receipt-warnings-badge="true"
                       style={{
-                        color: "var(--nw-amber)",
+                        color: "var(--nw-accent)",
                       }}
                     >
                       {receipt.warnings.length} {receipt.warnings.length === 1 ? "warning" : "warnings"}
@@ -768,47 +695,47 @@ export function MessageThreadListView({
               </button>
               {isOpen ? (
                 <dl style={RECEIPT_DL_STYLE}>
-                  <dt style={{ color: "var(--nw-dim)", textTransform: "uppercase" }}>Isolation</dt>
-                  <dd style={{ margin: 0, color: "var(--nw-bone-2)", overflowWrap: "anywhere" }}>
+                  <dt style={{ color: "var(--nw-dim)" }}>Isolation</dt>
+                  <dd style={{ margin: 0, color: "var(--nw-copy)", overflowWrap: "anywhere" }}>
                     {receipt.isolation.backend} · {receipt.isolation.network_egress} · read-only root
                     {receipt.isolation.limit_exceeded
                       ? ` · limit exceeded: ${receipt.isolation.limit_exceeded}`
                       : ""}
                   </dd>
-                  <dt style={{ color: "var(--nw-dim)", textTransform: "uppercase" }}>Safe Args</dt>
-                  <dd style={{ margin: 0, color: "var(--nw-bone-2)", overflowWrap: "anywhere" }}>
+                  <dt style={{ color: "var(--nw-dim)" }}>Safe Args</dt>
+                  <dd style={{ margin: 0, color: "var(--nw-copy)", overflowWrap: "anywhere" }}>
                     {receipt.safe_input_summary}
                   </dd>
                   {receipt.outcome_summary ? (
                     <>
-                      <dt style={{ color: "var(--nw-dim)", textTransform: "uppercase" }}>Outcome</dt>
-                      <dd style={{ margin: 0, color: "var(--nw-bone-2)", overflowWrap: "anywhere" }}>
+                      <dt style={{ color: "var(--nw-dim)" }}>Outcome</dt>
+                      <dd style={{ margin: 0, color: "var(--nw-copy)", overflowWrap: "anywhere" }}>
                         {receipt.outcome_summary}
                       </dd>
                     </>
                   ) : null}
-                  <dt style={{ color: "var(--nw-dim)", textTransform: "uppercase" }}>Digest</dt>
-                  <dd style={{ margin: 0, color: "var(--nw-bone-2)", overflowWrap: "anywhere" }}>
+                  <dt style={{ color: "var(--nw-dim)" }}>Digest</dt>
+                  <dd style={{ margin: 0, color: "var(--nw-copy)", overflowWrap: "anywhere" }}>
                     {receipt.canonical_args_digest}
                   </dd>
                   {costDisplay ? (
                     <>
-                      <dt style={{ color: "var(--nw-dim)", textTransform: "uppercase" }}>Cost</dt>
-                      <dd style={{ margin: 0, color: "var(--nw-bone-2)" }}>{costDisplay}</dd>
+                      <dt style={{ color: "var(--nw-dim)" }}>Cost</dt>
+                      <dd style={{ margin: 0, color: "var(--nw-copy)" }}>{costDisplay}</dd>
                     </>
                   ) : null}
                   {receipt.post_revocation_redacted ? (
                     <>
-                      <dt style={{ color: "var(--nw-amber)", textTransform: "uppercase" }}>Redaction</dt>
-                      <dd style={{ margin: 0, color: "var(--nw-amber)", overflowWrap: "anywhere" }}>
+                      <dt style={{ color: "var(--nw-accent)" }}>Redaction</dt>
+                      <dd style={{ margin: 0, color: "var(--nw-accent)", overflowWrap: "anywhere" }}>
                         Details redacted after evidence revocation
                       </dd>
                     </>
                   ) : null}
                   {receipt.warnings.length > 0 ? (
                     <>
-                      <dt style={{ color: "var(--nw-amber)", textTransform: "uppercase" }}>Warnings</dt>
-                      <dd style={{ margin: 0, color: "var(--nw-bone-2)", overflowWrap: "anywhere" }}>
+                      <dt style={{ color: "var(--nw-accent)" }}>Warnings</dt>
+                      <dd style={{ margin: 0, color: "var(--nw-copy)", overflowWrap: "anywhere" }}>
                         {receipt.warnings.join(" · ")}
                       </dd>
                     </>
@@ -884,11 +811,7 @@ export function MessageThreadListView({
         data-pinned={isPinned ? "true" : "false"}
         data-highlighted={isHighlighted ? "true" : "false"}
         data-reply-level={0}
-        style={
-          isHighlighted
-            ? { ...BRIEF_TURN_CARD_STYLE, ...HIGHLIGHT_OUTLINE_STYLE }
-            : BRIEF_TURN_CARD_STYLE
-        }
+        style={isHighlighted ? { ...BRIEF_TURN_CARD_STYLE, ...HIGHLIGHT_OUTLINE_STYLE } : BRIEF_TURN_CARD_STYLE}
         onKeyDown={handleItemKeyDown(item.contribution_id)}
       >
         <div
@@ -911,38 +834,21 @@ export function MessageThreadListView({
                 size={24}
               />
             ) : (
-              <span style={{ ...SIGIL_STYLE, borderColor: "var(--nw-hairline-amber)", color: "var(--nw-amber)" }} aria-hidden="true">
+              <span style={{ ...SIGIL_STYLE, borderColor: "var(--nw-hairline-accent)", color: "var(--nw-accent)" }} aria-hidden="true">
                 {authorSigilText(item.author)}
               </span>
             )}
             <span
               style={{
-                fontWeight: 600,
-                color: "var(--nw-amber)",
+                fontWeight: 700,
+                color: "var(--nw-accent)",
                 fontSize: "var(--nw-size-compact)",
               }}
             >
               {item.author.display_name}
             </span>
-            <span
-              style={{
-                fontFamily: "var(--nw-font-mono)",
-                fontSize: "var(--nw-size-label)",
-                letterSpacing: "0.08em",
-                textTransform: "uppercase",
-                color: "var(--nw-amber)",
-              }}
-            >
-              {isPinned ? "BRIEF ARTIFACT · PINNED" : "BRIEF ARTIFACT"}
-            </span>
-            <span
-              style={{
-                fontFamily: "var(--nw-font-mono)",
-                fontSize: "var(--nw-size-label)",
-                color: "var(--nw-dim)",
-              }}
-            >
-              BRIEF v{brief.version}
+            <span className="tq-meta-line">
+              {isPinned ? "Pinned brief" : "Brief"} v{brief.version}
               {verdict ? ` · ${verdict.confidence_label}` : ""}
             </span>
           </div>
@@ -950,7 +856,7 @@ export function MessageThreadListView({
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
             <span
               style={{
-                fontFamily: "var(--nw-font-mono)",
+                fontFamily: "var(--nw-font-ui)",
                 fontSize: "var(--nw-size-label)",
                 color: "var(--nw-dim)",
               }}
@@ -982,10 +888,10 @@ export function MessageThreadListView({
           id={headingId}
           style={{
             margin: 0,
-            fontFamily: "var(--nw-font-editorial)",
+            fontFamily: "var(--nw-font-ui)",
             fontSize: "var(--nw-size-question)",
-            fontWeight: 600,
-            color: "var(--nw-bone)",
+            fontWeight: 700,
+            color: "var(--nw-ink)",
           }}
         >
           {brief.title}
@@ -994,10 +900,10 @@ export function MessageThreadListView({
         <p
           style={{
             margin: 0,
-            fontFamily: "var(--nw-font-editorial)",
+            fontFamily: "var(--nw-font-ui)",
             fontSize: "var(--nw-size-body)",
             lineHeight: 1.55,
-            color: "var(--nw-bone-2)",
+            color: "var(--nw-copy)",
           }}
         >
           {brief.lede}
@@ -1036,7 +942,7 @@ export function MessageThreadListView({
                 {verdict.dissent.map((entry) => (
                   <li key={entry.dissent_id} className="tq-dissent-item">
                     <div className="tq-dissent-head">
-                      <span className="tq-dissent-badge">DISSENT</span>
+                      <span className="tq-dissent-badge">Dissent</span>
                       <strong>{entry.contributor.display_name}</strong>
                       <span className="tq-meta-line">{entry.label}</span>
                     </div>
@@ -1057,7 +963,8 @@ export function MessageThreadListView({
                 <button
                   key={evidenceId}
                   type="button"
-                  style={EVIDENCE_BUTTON_STYLE}
+                  className="tq-message-source"
+                    title={evidenceId}
                   onClick={() => onSelectEvidence(evidenceId, item.contribution_id)}
                 >
                   Evidence: {evidenceId}
@@ -1066,9 +973,9 @@ export function MessageThreadListView({
                 <span
                   key={evidenceId}
                   style={{
-                    fontFamily: "var(--nw-font-mono)",
+                    fontFamily: "var(--nw-font-ui)",
                     fontSize: "var(--nw-size-label)",
-                    color: "var(--nw-amber-dim)",
+                    color: "var(--nw-accent-dim)",
                   }}
                 >
                   Evidence: {evidenceId}
@@ -1119,14 +1026,9 @@ export function MessageThreadListView({
           data-row-kind="human-message"
           data-reply-level={level}
           data-highlighted={isHighlighted ? "true" : "false"}
-          style={
-            isHighlighted
-              ? { ...HUMAN_ROW_STYLE, ...HIGHLIGHT_OUTLINE_STYLE }
-              : HUMAN_ROW_STYLE
-          }
           onKeyDown={handleItemKeyDown(item.contribution_id)}
         >
-          <span style={SIGIL_STYLE} aria-hidden="true">
+          <span className="tq-human-portrait" aria-hidden="true">
             {authorSigilText(item.author)}
           </span>
           <div style={CHAT_ROW_CONTENT_STYLE}>
@@ -1140,17 +1042,17 @@ export function MessageThreadListView({
                 gap: "8px",
               }}
             >
-              <div style={{ display: "flex", alignItems: "baseline", gap: "7px", flexWrap: "wrap", minWidth: 0, flex: "1 1 auto" }}>
+              <div style={{ display: "flex", alignItems: "baseline", gap: "0 8px", flexWrap: "wrap", minWidth: 0, flex: "1 1 auto" }}>
                 <span
                   id={headingId}
-                  style={{ fontWeight: 600, fontSize: "var(--nw-size-ui-base)", color: "var(--nw-bone)" }}
+                  style={{ fontWeight: 700, fontSize: "var(--nw-size-ui-base)", color: "var(--nw-ink)" }}
                 >
                   {item.author.display_name}
                 </span>
                 {item.author.handle ? (
                   <span
                     style={{
-                      fontFamily: "var(--nw-font-mono)",
+                      fontFamily: "var(--nw-font-ui)",
                       fontSize: "var(--nw-size-label)",
                       color: "var(--nw-dim)",
                     }}
@@ -1160,7 +1062,7 @@ export function MessageThreadListView({
                 ) : null}
                 <span
                   style={{
-                    fontFamily: "var(--nw-font-mono)",
+                    fontFamily: "var(--nw-font-ui)",
                     fontSize: "var(--nw-size-label)",
                     color: "var(--nw-micro)",
                   }}
@@ -1171,20 +1073,21 @@ export function MessageThreadListView({
               {onReply ? (
                 <button
                   type="button"
-                  className="tq-chat-reply-btn"
-                  style={ACTION_BUTTON_STYLE}
+                  className="tq-icon-btn tq-chat-reply-btn"
+                  aria-label={`Reply to ${item.author.display_name}`}
+                  title="Reply"
                   onClick={() => onReply(item)}
                 >
-                  Reply
+                  <ReplyIcon />
                 </button>
               ) : null}
             </div>
             <p
               style={{
                 margin: 0,
-                fontSize: "var(--nw-size-ui-base)",
-                lineHeight: 1.55,
-                color: "var(--nw-bone-2)",
+                fontSize: "var(--nw-size-body)",
+                lineHeight: 1.5,
+                color: "var(--nw-copy)",
                 whiteSpace: "pre-wrap",
                 overflowWrap: "anywhere",
               }}
@@ -1196,7 +1099,6 @@ export function MessageThreadListView({
       );
     }
 
-    const baseCardStyle = isDissent ? DISSENT_CARD_STYLE : DISPATCH_CARD_STYLE;
     const showCustomHeading = !isGenericAutoTitle(item.title, item.author.display_name);
 
     return (
@@ -1212,11 +1114,6 @@ export function MessageThreadListView({
         data-dissent={isDissent ? "true" : "false"}
         data-in-collapsed-thread={options?.insideCollapsedThread ? "true" : "false"}
         data-highlighted={isHighlighted ? "true" : "false"}
-        style={
-          isHighlighted
-            ? { ...baseCardStyle, ...HIGHLIGHT_OUTLINE_STYLE }
-            : baseCardStyle
-        }
         onKeyDown={handleItemKeyDown(item.contribution_id)}
       >
         {item.author.kind === "bot" ? (
@@ -1224,10 +1121,10 @@ export function MessageThreadListView({
             principalId={item.author.principal_id}
             displayName={item.author.display_name}
             characterId={botAvatarByPrincipalId?.[item.author.principal_id]}
-            size={36}
+            size={38}
             style={
               isDissent
-                ? { borderColor: "var(--nw-dissent-border, var(--nw-dissent-red, #F07A64))" }
+                ? { borderColor: "var(--nw-dissent-border)" }
                 : undefined
             }
           />
@@ -1238,7 +1135,7 @@ export function MessageThreadListView({
                 ? {
                     ...SIGIL_STYLE,
                     color: "var(--nw-dissent-red)",
-                    borderColor: "var(--nw-dissent-border, var(--nw-dissent-red, #F07A64))",
+                    borderColor: "var(--nw-dissent-border)",
                   }
                 : SIGIL_STYLE
             }
@@ -1259,12 +1156,12 @@ export function MessageThreadListView({
               gap: "8px",
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: "7px", flexWrap: "wrap", minWidth: 0, flex: "1 1 auto" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: "0 8px", flexWrap: "wrap", minWidth: 0, flex: "1 1 auto" }}>
               <span
                 id={showCustomHeading ? undefined : headingId}
                 style={{
-                  fontWeight: 600,
-                  color: "var(--nw-bone)",
+                  fontWeight: 700,
+                  color: "var(--nw-ink)",
                   fontSize: "var(--nw-size-ui-base)",
                 }}
               >
@@ -1272,13 +1169,13 @@ export function MessageThreadListView({
               </span>
               {item.author.kind === "bot" ? (
                 <span style={CHAT_BOT_TAG_STYLE}>
-                  {item.kind === "synthesis" ? "SYNTHESIS" : "BOT"}
+                  {item.kind === "synthesis" ? "Synthesis" : "Bot"}
                 </span>
               ) : null}
               {item.author.handle ? (
                 <span
                   style={{
-                    fontFamily: "var(--nw-font-mono)",
+                    fontFamily: "var(--nw-font-ui)",
                     fontSize: "var(--nw-size-label)",
                     color: "var(--nw-dim)",
                   }}
@@ -1289,21 +1186,20 @@ export function MessageThreadListView({
               {isDissent ? (
                 <span
                   style={{
-                    fontFamily: "var(--nw-font-mono)",
+                    fontFamily: "var(--nw-font-ui)",
                     fontSize: "var(--nw-size-label)",
-                    textTransform: "uppercase",
                     color: "var(--nw-dissent-red)",
                     border: "1px solid var(--nw-dissent-red)",
                     padding: "1px 6px",
                   }}
                 >
-                  DISSENT
+                  Dissent
                 </span>
               ) : null}
               {item.stance ? (
                 <span
                   style={{
-                    fontFamily: "var(--nw-font-mono)",
+                    fontFamily: "var(--nw-font-ui)",
                     fontSize: "var(--nw-size-label)",
                     color: "var(--nw-micro)",
                   }}
@@ -1314,7 +1210,7 @@ export function MessageThreadListView({
               {item.latency_display ? (
                 <span
                   style={{
-                    fontFamily: "var(--nw-font-mono)",
+                    fontFamily: "var(--nw-font-ui)",
                     fontSize: "var(--nw-size-label)",
                     color: "var(--nw-micro)",
                   }}
@@ -1324,7 +1220,7 @@ export function MessageThreadListView({
               ) : null}
               <span
                 style={{
-                  fontFamily: "var(--nw-font-mono)",
+                  fontFamily: "var(--nw-font-ui)",
                   fontSize: "var(--nw-size-label)",
                   color: "var(--nw-micro)",
                 }}
@@ -1336,12 +1232,13 @@ export function MessageThreadListView({
             {onReply ? (
               <button
                 type="button"
-                className="tq-chat-reply-btn"
-                style={ACTION_BUTTON_STYLE}
-                onClick={() => onReply(item)}
-              >
-                Reply
-              </button>
+                className="tq-icon-btn tq-chat-reply-btn"
+                  aria-label={`Reply to ${item.author.display_name}`}
+                  title="Reply"
+                  onClick={() => onReply(item)}
+                >
+                  <ReplyIcon />
+                </button>
             ) : null}
           </div>
 
@@ -1350,9 +1247,9 @@ export function MessageThreadListView({
               id={headingId}
               style={{
                 margin: "2px 0 0",
-                fontFamily: "var(--nw-font-editorial)",
+                fontFamily: "var(--nw-font-ui)",
                 fontSize: "var(--nw-size-dispatch-head)",
-                color: "var(--nw-bone)",
+                color: "var(--nw-ink)",
               }}
             >
               {item.title}
@@ -1375,9 +1272,9 @@ export function MessageThreadListView({
             style={{
               margin: 0,
               fontFamily: "var(--nw-font-ui)",
-              fontSize: "var(--nw-size-ui-base)",
-              lineHeight: 1.55,
-              color: "var(--nw-bone-2)",
+              fontSize: "var(--nw-size-body)",
+              lineHeight: 1.5,
+              color: "var(--nw-copy)",
               whiteSpace: "pre-wrap",
               overflowWrap: "anywhere",
             }}
@@ -1395,18 +1292,19 @@ export function MessageThreadListView({
                   <button
                     key={evidenceId}
                     type="button"
-                    style={EVIDENCE_BUTTON_STYLE}
+                    className="tq-message-source"
+                    title={evidenceId}
                     onClick={() => onSelectEvidence(evidenceId, item.contribution_id)}
                   >
-                    Evidence: {evidenceId}
+                    <EvidenceIcon /> {evidenceId === "ev_room_context" ? "Room context" : `Evidence · ${evidenceId}`} <ChevronIcon />
                   </button>
                 ) : (
                   <span
                     key={evidenceId}
                     style={{
-                      fontFamily: "var(--nw-font-mono)",
+                      fontFamily: "var(--nw-font-ui)",
                       fontSize: "var(--nw-size-label)",
-                      color: "var(--nw-amber-dim)",
+                      color: "var(--nw-accent-dim)",
                     }}
                   >
                     Evidence: {evidenceId}
@@ -1604,14 +1502,14 @@ export function MessageThreadListView({
         <div
           role="status"
           style={{
-            fontFamily: "var(--nw-font-mono)",
+            fontFamily: "var(--nw-font-ui)",
             fontSize: "var(--nw-size-label)",
-            color: "var(--nw-amber)",
-            border: "1px solid var(--nw-hairline-amber)",
+            color: "var(--nw-accent)",
+            border: "1px solid var(--nw-hairline-accent)",
             padding: "4px 8px",
           }}
         >
-          Display filter active (presentation only — does not change audience or execution)
+          Filtered messages · Recipients stay the same
         </div>
       ) : null}
 

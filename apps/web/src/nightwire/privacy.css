@@ -1,0 +1,175 @@
+.tq-privacy-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 130;
+  display: flex;
+  justify-content: flex-end;
+  background: var(--nw-scrim);
+}
+.tq-privacy {
+  --privacy-gap: 28px;
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  width: min(100%, 600px);
+  background: var(--nw-canvas);
+  color: var(--nw-ink);
+  font: var(--nw-size-ui-base)/1.5 var(--nw-font-ui);
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+.tq-privacy-heading, .tq-privacy-tabs, .tq-privacy-row, .tq-privacy-version,
+.tq-privacy-capture, .tq-privacy-recall {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.tq-privacy-heading {
+  padding: 16px var(--privacy-gap) 12px;
+  font-size: var(--nw-size-note);
+  color: var(--nw-dim);
+}
+.tq-privacy h2, .tq-privacy h3 { color: var(--nw-ink); margin: 0; }
+.tq-privacy h2 { font-size: var(--nw-size-wordmark); letter-spacing: -0.025em; }
+.tq-privacy h3 { font-size: 19px; }
+.tq-privacy :is(.tq-privacy-heading,.tq-privacy-tabs,.tq-privacy-row) button {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  font: inherit;
+  color: var(--nw-accent);
+  cursor: pointer;
+  min-height: 40px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+}
+.tq-privacy .tq-privacy-heading button {
+  flex: 0 0 40px;
+  margin: 0 -6px 0 auto;
+  border-radius: var(--nw-radius);
+  color: var(--nw-ink);
+}
+.tq-privacy-heading button:hover { background: var(--nw-hover-bg); }
+.tq-privacy-heading > span { max-height: 18dvh; overflow-y: auto; }
+.tq-privacy-tabs {
+  flex-wrap: wrap;
+  padding: 0 var(--privacy-gap);
+  gap: 0 22px;
+  border-bottom: 1px solid var(--nw-hairline);
+}
+.tq-privacy .tq-privacy-tabs button {
+  font-size: var(--nw-size-note);
+  min-height: 48px;
+  color: var(--nw-dim);
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+.tq-privacy .tq-privacy-tabs button[aria-selected="true"] {
+  font-weight: 700;
+  color: var(--nw-ink);
+  border-color: var(--nw-accent);
+}
+.tq-privacy .tq-privacy-tabs button:hover, .tq-privacy-row button:hover { color: var(--nw-accent); text-decoration: underline; }
+.tq-privacy-body {
+  overflow-y: auto;
+  padding: 22px var(--privacy-gap) 32px;
+  scroll-padding-block: 12px;
+}
+.tq-privacy :is(input, textarea, select, button, label) { max-width: 100%; min-width: 0; }
+.tq-privacy input[type="checkbox"] { accent-color: var(--nw-accent); flex-shrink: 0; }
+.tq-privacy label:has(input[type="checkbox"]), .tq-privacy summary { min-height: var(--nw-touch-min); }
+.tq-privacy-row { justify-content: space-between; }
+.tq-privacy-row, .tq-privacy-version, .tq-room-privacy p { color: var(--nw-dim); font-size: var(--nw-size-note); }
+.tq-privacy-version { flex-wrap: wrap; gap: 4px 16px; font-size: var(--nw-size-label); }
+.tq-room-privacy p { margin: 8px 0 0; }
+.tq-room-privacy dl {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  margin: 24px 0 10px;
+  gap: 20px 12px;
+}
+.tq-room-privacy dd { margin: 0; font-weight: 700; text-align: right; }
+.tq-privacy-providers { text-align: right; }
+.tq-privacy-memory, .tq-room-privacy section + section {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--nw-hairline);
+}
+.tq-privacy-capture {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 14px 0 20px;
+}
+.tq-privacy-capture select {
+  width: 232px;
+  background: var(--nw-canvas);
+  color: var(--nw-ink);
+  border-radius: var(--nw-radius);
+  border: 1px solid var(--nw-field-edge);
+  padding: 8px;
+  font: inherit;
+  min-height: 42px;
+}
+.tq-privacy-recall { cursor: pointer; }
+.tq-privacy-recall input { margin: 0; width: 17px; height: 17px; }
+.tq-room-privacy details { margin-top: 22px; font-size: var(--nw-size-note); }
+.tq-room-privacy summary { cursor: pointer; padding-block: 8px; color: var(--nw-accent); }
+.tq-privacy-exports { display: grid; gap: 12px; border-bottom: 1px solid var(--nw-hairline); padding-bottom: 24px; }
+@media (max-width: 520px), (max-height: 620px) {
+  .tq-privacy { --privacy-gap: 16px; font-size: var(--nw-size-note); }
+  .tq-privacy-heading { padding-block: 10px 4px; gap: 8px; }
+  .tq-privacy h2 { font-size: 20px; }
+  .tq-privacy h3 { font-size: 18px; }
+  .tq-privacy-tabs { gap: 0 14px; padding-bottom: 5px; }
+  .tq-privacy .tq-privacy-tabs button { min-height: 40px; }
+  .tq-privacy-body { padding-top: 12px; }
+  .tq-room-privacy dl { gap: 16px 8px; margin-top: 16px; }
+  .tq-privacy-memory, .tq-room-privacy section + section { margin-top: 16px; padding-top: 14px; }
+  .tq-privacy-capture { margin: 12px 0 14px; }
+  .tq-privacy-capture select { width: 100%; font-size: 16px; }
+  .tq-privacy-recall { align-items: flex-start; }
+  .tq-privacy-recall input { margin-top: 3px; }
+  .tq-privacy-version { gap: 4px 12px; }
+}
+@media (max-height: 380px) {
+  .tq-privacy { display: block; overflow-y: auto; }
+  .tq-privacy-body { overflow: visible; }
+}
+
+.tq-privacy-section, .tq-memory-filter {
+  max-width: 100%;
+  color: var(--nw-ink);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  font: var(--nw-size-ui-base)/1.5 var(--nw-font-ui);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.tq-privacy-section-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--nw-hairline);
+}
+.tq-privacy-section [role="status"]:empty { display: none; }
+.tq-privacy-section [role="status"].nw-sr-only { position: absolute; }
+.tq-privacy-section [hidden] { display: none; }
+.tq-privacy-section :is(select, input, label, fieldset) { min-width: 0; max-width: 100%; }
+.tq-privacy-section small { font-size: var(--nw-size-label); color: var(--nw-dim); }
+.tq-privacy-section .tq-privacy-capture { margin: 0 0 12px; }
+.tq-privacy-section .tq-privacy-recall { margin-bottom: 8px; }
+.tq-memory-help { font-size: var(--nw-size-note); }
+.tq-memory-help summary { color: var(--nw-accent); cursor: pointer; padding-block: 4px; }
+.tq-memory-help dt { font-weight: 700; }
+.tq-memory-help dd { margin: 4px 0 14px; color: var(--nw-copy); }
+.tq-memory-filter { padding-block: 12px; border-block: 1px solid var(--nw-hairline); }
+@media (max-width: 520px) {
+  .tq-privacy-section { gap: 12px; font-size: var(--nw-size-note); }
+  .tq-privacy-section-header { gap: 8px; }
+}

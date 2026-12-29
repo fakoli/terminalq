@@ -101,7 +101,7 @@ afterEach(() => {
 });
 
 describe("Night Wire Right Rail CSS & architectural invariants (R011 / R015 / D009)", () => {
-  it("enforces flat carbon geometry, 0px corners, zero shadows/gradients/glass, tabular nums, semantic borders, and reduced-motion suppression", () => {
+  it("enforces quiet fields, tabular numbers, semantic colors and flat surfaces", () => {
     const css = readFileSync(SIDE_RAIL_CSS_PATH, "utf8");
 
     expect(css).not.toMatch(/box-shadow|text-shadow|drop-shadow/i);
@@ -109,20 +109,13 @@ describe("Night Wire Right Rail CSS & architectural invariants (R011 / R015 / D0
     expect(css).not.toMatch(/backdrop-filter/i);
     expect(css).not.toMatch(/https?:\/\//i);
 
-    expect(css).toContain("border-radius: 0;");
+    expect(css).toContain("border-radius: 6px;");
     expect(css).toContain("font-variant-numeric: tabular-nums;");
-    expect(css).toContain("animation: nightwire-flash 0.7s cubic-bezier(0.16, 1, 0.3, 1);");
-    expect(css).toContain(".nightwire-book-flag.is-warn");
-    expect(css).toContain("color: var(--nw-amber);");
-    expect(css).toContain(".nightwire-book-flag.is-ok");
-    expect(css).toContain("color: var(--nw-positive-green);");
-    expect(css).toContain(".nightwire-ledger-tag.is-ok");
-    expect(css).toContain("border-color: var(--nw-positive-border);");
-    expect(css).toContain(".nightwire-ledger-tag.is-flag");
-    expect(css).toContain("border-color: var(--nw-dissent-flag-border);");
-    expect(css).toContain(".nightwire-ledger-tag.is-warn");
-    expect(css).toContain("border-color: var(--nw-hairline-amber);");
-    expect(css).toContain("@media (prefers-reduced-motion: reduce)");
+    expect(css).toContain("animation: nightwire-flash 600ms ease-out;");
+    expect(css).toContain(".nightwire-book-flag.is-warn { color: var(--nw-dissent-red); }");
+    expect(css).toContain(".nightwire-book-flag.is-ok { color: var(--nw-positive-green); }");
+    expect(css).toContain(".nightwire-ledger-tag.is-ok svg { color: var(--nw-positive-green); }");
+    expect(css).toContain(".nightwire-ledger-tag:is(.is-flag, .is-warn)");
   });
 
   it("never calls fetch or EventSource from any Right Rail component", () => {
@@ -180,7 +173,7 @@ describe("MandatePanel (R015 / AC 1)", () => {
 
     expect(screen.getByRole("heading", { level: 2, name: "Mandate" })).toBeTruthy();
     expect(screen.getByText("Custom Core · 12.5%")).toBeTruthy();
-    expect(screen.getByText("Changing it re-briefs the whole desk.")).toBeTruthy();
+    expect(screen.getByText("Changes request a new brief.")).toBeTruthy();
     expect(screen.getByText("Custom Core · 12.5% cap · 7Y · EU")).toBeTruthy();
 
     const riskSelect = screen.getByLabelText("Risk band") as HTMLSelectElement;
@@ -188,8 +181,8 @@ describe("MandatePanel (R015 / AC 1)", () => {
     const coverageSelect = screen.getByLabelText("Coverage") as HTMLSelectElement;
 
     expect(Array.from(riskSelect.options).map((o) => [o.value, o.textContent])).toEqual([
-      ["custom_core", "Custom Core"],
-      ["custom_growth", "Custom Growth"],
+      ["custom_core", "Custom Core · 12.5%"],
+      ["custom_growth", "Custom Growth · 18%"],
     ]);
     expect(Array.from(horizonSelect.options).map((o) => [o.value, o.textContent])).toEqual([
       ["3y", "3 years"],
@@ -532,17 +525,17 @@ describe("MandatePanel (R015 / AC 1)", () => {
 });
 
 describe("BookPanel (R015 / AC 2)", () => {
-  it("renders THE BOOK header, native semantic table rows with focusable symbol buttons, green positive, red negative, em-dash nulls, amber/green cap flag, and verbatim target_mix_display", () => {
+  it("renders Portfolio header, native semantic table rows with focusable symbol buttons, green positive, red negative, em-dash nulls, red/green cap flag, and verbatim target_mix_display", () => {
     const { rerender } = render(<BookPanel book={BASE_BOOK} onSelectSymbol={vi.fn()} />);
 
-    expect(screen.getByRole("heading", { level: 2, name: "The book" })).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 2, name: "Portfolio" })).toBeTruthy();
     const asOfTime = screen.getByText("22 Dec");
     expect(asOfTime.tagName).toBe("TIME");
-    expect(asOfTime.parentElement?.textContent).toBe("22 Dec · $121,890.05");
+    expect(asOfTime.parentElement?.querySelector("strong")?.textContent).toBe("$121,890.05");
 
     const table = screen.getByRole("table", { name: "Holdings" });
     const headers = within(table).getAllByRole("columnheader");
-    expect(headers.map((h) => h.textContent)).toEqual(["Symbol", "Weight", "Last", "Chg"]);
+    expect(headers.map((h) => h.textContent)).toEqual(["Symbol", "Weight", "Last", "Change"]);
 
     // Native table row semantics preserved: 1 header row + 7 data rows.
     const rows = within(table).getAllByRole("row");
@@ -727,14 +720,14 @@ describe("LedgerPanel (R015 / AC 3 / D005)", () => {
 
     render(<LedgerPanel ledger={ledgerWithWarn} />);
 
-    expect(screen.getByRole("heading", { level: 2, name: "Ledger" })).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 2, name: "Sources" })).toBeTruthy();
     expect(screen.getByText("12 sources · 1 conflict")).toBeTruthy();
 
     const list = screen.getByRole("list");
     const initialRows = within(list).getAllByRole("listitem");
     expect(initialRows).toHaveLength(3);
 
-    // Top 3 rows contain ok (green), flag (red), warn (amber)
+    // Top 3 rows contain ok (green), flag (red), warning (red)
     const okTag = within(initialRows[0]!).getByText("LOCAL");
     expect(okTag.classList.contains("is-ok")).toBe(true);
     expect(within(initialRows[0]!).getByText("positions · 22 Dec close")).toBeTruthy();
@@ -757,14 +750,14 @@ describe("LedgerPanel (R015 / AC 3 / D005)", () => {
     // Expand
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    expect(toggle.textContent).toBe("Collapse ledger");
+    expect(toggle.textContent?.trim()).toBe("Collapse ledger");
     expect(within(list).getAllByRole("listitem")).toHaveLength(4);
     expect(screen.getByText("10-K FY2025 · filing 0000320193")).toBeTruthy();
 
     // Collapse
     fireEvent.click(toggle);
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
-    expect(toggle.textContent).toBe("Show full ledger");
+    expect(toggle.textContent?.trim()).toBe("Show full ledger");
     expect(within(list).getAllByRole("listitem")).toHaveLength(3);
     expect(screen.queryByText("10-K FY2025 · filing 0000320193")).toBeNull();
 
@@ -830,7 +823,7 @@ describe("LedgerPanel (R015 / AC 3 / D005)", () => {
     expect(screen.queryByRole("button", { name: /ledger/i })).toBeNull();
 
     rerender(<LedgerPanel ledger={null} isPending />);
-    expect(screen.getByText("Ledger pending…")).toBeTruthy();
+    expect(screen.getByText("Waiting for sources…")).toBeTruthy();
 
     rerender(<LedgerPanel ledger={null} isLoading />);
     expect(document.querySelector(".nightwire-side-skeleton")).not.toBeNull();

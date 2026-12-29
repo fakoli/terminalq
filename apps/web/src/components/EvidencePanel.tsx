@@ -102,7 +102,6 @@ export function EvidencePanelView({
                 data-source-kind={item.source_kind}
               >
                 <div className="nw-evidence-head">
-                  <code className="nw-evidence-id">{item.evidence_id}</code>
                   <span className="nw-evidence-kind">{item.source_kind}</span>
                   <strong className="nw-evidence-title">{item.title}</strong>
                   <button
@@ -116,11 +115,15 @@ export function EvidencePanelView({
                 </div>
                 <p className="nw-evidence-excerpt">{item.excerpt}</p>
                 <span className="nw-evidence-meta">
-                  {item.source_name} · {item.locator} · observed{" "}
+                  {item.source_name} · observed{" "}
                   {formatUtcClock(item.observation_time, true)}
                 </span>
                 {isExpanded ? (
                   <dl className="nw-evidence-detail" data-evidence-detail={item.evidence_id}>
+                    <div className="nw-evidence-detail-row">
+                      <dt>Evidence ID</dt>
+                      <dd><code className="nw-evidence-id">{item.evidence_id}</code></dd>
+                    </div>
                     <div className="nw-evidence-detail-row">
                       <dt>Source kind</dt>
                       <dd>{item.source_kind}</dd>

@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import snapshot from "../../../contracts/examples/room-snapshot.json";
@@ -52,6 +52,7 @@ describe("TerminalQApp", () => {
         "Synthetic evidence supports a measured watch posture while concentration remains within the demonstration mandate.",
       ),
     ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Provenance" }));
     expect(screen.getByText("evd_filing_001")).toBeTruthy();
     expect(
       screen.getByText(
@@ -87,6 +88,7 @@ describe("TerminalQApp", () => {
     render(<TerminalQApp productName="TerminalQ" />);
 
     expect(screen.getByText("brief_0001")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Provenance" }));
     expect(screen.getByText("evd_filing_001")).toBeTruthy();
     expect(screen.queryByText("brief_stale_001")).toBeNull();
     expect(screen.queryByText("Stale briefing must not be restored.")).toBeNull();

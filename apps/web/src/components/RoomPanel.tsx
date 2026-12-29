@@ -202,14 +202,14 @@ export function VerdictStrip({
         <PanelErrorState
           panelName="Verdict"
           title="Verdict missing"
-          detail="No current verdict artifact was returned in this room snapshot."
-          code="PANEL MISSING"
+          detail="There’s no current verdict for this room."
+          code="Panel unavailable"
           retrying={retrying}
           onRetry={onRetry}
         />
       );
     }
-    return <p className="nw-side-note">No verdict artifact loaded.</p>;
+    return <p className="nw-side-note">No verdict available.</p>;
   }
 
   return (
@@ -220,17 +220,17 @@ export function VerdictStrip({
         data-verdict-code={verdict.verdict_code}
       >
         <div className="nw-verdict-cell">
-          <span className="nw-micro">VERDICT</span>
+          <span className="nw-micro">Verdict</span>
           <span className="nw-verdict-value">{verdict.verdict}</span>
         </div>
         <div className="nw-verdict-cell">
-          <span className="nw-micro">POSTURE</span>
-          <span className="nw-verdict-value nw-verdict-value-amber">
+          <span className="nw-micro">Posture</span>
+          <span className="nw-verdict-value nw-verdict-posture">
             {verdict.verdict_code}
           </span>
         </div>
         <div className="nw-verdict-cell">
-          <span className="nw-micro">CONFIDENCE</span>
+          <span className="nw-micro">Confidence</span>
           <span className="nw-verdict-value">{verdict.confidence_label}</span>
         </div>
       </div>
@@ -293,7 +293,7 @@ export function RoomPanel({
   return (
     <aside
       className="nw-side-rail"
-      aria-label="Mandate, book and ledger"
+      aria-label="Mandate, portfolio, watchlist and ledger"
       aria-busy={loading || undefined}
     >
       <section
@@ -323,9 +323,7 @@ export function RoomPanel({
             <span className="nw-side-meta">
               {mandate.risk_band} · {mandate.cap.max_weight_pct}% max
             </span>
-          ) : (
-            <span className="nw-side-meta">—</span>
-          )}
+          ) : null}
         </div>
 
         {loading ? (
@@ -372,13 +370,13 @@ export function RoomPanel({
           <PanelErrorState
             panelName="Mandate"
             title="Mandate missing"
-            detail="No current mandate artifact was returned in this room snapshot."
-            code="PANEL MISSING"
+            detail="There’s no current mandate for this room."
+            code="Panel unavailable"
             retrying={Boolean(retryingPanels?.mandate)}
             onRetry={() => onRetryPanel("mandate")}
           />
         ) : (
-          <p className="nw-side-note">No mandate artifact loaded.</p>
+          <p className="nw-side-note">No mandate available.</p>
         )}
       </section>
 
@@ -399,7 +397,7 @@ export function RoomPanel({
       >
         <div className="nw-side-head">
           <h2 id="side-book-heading" className="nw-side-title">
-            The book
+            Portfolio
           </h2>
           {loading ? (
             <span className="nw-skeleton-bar nw-skeleton-bar-sm nw-skeleton-w-45" aria-hidden="true" />
@@ -409,16 +407,14 @@ export function RoomPanel({
             <span className="nw-side-meta">
               {formatUtcDayMonth(book.as_of)} · {book.totals.market_value_display}
             </span>
-          ) : (
-            <span className="nw-side-meta">—</span>
-          )}
+          ) : null}
         </div>
 
         {loading ? (
-          <LoadingState variant="panel" panelName="The book" barWidth="80" />
+          <LoadingState variant="panel" panelName="Portfolio" barWidth="80" />
         ) : bookError ? (
           <PanelErrorState
-            panelName="The book"
+            panelName="Portfolio"
             title={bookError.title}
             detail={bookError.detail}
             code={bookError.code}
@@ -429,7 +425,7 @@ export function RoomPanel({
           <>
             {book.positions.length > 0 ? (
               <table className="nw-book-table">
-                <caption className="nw-sr-only">The book</caption>
+                <caption className="nw-sr-only">Portfolio</caption>
                 <thead>
                   <tr>
                     <th scope="col">Symbol</th>
@@ -457,7 +453,7 @@ export function RoomPanel({
                 </tbody>
               </table>
             ) : (
-              <p className="nw-side-note">No positions recorded in this book.</p>
+              <p className="nw-side-note">No holdings recorded.</p>
             )}
 
             <div className="nw-book-totals" data-server-count="position_count">
@@ -477,15 +473,15 @@ export function RoomPanel({
           </>
         ) : bookMissing && onRetryPanel ? (
           <PanelErrorState
-            panelName="The book"
-            title="Book missing"
-            detail="No current book artifact was returned in this room snapshot."
-            code="PANEL MISSING"
+            panelName="Portfolio"
+            title="Portfolio missing"
+            detail="There’s no current portfolio for this room."
+            code="Panel unavailable"
             retrying={Boolean(retryingPanels?.book)}
             onRetry={() => onRetryPanel("book")}
           />
         ) : (
-          <p className="nw-side-note">No book loaded.</p>
+          <p className="nw-side-note">No portfolio available.</p>
         )}
       </section>
 
@@ -516,9 +512,7 @@ export function RoomPanel({
             <span className="nw-side-meta">
               {pluralize(watchlist.items.length, "item", "items")}
             </span>
-          ) : (
-            <span className="nw-side-meta">—</span>
-          )}
+          ) : null}
         </div>
 
         {loading ? (
@@ -562,13 +556,13 @@ export function RoomPanel({
           <PanelErrorState
             panelName="Watchlist"
             title="Watchlist missing"
-            detail="No current watchlist artifact was returned in this room snapshot."
-            code="PANEL MISSING"
+            detail="There’s no current watchlist for this room."
+            code="Panel unavailable"
             retrying={Boolean(retryingPanels?.watchlist)}
             onRetry={() => onRetryPanel("watchlist")}
           />
         ) : (
-          <p className="nw-side-note">No watchlist loaded.</p>
+          <p className="nw-side-note">No watchlist available.</p>
         )}
       </section>
 
@@ -630,8 +624,8 @@ export function RoomPanel({
           <PanelErrorState
             panelName="Ledger"
             title="Ledger missing"
-            detail="No current ledger artifact was returned in this room snapshot."
-            code="PANEL MISSING"
+            detail="There’s no current ledger for this room."
+            code="Panel unavailable"
             retrying={Boolean(retryingPanels?.ledger)}
             onRetry={() => onRetryPanel("ledger")}
           />

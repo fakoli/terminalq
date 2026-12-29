@@ -1,5 +1,7 @@
+import { CloseIcon } from "./Icons";
+import { ModalFrame } from "./ModalFrame";
 import { useEffect, useId, useRef, useState } from "react";
-import type { CSSProperties, FormEvent, FormEventHandler, KeyboardEvent, KeyboardEventHandler } from "react";
+import type { CSSProperties, FormEvent, FormEventHandler } from "react";
 
 export interface InviteBotDisclosure {
   readonly operator_name: string;
@@ -108,39 +110,14 @@ export interface RoomInviteDialogViewProps {
   readonly onConfirmAcceptTermsChange: (checked: boolean) => void;
   readonly onInitialFocusElement: (element: HTMLElement | null) => void;
   readonly onAcceptCheckboxElement: (element: HTMLInputElement | null) => void;
-  readonly onKeyDown: KeyboardEventHandler<HTMLElement>;
   readonly onClose: () => void;
   readonly onCreateSubmit: FormEventHandler<HTMLElement>;
   readonly onAcceptSubmit: FormEventHandler<HTMLElement>;
 }
 
-const BACKDROP_STYLE: CSSProperties = {
-  position: "fixed",
-  inset: 0,
-  zIndex: 200,
-  backgroundColor: "rgba(14, 12, 9, 0.82)",
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "center",
-  padding: "var(--nw-space-lg)",
-};
-
-const DIALOG_STYLE: CSSProperties = {
-  width: "min(580px, 100%)",
-  maxHeight: "90vh",
-  overflowY: "auto",
-  backgroundColor: "var(--nw-panel-bg)",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline-amber)",
-  padding: "var(--nw-space-lg)",
-  display: "flex",
-  flexDirection: "column",
-  gap: "var(--nw-space-md)",
-};
-
 const DISCLOSURE_BOX_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-card-bg)",
-  border: "1px solid var(--nw-hairline-amber)",
+  backgroundColor: "var(--nw-hover-bg)",
+  borderRadius: "var(--nw-radius)",
   padding: "var(--nw-space-md)",
   fontSize: "var(--nw-size-compact)",
 };
@@ -149,47 +126,6 @@ const FIELD_STYLE: CSSProperties = {
   display: "flex",
   flexDirection: "column",
   gap: "4px",
-};
-
-const INPUT_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-input-bg)",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline)",
-  padding: "8px 10px",
-  fontFamily: "var(--nw-font-ui)",
-  fontSize: "var(--nw-size-ui-base)",
-};
-
-const FOOTER_STYLE: CSSProperties = {
-  display: "flex",
-  justifyContent: "flex-end",
-  gap: "var(--nw-space-sm)",
-  paddingTop: "var(--nw-space-sm)",
-  borderTop: "1px solid var(--nw-hairline)",
-};
-
-const PRIMARY_BUTTON_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-amber)",
-  color: "var(--nw-masthead-ink)",
-  border: "1px solid var(--nw-mast-rule)",
-  padding: "8px 14px",
-  fontFamily: "var(--nw-font-mono)",
-  fontSize: "var(--nw-size-note)",
-  textTransform: "uppercase",
-  letterSpacing: "0.08em",
-  cursor: "pointer",
-};
-
-const SECONDARY_BUTTON_STYLE: CSSProperties = {
-  backgroundColor: "transparent",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline)",
-  padding: "8px 14px",
-  fontFamily: "var(--nw-font-mono)",
-  fontSize: "var(--nw-size-note)",
-  textTransform: "uppercase",
-  letterSpacing: "0.08em",
-  cursor: "pointer",
 };
 
 function makeIdempotencyKey(prefix: string, counter: number): string {
@@ -240,8 +176,8 @@ interface BotDisclosureSectionProps {
 function BotDisclosureSection({ disclosure }: BotDisclosureSectionProps) {
   return (
     <div style={DISCLOSURE_BOX_STYLE} data-testid="bot-disclosure-panel">
-      <p className="nw-micro" style={{ margin: "0 0 8px 0", color: "var(--nw-amber)" }}>
-        BOT CAPABILITY &amp; OPERATOR DISCLOSURE
+      <p className="nw-micro" style={{ margin: "0 0 8px 0", color: "var(--nw-accent)" }}>
+        Bot access and operator
       </p>
       <dl style={{ margin: 0, display: "grid", gap: "6px" }}>
         <div>
@@ -281,7 +217,7 @@ function BotDisclosureSection({ disclosure }: BotDisclosureSectionProps) {
           </dd>
         </div>
       </dl>
-      <p className="nw-micro" style={{ margin: "8px 0 0 0", color: "var(--nw-bone-2)" }}>
+      <p className="nw-micro" style={{ margin: "8px 0 0 0", color: "var(--nw-copy)" }}>
         Joining does not grant personal resource access or permission to publish private results.
       </p>
     </div>
@@ -317,7 +253,6 @@ export function RoomInviteDialogView({
   onConfirmAcceptTermsChange,
   onInitialFocusElement,
   onAcceptCheckboxElement,
-  onKeyDown,
   onClose,
   onCreateSubmit,
   onAcceptSubmit,
@@ -327,27 +262,24 @@ export function RoomInviteDialogView({
   }
 
   return (
-    <div style={BACKDROP_STYLE} onKeyDown={onKeyDown}>
+    <ModalFrame titleId={titleId} onDismiss={onClose}>
       <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        style={DIALOG_STYLE}
+        className="tq-modal tq-room-dialog"
         data-testid={mode === "accept" ? "room-invite-accept-dialog" : "room-invite-create-dialog"}
       >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <h2 id={titleId} style={{ margin: 0, fontFamily: "var(--nw-font-editorial)" }}>
+          <h2 id={titleId} style={{ margin: 0, fontFamily: "var(--nw-font-ui)" }}>
             {mode === "accept"
               ? `Join ${preview?.invitation.room_title ?? roomTitle}`
               : `Invite to ${roomTitle}`}
           </h2>
           <button
             type="button"
-            style={SECONDARY_BUTTON_STYLE}
+            className="tq-icon-btn"
             onClick={onClose}
             aria-label="Close dialog"
           >
-            Close
+            <CloseIcon size={20} />
           </button>
         </div>
 
@@ -372,8 +304,8 @@ export function RoomInviteDialogView({
               style={{ display: "flex", flexDirection: "column", gap: "var(--nw-space-md)" }}
             >
               <div style={DISCLOSURE_BOX_STYLE} data-testid="invite-accept-summary">
-                <p className="nw-micro" style={{ margin: "0 0 8px 0", color: "var(--nw-amber)" }}>
-                  INVITATION TERMS BEFORE JOINING
+                <p className="nw-micro" style={{ margin: "0 0 8px 0", color: "var(--nw-accent)" }}>
+                  Before you join
                 </p>
                 <dl style={{ margin: 0, display: "grid", gap: "6px" }}>
                   <div>
@@ -386,17 +318,17 @@ export function RoomInviteDialogView({
                   </div>
                   <div>
                     <dt className="nw-micro" style={{ color: "var(--nw-dim)" }}>
-                      History boundary
+                      Message history
                     </dt>
                     <dd style={{ margin: 0 }} data-testid="invite-accept-boundary">
                       {preview.invitation.history_boundary.mode === "future_only"
                         ? "Future messages only"
-                        : `Explicit range (from seq ${preview.invitation.history_boundary.visible_from_seq}${
+                        : `Starting at sequence ${preview.invitation.history_boundary.visible_from_seq}${
                             preview.invitation.history_boundary.visible_through_seq !== undefined &&
                             preview.invitation.history_boundary.visible_through_seq !== null
                               ? ` through seq ${preview.invitation.history_boundary.visible_through_seq}`
                               : ""
-                          })`}
+                          }`}
                       {" — "}
                       {preview.invitation.history_boundary.summary}
                     </dd>
@@ -410,7 +342,7 @@ export function RoomInviteDialogView({
                     </dd>
                   </div>
                 </dl>
-                <p className="nw-micro" style={{ margin: "8px 0 0 0", color: "var(--nw-bone-2)" }}>
+                <p className="nw-micro" style={{ margin: "8px 0 0 0", color: "var(--nw-copy)" }}>
                   Joining grants neither personal resource access nor permission to publish private
                   results.
                 </p>
@@ -447,13 +379,13 @@ export function RoomInviteDialogView({
                 </label>
               )}
 
-              <div style={FOOTER_STYLE}>
-                <button type="button" style={SECONDARY_BUTTON_STYLE} onClick={onClose}>
+              <div className="tq-modal-footer">
+                <button type="button" className="tq-button" onClick={onClose}>
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  style={PRIMARY_BUTTON_STYLE}
+                  className="tq-button tq-button-primary"
                   disabled={submitting || !preview.can_accept || !confirmAcceptTerms}
                   data-testid="confirm-accept-invite-submit"
                 >
@@ -471,7 +403,7 @@ export function RoomInviteDialogView({
           >
             <div style={FIELD_STYLE}>
               <label htmlFor="nw-invite-kind" className="nw-micro">
-                PARTICIPANT TYPE
+                Participant type
               </label>
               <select
                 ref={onInitialFocusElement}
@@ -480,7 +412,7 @@ export function RoomInviteDialogView({
                 onChange={(event) =>
                   onInviteeKindChange(event.target.value === "bot" ? "bot" : "human")
                 }
-                style={INPUT_STYLE}
+                className="tq-room-input"
               >
                 <option value="human">Human participant</option>
                 <option value="bot" disabled={botCandidates.length === 0}>
@@ -494,13 +426,13 @@ export function RoomInviteDialogView({
             {inviteeKind === "bot" && botCandidates.length > 0 ? (
               <div style={FIELD_STYLE}>
                 <label htmlFor="nw-invite-bot-select" className="nw-micro">
-                  SELECT BOT
+                  Choose bot
                 </label>
                 <select
                   id="nw-invite-bot-select"
                   value={selectedBot?.principal_id ?? ""}
                   onChange={(event) => onSelectedBotIdChange(event.target.value)}
-                  style={INPUT_STYLE}
+                  className="tq-room-input"
                 >
                   {botCandidates.map((candidate) => (
                     <option key={candidate.principal_id} value={candidate.principal_id}>
@@ -513,23 +445,25 @@ export function RoomInviteDialogView({
             ) : (
               <div style={FIELD_STYLE}>
                 <label htmlFor="nw-invite-principal" className="nw-micro">
-                  INVITEE PRINCIPAL ID
+                  Participant ID
                 </label>
                 <input
                   id="nw-invite-principal"
                   type="text"
                   value={inviteePrincipalId}
                   onChange={(event) => onInviteePrincipalIdChange(event.target.value)}
+                  aria-describedby="nw-invite-help"
                   placeholder="e.g. prn_reviewer_1"
-                  style={INPUT_STYLE}
+                  className="tq-room-input"
                   required
                 />
+                <span className="tq-modal-note" id="nw-invite-help">Ask the participant for their TerminalQ ID.</span>
               </div>
             )}
 
             <div style={FIELD_STYLE}>
               <label htmlFor="nw-invite-role" className="nw-micro">
-                ROOM ROLE
+                Room role
               </label>
               <select
                 id="nw-invite-role"
@@ -537,9 +471,9 @@ export function RoomInviteDialogView({
                 onChange={(event) =>
                   onRoomRoleChange(event.target.value === "member" ? "member" : "viewer")
                 }
-                style={INPUT_STYLE}
+                className="tq-room-input"
               >
-                <option value="viewer">Viewer (read-only within history boundary)</option>
+                <option value="viewer">Viewer (read only)</option>
                 <option value="member">Member (participate within room policy)</option>
               </select>
             </div>
@@ -547,7 +481,7 @@ export function RoomInviteDialogView({
             <fieldset
               style={{ border: "1px solid var(--nw-hairline)", padding: "10px 12px", margin: 0 }}
             >
-              <legend className="nw-micro">HISTORY BOUNDARY</legend>
+              <legend className="nw-micro">Message history</legend>
               <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
                 <label style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}>
                   <input
@@ -558,8 +492,7 @@ export function RoomInviteDialogView({
                     onChange={() => onHistoryModeChange("future_only")}
                   />
                   <span>
-                    <strong>Future messages only (default)</strong> — starts at current sequence{" "}
-                    {currentWatermarkSeq}; earlier messages remain hidden.
+                    <strong>Future messages only</strong>. Earlier messages stay hidden. Current sequence {currentWatermarkSeq}.
                   </span>
                 </label>
                 <label style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}>
@@ -571,15 +504,14 @@ export function RoomInviteDialogView({
                     onChange={() => onHistoryModeChange("explicit_range")}
                   />
                   <span>
-                    <strong>Explicit history range</strong> — grant visibility starting at a chosen
-                    sequence number.
+                    <strong>Include earlier messages</strong>. Choose the first sequence number they can see.
                   </span>
                 </label>
 
                 {historyMode === "explicit_range" ? (
                   <div style={{ ...FIELD_STYLE, paddingLeft: "22px" }}>
                     <label htmlFor="nw-history-from-seq" className="nw-micro">
-                      VISIBLE FROM SEQUENCE
+                      First visible sequence number
                     </label>
                     <input
                       id="nw-history-from-seq"
@@ -589,7 +521,7 @@ export function RoomInviteDialogView({
                       required
                       value={historyFromSeq}
                       onChange={(event) => onHistoryFromSeqChange(event.target.value)}
-                      style={INPUT_STYLE}
+                      className="tq-room-input"
                     />
                   </div>
                 ) : null}
@@ -597,18 +529,18 @@ export function RoomInviteDialogView({
             </fieldset>
 
             <div style={DISCLOSURE_BOX_STYLE} data-testid="invite-create-context-summary">
-              <p className="nw-micro" style={{ margin: "0 0 6px 0", color: "var(--nw-amber)" }}>
-                INCLUDED CONTEXT SUMMARY
+              <p className="nw-micro" style={{ margin: "0 0 6px 0", color: "var(--nw-accent)" }}>
+                What they’ll see
               </p>
               <p style={{ margin: "0 0 6px 0" }}>
                 Role: <strong>{roomRole}</strong> · Boundary:{" "}
                 <strong>
                   {historyMode === "future_only"
                     ? "Future messages only"
-                    : `Explicit range from seq ${historyFromSeq}`}
+                    : `Starting at sequence ${historyFromSeq}`}
                 </strong>
               </p>
-              <p style={{ margin: 0, color: "var(--nw-bone-2)" }}>{includedContextSummary}</p>
+              <p style={{ margin: 0, color: "var(--nw-copy)" }}>{includedContextSummary}</p>
             </div>
 
             {inviteeKind === "bot" ? (
@@ -635,13 +567,13 @@ export function RoomInviteDialogView({
               )
             ) : null}
 
-            <div style={FOOTER_STYLE}>
-              <button type="button" style={SECONDARY_BUTTON_STYLE} onClick={onClose}>
+            <div className="tq-modal-footer">
+              <button type="button" className="tq-button" onClick={onClose}>
                 Cancel
               </button>
               <button
                 type="submit"
-                style={PRIMARY_BUTTON_STYLE}
+                className="tq-button tq-button-primary"
                 disabled={submitting || (inviteeKind === "bot" && !confirmBotDisclosure)}
                 data-testid="create-invite-submit"
               >
@@ -651,7 +583,7 @@ export function RoomInviteDialogView({
           </form>
         )}
       </div>
-    </div>
+    </ModalFrame>
   );
 }
 
@@ -673,7 +605,6 @@ export function RoomInviteDialog({
   const titleId = useId();
   const initialFocusRef = useRef<HTMLElement | null>(null);
   const acceptCheckboxRef = useRef<HTMLInputElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
   const keyCounterRef = useRef(0);
   const pendingKeyRef = useRef<{ signature: string; key: string } | null>(null);
   const submitGenRef = useRef(0);
@@ -708,8 +639,6 @@ export function RoomInviteDialog({
       submitGenRef.current += 1;
       return;
     }
-    previousFocusRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setLocalError(null);
     setConfirmAcceptTerms(false);
     setConfirmedBotSignature(null);
@@ -721,14 +650,6 @@ export function RoomInviteDialog({
     } else {
       initialFocusRef.current?.focus();
     }
-
-    return () => {
-      const returnTarget = previousFocusRef.current;
-      previousFocusRef.current = null;
-      if (returnTarget && returnTarget.isConnected) {
-        returnTarget.focus();
-      }
-    };
   }, [mode, open]);
 
   useEffect(() => {
@@ -757,13 +678,6 @@ export function RoomInviteDialog({
     null;
 
   const selectedBotSignature = botDisclosureSignature(selectedBot);
-
-  const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      onClose();
-    }
-  };
 
   const handleInviteeKindChange = (nextKind: "human" | "bot") => {
     setInviteeKind(nextKind);
@@ -934,7 +848,6 @@ export function RoomInviteDialog({
       onConfirmAcceptTermsChange={setConfirmAcceptTerms}
       onInitialFocusElement={handleInitialFocusElement}
       onAcceptCheckboxElement={handleAcceptCheckboxElement}
-      onKeyDown={handleKeyDown}
       onClose={onClose}
       onCreateSubmit={handleCreateSubmit}
       onAcceptSubmit={handleAcceptSubmit}

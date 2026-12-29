@@ -393,18 +393,19 @@ describe("BotCapabilityBadge & run cancellation", () => {
       expect(screen.getByRole("heading", { name: "Risk Desk Analyst" })).toBeTruthy();
     });
 
-    const declaredList = screen.getByRole("list", { name: "Declared capabilities" });
-    expect(declaredList.textContent).toContain("Inspect portfolio");
-    expect(declaredList.textContent).toContain("Delegate handoff");
-
-    const grantedList = screen.getByRole("list", { name: "Effective granted capabilities" });
-    expect(grantedList.textContent).toContain("Read room context");
-    expect(grantedList.textContent).toContain("Deterministic calculation");
-    expect(grantedList.textContent).not.toContain("Inspect portfolio");
-
-    const deniedList = screen.getByRole("list", { name: "Effective denied capabilities" });
-    expect(deniedList.textContent).toContain("Inspect portfolio");
-    expect(deniedList.textContent).toContain("Delegate handoff");
+    const table = screen.getByRole("table", { name: "Declared capabilities and room permissions" });
+    for (const name of ["Inspect portfolio", "Delegate handoff"]) {
+      const row = screen.getByRole("rowheader", { name }).closest("tr");
+      expect(table.contains(row)).toBe(true);
+      expect(row?.textContent).toContain("Denied");
+      expect(row?.textContent).not.toContain("Granted");
+    }
+    for (const name of ["Read room context", "Deterministic calculation"]) {
+      const row = screen.getByRole("rowheader", { name }).closest("tr");
+      expect(table.contains(row)).toBe(true);
+      expect(row?.textContent).toContain("Granted");
+      expect(row?.textContent).not.toContain("Denied");
+    }
 
     expect(screen.getAllByText(/Local \(anvil-local-router\)/).length).toBeGreaterThanOrEqual(1);
 

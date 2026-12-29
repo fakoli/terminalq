@@ -1,5 +1,4 @@
 import {
-  formatWireUtcTimestamp,
   type WireFilingStep,
   type WireProblem,
   type WireStarterPrompt,
@@ -63,33 +62,21 @@ export function FirstPaintSkeleton({
   );
 }
 
-export interface IdleDeskStateProps {
-  /** Optional headline override for the idle desk card. */
-  readonly headline?: string;
-  /** Optional supporting detail note rendered in the card footer. */
-  readonly detail?: string | null;
-}
+const EXAMPLE_QUESTION = "How exposed am I to AAPL earnings?";
 
-/**
- * Distinct idle desk state when a Night Wire room has no active thread yet.
- */
-export function IdleDeskState({
-  headline = "Ask the desk a question, or pick a scenario below.",
-  detail = null,
-}: IdleDeskStateProps) {
+export function IdleDeskState({ onDraftExample }: {
+  readonly onDraftExample?: (question: string) => void;
+}) {
   return (
-    <section
-      className="nightwire-lede"
-      data-nightwire-state="idle"
-      aria-label="Idle desk"
-    >
-      <div className="nightwire-micro">THE DESK IS IDLE</div>
-      <h2 className="nightwire-lede-state-title">{headline}</h2>
-      {detail ? (
-        <div className="nightwire-lede-foot">
-          <span className="nightwire-foot-note">{detail}</span>
-        </div>
-      ) : null}
+    <section className="nightwire-idle" data-nightwire-state="idle" aria-label="Idle desk">
+      <h2>What would you like to research?</h2>
+      <p>Ask a question to start a brief. You can review the evidence and read each specialist’s reply here.</p>
+      {onDraftExample && (
+        <button type="button" onClick={() => onDraftExample(EXAMPLE_QUESTION)}>
+          <span>Try a draft</span>
+          {EXAMPLE_QUESTION}
+        </button>
+      )}
     </section>
   );
 }
@@ -104,7 +91,7 @@ export interface ConveningStateProps {
 }
 
 /**
- * Distinct convening state (`THE DESK IS READING…`) while a submitted question is filing.
+ * Distinct convening state (`Reviewing your question…`) while a submitted question is filing.
  */
 export function ConveningState({
   chiefName = "Atlas",
@@ -127,7 +114,7 @@ export function ConveningState({
         <span className="nightwire-lede-sep" aria-hidden="true">
           ·
         </span>
-        <span className="nightwire-micro">THE DESK IS READING…</span>
+        <span className="nightwire-micro">Reviewing your question…</span>
       </div>
 
       <div className="nightwire-skeleton-bar nightwire-skeleton-bar-wide" aria-hidden="true" />
@@ -168,7 +155,7 @@ export function RebriefingNotice({ mandateLabel = null }: RebriefingNoticeProps)
       aria-busy="true"
     >
       <div className="nightwire-version-compare-head">
-        <span className="nightwire-micro">RE-BRIEFING THE DESK…</span>
+        <span className="nightwire-micro">Updating the brief…</span>
         <span className="nightwire-micro">
           {normalized
             ? `updating for ${normalized.toLowerCase()} mandate · prior briefing preserved`
@@ -179,84 +166,30 @@ export function RebriefingNotice({ mandateLabel = null }: RebriefingNoticeProps)
   );
 }
 
-export interface ScopeSheetCardProps {
-  /** Authoritative server scope explanation for an unmatched synthetic prompt (D007). */
+export function ScopeSheetCard({ scopeExplanation, hasStarters = false }: {
   readonly scopeExplanation: string;
-  /** Optional RFC 3339 timestamp when the scope sheet was returned. */
-  readonly filedAt?: string | null;
-  /** Desk chief display name (defaults to `Atlas`). */
-  readonly chiefName?: string;
-  /** Desk chief role label (defaults to `desk chief`). */
-  readonly chiefRole?: string;
-  /** Optional authored starters offered as quick-pick buttons below the explanation. */
-  readonly starters?: readonly WireStarterPrompt[];
-  /** Optional callback invoked when the reader chooses one of the authored scenarios. */
-  readonly onSelectStarter?: (starter: WireStarterPrompt) => void;
-  /** True while another submission is currently in flight. */
-  readonly isSubmitting?: boolean;
-}
-
-/**
- * Honest scope-sheet card rendered when a free-form synthetic prompt returns
- * `status: "unsupported"` (D007) — zero fabricated claims or synthetic dispatches.
- */
-export function ScopeSheetCard({
-  scopeExplanation,
-  filedAt = null,
-  chiefName = "Atlas",
-  chiefRole = "desk chief",
-  starters = [],
-  onSelectStarter,
-  isSubmitting = false,
-}: ScopeSheetCardProps) {
-  const explanation =
-    scopeExplanation.trim() ||
-    "This synthetic desk files full dispatches for its authored demo scenarios.";
-
+  readonly hasStarters?: boolean;
+}) {
   return (
     <section
-      className="nightwire-lede"
+      className="nightwire-lede nightwire-scope"
       data-nightwire-state="scope-sheet"
       data-lede-kind="scope-sheet"
-      aria-label="Synthetic desk scope sheet"
+      aria-label="Synthetic demo coverage"
+      aria-live="polite"
     >
-      <div className="nightwire-lede-slug">
-        <span className="nightwire-lede-who">{chiefName}</span>
-        <span className="nightwire-lede-sep" aria-hidden="true">
-          ·
-        </span>
-        <span className="nightwire-lede-role">{chiefRole}</span>
-        <span className="nightwire-lede-sep" aria-hidden="true">
-          ·
-        </span>
-        <span className="nightwire-lede-role">scope sheet</span>
-        <span className="nightwire-lede-stamp">{formatWireUtcTimestamp(filedAt)}</span>
-      </div>
-
-      <h2 className="nightwire-lede-head">The desk is on it.</h2>
-      <p className="nightwire-lede-body">{explanation}</p>
-
-      {starters.length > 0 && onSelectStarter ? (
-        <div className="nightwire-lede-foot" role="group" aria-label="Try an authored scenario">
-          {starters.map((starter) => (
-            <button
-              key={starter.starter_id}
-              type="button"
-              className="nightwire-chip"
-              disabled={isSubmitting}
-              onClick={() => onSelectStarter(starter)}
-            >
-              {starter.label}
-            </button>
-          ))}
-        </div>
-      ) : null}
-
-      <div className="nightwire-lede-foot">
-        <span className="nightwire-foot-note">
-          scope sheet · no market claims made · synthetic demo
-        </span>
-      </div>
+      <h2 className="nightwire-lede-head">This question is outside the demo</h2>
+      <p className="nightwire-lede-body">
+        No market analysis was generated. {hasStarters
+          ? "Edit your question or choose an example in the composer."
+          : "Try asking about AAPL earnings, portfolio drift or NVDA earnings."}
+      </p>
+      {scopeExplanation.trim() && (
+        <details>
+          <summary>Available questions and specialist roles</summary>
+          <p className="nightwire-lede-body">{scopeExplanation}</p>
+        </details>
+      )}
     </section>
   );
 }
@@ -289,7 +222,7 @@ export function ThreadErrorCard({
       aria-busy={retrying || undefined}
     >
       <div className="nightwire-lede-slug">
-        <span className="nightwire-lede-who">DESK ERROR</span>
+        <span className="nightwire-lede-who">Brief unavailable</span>
         <span className="nightwire-lede-sep" aria-hidden="true">
           ·
         </span>
@@ -358,13 +291,6 @@ export function WorkspaceUnavailableState({
   onRetry,
   retrying = false,
 }: WorkspaceUnavailableStateProps) {
-  const eyebrow =
-    kind === "unauthorized"
-      ? "SIGN-IN REQUIRED"
-      : kind === "unavailable"
-        ? "ROOM UNAVAILABLE"
-        : "DESK INTERRUPTED";
-
   const heading =
     kind === "unauthorized"
       ? "Session authorization required."
@@ -377,7 +303,7 @@ export function WorkspaceUnavailableState({
       ? "Sign in again to reopen this Night Wire desk."
       : kind === "unavailable"
         ? "The requested room is no longer accessible."
-        : "The desk snapshot failed to load. Retry to reconnect.";
+        : "Check your connection and try again.";
 
   return (
     <section
@@ -386,9 +312,6 @@ export function WorkspaceUnavailableState({
       aria-label={heading}
       aria-busy={retrying || undefined}
     >
-      <div className="nightwire-lede-slug">
-        <span className="nightwire-lede-who">{eyebrow}</span>
-      </div>
       <h2 className="nightwire-lede-head">{heading}</h2>
       <p className="nightwire-lede-body">{detail?.trim() || fallbackDetail}</p>
       {onRetry ? (
@@ -448,7 +371,7 @@ export function PanelErrorCard({
         <h2 id={headingId} className="nightwire-micro nightwire-panel-title">
           {panelName}
         </h2>
-        <span className="nightwire-micro nightwire-panel-meta">UNAVAILABLE</span>
+        <span className="nightwire-micro nightwire-panel-meta">Unavailable</span>
       </div>
 
       <div className="nightwire-side-problem">

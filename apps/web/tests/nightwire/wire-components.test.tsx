@@ -84,7 +84,7 @@ afterEach(() => {
 });
 
 describe("Night Wire Center Wire CSS invariants (R011 / R014 / D009)", () => {
-  it("enforces flat carbon geometry, 0px corners, amber lede frame, continuous amber rail, 21x21 detents, and <=3px reduced-motion safe blur", () => {
+  it("enforces aligned replies, explicit dissent and flat surfaces", () => {
     const wireCss = readFileSync(WIRE_CSS_PATH, "utf8");
 
     expect(wireCss).not.toMatch(/box-shadow|text-shadow|drop-shadow/i);
@@ -96,12 +96,11 @@ describe("Night Wire Center Wire CSS invariants (R011 / R014 / D009)", () => {
       expect(Number(blurMatch[1])).toBeLessThanOrEqual(3);
     }
 
-    expect(wireCss).toContain("border: 1px solid var(--nw-hairline-amber);");
-    expect(wireCss).toContain("background-color: var(--nw-card-bg);");
-    expect(wireCss).toContain(".nightwire-dispatch-stack::before");
-    expect(wireCss).toContain("width: var(--nw-detent-size);");
-    expect(wireCss).toContain("height: var(--nw-detent-size);");
-    expect(wireCss).toContain("@media (prefers-reduced-motion: reduce)");
+    expect(wireCss).toContain("padding-left: var(--nw-dispatch-inset);");
+    expect(wireCss).toContain("background: var(--nw-dissent-tint);");
+    expect(wireCss).toContain(".nightwire-dispatch-head");
+    expect(wireCss).toContain(".nightwire-thread-bar");
+    expect(wireCss).toContain("animation: nightwire-file-in 240ms ease-out");
   });
 
   it("never calls fetch or EventSource from any Center Wire module", () => {
@@ -122,7 +121,7 @@ describe("Night Wire Center Wire CSS invariants (R011 / R014 / D009)", () => {
 
     render(
       <>
-        <WireTopBar threadId="04-C7A" />
+        <WireTopBar roomName="04-C7A" />
         <QuestionBlock
           question="How exposed am I to AAPL into the earnings print?"
           filedAt="2026-12-22T22:41:02Z"
@@ -156,10 +155,10 @@ describe("Night Wire Center Wire CSS invariants (R011 / R014 / D009)", () => {
 });
 
 describe("WireTopBar & QuestionBlock (R014)", () => {
-  it("renders THE WIRE, THREAD id, presentation filter label, and THE QUESTION metadata", () => {
+  it("renders the room title, active display filter and question metadata", () => {
     const { rerender } = render(
       <>
-        <WireTopBar threadId="04-C7A" />
+        <WireTopBar roomName="04-C7A" />
         <QuestionBlock
           question="How exposed am I to AAPL into the earnings print?"
           filedAt="2026-12-22T22:41:02Z"
@@ -169,16 +168,15 @@ describe("WireTopBar & QuestionBlock (R014)", () => {
       </>,
     );
 
-    expect(screen.getByText("The wire")).toBeTruthy();
-    expect(screen.getByText("THREAD 04-C7A")).toBeTruthy();
-    expect(screen.getByText("Filter · All agents")).toBeTruthy();
-    expect(screen.getByText("The question")).toBeTruthy();
+    expect(screen.getByText("04-C7A")).toBeTruthy();
+    expect(screen.queryByText(/^Filter ·/)).toBeNull();
+    expect(screen.getByText("Question")).toBeTruthy();
     expect(screen.getByText("How exposed am I to AAPL into the earnings print?")).toBeTruthy();
     expect(screen.getByText("filed 22:41:02 UTC · 5 agents convened · 0.9s")).toBeTruthy();
 
     rerender(
       <>
-        <WireTopBar threadId="04-C7A" activeFilterLabel="VIGIL" />
+        <WireTopBar roomName="04-C7A" activeFilterLabel="VIGIL" />
         <QuestionBlock
           question="How exposed am I to AAPL into the earnings print?"
           filedAt="2026-12-22T22:41:02Z"
@@ -189,7 +187,7 @@ describe("WireTopBar & QuestionBlock (R014)", () => {
       </>,
     );
 
-    expect(screen.getByText("Agent filter · VIGIL")).toBeTruthy();
+    expect(screen.getByText("Filter · VIGIL")).toBeTruthy();
     expect(
       screen.getByText("filed 22:41:02 UTC · re-briefing for conservative mandate…"),
     ).toBeTruthy();
@@ -220,7 +218,7 @@ describe("WireTopBar & QuestionBlock (R014)", () => {
 });
 
 describe("LedeCard (AC 1 / R014 / D004 / D007)", () => {
-  it("renders amber-framed card, slug row, Spectral headline, serif body, 3-col VerdictStrip with non-breaking spaces, inline red DISSENT bar, expandable blue-ruled source chips, and verbatim foot_note", () => {
+  it("renders authorship, headline, full analysis, 3-col VerdictStrip with non-breaking spaces, inline red DISSENT bar, expandable blue-ruled source chips, and verbatim foot_note", () => {
     const { container } = render(
       <LedeCard
         briefing={CURRENT_BRIEFING}
@@ -234,9 +232,9 @@ describe("LedeCard (AC 1 / R014 / D004 / D007)", () => {
     expect(ledeSection).not.toBeNull();
 
     // Slug row
-    expect(screen.getByText("Atlas")).toBeTruthy();
+    expect(screen.getByText("ATLAS")).toBeTruthy();
     expect(screen.getByText("desk chief")).toBeTruthy();
-    expect(screen.getByText("the lede")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Read full analysis" }).getAttribute("aria-expanded")).toBe("false");
     expect(screen.getByText("22:42:11 UTC · High confidence")).toBeTruthy();
 
     // Headline and serif body
@@ -262,7 +260,7 @@ describe("LedeCard (AC 1 / R014 / D004 / D007)", () => {
     // Inline red-tinted DISSENT bar
     const dissentBar = container.querySelector(".nightwire-dissent-line");
     expect(dissentBar).not.toBeNull();
-    expect(within(dissentBar as HTMLElement).getByText("Dissent")).toBeTruthy();
+    expect(within(dissentBar as HTMLElement).getByText("VIGIL dissents")).toBeTruthy();
     expect(dissentBar?.textContent).toContain(
       "VIGIL dissents — 22.1% weight, 24.6% 30-day realized vol: a 2σ month is ≈ 3.1% of the book. A cap shift changes the arithmetic, not the single-thesis risk.",
     );
@@ -485,7 +483,7 @@ describe("LedeCard (AC 1 / R014 / D004 / D007)", () => {
       />,
     );
 
-    expect(screen.getByText("scope sheet")).toBeTruthy();
+    expect(screen.getByText("This question is outside the demo")).toBeTruthy();
     expect(
       screen.getByText(
         "Synthetic mode covers three authored scenarios: AAPL earnings, Portfolio drift, and NVDA print across ATLAS, MARA, VIGIL, QUILL, and LEDGER.",
@@ -496,7 +494,7 @@ describe("LedeCard (AC 1 / R014 / D004 / D007)", () => {
 });
 
 describe("DispatchStack (AC 2 / R014)", () => {
-  it("renders continuous rail, 21x21 letter detents (amber filed, red dissent, outline pending), DISSENT tag, latency display, expandable source chips, and Show/Hide query pre blocks only when query != null", () => {
+  it("renders portraits and activity states (filed, dissent, pending), DISSENT tag, latency display, expandable source chips, and Show/Hide query pre blocks only when query != null", () => {
     const pendingDispatch: Contribution = {
       ...SNAPSHOT_FIXTURE.contributions[1]!,
       contribution_id: "ctb_nw_pending",
@@ -525,14 +523,14 @@ describe("DispatchStack (AC 2 / R014)", () => {
     );
 
     // Header uses authoritative server counts
-    expect(screen.getByText("Dispatches filed")).toBeTruthy();
+    expect(screen.getByText("Specialist replies")).toBeTruthy();
     expect(screen.getByText("5 filed · 1 dissent")).toBeTruthy();
 
     // Only kind === "dispatch" cards appear (excludes human message and synthesis)
     const articles = container.querySelectorAll("article.nightwire-dispatch");
     expect(articles).toHaveLength(7);
 
-    // Verify detent states: amber filed (MARA), red dissent (VIGIL), outline pending
+    // Verify detent states: filed (MARA), red dissent (VIGIL), outline pending
     const maraCard = container.querySelector('[data-contribution-id="ctb_nw_0002"]') as HTMLElement;
     const vigilCard = container.querySelector('[data-contribution-id="ctb_nw_0003"]') as HTMLElement;
     const pendingCard = container.querySelector(
@@ -543,14 +541,14 @@ describe("DispatchStack (AC 2 / R014)", () => {
     ) as HTMLElement;
 
     expect(maraCard.className).toContain("is-filed");
-    expect(maraCard.querySelector(".nightwire-detent")?.textContent).toBe("M");
+    expect(maraCard.querySelector(".nightwire-detent")?.getAttribute("data-participant-mark")).toBe("M");
     expect(maraCard.querySelector(".nightwire-detent")?.getAttribute("data-detent-state")).toBe(
       "filed",
     );
     expect(maraCard.textContent).toContain("filed 22:41:26 UTC · 14s");
 
     expect(vigilCard.className).toContain("is-dissent");
-    expect(vigilCard.querySelector(".nightwire-detent")?.textContent).toBe("V");
+    expect(vigilCard.querySelector(".nightwire-detent")?.getAttribute("data-participant-mark")).toBe("V");
     expect(vigilCard.querySelector(".nightwire-detent")?.getAttribute("data-detent-state")).toBe(
       "dissent",
     );
@@ -659,7 +657,7 @@ describe("mentions.ts (AC 3 / D010)", () => {
 });
 
 describe("AskZone (AC 3 / R014 / D010)", () => {
-  it("renders scenario chips with active amber fill, submits starter_id on click, and parses @mentions into addressed_principal_ids separately from display filtering", async () => {
+  it("renders scenario chips with an active selection, submits starter_id on click, and parses @mentions into addressed_principal_ids separately from display filtering", async () => {
     const submitted: AskZoneSubmitPayload[] = [];
     const onSubmit = vi.fn((payload: AskZoneSubmitPayload) => {
       submitted.push(payload);
@@ -678,7 +676,7 @@ describe("AskZone (AC 3 / R014 / D010)", () => {
       />,
     );
 
-    // Active scenario chip has amber fill class & aria-pressed="true"
+    // Active example has the selected style & aria-pressed="true"
     const aaplChip = screen.getByRole("button", { name: "AAPL · earnings" });
     const driftChip = screen.getByRole("button", { name: "Portfolio drift" });
     expect(aaplChip.className).toContain("is-on");
@@ -699,7 +697,7 @@ describe("AskZone (AC 3 / R014 / D010)", () => {
     fireEvent.change(input, {
       target: { value: "@risk and @macro: how exposed is AAPL?" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /File/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
 
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
     expect(submitted[1]).toEqual({

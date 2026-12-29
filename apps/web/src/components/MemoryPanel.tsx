@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type {
   CSSProperties,
   FormEvent,
@@ -281,11 +281,52 @@ const SCOPE_DESCRIPTIONS: Readonly<Record<PanelMemoryScope, string>> = {
   room_bot: "Scoped to one bot inside one specific room.",
 };
 
-const CAPTURE_MODE_LABELS: Readonly<Record<PanelMemoryCaptureMode, string>> = {
-  disabled: "Capture: Disabled (no durable saves)",
-  explicit_only: "Capture: Explicit save only",
-  suggest_only: 'Capture: Bot "Remember this?" suggestions',
-};
+export function RoomMemorySettings({
+  policy,
+  disabled,
+  onUpdate,
+}: {
+  readonly policy: PanelRoomPrivacyPolicy;
+  readonly disabled: boolean;
+  readonly onUpdate?: MemoryPanelProps["onUpdateRoomPrivacyPolicy"];
+}) {
+  function update(mode: PanelMemoryCaptureMode, recall: boolean) {
+    void onUpdate?.({
+      expected_policy_version: policy.policy_version,
+      memory_capture_mode: mode,
+      memory_recall_enabled: recall,
+      allow_service_invocations: policy.allow_service_invocations,
+      allowed_service_providers: [...policy.allowed_service_providers],
+    });
+  }
+
+  return (
+    <>
+      <label className="tq-privacy-capture">
+        Save memories
+        <select
+          aria-label="Save memories in this room"
+          value={policy.memory_capture_mode}
+          disabled={disabled || !onUpdate}
+          onChange={(event) => update(event.target.value as PanelMemoryCaptureMode, policy.memory_recall_enabled)}
+        >
+          <option value="disabled">Disabled</option>
+          <option value="explicit_only">Explicit saves only</option>
+          <option value="suggest_only">Confirm bot suggestions</option>
+        </select>
+      </label>
+      <label className="tq-privacy-recall">
+        <input
+          type="checkbox"
+          checked={policy.memory_recall_enabled}
+          disabled={disabled || !onUpdate}
+          onChange={(event) => update(policy.memory_capture_mode, event.target.checked)}
+        />
+        <span>Allow authorized memory recall in this room</span>
+      </label>
+    </>
+  );
+}
 
 const CAPTURE_METHOD_LABELS: Readonly<Record<PanelMemoryCaptureMethod, string>> = {
   explicit_user_save: "Explicit user save",
@@ -316,59 +357,29 @@ const SUGGESTION_STATUS_LABELS: Readonly<Record<PanelMemorySuggestionStatus, str
 
 const IDENTIFIER_PATTERN = /^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$/;
 
-const SECTION_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-panel-bg)",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline)",
-  borderRadius: "var(--nw-radius)",
-  padding: "var(--nw-space-lg)",
-  display: "flex",
-  flexDirection: "column",
-  gap: "var(--nw-space-md)",
-  maxWidth: "100%",
-  minWidth: 0,
-  boxSizing: "border-box",
-  overflowWrap: "anywhere",
-  fontFamily: "var(--nw-font-ui)",
-  fontSize: "var(--nw-size-ui-base)",
-};
-
-const HEADER_STYLE: CSSProperties = {
-  display: "flex",
-  flexWrap: "wrap",
-  alignItems: "center",
-  justifyContent: "space-between",
-  gap: "var(--nw-space-sm)",
-  paddingBottom: "var(--nw-space-sm)",
-  borderBottom: "1px solid var(--nw-hairline)",
-  minWidth: 0,
-};
-
 const TITLE_STYLE: CSSProperties = {
   margin: 0,
-  fontFamily: "var(--nw-font-editorial)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-question)",
-  fontWeight: 600,
-  color: "var(--nw-bone)",
+  fontWeight: 700,
+  color: "var(--nw-ink)",
   lineHeight: 1.25,
 };
 
 const SUBHEAD_STYLE: CSSProperties = {
   margin: 0,
-  fontFamily: "var(--nw-font-editorial)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-dispatch-head)",
-  fontWeight: 600,
-  color: "var(--nw-bone)",
+  fontWeight: 700,
+  color: "var(--nw-ink)",
   lineHeight: 1.25,
 };
 
 const SUBTITLE_STYLE: CSSProperties = {
   margin: 0,
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
   color: "var(--nw-dim)",
-  letterSpacing: "0.06em",
-  textTransform: "uppercase",
 };
 
 const ACTION_ROW_STYLE: CSSProperties = {
@@ -395,23 +406,6 @@ const CARD_STYLE: CSSProperties = {
   overflowWrap: "anywhere",
 };
 
-const POLICY_BANNER_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-rail-bg)",
-  borderTop: "1px solid var(--nw-hairline-amber)",
-  borderRight: "1px solid var(--nw-hairline-amber)",
-  borderBottom: "1px solid var(--nw-hairline-amber)",
-  borderLeft: "3px solid var(--nw-amber)",
-  borderRadius: "var(--nw-radius)",
-  padding: "var(--nw-space-md)",
-  display: "flex",
-  flexDirection: "column",
-  gap: "var(--nw-space-sm)",
-  minWidth: 0,
-  maxWidth: "100%",
-  boxSizing: "border-box",
-  overflowWrap: "anywhere",
-};
-
 const ALERT_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-dissent-tint)",
   border: "1px solid var(--nw-dissent-red)",
@@ -427,17 +421,15 @@ const ALERT_STYLE: CSSProperties = {
 };
 
 const PRIMARY_BUTTON_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-amber)",
-  color: "var(--nw-masthead-ink)",
+  backgroundColor: "var(--nw-accent)",
+  color: "var(--nw-action-ink)",
   border: "1px solid var(--nw-mast-rule)",
   borderRadius: "var(--nw-radius)",
   padding: "8px 12px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
-  fontWeight: 600,
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
+  fontWeight: 700,
   cursor: "pointer",
 };
 
@@ -448,27 +440,23 @@ const POSITIVE_BUTTON_STYLE: CSSProperties = {
   borderRadius: "var(--nw-radius)",
   padding: "8px 12px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
-  fontWeight: 600,
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
+  fontWeight: 700,
   cursor: "pointer",
 };
 
 const SECONDARY_BUTTON_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-card-bg)",
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   borderWidth: "1px",
   borderStyle: "solid",
   borderColor: "var(--nw-hairline)",
   borderRadius: "var(--nw-radius)",
   padding: "8px 12px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
   cursor: "pointer",
 };
 
@@ -479,17 +467,15 @@ const DANGER_BUTTON_STYLE: CSSProperties = {
   borderRadius: "var(--nw-radius)",
   padding: "8px 12px",
   minHeight: "36px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-note)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
   cursor: "pointer",
 };
 
 const INPUT_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-input-bg)",
-  color: "var(--nw-bone)",
-  border: "1px solid var(--nw-hairline)",
+  color: "var(--nw-ink)",
+  border: "1px solid var(--nw-field-edge)",
   borderRadius: "var(--nw-radius)",
   padding: "8px 10px",
   minHeight: "36px",
@@ -515,17 +501,15 @@ const DL_STYLE: CSSProperties = {
 };
 
 const DT_STYLE: CSSProperties = {
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
   color: "var(--nw-dim)",
   marginBottom: "2px",
 };
 
 const DD_STYLE: CSSProperties = {
   margin: 0,
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   fontSize: "var(--nw-size-body)",
   overflowWrap: "anywhere",
 };
@@ -543,15 +527,13 @@ const LIST_STYLE: CSSProperties = {
 const BADGE_BASE_STYLE: CSSProperties = {
   display: "inline-block",
   padding: "2px 6px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  letterSpacing: "0.06em",
-  textTransform: "uppercase",
   borderRadius: "var(--nw-radius)",
   borderWidth: "1px",
   borderStyle: "solid",
   borderColor: "var(--nw-hairline)",
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   backgroundColor: "var(--nw-rail-bg)",
 };
 
@@ -561,8 +543,8 @@ const CODE_PREVIEW_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-input-bg)",
   border: "1px solid var(--nw-hairline)",
   borderRadius: "var(--nw-radius)",
-  color: "var(--nw-bone)",
-  fontFamily: "var(--nw-font-mono)",
+  color: "var(--nw-ink)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-data)",
   whiteSpace: "pre-wrap",
   overflowWrap: "anywhere",
@@ -580,8 +562,8 @@ function confirmationBadgeStyle(status: PanelMemoryConfirmationStatus): CSSPrope
   }
   return {
     ...BADGE_BASE_STYLE,
-    borderColor: "var(--nw-amber)",
-    color: "var(--nw-amber)",
+    borderColor: "var(--nw-accent)",
+    color: "var(--nw-accent)",
   };
 }
 
@@ -592,8 +574,8 @@ function lifecycleBadgeStyle(
   if (excludedFromRecall || status === "excluded") {
     return {
       ...BADGE_BASE_STYLE,
-      borderColor: "var(--nw-amber)",
-      color: "var(--nw-amber)",
+      borderColor: "var(--nw-accent)",
+      color: "var(--nw-accent)",
     };
   }
   if (status === "active") {
@@ -627,8 +609,8 @@ function scopeBadgeStyle(scope: PanelMemoryScope): CSSProperties {
   }
   return {
     ...BADGE_BASE_STYLE,
-    borderColor: "var(--nw-amber)",
-    color: "var(--nw-amber)",
+    borderColor: "var(--nw-accent)",
+    color: "var(--nw-accent)",
   };
 }
 
@@ -739,12 +721,12 @@ export function MemoryCitationChipView({
           padding: "4px 8px",
           minHeight: "32px",
           backgroundColor: "var(--nw-rail-bg)",
-          color: "var(--nw-bone)",
+          color: "var(--nw-ink)",
           border: expanded
-            ? "1px solid var(--nw-amber)"
-            : "1px solid var(--nw-hairline-amber)",
+            ? "1px solid var(--nw-accent)"
+            : "1px solid var(--nw-hairline-accent)",
           borderRadius: "var(--nw-radius)",
-          fontFamily: "var(--nw-font-mono)",
+          fontFamily: "var(--nw-font-ui)",
           fontSize: "var(--nw-size-note)",
           textAlign: "left",
           cursor: "pointer",
@@ -752,7 +734,7 @@ export function MemoryCitationChipView({
           overflowWrap: "anywhere",
         }}
       >
-        <span style={{ color: "var(--nw-amber)" }}>Memory ·</span>
+        <span style={{ color: "var(--nw-accent)" }}>Memory ·</span>
         <span>{citation.display_label}</span>
         <span style={{ color: "var(--nw-dim)" }}>v{citation.version}</span>
         {confirmationLabel ? (
@@ -768,7 +750,7 @@ export function MemoryCitationChipView({
           style={{
             ...CARD_STYLE,
             backgroundColor: "var(--nw-rail-bg)",
-            borderColor: "var(--nw-hairline-amber)",
+            borderColor: "var(--nw-hairline-accent)",
             padding: "var(--nw-space-sm) var(--nw-space-md)",
           }}
         >
@@ -895,7 +877,7 @@ export interface MemoryPanelViewProps {
   readonly hasOnForgetMemory: boolean;
   readonly hasOnDecideSuggestion: boolean;
   readonly hasOnExportMemories: boolean;
-  readonly hasOnUpdateRoomPrivacyPolicy: boolean;
+  readonly onUpdateRoomPrivacyPolicy?: MemoryPanelProps["onUpdateRoomPrivacyPolicy"];
   readonly hasOnRefreshMemory: boolean;
   readonly hasOnRefreshSuggestion: boolean;
   readonly hasOnRefreshPolicy: boolean;
@@ -961,8 +943,6 @@ export interface MemoryPanelViewProps {
   readonly onAcceptSuggestion: (suggestion: PanelMemorySuggestion) => void;
   readonly onDismissSuggestion: (suggestion: PanelMemorySuggestion) => void;
   readonly onRefreshSuggestion: (suggestionId: string) => void;
-  readonly onPolicyCaptureModeChange: (mode: PanelMemoryCaptureMode) => void;
-  readonly onPolicyRecallToggle: () => void;
   readonly onRefreshPolicy: () => void;
   readonly onExportIncludeSupersededChange: (value: boolean) => void;
   readonly onExportIncludeExcludedChange: (value: boolean) => void;
@@ -1006,7 +986,7 @@ export function MemoryPanelView({
   hasOnForgetMemory,
   hasOnDecideSuggestion,
   hasOnExportMemories,
-  hasOnUpdateRoomPrivacyPolicy,
+  onUpdateRoomPrivacyPolicy,
   hasOnRefreshMemory,
   hasOnRefreshSuggestion,
   hasOnRefreshPolicy,
@@ -1069,8 +1049,6 @@ export function MemoryPanelView({
   onAcceptSuggestion,
   onDismissSuggestion,
   onRefreshSuggestion,
-  onPolicyCaptureModeChange,
-  onPolicyRecallToggle,
   onRefreshPolicy,
   onExportIncludeSupersededChange,
   onExportIncludeExcludedChange,
@@ -1107,15 +1085,12 @@ export function MemoryPanelView({
   const needsBot = saveScope === "user_bot" || saveScope === "room_bot";
 
   return (
-    <section aria-labelledby={headingId} style={SECTION_STYLE} data-testid="memory-panel">
-      <div style={HEADER_STYLE}>
+    <section aria-labelledby={headingId} className="tq-privacy-section" data-testid="memory-panel">
+      <div className="tq-privacy-section-header">
         <div style={{ minWidth: 0 }}>
           <h2 id={headingId} style={TITLE_STYLE}>
-            Memory Inspector &amp; Policy
+            Saved memories
           </h2>
-          <p style={SUBTITLE_STYLE}>
-            Explicit 4-scope memory · Authorized recall · Auditable provenance
-          </p>
         </div>
         <div style={ACTION_ROW_STYLE}>
           {hasOnRefreshAll ? (
@@ -1132,18 +1107,19 @@ export function MemoryPanelView({
             <button
               ref={onSaveToggleRef}
               type="button"
+              hidden={saveOpen}
               style={PRIMARY_BUTTON_STYLE}
               aria-expanded={saveOpen}
               aria-controls={saveFormId}
               onClick={onToggleSave}
             >
-              {saveOpen ? "Close save form" : "Save memory"}
+              Save memory
             </button>
           ) : null}
         </div>
       </div>
 
-      <div aria-live="polite" role="status" style={SUBTITLE_STYLE}>
+      <div aria-live="polite" role="status" className={announcement?.endsWith("state refreshed.") ? "nw-sr-only" : undefined} style={SUBTITLE_STYLE}>
         {announcement ?? ""}
       </div>
 
@@ -1154,52 +1130,24 @@ export function MemoryPanelView({
       ) : null}
 
       {/* Active Capture & Recall Policy Banner */}
-      <div
-        role="region"
-        aria-label="Active capture and recall policy"
-        style={POLICY_BANNER_STYLE}
-        data-testid="memory-policy-banner"
-      >
-        <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: "8px" }}>
-          <strong style={{ color: "var(--nw-amber)" }}>Active capture &amp; recall policy</strong>
-          <div style={ACTION_ROW_STYLE}>
-            <span style={BADGE_BASE_STYLE}>
-              {roomPrivacyPolicy
-                ? CAPTURE_MODE_LABELS[roomPrivacyPolicy.memory_capture_mode]
-                : "Capture: Explicit save only (default)"}
-            </span>
-            <span
-              style={
-                roomPrivacyPolicy?.memory_recall_enabled === false
-                  ? { ...BADGE_BASE_STYLE, borderColor: "var(--nw-dissent-red)", color: "var(--nw-dissent-red)" }
-                  : { ...BADGE_BASE_STYLE, borderColor: "var(--nw-positive-green)", color: "var(--nw-positive-green)" }
-              }
-            >
-              {roomPrivacyPolicy?.memory_recall_enabled === false
-                ? "Recall: Paused"
-                : "Recall: Enabled"}
-            </span>
-            {roomPrivacyPolicy?.room_kind === "temporary" ? (
-              <span
-                style={{
-                  ...BADGE_BASE_STYLE,
-                  borderColor: "var(--nw-amber)",
-                  color: "var(--nw-amber)",
-                }}
-              >
-                Temporary room (24h default)
-              </span>
-            ) : null}
-          </div>
-        </div>
-
-        <p style={{ margin: 0, color: "var(--nw-bone-2)", fontSize: "var(--nw-size-compact)" }}>
-          {roomPrivacyPolicy
-            ? roomPrivacyPolicy.room_kind === "temporary"
-              ? "Temporary rooms default to disabled durable capture and are excluded from rolling backups unless explicitly promoted."
-              : `Room ${roomPrivacyPolicy.room_id} policy v${roomPrivacyPolicy.policy_version} · Disclosure always requires owner approval · Paid AI disabled in v1.`
-            : "No silent profile extraction: memories are only saved when you explicitly save them or accept a bot suggestion."}
-        </p>
+      <div role="region" aria-label="Active capture and recall policy" data-testid="memory-policy-banner">
+        {roomPrivacyPolicy ? (
+          <>
+            <RoomMemorySettings
+              policy={roomPrivacyPolicy}
+              disabled={updatingPolicy || Boolean(policyConflict)}
+              onUpdate={onUpdateRoomPrivacyPolicy && ((patch) => onUpdateRoomPrivacyPolicy({
+                ...patch,
+                local_only_processing: roomPrivacyPolicy.local_only_processing,
+              }))}
+            />
+            <p style={SUBTITLE_STYLE}>
+              {roomPrivacyPolicy.room_kind === "temporary"
+                ? "Temporary rooms default to 24 hours without durable capture or rolling backups. Make a room persistent to include it."
+                : `Policy v${roomPrivacyPolicy.policy_version} · Sharing requires owner approval. Paid AI is disabled in v1.`}
+            </p>
+          </>
+        ) : <p style={SUBTITLE_STYLE}>Room policy unavailable. Check room privacy before saving.</p>}
 
         {policyConflict ? (
           <div role="alert" style={ALERT_STYLE}>
@@ -1220,85 +1168,19 @@ export function MemoryPanelView({
           </div>
         ) : null}
 
-        {roomPrivacyPolicy && hasOnUpdateRoomPrivacyPolicy ? (
-          <div style={ACTION_ROW_STYLE}>
-            <label style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-              <span style={DT_STYLE}>Capture mode</span>
-              <select
-                aria-label="Room memory capture mode"
-                style={{ ...INPUT_STYLE, width: "auto" }}
-                value={roomPrivacyPolicy.memory_capture_mode}
-                disabled={updatingPolicy || Boolean(policyConflict)}
-                onChange={(event) =>
-                  onPolicyCaptureModeChange(event.target.value as PanelMemoryCaptureMode)
-                }
-              >
-                <option value="disabled">Disabled</option>
-                <option value="explicit_only">Explicit save only</option>
-                <option value="suggest_only">Suggest only ("Remember this?")</option>
-              </select>
-            </label>
-            <button
-              type="button"
-              style={SECONDARY_BUTTON_STYLE}
-              disabled={updatingPolicy || Boolean(policyConflict)}
-              onClick={onPolicyRecallToggle}
-            >
-              {roomPrivacyPolicy.memory_recall_enabled ? "Pause recall" : "Enable recall"}
-            </button>
-          </div>
-        ) : null}
       </div>
 
-      {/* Three-Layer Storage & Context Distinction */}
-      <div
-        role="region"
-        aria-label="Storage and context boundaries"
-        data-testid="memory-context-boundaries"
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 200px), 1fr))",
-          gap: "var(--nw-space-sm)",
-          minWidth: 0,
-        }}
-      >
-        <div style={CARD_STYLE}>
-          <span style={BADGE_BASE_STYLE}>1 · Conversation history</span>
-          <strong style={{ color: "var(--nw-bone)", fontSize: "var(--nw-size-compact)" }}>
-            Room transcript &amp; dispatches
-          </strong>
-          <p style={{ margin: 0, color: "var(--nw-dim)", fontSize: "var(--nw-size-note)" }}>
-            Retained independently per room. Forgetting a saved memory does not erase past
-            conversation history.
-          </p>
-        </div>
-
-        <div style={{ ...CARD_STYLE, borderColor: "var(--nw-hairline-amber)" }}>
-          <span style={{ ...BADGE_BASE_STYLE, borderColor: "var(--nw-amber)", color: "var(--nw-amber)" }}>
-            2 · Saved memory (4 scopes)
-          </span>
-          <strong style={{ color: "var(--nw-bone)", fontSize: "var(--nw-size-compact)" }}>
-            User private · User + bot · Room shared · Room + bot
-          </strong>
-          <p style={{ margin: 0, color: "var(--nw-dim)", fontSize: "var(--nw-size-note)" }}>
-            Durable facts you explicitly save or accept. Authorized before ranking, versioned on
-            correction, and forgettable immediately.
-          </p>
-        </div>
-
-        <div style={CARD_STYLE}>
-          <span style={{ ...BADGE_BASE_STYLE, borderColor: "var(--nw-system-blue)", color: "var(--nw-system-blue)" }}>
-            3 · run_local context
-          </span>
-          <strong style={{ color: "var(--nw-bone)", fontSize: "var(--nw-size-compact)" }}>
-            Transient single-run scratchpad
-          </strong>
-          <p style={{ margin: 0, color: "var(--nw-dim)", fontSize: "var(--nw-size-note)" }}>
-            Scoped strictly to one active run (<code>run_local</code>). Never persisted as durable
-            memory and discarded when the run finishes.
-          </p>
-        </div>
-      </div>
+      <details data-testid="memory-context-boundaries" className="tq-memory-help">
+        <summary>What gets saved?</summary>
+        <dl>
+          <dt>Conversation history</dt>
+          <dd>Room messages stay in the transcript when you forget a memory.</dd>
+          <dt>Saved memory</dt>
+          <dd>When you save or confirm a fact, choose who can use it. Keep it private, share it with a bot, the room or a bot in that room. Corrections preserve earlier versions.</dd>
+          <dt>Temporary working context</dt>
+          <dd>A bot discards its working notes when it finishes a run.</dd>
+        </dl>
+      </details>
 
       {/* Explicit Save Memory Form */}
       {saveOpen ? (
@@ -1315,10 +1197,9 @@ export function MemoryPanelView({
             }
           }}
         >
-          <h3 style={SUBHEAD_STYLE}>Save explicit memory</h3>
+          <h3 style={SUBHEAD_STYLE}>Save memory</h3>
           <p style={{ margin: 0, color: "var(--nw-dim)", fontSize: "var(--nw-size-compact)" }}>
-            Saved facts are marked <strong>User-confirmed</strong> and bound to one of the four
-            memory scopes.
+            Choose who can use this memory. It will be marked <strong>User-confirmed</strong>.
           </p>
 
           {saveValidationError ? (
@@ -1423,7 +1304,7 @@ export function MemoryPanelView({
           ) : null}
 
           <label style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-            <span style={DT_STYLE}>Optional origin evidence ref</span>
+            <span style={DT_STYLE}>Source ID (optional)</span>
             <input
               type="text"
               style={INPUT_STYLE}
@@ -1448,26 +1329,25 @@ export function MemoryPanelView({
       <div
         role="region"
         aria-label='Bot "Remember this?" suggestions'
-        style={CARD_STYLE}
         data-testid="memory-suggestions-section"
       >
-        <div style={HEADER_STYLE}>
+        {pendingSuggestions.length > 0 && <div className="tq-privacy-section-header">
           <div style={{ minWidth: 0 }}>
-            <h3 style={SUBHEAD_STYLE}>&ldquo;Remember this?&rdquo; Bot Suggestions</h3>
+            <h3 style={SUBHEAD_STYLE}>Bot suggestions</h3>
             <p style={SUBTITLE_STYLE}>
-              Inferred proposals · Not saved or recalled until you accept
+              Only suggestions you accept are saved and available for recall.
             </p>
           </div>
           <span
             style={
               pendingSuggestions.length > 0
-                ? { ...BADGE_BASE_STYLE, borderColor: "var(--nw-amber)", color: "var(--nw-amber)" }
+                ? { ...BADGE_BASE_STYLE, borderColor: "var(--nw-accent)", color: "var(--nw-accent)" }
                 : BADGE_BASE_STYLE
             }
           >
             {pendingSuggestions.length} pending
           </span>
-        </div>
+        </div>}
 
         {pendingSuggestions.length === 0 ? (
           <p style={{ margin: 0, color: "var(--nw-dim)", fontSize: "var(--nw-size-compact)" }}>
@@ -1487,7 +1367,7 @@ export function MemoryPanelView({
                   style={{
                     ...CARD_STYLE,
                     backgroundColor: "var(--nw-rail-bg)",
-                    borderColor: "var(--nw-hairline-amber)",
+                    borderColor: "var(--nw-hairline-accent)",
                   }}
                 >
                   <div style={ACTION_ROW_STYLE}>
@@ -1502,10 +1382,10 @@ export function MemoryPanelView({
                     </span>
                   </div>
 
-                  <strong style={{ color: "var(--nw-bone)" }}>
+                  <strong style={{ color: "var(--nw-ink)" }}>
                     {suggestion.proposed_subject}
                   </strong>
-                  <p style={{ margin: 0, color: "var(--nw-bone-2)", fontSize: "var(--nw-size-body)" }}>
+                  <p style={{ margin: 0, color: "var(--nw-copy)", fontSize: "var(--nw-size-body)" }}>
                     {suggestion.proposed_content}
                   </p>
                   <p style={{ margin: 0, color: "var(--nw-dim)", fontSize: "var(--nw-size-note)" }}>
@@ -1594,10 +1474,7 @@ export function MemoryPanelView({
       <div
         role="region"
         aria-label="Filter saved memories"
-        style={{
-          ...CARD_STYLE,
-          backgroundColor: "var(--nw-rail-bg)",
-        }}
+        className="tq-memory-filter"
       >
         <div
           style={{
@@ -1664,7 +1541,7 @@ export function MemoryPanelView({
               onChange={(event) => onIncludeSupersededChange(event.target.checked)}
             />
             <span style={{ fontSize: "var(--nw-size-compact)" }}>
-              Show superseded versions (lineage)
+              Show earlier versions
             </span>
           </label>
           <label style={{ display: "flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
@@ -1683,11 +1560,13 @@ export function MemoryPanelView({
         <p style={{ margin: 0, color: "var(--nw-dim)" }}>Loading saved memories...</p>
       ) : filteredMemories.length === 0 ? (
         <div style={CARD_STYLE}>
-          <p style={{ margin: 0, color: "var(--nw-bone)" }}>
-            No saved memories match the current filter.
+          <p style={{ margin: 0, color: "var(--nw-ink)" }}>
+            {memories.length === 0 && !searchQuery && scopeFilter === "all" && confirmationFilter === "all"
+              ? "No saved memories to show."
+              : "No saved memories match the current filter."}
           </p>
           <p style={{ margin: 0, color: "var(--nw-dim)", fontSize: "var(--nw-size-compact)" }}>
-            Use &ldquo;Save memory&rdquo; to explicitly record a preference or adjust filters above.
+            Adjust the filters or choose &ldquo;Save memory&rdquo; to record a preference.
           </p>
         </div>
       ) : (
@@ -1718,9 +1597,9 @@ export function MemoryPanelView({
                         backgroundColor: isSelected
                           ? "var(--nw-agent-selected-bg)"
                           : "var(--nw-card-bg)",
-                        color: "var(--nw-bone)",
+                        color: "var(--nw-ink)",
                         border: isSelected
-                          ? "1px solid var(--nw-hairline-amber)"
+                          ? "1px solid var(--nw-hairline-accent)"
                           : "1px solid var(--nw-hairline)",
                         borderRadius: "var(--nw-radius)",
                         display: "flex",
@@ -1740,7 +1619,7 @@ export function MemoryPanelView({
                           gap: "6px",
                         }}
                       >
-                        <strong style={{ color: "var(--nw-bone)" }}>{memory.subject}</strong>
+                        <strong style={{ color: "var(--nw-ink)" }}>{memory.subject}</strong>
                         <span style={BADGE_BASE_STYLE}>v{memory.version}</span>
                       </div>
                       <div style={ACTION_ROW_STYLE}>
@@ -1771,7 +1650,7 @@ export function MemoryPanelView({
               style={CARD_STYLE}
               data-testid="memory-detail-card"
             >
-              <div style={HEADER_STYLE}>
+              <div className="tq-privacy-section-header">
                 <div style={{ minWidth: 0 }}>
                   <h3 style={SUBHEAD_STYLE}>{selectedMemory.subject}</h3>
                   <p style={SUBTITLE_STYLE}>
@@ -1823,12 +1702,9 @@ export function MemoryPanelView({
                   margin: 0,
                   padding: "var(--nw-space-md)",
                   backgroundColor: "var(--nw-rail-bg)",
-                  borderLeft: "3px solid var(--nw-amber)",
-                  borderTop: "1px solid var(--nw-hairline)",
-                  borderRight: "1px solid var(--nw-hairline)",
-                  borderBottom: "1px solid var(--nw-hairline)",
-                  color: "var(--nw-bone)",
-                  fontFamily: "var(--nw-font-editorial)",
+                  border: "1px solid var(--nw-hairline)",
+                  color: "var(--nw-ink)",
+                  fontFamily: "var(--nw-font-ui)",
                   lineHeight: 1.55,
                   whiteSpace: "pre-wrap",
                   overflowWrap: "anywhere",
@@ -1884,7 +1760,7 @@ export function MemoryPanelView({
                   backgroundColor: "var(--nw-rail-bg)",
                 }}
               >
-                <span style={DT_STYLE}>Supersession lineage</span>
+                <span style={DT_STYLE}>Version history</span>
                 {lineageTrail.length > 1 ||
                 selectedMemory.supersedes_memory_id ||
                 selectedMemory.superseded_by_memory_id ? (
@@ -1921,9 +1797,9 @@ export function MemoryPanelView({
                               minHeight: "28px",
                               padding: "4px 8px",
                               borderColor: isCurrentSelected
-                                ? "var(--nw-amber)"
+                                ? "var(--nw-accent)"
                                 : "var(--nw-hairline)",
-                              color: isCurrentSelected ? "var(--nw-amber)" : "var(--nw-bone)",
+                              color: isCurrentSelected ? "var(--nw-accent)" : "var(--nw-ink)",
                               textTransform: "none",
                             }}
                           >
@@ -2013,7 +1889,7 @@ export function MemoryPanelView({
                   style={{
                     ...CARD_STYLE,
                     backgroundColor: "var(--nw-rail-bg)",
-                    borderColor: "var(--nw-hairline-amber)",
+                    borderColor: "var(--nw-hairline-accent)",
                   }}
                   onSubmit={onCorrectSubmit(selectedMemory)}
                   onKeyDown={(event) => {
@@ -2025,7 +1901,7 @@ export function MemoryPanelView({
                   }}
                 >
                   <h4 style={{ ...SUBHEAD_STYLE, fontSize: "var(--nw-size-ui-base)" }}>
-                    Create corrected version (preserves v{selectedMemory.version} lineage)
+                    Create corrected version (keeps v{selectedMemory.version})
                   </h4>
                   {correctValidationError ? (
                     <div role="alert" style={ALERT_STYLE}>
@@ -2120,7 +1996,7 @@ export function MemoryPanelView({
           style={CARD_STYLE}
           data-testid="memory-export-section"
         >
-          <div style={HEADER_STYLE}>
+          <div className="tq-privacy-section-header">
             <div style={{ minWidth: 0 }}>
               <h3 style={SUBHEAD_STYLE}>Portable Memory Export</h3>
               <p style={SUBTITLE_STYLE}>
@@ -2137,7 +2013,7 @@ export function MemoryPanelView({
                 onChange={(event) => onExportIncludeSupersededChange(event.target.checked)}
               />
               <span style={{ fontSize: "var(--nw-size-compact)" }}>
-                Include superseded lineage
+                Include earlier versions
               </span>
             </label>
             <label style={{ display: "flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
@@ -2198,7 +2074,7 @@ export function MemoryPanelView({
                   </button>
                 ) : null}
               </div>
-              <p style={{ margin: 0, color: "var(--nw-bone-2)", fontSize: "var(--nw-size-compact)" }}>
+              <p style={{ margin: 0, color: "var(--nw-copy)", fontSize: "var(--nw-size-compact)" }}>
                 Exported {lastExport.memory_count} memories · {lastExport.lineage.length} lineage
                 edges · {lastExport.excluded_forgotten_count} forgotten items excluded ·{" "}
                 {lastExport.exported_at}
@@ -2337,6 +2213,11 @@ export function MemoryPanel({
   const [exportIncludeExcluded, setExportIncludeExcluded] = useState(false);
 
   const saveToggleRef = useRef<HTMLButtonElement | null>(null);
+  const wasFormOpen = useRef(false);
+  useLayoutEffect(() => {
+    if (wasFormOpen.current && !saveOpen) saveToggleRef.current?.focus();
+    wasFormOpen.current = saveOpen;
+  });
   const saveSubjectRef = useRef<HTMLInputElement | null>(null);
   const correctToggleRef = useRef<HTMLButtonElement | null>(null);
   const correctContentRef = useRef<HTMLTextAreaElement | null>(null);
@@ -2534,7 +2415,6 @@ export function MemoryPanel({
   const closeSaveForm = () => {
     setSaveOpen(false);
     setSaveValidationError(null);
-    saveToggleRef.current?.focus();
   };
 
   const handleSaveSubmit: FormEventHandler<HTMLElement> = (event: FormEvent<HTMLElement>) => {
@@ -2591,7 +2471,6 @@ export function MemoryPanel({
         setSaveContent("");
         setSaveOriginRef("");
         setSaveOpen(false);
-        saveToggleRef.current?.focus();
       }
     })();
   };
@@ -2694,7 +2573,7 @@ export function MemoryPanel({
       hasOnForgetMemory={Boolean(onForgetMemory)}
       hasOnDecideSuggestion={Boolean(onDecideSuggestion)}
       hasOnExportMemories={Boolean(onExportMemories)}
-      hasOnUpdateRoomPrivacyPolicy={Boolean(onUpdateRoomPrivacyPolicy)}
+      onUpdateRoomPrivacyPolicy={onUpdateRoomPrivacyPolicy}
       hasOnRefreshMemory={Boolean(onRefreshMemory)}
       hasOnRefreshSuggestion={Boolean(onRefreshSuggestion)}
       hasOnRefreshPolicy={Boolean(onRefreshPolicy)}
@@ -2854,32 +2733,6 @@ export function MemoryPanel({
         })
       }
       onRefreshSuggestion={(suggestionId) => void onRefreshSuggestion?.(suggestionId)}
-      onPolicyCaptureModeChange={(mode) => {
-        if (!roomPrivacyPolicy) {
-          return;
-        }
-        void onUpdateRoomPrivacyPolicy?.({
-          expected_policy_version: roomPrivacyPolicy.policy_version,
-          memory_capture_mode: mode,
-          memory_recall_enabled: roomPrivacyPolicy.memory_recall_enabled,
-          allow_service_invocations: roomPrivacyPolicy.allow_service_invocations,
-          allowed_service_providers: [...roomPrivacyPolicy.allowed_service_providers],
-          local_only_processing: roomPrivacyPolicy.local_only_processing,
-        });
-      }}
-      onPolicyRecallToggle={() => {
-        if (!roomPrivacyPolicy) {
-          return;
-        }
-        void onUpdateRoomPrivacyPolicy?.({
-          expected_policy_version: roomPrivacyPolicy.policy_version,
-          memory_capture_mode: roomPrivacyPolicy.memory_capture_mode,
-          memory_recall_enabled: !roomPrivacyPolicy.memory_recall_enabled,
-          allow_service_invocations: roomPrivacyPolicy.allow_service_invocations,
-          allowed_service_providers: [...roomPrivacyPolicy.allowed_service_providers],
-          local_only_processing: roomPrivacyPolicy.local_only_processing,
-        });
-      }}
       onRefreshPolicy={() => void onRefreshPolicy?.()}
       onExportIncludeSupersededChange={setExportIncludeSuperseded}
       onExportIncludeExcludedChange={setExportIncludeExcluded}

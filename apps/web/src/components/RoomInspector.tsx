@@ -1,3 +1,4 @@
+import type { BotCharacterId } from "./BotAvatar";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, KeyboardEventHandler } from "react";
 
@@ -8,8 +9,10 @@ import {
   type BadgeRuntimeBotRun,
 } from "./BotCapabilityBadge";
 import {
-  CloseIcon,
-  CpuSpecIcon,
+  AlertIcon,
+  BotIcon,
+  ChevronIcon,
+  PanelRightIcon,
   EvidenceIcon,
   OverviewIcon,
   RebriefIcon,
@@ -229,6 +232,7 @@ export interface RoomInspectorProps {
   readonly book?: InspectorBookData | null;
   readonly toolReceipts?: readonly InspectorToolReceipt[];
   readonly bots?: readonly BadgeBotSummary[];
+  readonly botAvatarByPrincipalId?: Readonly<Record<string, BotCharacterId>>;
   readonly selectedBotPrincipalId?: string | null;
   readonly activeRuns?: readonly BadgeRuntimeBotRun[];
   readonly busyRunIds?: ReadonlySet<string>;
@@ -314,11 +318,11 @@ function missingReasonWords(reason: string): string {
 function ledgerStatusBadgeText(status: InspectorLedgerEntry["status"]): string {
   switch (status) {
     case "flag":
-      return "CONFLICT";
+      return "Conflict";
     case "warn":
-      return "WARNING";
+      return "Warning";
     case "ok":
-      return "VERIFIED";
+      return "Verified";
   }
 }
 
@@ -367,23 +371,23 @@ export function InspectorAlertsBanner({
     >
       <div className="tq-alerts-banner-head">
         <h2 className="tq-alerts-banner-title">
-          Attention required
+          <AlertIcon />
           {conflictCount > 0
-            ? ` · ${conflictCount} ledger ${conflictCount === 1 ? "conflict" : "conflicts"}`
+            ? `${conflictCount} source ${conflictCount === 1 ? "conflict" : "conflicts"}`
             : ""}
           {missingVoices.length > 0
-            ? ` · ${missingVoices.length} missing ${missingVoices.length === 1 ? "voice" : "voices"}`
+            ? `${hasConflictAlert ? " · " : ""}${missingVoices.length} missing ${missingVoices.length === 1 ? "reply" : "replies"}`
             : ""}
         </h2>
         <div className="tq-chip-row">
           {hasConflictAlert && onInspectConflicts ? (
             <button type="button" className="tq-button" onClick={onInspectConflicts}>
-              {inspectorCollapsed ? "Open inspector: conflicts" : "Inspect conflicts"}
+              Inspect conflicts <ChevronIcon />
             </button>
           ) : null}
           {missingVoices.length > 0 && onInspectMissingVoices ? (
             <button type="button" className="tq-button" onClick={onInspectMissingVoices}>
-              {inspectorCollapsed ? "Open inspector: missing voices" : "Inspect missing voices"}
+              {missingVoices.length === 1 ? `Inspect ${missingVoices[0]!.display_name}` : "Inspect replies"} <ChevronIcon />
             </button>
           ) : null}
         </div>
@@ -393,7 +397,7 @@ export function InspectorAlertsBanner({
         {conflictEntries.map((entry) => (
           <li key={entry.entry_id} className="tq-alert-row" data-conflict-entry-id={entry.entry_id}>
             <span>
-              <span className="tq-alert-badge">CONFLICT</span>
+              <span className="tq-alert-badge">Conflict</span>
               <strong>{entry.tag}:</strong> {entry.text}
             </span>
             {entry.evidence_ids && entry.evidence_ids.length > 0 && onSelectEvidence ? (
@@ -411,11 +415,11 @@ export function InspectorAlertsBanner({
         {missingVoices.map((voice) => (
           <li
             key={`${voice.principal_id}-${voice.reason}`}
-            className="tq-alert-row"
+            className={onInspectMissingVoices ? "nw-sr-only" : "tq-alert-row"}
             data-missing-voice-id={voice.principal_id}
           >
             <span>
-              <span className="tq-alert-badge tq-alert-badge--warn">MISSING VOICE</span>
+              <span className="tq-alert-badge tq-alert-badge--warn">Missing reply</span>
               <strong>{voice.display_name}</strong> ({missingReasonWords(voice.reason)}):{" "}
               {voice.detail}
             </span>
@@ -439,6 +443,7 @@ export function RoomInspectorView({
   book = null,
   toolReceipts = [],
   bots,
+  botAvatarByPrincipalId,
   selectedBotPrincipalId = null,
   activeRuns = [],
   busyRunIds,
@@ -468,7 +473,7 @@ export function RoomInspectorView({
   const hasBotSpecTab = bots !== undefined || selectedBotPrincipalId !== null;
   const tabs: InspectorTabOption[] = [
     { id: "overview", label: "Overview" },
-    ...(hasBotSpecTab ? [{ id: "bot_spec" as const, label: "BOT SPEC" }] : []),
+    ...(hasBotSpecTab ? [{ id: "bot_spec" as const, label: "Bot details" }] : []),
     { id: "evidence", label: `Evidence (${evidence.length})` },
     { id: "receipts", label: `Receipts (${toolReceipts.length})` },
   ];
@@ -516,7 +521,7 @@ export function RoomInspectorView({
             data-tooltip={closeLabel}
             onClick={onClose}
           >
-            <CloseIcon size={14} />
+            <PanelRightIcon size={18} />
           </button>
         ) : null}
       </div>
@@ -537,17 +542,17 @@ export function RoomInspectorView({
                 : null;
           const tabIcon =
             tab.id === "overview" ? (
-              <OverviewIcon size={15} />
+              <OverviewIcon size={18} />
             ) : tab.id === "bot_spec" ? (
-              <CpuSpecIcon size={15} />
+              <BotIcon size={19} />
             ) : tab.id === "evidence" ? (
-              <EvidenceIcon size={15} />
+              <EvidenceIcon size={18} />
             ) : tab.id === "receipts" ? (
-              <ReceiptsIcon size={15} />
+              <ReceiptsIcon size={18} />
             ) : tab.id === "rebrief" ? (
-              <RebriefIcon size={15} />
+              <RebriefIcon size={18} />
             ) : (
-              <SearchPinIcon size={15} />
+              <SearchPinIcon size={18} />
             );
           return (
             <button
@@ -587,6 +592,16 @@ export function RoomInspectorView({
       >
         {resolvedTab === "overview" ? (
           <>
+            {!selectedMessage && !briefing && !missingVoices.length && !ledger && !showFinanceBookPanel ? (
+              <section className="tq-inspector-section">
+                <h3 className="tq-inspector-section-title">Room overview</h3>
+                <p className="tq-status-note">
+                  {hasBotSpecTab
+                    ? "Inspect a bot or open a source in the conversation to see its details."
+                    : "Open a source in the conversation to see its details."}
+                </p>
+              </section>
+            ) : null}
             {selectedMessage ? (
               <section className="tq-inspector-section" aria-label="Inspected dispatch">
                 <div className="tq-inspector-section-head">
@@ -599,7 +614,7 @@ export function RoomInspectorView({
                 <div className="tq-dissent-head">
                   <strong>{selectedMessage.title}</strong>
                   {selectedMessage.dissent ? (
-                    <span className="tq-dissent-badge">DISSENT</span>
+                    <span className="tq-dissent-badge">Dissent</span>
                   ) : null}
                 </div>
                 <p className="tq-status-note">{selectedMessage.body}</p>
@@ -634,7 +649,7 @@ export function RoomInspectorView({
               >
                 <div className="tq-synthesis-slug">
                   <span>
-                    SYNTHESIS LEDE · v{briefing.version} ·{" "}
+                    Brief v{briefing.version} ·{" "}
                     {briefing.status === "current" ? "Current" : "Superseded"}
                   </span>
                   <span>{formatUtcClock(briefing.created_at)}</span>
@@ -726,7 +741,7 @@ export function RoomInspectorView({
                           data-dissent-id={entry.dissent_id}
                         >
                           <div className="tq-dissent-head">
-                            <span className="tq-dissent-badge">DISSENT</span>
+                            <span className="tq-dissent-badge">Dissent</span>
                             <span className="tq-meta-line">{entry.label}</span>
                             <strong>{entry.contributor.display_name}</strong>
                           </div>
@@ -780,14 +795,13 @@ export function RoomInspectorView({
             {missingVoices.length > 0 ? (
               <section
                 className="tq-inspector-section"
-                aria-label="Missing voices"
+                aria-label="Missing replies"
                 data-testid="inspector-missing-voices"
               >
                 <div className="tq-inspector-section-head">
-                  <h3 className="tq-inspector-section-title">Missing voices</h3>
-                  <span className="tq-alert-badge tq-alert-badge--warn">
-                    {missingVoices.length} missing
-                  </span>
+                  <h3 className="tq-inspector-section-title">
+                    {missingVoices.length === 1 ? "Missing reply" : "Missing replies"}
+                  </h3>
                 </div>
                 <ul className="tq-inspector-list">
                   {missingVoices.map((voice) => (
@@ -886,13 +900,13 @@ export function RoomInspectorView({
                 data-testid="inspector-book-panel"
               >
                 <div className="tq-inspector-section-head">
-                  <h3 className="tq-inspector-section-title">The book (Night Wire)</h3>
+                  <h3 className="tq-inspector-section-title">Portfolio (Night Wire)</h3>
                   {book ? (
                     <span className="tq-meta-line">
                       as of {formatUtcClock(book.as_of)} · {book.totals.market_value_display}
                     </span>
                   ) : (
-                    <span className="tq-meta-line">No authorized book</span>
+                    <span className="tq-meta-line">No portfolio</span>
                   )}
                 </div>
 
@@ -966,7 +980,7 @@ export function RoomInspectorView({
                     ) : null}
                   </>
                 ) : (
-                  <p className="tq-status-note">No authorized book snapshot available for this view.</p>
+                  <p className="tq-status-note">No portfolio is available to you here.</p>
                 )}
               </section>
             ) : null}
@@ -988,8 +1002,8 @@ export function RoomInspectorView({
               aria-label="Bot capability specification"
               data-testid="inspector-bot-spec-panel"
             >
-              <div className="tq-inspector-section-head">
-                <h3 className="tq-inspector-section-title">BOT SPEC</h3>
+              <div className="nw-sr-only">
+                <h3 className="tq-inspector-section-title">Bot details</h3>
                 <span className="tq-meta-line">
                   {(bots ?? []).length} {(bots ?? []).length === 1 ? "bot" : "bots"}
                 </span>
@@ -1009,8 +1023,8 @@ export function RoomInspectorView({
                   return (
                     <p className="tq-status-note">
                       {selectedBotPrincipalId
-                        ? `No runtime capability spec loaded for ${selectedBotPrincipalId}.`
-                        : "No bot capability specifications loaded for this room."}
+                        ? `Permissions unavailable for this bot.`
+                        : "No bot details available for this room."}
                     </p>
                   );
                 }
@@ -1021,6 +1035,7 @@ export function RoomInspectorView({
                       <BotCapabilityBadge
                         key={bot.bot_id}
                         bot={bot}
+                        characterId={botAvatarByPrincipalId?.[bot.principal_id]}
                         activeRuns={activeRuns}
                         busyRunIds={busyRunIds}
                         cancelConflictByRunId={cancelConflictByRunId}
@@ -1054,7 +1069,7 @@ export function RoomInspectorView({
               </div>
               {claims.length === 0 ? (
                 <p className="tq-status-note">
-                  No server-authored claim-level links provided for this selection.
+                  No sources are linked to individual claims in this selection.
                 </p>
               ) : (
                 <ul className="tq-inspector-list">
@@ -1064,7 +1079,7 @@ export function RoomInspectorView({
                       className="tq-claim-card"
                       data-claim-id={claim.claim_id}
                     >
-                      <p className="tq-status-note" style={{ color: "var(--nw-bone)" }}>
+                      <p className="tq-status-note" style={{ color: "var(--nw-ink)" }}>
                         {claim.statement}
                       </p>
                       {claim.author_display_name || claim.recorded_at ? (
@@ -1103,7 +1118,7 @@ export function RoomInspectorView({
                 <span className="tq-meta-line">{evidence.length} records</span>
               </div>
               {evidence.length === 0 ? (
-                <p className="tq-status-note">No authorized evidence records available.</p>
+                <p className="tq-status-note">No sources are available to you here.</p>
               ) : (
                 <ul className="tq-inspector-list">
                   {evidence.map((item) => {
@@ -1130,7 +1145,7 @@ export function RoomInspectorView({
                             {isExpanded ? "Hide provenance" : "Provenance"}
                           </button>
                         </div>
-                        <p className="tq-status-note" style={{ color: "var(--nw-bone-2)" }}>
+                        <p className="tq-status-note" style={{ color: "var(--nw-copy)" }}>
                           {item.excerpt}
                         </p>
                         <span className="tq-meta-line">
@@ -1201,7 +1216,7 @@ export function RoomInspectorView({
               <span className="tq-meta-line">{toolReceipts.length} receipts</span>
             </div>
             {toolReceipts.length === 0 ? (
-              <p className="tq-status-note">No sanitized tool-call receipts recorded.</p>
+              <p className="tq-status-note">No tool receipts to show.</p>
             ) : (
               <ul className="tq-inspector-list">
                 {toolReceipts.map((receipt) => {
@@ -1219,7 +1234,7 @@ export function RoomInspectorView({
                         </strong>
                         <span className="tq-pin-scope-badge">{receipt.status}</span>
                       </div>
-                      <p className="tq-status-note" style={{ color: "var(--nw-bone)" }}>
+                      <p className="tq-status-note" style={{ color: "var(--nw-ink)" }}>
                         Input: {receipt.safe_input_summary}
                       </p>
                       {receipt.outcome_summary ? (

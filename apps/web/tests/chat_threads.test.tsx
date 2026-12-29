@@ -664,7 +664,7 @@ describe("Chronological chat stream & Slack-style collapsed specialist threads (
     expect(settledToggle.textContent).toContain("4 specialist replies + 1 handoff");
     expect(settledToggle.textContent).toContain("Convened in 0.9s");
     expect(settledToggle.textContent).not.toContain("19.0s");
-    expect(settledToggle.textContent).toContain("1 DISSENT");
+    expect(settledToggle.textContent).toContain("1 dissent");
     expect(settledToggle.textContent).toContain("VIEW THREAD ▸");
     expect(screen.queryByTestId("thread-panel-trn_desk_aapl")).toBeNull();
 

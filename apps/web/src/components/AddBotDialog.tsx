@@ -1,3 +1,4 @@
+import { ModalFrame } from "./ModalFrame";
 import { useEffect, useId, useState } from "react";
 import type { FormEvent } from "react";
 
@@ -8,7 +9,6 @@ import {
   type BotCharacterId,
 } from "./BotAvatar";
 import {
-  BotPlusIcon,
   CloseIcon,
   CpuSpecIcon,
   GlobeIcon,
@@ -149,26 +149,18 @@ export function AddBotDialogView({
   }
 
   return (
-    <div
-      className="tq-modal-backdrop"
-      role="presentation"
-      data-testid="add-bot-dialog-backdrop"
-      onClick={(event) => {
-        if (event.target === event.currentTarget && !submitting) {
-          onClose();
-        }
-      }}
+    <ModalFrame
+      titleId={titleId}
+      backdropId="add-bot-dialog-backdrop"
+      onDismiss={submitting ? undefined : onClose}
+      dismissOnBackdrop
     >
       <div
         className="tq-modal tq-add-bot-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
         data-testid="add-bot-dialog"
       >
         <div className="tq-modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-            <BotPlusIcon size={16} />
             <h2 id={titleId} className="tq-modal-title">
               Bots for {roomTitle}
             </h2>
@@ -181,25 +173,23 @@ export function AddBotDialogView({
             disabled={submitting}
             onClick={onClose}
           >
-            <CloseIcon size={14} />
+            <CloseIcon size={20} />
           </button>
         </div>
 
-        <div className="tq-modal-tabs" role="tablist" aria-label="Bot management">
-          <button
+        <div className="tq-modal-tabs">
+          {onOpenCharacterCreator ? <strong>Bot library ({activeBots.length})</strong> : <button
             type="button"
-            role="tab"
             className={`tq-modal-tab${tab === "library" ? " is-active" : ""}`}
-            aria-selected={tab === "library"}
+            aria-pressed={tab === "library"}
             onClick={() => onSelectTab("library")}
           >
-            Starter &amp; library ({activeBots.length})
-          </button>
+            Bot library ({activeBots.length})
+          </button>}
           <button
             type="button"
-            role="tab"
             className={`tq-modal-tab${tab === "create" ? " is-active" : ""}`}
-            aria-selected={tab === "create"}
+            aria-pressed={onOpenCharacterCreator ? undefined : tab === "create"}
             data-testid="open-character-creator-tab"
             onClick={() => {
               if (onOpenCharacterCreator) {
@@ -210,7 +200,7 @@ export function AddBotDialogView({
               }
             }}
           >
-            Create custom bot
+            Create bot
           </button>
         </div>
 
@@ -223,14 +213,12 @@ export function AddBotDialogView({
         {tab === "library" ? (
           <div className="tq-add-bot-body">
             <p className="tq-modal-note">
-              Adding a bot grants local-only room context access (future messages from this point
-              forward) with zero personal-vault or private-publish permissions. Pick any character
-              portrait below to customize how each bot appears.
+              Bots can read future room messages locally. Adding one gives it no access to your personal
+              vault or permission to publish private information.
             </p>
             {activeBots.length === 0 ? (
               <p className="nw-desk-empty">
-                No bots registered yet. Switch to &ldquo;Create custom bot&rdquo; to register your
-                first local bot.
+                Your library is empty. Choose “Create bot” to add your first bot.
               </p>
             ) : (
               <ul className="tq-bot-library-list" data-testid="bot-library-list">
@@ -260,15 +248,15 @@ export function AddBotDialogView({
                               className="tq-rpg-mini-badge is-web"
                               title={`Internet enabled (${loadout.egress_mode})`}
                             >
-                              <GlobeIcon size={10} /> WEB
+                              <GlobeIcon size={10} /> Web
                             </span>
                           ) : null}
                           {loadout?.heartbeat.enabled ? (
                             <span
                               className="tq-rpg-mini-badge is-heartbeat"
-                              title="Proactive heartbeat enabled"
+                              title="Scheduled checks on"
                             >
-                              <HeartbeatIcon size={10} /> HEARTBEAT
+                              <HeartbeatIcon size={10} /> Scheduled
                             </span>
                           ) : null}
                         </div>
@@ -304,7 +292,7 @@ export function AddBotDialogView({
                             className="tq-icon-btn"
                             data-testid={`configure-library-bot-${bot.bot_id}`}
                             aria-label={`Configure ${bot.display_name} settings`}
-                            title={`Configure ${bot.display_name} (prompt, tools, internet, skills, MCPs, heartbeat)`}
+                            title={`Configure ${bot.display_name}`}
                             onClick={() => {
                               onClose();
                               onConfigureBot(bot.bot_id);
@@ -317,8 +305,8 @@ export function AddBotDialogView({
                           <button
                             type="button"
                             className="tq-icon-btn"
-                            aria-label={`Inspect ${bot.display_name} spec`}
-                            title={`Inspect ${bot.display_name} spec`}
+                            aria-label={`Inspect ${bot.display_name} permissions`}
+                            title={`Inspect ${bot.display_name} permissions`}
                             onClick={() => {
                               onInspectBotSpec(bot.principal_id);
                               onClose();
@@ -439,7 +427,7 @@ export function AddBotDialogView({
           </form>
         )}
       </div>
-    </div>
+    </ModalFrame>
   );
 }
 
@@ -479,19 +467,6 @@ export function AddBotDialog({
       setModelId(defaultModelId);
     }
   }, [open, defaultModelId]);
-
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !submitting) {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, submitting, onClose]);
 
   const activeBots = bots.filter((bot) => bot.status === "active");
 

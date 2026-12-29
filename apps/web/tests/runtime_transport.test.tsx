@@ -633,6 +633,38 @@ describe("Bounded SSE transport and useRuntimeControls resilience (TQ-124)", () 
     expect(onError).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["message.created", "room_research", "open"],
+    ["message.created", "room_other", "error"],
+    ["unknown.event", "room_research", "error"],
+  ])("checks %s in %s before applying the next tool receipt", async (name, roomId, status) => {
+    const frame = (event: string, room: string, seq: number, id: string, payload: object) =>
+      `id: ${seq}\nevent: ${event}\ndata: ${JSON.stringify({
+        event_id: `evt_general_${seq}`, room_id: room, room_seq: seq, event_type: event,
+        entity_id: id, entity_revision: 1, cause: { kind: "system" },
+        occurred_at: "2026-12-26T09:15:00Z", payload,
+      })}\n\n`;
+    const fetchImplementation = vi.fn<FetchImplementation>(async () =>
+      sseResponseFromChunks([
+        frame(name, roomId, 1, "msg_question", { message_id: "msg_question" }),
+        frame("toolcall.status", "room_research", 2, "tcall_calc", {
+          tool_call_id: "tcall_calc", run_id: "run_demo", turn_id: "turn_demo",
+          bot_id: "bot_vigil", tool_id: "portfolio.concentration_calc", tool_version: "1.0.0",
+          status: "running", revision: 1, execution_generation: 1, execution_mode: "synthetic",
+        }),
+      ], { keepOpen: true }),
+    );
+    const { result } = renderHook(() => useRuntimeControls({
+      roomId: "room_research", fetchImplementation, autoLoad: false, autoConnectStream: true,
+    }));
+    await waitFor(() => {
+      expect(result.current.streamStatus).toBe(status);
+      expect(result.current.receipts.map((receipt) => receipt.tool_call_id))
+        .toEqual(status === "open" ? ["tcall_calc"] : []);
+    });
+    expect(result.current.error?.code).toBe(status === "open" ? undefined : "invalid_payload");
+  });
+
   it("rejects non-event-stream Content-Type and fails closed on duplicate-key, missing-id, and invalid-reset SSE frames (F6/F8)", async () => {
     let cancelCount = 0;
     const fetchBadType = vi.fn<FetchImplementation>(async () =>

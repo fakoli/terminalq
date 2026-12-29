@@ -1,3 +1,5 @@
+import { BotAvatar } from "../components/BotAvatar";
+import { ChevronIcon } from "../components/Icons";
 import { useState, type CSSProperties } from "react";
 
 import { SourceChips } from "./LedeCard";
@@ -179,9 +181,10 @@ function DispatchCardView({
       <span
         className="nightwire-detent"
         aria-hidden="true"
+        data-participant-mark={mark}
         data-detent-state={isPending ? "pending" : isDissent ? "dissent" : "filed"}
       >
-        {mark}
+        <BotAvatar size={38} principalId={contribution.author.principal_id} displayName={callsign} />
       </span>
 
       <div className="nightwire-dispatch-slug">
@@ -358,8 +361,8 @@ export function DispatchStack({
 
   return (
     <>
-      <div className="nightwire-stack-head">
-        <span className="nightwire-micro">Dispatches filed</span>
+      <div className={useCollapsibleThread ? "nightwire-sr-only" : "nightwire-stack-head"}>
+        <span className="nightwire-micro">Specialist replies</span>
         <span className="nightwire-micro">
           {totalFiled} filed · {totalDissent} {dissentWord}
         </span>
@@ -379,7 +382,13 @@ export function DispatchStack({
             data-turn-id={threadSummary.turn_id}
             aria-expanded={isThreadExpanded}
             aria-controls={isThreadExpanded ? threadPanelId : undefined}
-            onClick={() => onToggleThreadExpand?.(threadSummary.turn_id)}
+            onClick={(event) => {
+              const trigger = event.currentTarget;
+              onToggleThreadExpand?.(threadSummary.turn_id);
+              if (!isThreadExpanded) {
+                requestAnimationFrame(() => trigger.scrollIntoView?.({ block: "start" }));
+              }
+            }}
           >
             <span className="nightwire-thread-bar-left">
               {threadSummary.participant_marks.length > 0 ? (
@@ -396,7 +405,7 @@ export function DispatchStack({
                       data-participant-mark={mark.mark}
                       data-mark-dissent={mark.dissent ? "true" : "false"}
                     >
-                      {mark.mark}
+                      <BotAvatar size={24} principalId={mark.principal_id} displayName={mark.callsign} />
                     </span>
                   ))}
                 </span>
@@ -412,9 +421,7 @@ export function DispatchStack({
                 </span>
               ) : null}
             </span>
-            <span className="nightwire-thread-cta">
-              {isThreadExpanded ? "Hide thread ▾" : "View thread ▸"}
-            </span>
+            <ChevronIcon size={15} direction={isThreadExpanded ? "up" : "down"} />
           </button>
 
           {isThreadExpanded ? (

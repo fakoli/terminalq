@@ -2,7 +2,7 @@ import { useId, useState } from "react";
 import type { CSSProperties, FormEventHandler, KeyboardEventHandler } from "react";
 
 import { BotAvatar, type BotCharacterId } from "./BotAvatar";
-import { SendIcon, SlidersIcon } from "./Icons";
+import { PeopleIcon, SendIcon, SlidersIcon } from "./Icons";
 import { useRoomComposerController } from "../hooks/useAddressingPreview";
 
 export type ComposerAddressingMode = "default_policy" | "explicit_selection" | "broadcast";
@@ -239,19 +239,6 @@ export interface RoomComposerProps {
   readonly onMessageSent?: (result: ComposerMessageCreated) => void;
 }
 
-const CONTAINER_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-ask-bg)",
-  color: "var(--nw-bone)",
-  borderTop: "1px solid var(--nw-hairline-amber)",
-  padding: "10px 14px",
-  display: "flex",
-  flexDirection: "column",
-  gap: "8px",
-  fontFamily: "var(--nw-font-ui)",
-  position: "sticky",
-  bottom: 0,
-};
-
 const ROW_STYLE: CSSProperties = {
   display: "flex",
   flexWrap: "wrap",
@@ -262,40 +249,24 @@ const ROW_STYLE: CSSProperties = {
 
 const CHIP_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-card-bg)",
-  color: "var(--nw-bone-2)",
+  color: "var(--nw-copy)",
   border: "1px solid var(--nw-hairline)",
   padding: "4px 10px",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
   cursor: "pointer",
 };
 
 const ACTIVE_CHIP_STYLE: CSSProperties = {
   ...CHIP_STYLE,
-  border: "1px solid var(--nw-amber)",
-  color: "var(--nw-amber)",
+  border: "1px solid var(--nw-accent)",
+  color: "var(--nw-accent)",
   backgroundColor: "var(--nw-agent-selected-bg)",
-};
-
-const SEND_BUTTON_STYLE: CSSProperties = {
-  backgroundColor: "var(--nw-amber)",
-  color: "var(--nw-masthead-ink)",
-  border: "1px solid var(--nw-amber)",
-  fontFamily: "var(--nw-font-mono)",
-  fontSize: "var(--nw-size-data)",
-  fontWeight: 600,
-  cursor: "pointer",
-};
-
-const DISABLED_SEND_BUTTON_STYLE: CSSProperties = {
-  ...SEND_BUTTON_STYLE,
-  opacity: 0.5,
-  cursor: "not-allowed",
 };
 
 const PREVIEW_GRID_STYLE: CSSProperties = {
   display: "grid",
-  gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))",
   gap: "var(--nw-space-sm)",
   backgroundColor: "var(--nw-panel-bg)",
   border: "1px solid var(--nw-hairline)",
@@ -314,7 +285,7 @@ const ALERT_BOX_STYLE: CSSProperties = {
 };
 
 const BROADCAST_BOX_STYLE: CSSProperties = {
-  border: "1px solid var(--nw-hairline-amber)",
+  border: "1px solid var(--nw-hairline-accent)",
   backgroundColor: "var(--nw-card-bg)",
   padding: "var(--nw-space-sm)",
   display: "flex",
@@ -397,12 +368,11 @@ export function RoomComposerView({
     controlsOpen || mode === "broadcast" || (confirmationRequired && Boolean(invalidationReason));
 
   const effectiveParentSummary = preview?.parent_summary ?? parentSummary;
-  const roomKindLabel = roomKind === "temporary" ? "temporary room" : "persistent room";
   const visibilityLabel = preview
     ? `Visible to ${preview.audience.length} ${
         preview.audience.length === 1 ? "member" : "members"
-      } in ${roomTitle} (${roomKindLabel})`
-    : `Visible to room members in ${roomTitle} (${roomKindLabel})`;
+      } in ${roomTitle} (${roomKind} room)`
+    : `Visible to members of ${roomTitle}`;
   const broadcastResponders = preview?.responders ?? [];
   const responderCount = preview?.responders.length ?? 0;
   const compactModePill =
@@ -419,16 +389,23 @@ export function RoomComposerView({
   const activeMentionOption = mentionMenuOpen ? mentionOptions[clampedActiveMentionIndex] : null;
 
   return (
-    <section aria-label="Room addressing composer" style={CONTAINER_STYLE}>
+    <section aria-label="Room addressing composer" className="tq-room-composer"
+      data-room-kind={roomKind}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && controlsOpen && !mentionMenuOpen && !event.defaultPrevented) {
+          event.preventDefault();
+          onToggleControls();
+          event.currentTarget.querySelector<HTMLButtonElement>(".tq-composer-controls-btn")?.focus();
+        }
+      }}
+    >
       {starters.length > 0 ? (
         <div style={ROW_STYLE} role="group" aria-label="Scenario starters">
           <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px" }}>
             <span
               style={{
-                fontFamily: "var(--nw-font-mono)",
+                fontFamily: "var(--nw-font-ui)",
                 fontSize: "var(--nw-size-label)",
-                textTransform: "uppercase",
-                letterSpacing: "0.08em",
                 color: "var(--nw-dim)",
               }}
             >
@@ -487,14 +464,6 @@ export function RoomComposerView({
           id={controlsPanelId}
           className="tq-room-controls-popover"
           data-testid="room-controls-panel"
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: "8px",
-            padding: "10px 12px",
-            border: "1px solid var(--nw-hairline)",
-            backgroundColor: "var(--nw-surface-raised)",
-          }}
         >
           <div style={ROW_STYLE} role="group" aria-label="Addressing mode">
             <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
@@ -531,12 +500,12 @@ export function RoomComposerView({
               <span
                 data-wire-filter-notice="true"
                 style={{
-                  fontFamily: "var(--nw-font-mono)",
+                  fontFamily: "var(--nw-font-ui)",
                   fontSize: "var(--nw-size-label)",
                   color: "var(--nw-micro)",
                 }}
               >
-                Wire filter active (display only — does not change audience or responders)
+                Messages filtered · Audience and responders unchanged
               </span>
             ) : null}
           </div>
@@ -557,7 +526,7 @@ export function RoomComposerView({
                       alignItems: "center",
                       gap: "6px",
                       fontSize: "var(--nw-size-note)",
-                      color: "var(--nw-bone-2)",
+                      color: "var(--nw-copy)",
                       cursor: "pointer",
                     }}
                   >
@@ -592,11 +561,9 @@ export function RoomComposerView({
             <div aria-label="Audience preview" data-preview-section="audience">
               <div
                 style={{
-                  fontFamily: "var(--nw-font-mono)",
+                  fontFamily: "var(--nw-font-ui)",
                   fontSize: "var(--nw-size-label)",
-                  textTransform: "uppercase",
-                  letterSpacing: "0.08em",
-                  color: "var(--nw-amber)",
+                  color: "var(--nw-accent)",
                   marginBottom: "4px",
                 }}
               >
@@ -618,11 +585,9 @@ export function RoomComposerView({
             <div aria-label="Expected responders preview" data-preview-section="responders">
               <div
                 style={{
-                  fontFamily: "var(--nw-font-mono)",
+                  fontFamily: "var(--nw-font-ui)",
                   fontSize: "var(--nw-size-label)",
-                  textTransform: "uppercase",
-                  letterSpacing: "0.08em",
-                  color: "var(--nw-amber)",
+                  color: "var(--nw-accent)",
                   marginBottom: "4px",
                 }}
               >
@@ -664,7 +629,7 @@ export function RoomComposerView({
           aria-label="Broadcast confirmation"
           data-broadcast-confirmation="true"
         >
-          <strong style={{ color: "var(--nw-amber)" }}>
+          <strong style={{ color: "var(--nw-accent)" }}>
             Broadcast recipients (bounded to max {maxBotReplies} bot{" "}
             {maxBotReplies === 1 ? "reply" : "replies"})
           </strong>
@@ -801,11 +766,19 @@ export function RoomComposerView({
             data-testid="room-controls-button"
             aria-label="Room controls"
             aria-expanded={effectiveControlsOpen}
-            aria-controls={controlsPanelId}
+            aria-controls={effectiveControlsOpen ? controlsPanelId : undefined}
             title="Room controls & responder mode"
             data-tooltip="Room controls"
             disabled={disabled || isReadOnlyRoom}
-            onClick={onToggleControls}
+            onClick={(event) => {
+              const composer = event.currentTarget.closest("section");
+              onToggleControls();
+              if (!effectiveControlsOpen) {
+                requestAnimationFrame(() => composer?.querySelector<HTMLButtonElement>(
+                  '.tq-room-controls-popover button[aria-pressed="true"]',
+                )?.focus());
+              }
+            }}
           >
             <SlidersIcon size={15} />
           </button>
@@ -824,41 +797,42 @@ export function RoomComposerView({
             aria-activedescendant={activeMentionOption?.id}
             aria-autocomplete={mentionMenuOpen ? "list" : undefined}
             aria-describedby={previewRegionId}
-            placeholder="Message or @mention a bot…"
+            placeholder="Message…"
             onChange={(event) => onDraftChange(event.target.value, event.target.selectionStart)}
             onClick={(event) => onCursorActivity(event.currentTarget.selectionStart)}
             onKeyUp={(event) => onCursorActivity(event.currentTarget.selectionStart)}
             onKeyDown={onTextareaKeyDown}
           />
 
+          <span className="tq-key-hint" aria-hidden="true">Ctrl + Enter</span>
           <button
             type="submit"
             className="tq-send-icon-btn tq-composer-send-btn"
-            style={canSend && !disabled && !isReadOnlyRoom ? SEND_BUTTON_STYLE : DISABLED_SEND_BUTTON_STYLE}
             disabled={disabled || isReadOnlyRoom || !canSend}
             aria-label={sending ? "Sending…" : "Send"}
             title={sending ? "Sending…" : "Send message (Ctrl+Enter)"}
             data-tooltip={sending ? "Sending…" : "Send"}
             aria-busy={sending || undefined}
           >
-            <SendIcon size={15} />
+            <SendIcon size={18} />
           </button>
         </div>
 
         <div className="tq-composer-meta-row">
           <span className="tq-composer-visibility" data-room-visibility="true">
-            {visibilityLabel} · {compactModePill}
+            <PeopleIcon size={14} /> {visibilityLabel}
           </span>
+          <span className="tq-audience-mode">{compactModePill}</span>
           {hasWireFilter && !effectiveControlsOpen ? (
             <span
               data-wire-filter-notice="true"
               style={{
-                fontFamily: "var(--nw-font-mono)",
+                fontFamily: "var(--nw-font-ui)",
                 fontSize: "var(--nw-size-label)",
                 color: "var(--nw-micro)",
               }}
             >
-              Wire filter active (display only — does not change audience or responders)
+              Messages filtered · Audience and responders unchanged
             </span>
           ) : null}
         </div>

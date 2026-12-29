@@ -549,12 +549,12 @@ describe("RoomComposer", () => {
 
     // Neutral room-scope visibility shown beside send action before draft is entered
     expect(
-      screen.getByText(/Visible to room members in Night Wire \(persistent room\)/i),
+      screen.getByText(/Visible to members of Night Wire/i),
     ).toBeTruthy();
 
     // Wire filter reminder confirms display-only scope
     expect(
-      screen.getByText(/Wire filter active \(display only — does not change audience or responders\)/i),
+      screen.getByText(/Messages filtered · Audience and responders unchanged/i),
     ).toBeTruthy();
 
     // Clicking a scenario starter populates editable draft WITHOUT sending
@@ -874,7 +874,7 @@ describe("MessageThreadList", () => {
     expect(vigilEl.getAttribute("data-row-kind")).toBe("bot-dispatch");
     expect(vigilEl.getAttribute("data-reply-level")).toBe("1");
     expect(vigilEl.getAttribute("data-dissent")).toBe("true");
-    expect(within(vigilEl).getByText("DISSENT")).toBeTruthy();
+    expect(within(vigilEl).getByText("Dissent")).toBeTruthy();
 
     // Verify filing order inside the level-1 reply list
     const replyItems = document.querySelectorAll('[data-reply-list-level="1"] > li > article');
@@ -1322,7 +1322,7 @@ describe("TurnActivityBar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Use Sentinel character for Mara" }));
     expect(onSelectBotAvatar).toHaveBeenCalledWith("prn_mara_bot", "vigil");
 
-    fireEvent.click(screen.getByRole("tab", { name: /Create custom bot/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Create bot/i }));
     const picker = screen.getByTestId("bot-character-picker");
     fireEvent.click(within(picker).getByRole("radio", { name: /Archivist/i }));
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Filings Desk" } });
@@ -1418,7 +1418,7 @@ describe("TurnActivityBar", () => {
 
     // While running, shows compact Slack-style thinking indicator (not a collapsed thread).
     expect(document.querySelector('[data-collapsed-thread="true"]')).toBeNull();
-    expect(screen.getByText(/is thinking…/i)).toBeTruthy();
+    expect(screen.getByText(/Thinking…/i)).toBeTruthy();
 
     // Once completed and inline reply is visible, hides redundant completed turn chrome and generic "Dispatch" heading.
     const completedTurn: RoomTurn = {

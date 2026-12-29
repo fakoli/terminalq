@@ -486,6 +486,7 @@ export async function openNightWirePage(
   browser: Browser,
   session: Pick<NightWireSyntheticSession, "origin" | "cookies">,
   options: BrowserContextOptions = {},
+  initialState: "ready" | "idle" = "ready",
 ): Promise<{
   readonly context: BrowserContext;
   readonly page: Page;
@@ -521,10 +522,10 @@ export async function openNightWirePage(
 
     await page.goto(`${session.origin}/`, { waitUntil: "load" });
     const main = page.locator("main#night-wire-main");
-    await expect(main).toHaveAttribute("data-workspace-state", "ready");
+    await expect(main).toHaveAttribute("data-workspace-state", initialState);
     await expect(main).toHaveAttribute("data-room-id", NIGHT_WIRE_ROOM_ID);
-    // Wait for Masthead session hydration so SESS/THREAD identifiers are settled.
-    await expect(page.locator(".nightwire-thread-id")).toHaveText(/^THREAD ses_[0-9a-f]+$/);
+    // Wait for the authenticated session handle in Session details.
+    await expect(page.locator(".nightwire-session-meta")).toHaveText(/^ses_[0-9a-f]+ · opened \d{2}:\d{2} UTC$/);
     await page.evaluate(async () => {
       await document.fonts.ready;
     });

@@ -7,7 +7,7 @@ export interface IconProps {
 }
 
 export interface ChevronIconProps extends IconProps {
-  readonly expanded?: boolean;
+  readonly direction?: "right" | "up" | "down";
 }
 
 function baseProps(
@@ -96,9 +96,9 @@ export function SlidersIcon({ size = 14, className, style }: IconProps) {
       <path d="M2.5 4.5H13.5" />
       <path d="M2.5 8H13.5" />
       <path d="M2.5 11.5H13.5" />
-      <circle cx="5.5" cy="4.5" r="1.25" fill="var(--nw-bg, #0e0c09)" />
-      <circle cx="10.5" cy="8" r="1.25" fill="var(--nw-bg, #0e0c09)" />
-      <circle cx="6.5" cy="11.5" r="1.25" fill="var(--nw-bg, #0e0c09)" />
+      <circle cx="5.5" cy="4.5" r="1.25" fill="var(--nw-canvas)" />
+      <circle cx="10.5" cy="8" r="1.25" fill="var(--nw-canvas)" />
+      <circle cx="6.5" cy="11.5" r="1.25" fill="var(--nw-canvas)" />
     </svg>
   );
 }
@@ -168,17 +168,17 @@ export function SearchPinIcon({ size = 15, className, style }: IconProps) {
   );
 }
 
-/** Chevron icon indicating expanded/collapsed room sub-tree. */
+/** Navigation points right, disclosures point toward the next action. */
 export function ChevronIcon({
   size = 12,
-  expanded = false,
+  direction = "right",
   className,
   style,
 }: ChevronIconProps) {
   return (
     <svg
       {...baseProps(size, className, {
-        transform: expanded ? "rotate(90deg)" : "rotate(0deg)",
+        transform: direction === "right" ? "none" : direction === "up" ? "rotate(-90deg)" : "rotate(90deg)",
         transition: "transform 120ms ease",
         ...style,
       })}
@@ -286,4 +286,74 @@ export function PlugIcon({ size = 13, className, style }: IconProps) {
       <path d="M8 11.5V14" />
     </svg>
   );
+}
+
+export function TerminalMark({ size = 26, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)} viewBox="0 0 28 28" strokeWidth={3.2} strokeLinecap="butt">
+      <path d="M23.5 13.7A9.8 9.8 0 1 1 13.7 4h10M4 14h12l9 10" />
+    </svg>
+  );
+}
+
+export function PinIcon({ size = 16, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <path d="m10 1 5 5-3 .6-3.5 3.5-.1 3.2-5.7-5.7 3.2-.1L9.4 4ZM5.5 10.5 1.5 14.5" />
+    </svg>
+  );
+}
+
+export function InfoIcon({ size = 16, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <circle cx="8" cy="8" r="6.5" />
+      <path d="M8 7v4M8 4.75v.1" />
+    </svg>
+  );
+}
+
+export function CheckIcon({ size = 16, className, style }: IconProps) {
+  return <svg {...baseProps(size, className, style)}><path d="m2.5 8 3.6 3.5L13.5 4" /></svg>;
+}
+
+export function AlertIcon({ size = 16, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <path d="M7.1 2.4a1 1 0 0 1 1.8 0l6 10.3a1 1 0 0 1-.9 1.5H2a1 1 0 0 1-.9-1.5Z" />
+      <path d="M8 6v3m0 2.4v.1" />
+    </svg>
+  );
+}
+
+export function PeopleIcon({ size = 16, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <circle cx="5.5" cy="5" r="3" />
+      <path d="M1 14v-1a3 3 0 0 1 3-3h3a3 3 0 0 1 3 3v1m1-12a3 3 0 0 1 0 6m1 2c2 0 3 1.5 3 3v1" />
+    </svg>
+  );
+}
+
+export function ClockIcon({ size = 16, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <circle cx="8" cy="8" r="6.5" />
+      <path d="M8 4v4l3 1.5" />
+    </svg>
+  );
+}
+
+
+export function LockIcon({ size = 15, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <rect x={2.5} y={7} width={11} height={7} rx={1} />
+      <path d="M5 7V4.5a3 3 0 0 1 6 0V7m-3 3v1" />
+    </svg>
+  );
+}
+
+export function ReplyIcon({ size = 18, className, style }: IconProps) {
+  return <svg {...baseProps(size, className, style)}><path d="M6 3 1 7l5 4V8.5c4 0 6 1.5 9 4.5-.5-5.5-3.5-8-9-8Z" /></svg>;
 }

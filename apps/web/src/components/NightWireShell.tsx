@@ -4,6 +4,8 @@ import type { FocusEvent, FocusEventHandler, KeyboardEvent, KeyboardEventHandler
 import type { MastheadPrivacyTriggerProps } from "../AppPrivacyController";
 import type { LastRoomState } from "../hooks/useLastRoom";
 import type { ShellAssetState } from "../hooks/useShellAssets";
+import { BriefAnalysis } from "../nightwire/LedeCard";
+import { ClockIcon, ShieldIcon, TerminalMark } from "./Icons";
 import { Composer } from "./Composer";
 import { DispatchCard } from "./DispatchCard";
 import type { DispatchContribution } from "./DispatchCard";
@@ -78,7 +80,7 @@ export type NightWireShellState =
 
 const OPTIONAL_PANEL_LABELS: Readonly<Record<OptionalPanelKey, string>> = {
   mandate: "Mandate",
-  book: "The book",
+  book: "Portfolio",
   ledger: "Ledger",
   verdict: "Verdict",
   watchlist: "Watchlist",
@@ -573,14 +575,13 @@ export function NightWireShellView({
   const assetSignature = assetFailures.map((f) => `${f.kind}:${f.name}`).join("|");
   const showAssetNotice = assetFailures.length > 0 && dismissedAssetKey !== assetSignature;
 
-  const modeBadgeLabel = snapshot ? (snapshot.synthetic ? "SYNTHETIC DEMO" : "LIVE") : "NIGHT WIRE";
+  const modeBadgeLabel = snapshot ? (snapshot.synthetic ? "Synthetic demo" : "Live") : "Night Wire";
   const mastheadClockLabel = snapshot
     ? `opened ${formatUtcClock(snapshot.room.created_at)}`
     : isLoading
       ? "opening wire…"
       : "standby · UTC";
 
-  const participantCount = counts ? counts.participants : null;
   const contributionCount = counts ? counts.contributions : null;
   const dissentCount = counts ? counts.dissent_items : null;
   const roomEvidenceCount = counts ? counts.evidence_items : null;
@@ -595,7 +596,7 @@ export function NightWireShellView({
       ? "synthetic demo"
       : "live desk"
     : isLoading
-      ? "initializing shell"
+      ? "Opening room…"
       : "standby";
 
   return (
@@ -606,9 +607,19 @@ export function NightWireShellView({
 
       <header className="nw-masthead">
         <div className="nw-masthead-brand">
+          <TerminalMark className="tq-mark" />
           <h1 className="nw-wordmark">{productName}</h1>
-          <span className="nw-masthead-sub">PRIVATE WIRE</span>
         </div>
+
+        {snapshot && (
+          <div className="nw-saved-room">
+            <h2 className="nw-room-title" title={snapshot.room.title}>{snapshot.room.title}</h2>
+            <h3 id="saved-briefing-heading">
+              <ClockIcon size={15} /> Saved briefing
+            </h3>
+            <span className="nw-question-meta">captured {formatUtcClock(snapshot.watermark.captured_at, true)}</span>
+          </div>
+        )}
 
         <div className="nw-masthead-meta">
           <span className="nw-mode-badge">{modeBadgeLabel}</span>
@@ -623,7 +634,7 @@ export function NightWireShellView({
               aria-controls={privacyTrigger.open ? privacyTrigger.controlsId : undefined}
               onClick={privacyTrigger.onToggle}
             >
-              <span>PRIVACY</span>{" "}
+              <ShieldIcon /> <span>Privacy</span>
               <span
                 className={`nw-masthead-privacy-count${privacyTrigger.pendingCount === 0 ? " is-zero" : ""}`}
                 data-testid="masthead-privacy-count"
@@ -637,15 +648,6 @@ export function NightWireShellView({
               </span>
             </button>
           ) : null}
-          {snapshot ? (
-            <span className="nw-mast-session">ROOM {snapshot.room.room_id}</span>
-          ) : (
-            <span className="nw-mast-session">{isLoading ? "RESTORING…" : "NO ACTIVE ROOM"}</span>
-          )}
-          <span className="nw-mast-clock">
-            <span className="nw-clock-mark" aria-hidden="true" />
-            <span>{mastheadClockLabel}</span>
-          </span>
         </div>
       </header>
 
@@ -657,7 +659,7 @@ export function NightWireShellView({
           data-asset-status="degraded"
         >
           <div className="nw-asset-notice-body">
-            <span className="nw-asset-tag">ASSET FALLBACK</span>
+            <span className="nw-asset-tag">Simplified view</span>
             <span>
               Fallback shell styling or typography is active because the following assets failed to
               load: {assetFailures.map((f) => f.name).join(", ")}. The reading surface remains usable.
@@ -682,6 +684,15 @@ export function NightWireShellView({
           loading={isLoading}
           roomId={snapshot ? snapshot.room.room_id : null}
           watermarkSeq={snapshot ? snapshot.watermark.event_seq : null}
+          sessionDetails={snapshot && (
+            <>
+              <span className="nw-wire-thread-id">
+                Profile {snapshot.room.profile} · <span className="nw-wire-rev">Revision {snapshot.revision}</span>
+              </span>
+              <span>{mastheadClockLabel}</span>
+              {briefingId && <span>Briefing <code>{briefingId}</code></span>}
+            </>
+          )}
         />
 
         <main
@@ -696,29 +707,11 @@ export function NightWireShellView({
           onFocus={onMainFocus}
           onBlur={onMainBlur}
         >
-          <div className="nw-wire-top">
-            <div className="nw-wire-top-left">
-              <span className="nw-micro">THE WIRE</span>
-              <span className="nw-wire-thread-id">
-                {snapshot ? (
-                  <>
-                    <span>PROFILE {snapshot.room.profile}</span>
-                    <span aria-hidden="true"> · </span>
-                    <span className="nw-wire-rev">REV {snapshot.revision}</span>
-                  </>
-                ) : isLoading ? (
-                  "FIRST PAINT"
-                ) : (
-                  "STANDBY"
-                )}
-              </span>
+          {activeFilterName && (
+            <div className="nw-wire-top">
+              <span className="nw-wire-filter-label">Participant filter · {activeFilterName}</span>
             </div>
-            <span className="nw-wire-filter-label">
-              {activeFilterName
-                ? `Participant filter · ${activeFilterName}`
-                : "Filter · All participants"}
-            </span>
-          </div>
+          )}
 
           {isPartial ? (
             <PartialLoadNotice
@@ -755,39 +748,12 @@ export function NightWireShellView({
               <ErrorState kind="interrupted" onRetry={onRetry} />
             ) : (
               <>
-                <header className="nw-room-header">
-                  <div className="nw-room-title-row">
-                    <h2 className="nw-room-title">{snapshot.room.title}</h2>
-                    <code className="nw-room-code">{snapshot.room.room_id}</code>
-                  </div>
-                  {firstQuestion ? <p className="nw-question-text">{firstQuestion.body}</p> : null}
-                  <span className="nw-question-meta">
-                    captured {formatUtcClock(snapshot.watermark.captured_at, true)} ·{" "}
-                    {participantCount !== null
-                      ? pluralize(participantCount, "participant", "participants")
-                      : "room ready"}
-                    {dissentCount !== null ? ` · ${pluralize(dissentCount, "dissent", "dissents")}` : ""}
-                  </span>
-                </header>
-
+                {firstQuestion ? <p className="nw-question-text">{firstQuestion.body}</p> : null}
                 <section className="nw-lede-card" aria-labelledby="saved-briefing-heading">
-                  <div className="nw-lede-slug">
-                    <div className="nw-lede-slug-left">
-                      <h3 id="saved-briefing-heading" className="nw-lede-heading">
-                        Saved briefing
-                      </h3>
-                      <span className="nw-slug-sep" aria-hidden="true">
-                        ·
-                      </span>
-                      <span className="nw-slug-italic">the lede</span>
-                    </div>
-                    {briefingId ? <code className="nw-room-code">{briefingId}</code> : null}
-                  </div>
-
                   {briefing ? (
                     <article data-artifact-id={briefingId ?? undefined}>
                       <h4 className="nw-lede-headline">{briefing.title}</h4>
-                      <p className="nw-lede-body">{briefingLede}</p>
+                      <BriefAnalysis key={briefingId} text={briefing.lede} />
                     </article>
                   ) : (
                     <p className="nw-state-copy">No saved briefing is available.</p>

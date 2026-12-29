@@ -6,7 +6,9 @@ import { fileURLToPath } from "node:url";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { Masthead, formatOpenedUtc } from "../../src/nightwire/Masthead";
+import { Masthead } from "../../src/nightwire/Masthead";
+import { DeskRail } from "../../src/nightwire/DeskRail";
+import { formatOpenedUtc } from "../../src/nightwire/mentions";
 
 const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const REPO_ROOT = resolve(WEB_ROOT, "../..");
@@ -79,19 +81,6 @@ function hexToRgb(hex: string): [number, number, number] {
   return [r, g, b];
 }
 
-function compositeOver(
-  foregroundHex: string,
-  alpha: number,
-  backgroundHex: string,
-): string {
-  const [fr, fg, fb] = hexToRgb(foregroundHex);
-  const [br, bg, bb] = hexToRgb(backgroundHex);
-  const r = Math.round(fr * alpha + br * (1 - alpha));
-  const g = Math.round(fg * alpha + bg * (1 - alpha));
-  const b = Math.round(fb * alpha + bb * (1 - alpha));
-  return `#${[r, g, b].map((c) => c.toString(16).padStart(2, "0")).join("")}`;
-}
-
 function relativeLuminance(hex: string): number {
   const channels = hexToRgb(hex).map((channel) => {
     const normalized = channel / 255;
@@ -117,7 +106,7 @@ afterEach(() => {
 });
 
 describe("Night Wire self-hosted typography and asset manifest (AC 1 / R011 / D009)", () => {
-  it("resolves every Spectral, Archivo, and Azeret Mono woff2 face locally with verified SHA-256 digests and zero remote URLs", () => {
+  it("resolves every Lato, Spectral, Archivo, and Azeret Mono woff2 face locally with verified SHA-256 digests and zero remote URLs", () => {
     const manifestRaw = readFileSync(MANIFEST_PATH, "utf8");
     const fontsCss = readFileSync(FONTS_CSS_PATH, "utf8");
 
@@ -129,7 +118,7 @@ describe("Night Wire self-hosted typography and asset manifest (AC 1 / R011 / D0
     expect(manifest.schema_version).toBe("1.0");
     expect(manifest.profile).toBe("night-wire");
     expect(manifest.remote_requests_allowed).toBe(false);
-    expect(manifest.faces).toHaveLength(8);
+    expect(manifest.faces).toHaveLength(10);
 
     const cssFaces = parseFontFaceBlocks(fontsCss);
     expect(cssFaces).toHaveLength(manifest.faces.length);
@@ -181,6 +170,8 @@ describe("Night Wire self-hosted typography and asset manifest (AC 1 / R011 / D0
           face.family === family && face.style === style && face.weights.includes(weight),
       );
 
+    expect(hasCoverage("Lato", "normal", 400)).toBe(true);
+    expect(hasCoverage("Lato", "normal", 700)).toBe(true);
     expect(hasCoverage("Spectral", "normal", 400)).toBe(true);
     expect(hasCoverage("Spectral", "normal", 500)).toBe(true);
     expect(hasCoverage("Spectral", "normal", 600)).toBe(true);
@@ -195,49 +186,51 @@ describe("Night Wire self-hosted typography and asset manifest (AC 1 / R011 / D0
 });
 
 describe("Night Wire Impeccable tokens, flat geometry, contrast, and responsive shell grid (AC 2 / R011 / R012)", () => {
-  it("declares exact DESIGN.md tokens, zero-radius flat hairlines, zero shadows/gradients, and verbatim breakpoints", () => {
+  it("declares exact DESIGN.md tokens, quiet surfaces and hairlines, zero shadows/gradients, and verbatim breakpoints", () => {
     const tokensCss = readFileSync(TOKENS_CSS_PATH, "utf8");
     const layoutCss = readFileSync(LAYOUT_CSS_PATH, "utf8");
 
     for (const requiredToken of [
-      "--nw-carbon: #0E0C09;",
-      "--nw-rail-bg: #120F0B;",
-      "--nw-panel-bg: #161208;",
-      "--nw-card-bg: #19140C;",
-      "--nw-masthead: #E89842;",
-      "--nw-masthead-ink: #18110A;",
-      "--nw-mast-rule: #6C4719;",
-      "--nw-mast-ink-dim: #402A10;",
-      "--nw-mast-badge-rule: #4F3313;",
-      "--nw-mast-ink-soft: #241709;",
-      "--nw-amber: #F0A44C;",
-      "--nw-amber-dim: #B98647;",
-      "--nw-bone: #E9DECB;",
-      "--nw-bone-2: #D2C6B2;",
-      "--nw-dim: #B6A790;",
-      "--nw-micro: #B3A288;",
-      "--nw-dim-strong: #5D5140;",
-      "--nw-placeholder: #8B7C64;",
-      "--nw-positive-green: #59C07F;",
-      "--nw-positive-green-hover: #7EDBA4;",
-      "--nw-positive-border: rgba(98, 201, 138, 0.4);",
-      "--nw-action-ink: #0C1F14;",
-      "--nw-dissent-red: #F07A64;",
-      "--nw-dissent-ink: #E8C9BF;",
-      "--nw-system-blue: #8FB2D6;",
-      "--nw-watching: #7D725F;",
-      "--nw-agent-selected-bg: #221B11;",
-      "--nw-scroll-thumb: #6A4B28;",
-      "--nw-hairline: rgba(233, 222, 203, 0.16);",
-      "--nw-hairline-subtle: rgba(233, 222, 203, 0.09);",
-      "--nw-hairline-amber: rgba(240, 164, 76, 0.42);",
-      "--nw-radius: 0px;",
+      "--nw-canvas: #FFFFFF;",
+      "--nw-rail-bg: #F1F4F8;",
+      "--nw-panel-bg: #FCFDFF;",
+      "--nw-card-bg: #FFFFFF;",
+      "--nw-masthead: #FFFFFF;",
+      "--nw-masthead-ink: #192941;",
+      "--nw-mast-rule: #DFE5EC;",
+      "--nw-mast-ink-dim: #52657B;",
+      "--nw-mast-badge-rule: #BDCCE0;",
+      "--nw-mast-ink-soft: #2D3E53;",
+      "--nw-accent: #2851AA;",
+      "--nw-accent-dim: #345591;",
+      "--nw-ink: #192941;",
+      "--nw-copy: #2D3E53;",
+      "--nw-dim: #506177;",
+      "--nw-micro: #52657B;",
+      "--nw-dim-strong: #344762;",
+      "--nw-placeholder: #5A6B80;",
+      "--nw-positive-green: #146A51;",
+      "--nw-positive-green-hover: #0F573F;",
+      "--nw-positive-border: #80B4A2;",
+      "--nw-action-ink: #FFFFFF;",
+      "--nw-dissent-red: #9E383B;",
+      "--nw-dissent-ink: #733034;",
+      "--nw-system-blue: #2851AA;",
+      "--nw-watching: #52657B;",
+      "--nw-agent-selected-bg: #DEE8FA;",
+      "--nw-scroll-thumb: #7F90A3;",
+      "--nw-hairline: #DFE5EC;",
+      "--nw-hairline-subtle: #E8EDF3;",
+      "--nw-hairline-accent: #A5BBE3;",
+      "--nw-radius: 8px;",
     ]) {
       expect(tokensCss).toContain(requiredToken);
     }
 
-    // Flat geometry: border-radius: 0 and zero shadows, gradients, or glass effects.
-    expect(layoutCss).toContain("border-radius: 0;");
+    expect(tokensCss).toContain('--nw-font-ui: "Lato", system-ui');
+    expect(tokensCss).toContain("--nw-size-label: 13px;");
+    expect(tokensCss).toContain("--nw-size-body: 17px;");
+    expect(tokensCss).toContain("--nw-size-lede: 25px;");
     for (const css of [tokensCss, layoutCss]) {
       expect(css).not.toMatch(/box-shadow|text-shadow|drop-shadow/i);
       expect(css).not.toMatch(/(?:linear|radial|conic)-gradient\s*\(/i);
@@ -249,68 +242,50 @@ describe("Night Wire Impeccable tokens, flat geometry, contrast, and responsive 
       expect(Number(blurMatch[1])).toBeLessThanOrEqual(3);
     }
 
-    // Exact responsive grid, breakpoints, cascade ordering, and reduced-motion rules.
-    expect(layoutCss).toContain("grid-template-columns: 236px minmax(0, 1fr) 290px;");
-    expect(layoutCss).toContain('grid-template-areas: "desk wire side";');
-    expect(layoutCss).toContain("height: 46px;");
-    expect(layoutCss).toContain("outline: 2px solid var(--nw-amber);");
-
-    const idx1120 = layoutCss.indexOf("@media (max-width: 1120px)");
-    const idx880 = layoutCss.indexOf("@media (max-width: 880px)");
-    const idx680 = layoutCss.indexOf("@media (max-width: 680px)");
-    const idx560 = layoutCss.indexOf("@media (max-width: 560px)");
-    const idx390 = layoutCss.indexOf("@media (max-width: 390px)");
-    const idx350 = layoutCss.indexOf("@media (max-width: 350px)");
-    const idxReduced = layoutCss.indexOf("@media (prefers-reduced-motion: reduce)");
-
-    expect(idx1120).toBeGreaterThan(-1);
-    expect(idx880).toBeGreaterThan(idx1120);
-    expect(idx680).toBeGreaterThan(idx880);
-    expect(idx560).toBeGreaterThan(idx680);
-    expect(idx390).toBeGreaterThan(idx560);
-    expect(idx350).toBeGreaterThan(idx390);
-    expect(idxReduced).toBeGreaterThan(idx350);
-
-    // Tablet widths (561-880px) must retain the 46px masthead, 21px wordmark, and PRIVATE WIRE subtitle.
-    const block880To560 = layoutCss.slice(idx880, idx560);
-    expect(block880To560).not.toMatch(/\.nightwire-masthead\s*\{[^}]*height:/);
-    expect(block880To560).not.toContain(".nightwire-wordmark");
-    expect(block880To560).not.toMatch(/\.nightwire-masthead-sub\s*\{[^}]*display:\s*none/);
-
-    // Compact 40px single-line masthead and subtitle/session hiding apply at <= 560px.
-    const block560To390 = layoutCss.slice(idx560, idx390);
-    expect(block560To390).toContain("height: 40px;");
-    expect(block560To390).toContain("font-size: var(--nw-size-dispatch-head);");
-    expect(block560To390).toContain(".nightwire-masthead-sub,\n  .nightwire-session");
-    expect(block560To390).toContain("display: none;");
-
-    expect(layoutCss).toContain("grid-template-columns: 204px minmax(0, 1fr) 262px;");
-    expect(layoutCss).toContain('"wire"\n      "desk"\n      "side"');
-    expect(layoutCss).toContain("grid-template-columns: repeat(3, minmax(0, 1fr));");
-    expect(layoutCss).toContain("padding-left: 52px;");
-    expect(layoutCss).toContain("left: 23px;");
-    expect(layoutCss).toContain("height: 40px;");
+    expect(layoutCss).toContain("grid-template-columns: var(--nw-col-desk) minmax(0, 1fr) var(--nw-col-side);");
+    expect(layoutCss).toContain("min-height: var(--nw-masthead-height);");
+    expect(layoutCss).toContain("outline: 2px solid var(--nw-accent);");
+    expect(layoutCss).toContain("@media (prefers-reduced-motion: reduce)");
+    const tablet = tokensCss.indexOf("@media (max-width: 1120px)");
+    const phone = tokensCss.indexOf("@media (max-width: 880px)");
+    expect(tablet).toBeGreaterThan(0);
+    expect(phone).toBeGreaterThan(tablet);
+    expect(tokensCss.slice(0, tablet)).toContain("--nw-masthead-height: 68px;");
+    expect(tokensCss.slice(0, tablet)).toContain("--nw-masthead-height-narrow: 54px;");
+    expect(tokensCss.slice(0, tablet)).toContain("--nw-col-desk: clamp(225px, 17vw, 274px);");
+    expect(tokensCss.slice(0, tablet)).toContain("--nw-col-side: clamp(314px, 24.1vw, 402px);");
+    expect(tokensCss.slice(tablet, phone)).toContain("--nw-col-desk: 207px;");
+    expect(tokensCss.slice(tablet, phone)).toContain("--nw-col-side: 268px;");
+    expect(tokensCss.slice(phone)).toContain("--nw-masthead-height: var(--nw-masthead-height-narrow);");
+    expect(tokensCss.slice(phone)).toContain("--nw-gutter: 16px;");
+    expect(tokensCss.slice(phone)).toContain("--nw-size-body: 16px;");
+    const narrow = layoutCss.slice(layoutCss.indexOf("@media (max-width: 880px)"));
+    expect(narrow).toContain(".nightwire-grid { grid-template-columns: 100%; }");
+    for (const panel of ["wire", "desk", "side"]) {
+      expect(narrow).toContain(`[data-mobile-panel="${panel}"]`);
+    }
+    expect(narrow).toContain(".nightwire-menu-toggle { display: flex;");
   });
 
   it("meets WCAG 2.2 AA (>= 4.5:1) contrast on every Night Wire text/ground pair", () => {
-    const dissentCardBg = compositeOver("#F07A64", 0.06, "#19140C");
+    const dissentCardBg = "#FFF5F3";
     const pairs: ReadonlyArray<readonly [string, string, string]> = [
-      ["bone on carbon", "#E9DECB", "#0E0C09"],
-      ["bone-2 on card", "#D2C6B2", "#19140C"],
-      ["micro on rail", "#B3A288", "#120F0B"],
-      ["dim on panel", "#B6A790", "#161208"],
-      ["dim on input", "#B6A790", "#0B0906"],
-      ["placeholder on input", "#8B7C64", "#0B0906"],
-      ["amber on card", "#F0A44C", "#19140C"],
-      ["masthead ink on masthead amber", "#18110A", "#E89842"],
-      ["masthead dim ink on masthead amber", "#402A10", "#E89842"],
-      ["masthead soft ink on masthead amber", "#241709", "#E89842"],
-      ["dissent ink on dissent card tint", "#E8C9BF", dissentCardBg],
-      ["dissent red on card", "#F07A64", "#19140C"],
-      ["dissent detent ink on dissent red", "#1B0D09", "#F07A64"],
-      ["action ink on positive green", "#0C1F14", "#59C07F"],
-      ["positive green on rail", "#59C07F", "#120F0B"],
-      ["system blue on carbon", "#8FB2D6", "#0E0C09"],
+      ["ink on canvas", "#192941", "#FFFFFF"],
+      ["copy on card", "#2D3E53", "#FFFFFF"],
+      ["micro on rail", "#52657B", "#F1F4F8"],
+      ["dim on panel", "#506177", "#FCFDFF"],
+      ["dim on input", "#506177", "#FFFFFF"],
+      ["placeholder on input", "#5A6B80", "#FFFFFF"],
+      ["accent on card", "#2851AA", "#FFFFFF"],
+      ["masthead ink on masthead", "#192941", "#FFFFFF"],
+      ["masthead dim ink on masthead", "#52657B", "#FFFFFF"],
+      ["masthead soft ink on masthead", "#2D3E53", "#FFFFFF"],
+      ["dissent ink on dissent card tint", "#733034", dissentCardBg],
+      ["dissent red on card", "#9E383B", "#FFFFFF"],
+      ["dissent detent ink on dissent red", "#FFFFFF", "#9E383B"],
+      ["action ink on positive green", "#FFFFFF", "#146A51"],
+      ["positive green on rail", "#146A51", "#F1F4F8"],
+      ["system blue on canvas", "#2851AA", "#FFFFFF"],
     ];
 
     for (const [label, fg, bg] of pairs) {
@@ -323,41 +298,41 @@ describe("Night Wire Impeccable tokens, flat geometry, contrast, and responsive 
 });
 
 describe("Night Wire Masthead component (AC 3 / R012)", () => {
-  it("renders synthetic mode with TerminalQ, PRIVATE WIRE, SYNTHETIC DEMO, SESS id, and static opened HH:MM UTC", () => {
+  it("renders mode in the masthead and session details once in the desk", () => {
     render(
-      <Masthead
-        sessionId="04-C7A"
-        openedAt="2026-12-22T22:41:18Z"
-        mode="synthetic"
-      />,
+      <>
+        <Masthead mode="synthetic" panel="wire" onChangePanel={vi.fn()} />
+        <DeskRail participants={[]} filedCount={0} selectedAgentId={null} onSelectAgent={vi.fn()}
+          sessionId="04-C7A" openedAt="2026-12-22T22:41:18Z" />
+      </>,
     );
 
     const banner = screen.getByRole("banner");
     expect(banner.getAttribute("data-mode")).toBe("synthetic");
     expect(screen.getByRole("heading", { level: 1, name: "TerminalQ" })).toBeTruthy();
-    expect(screen.getByText("PRIVATE WIRE")).toBeTruthy();
-    expect(screen.getByText("SYNTHETIC DEMO")).toBeTruthy();
-    expect(screen.getByText("SESS 04-C7A")).toBeTruthy();
+    expect(screen.getByText("Session details").closest("details")?.open).toBe(false);
+    expect(screen.getByText("Synthetic demo")).toBeTruthy();
+    expect(screen.getByText("Session details").closest("details")?.textContent).toContain("04-C7A · opened");
 
     const timeEl = screen.getByText("opened 22:41 UTC");
     expect(timeEl.tagName).toBe("TIME");
     expect(timeEl.getAttribute("datetime")).toBe("2026-12-22T22:41:18Z");
   });
 
-  it("renders live mode with LIVE badge and normalizes offset RFC 3339 timestamps to UTC", () => {
+  it("renders live mode with Live badge and normalizes offset RFC 3339 timestamps to UTC", () => {
     render(
-      <Masthead
-        sessionId="LIVE-91"
-        openedAt="2026-12-22T17:41:00-05:00"
-        mode="live"
-      />,
+      <>
+        <Masthead mode="live" panel="wire" onChangePanel={vi.fn()} />
+        <DeskRail participants={[]} filedCount={0} selectedAgentId={null} onSelectAgent={vi.fn()}
+          sessionId="LIVE-91" openedAt="2026-12-22T17:41:00-05:00" />
+      </>,
     );
 
     const banner = screen.getByRole("banner");
     expect(banner.getAttribute("data-mode")).toBe("live");
-    expect(screen.getByText("LIVE")).toBeTruthy();
-    expect(screen.queryByText("SYNTHETIC DEMO")).toBeNull();
-    expect(screen.getByText("SESS LIVE-91")).toBeTruthy();
+    expect(screen.getByText("Live")).toBeTruthy();
+    expect(screen.queryByText("Synthetic demo")).toBeNull();
+    expect(screen.getByText("Session details").closest("details")?.textContent).toContain("LIVE-91 · opened");
     expect(screen.getByText("opened 22:41 UTC")).toBeTruthy();
   });
 
@@ -368,11 +343,11 @@ describe("Night Wire Masthead component (AC 3 / R012)", () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
 
     render(
-      <Masthead
-        sessionId="04-C7A"
-        openedAt="2026-12-22T22:41:00Z"
-        mode="synthetic"
-      />,
+      <>
+        <Masthead mode="synthetic" panel="wire" onChangePanel={vi.fn()} />
+        <DeskRail participants={[]} filedCount={0} selectedAgentId={null} onSelectAgent={vi.fn()}
+          sessionId="04-C7A" openedAt="2026-12-22T22:41:00Z" />
+      </>,
     );
 
     act(() => {
@@ -390,9 +365,13 @@ describe("Night Wire Masthead component (AC 3 / R012)", () => {
     expect(formatOpenedUtc("not-a-timestamp")).toBe("opened — UTC");
     expect(formatOpenedUtc("2026-12-22T07:05:59Z")).toBe("opened 07:05 UTC");
 
-    render(<Masthead sessionId="   " openedAt="invalid" mode="synthetic" />);
+    render(<>
+        <Masthead mode="synthetic" panel="wire" onChangePanel={vi.fn()} />
+        <DeskRail participants={[]} filedCount={0} selectedAgentId={null} onSelectAgent={vi.fn()}
+          sessionId="   " openedAt="invalid" />
+      </>);
 
-    expect(screen.getByText("SESS —")).toBeTruthy();
+    expect(screen.getByText("Session details").closest("details")?.textContent).toContain("— · opened");
     const timeEl = screen.getByText("opened — UTC");
     expect(timeEl.getAttribute("datetime")).toBeNull();
   });

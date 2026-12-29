@@ -37,9 +37,8 @@ export interface HandoffCardProps {
 
 const CARD_STYLE: CSSProperties = {
   backgroundColor: "var(--nw-card-bg)",
-  color: "var(--nw-bone)",
+  color: "var(--nw-ink)",
   border: "1px solid var(--nw-hairline)",
-  borderLeft: "3px solid var(--nw-system-blue)",
   borderRadius: "var(--nw-radius)",
   padding: "var(--nw-space-md)",
   display: "flex",
@@ -51,7 +50,6 @@ const CARD_STYLE: CSSProperties = {
 
 const REJECTED_CARD_STYLE: CSSProperties = {
   ...CARD_STYLE,
-  borderLeft: "3px solid var(--nw-dissent-red)",
   backgroundColor: "var(--nw-dissent-card-tint)",
 };
 
@@ -75,24 +73,22 @@ const META_LIST_STYLE: CSSProperties = {
 
 const TERM_STYLE: CSSProperties = {
   color: "var(--nw-dim)",
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-label)",
-  textTransform: "uppercase",
-  letterSpacing: "0.06em",
 };
 
 const DETAIL_STYLE: CSSProperties = {
   margin: 0,
-  color: "var(--nw-bone-2)",
+  color: "var(--nw-copy)",
   wordBreak: "break-word",
 };
 
 const LINK_BUTTON_STYLE: CSSProperties = {
   backgroundColor: "transparent",
-  color: "var(--nw-amber)",
+  color: "var(--nw-accent)",
   border: "none",
   padding: 0,
-  fontFamily: "var(--nw-font-mono)",
+  fontFamily: "var(--nw-font-ui)",
   fontSize: "var(--nw-size-data)",
   textDecoration: "underline",
   cursor: "pointer",
@@ -130,12 +126,10 @@ function statusBadgeStyle(status: HandoffCardStatus): CSSProperties {
         ? "var(--nw-dissent-red)"
         : status === "cancelled"
           ? "var(--nw-dim)"
-          : "var(--nw-amber)";
+          : "var(--nw-accent)";
   return {
-    fontFamily: "var(--nw-font-mono)",
+    fontFamily: "var(--nw-font-ui)",
     fontSize: "var(--nw-size-label)",
-    textTransform: "uppercase",
-    letterSpacing: "0.08em",
     color,
     border: `1px solid ${color}`,
     padding: "1px 6px",
@@ -200,11 +194,9 @@ export function HandoffCard({
           id={headingId}
           style={{
             margin: 0,
-            fontFamily: "var(--nw-font-mono)",
+            fontFamily: "var(--nw-font-ui)",
             fontSize: "var(--nw-size-data)",
             color: isRejected ? "var(--nw-dissent-red)" : "var(--nw-system-blue)",
-            letterSpacing: "0.06em",
-            textTransform: "uppercase",
           }}
         >
           {depthLabel}
@@ -216,8 +208,8 @@ export function HandoffCard({
         style={{
           fontFamily: "var(--nw-font-ui)",
           fontSize: "var(--nw-size-compact)",
-          fontWeight: 600,
-          color: "var(--nw-bone)",
+          fontWeight: 700,
+          color: "var(--nw-ink)",
           overflowWrap: "anywhere",
         }}
         data-handoff-route="true"
@@ -228,8 +220,8 @@ export function HandoffCard({
       <p
         style={{
           margin: 0,
-          color: "var(--nw-bone)",
-          fontFamily: "var(--nw-font-editorial)",
+          color: "var(--nw-ink)",
+          fontFamily: "var(--nw-font-ui)",
           fontSize: "var(--nw-size-body)",
         }}
       >
@@ -244,7 +236,7 @@ export function HandoffCard({
         <dd style={DETAIL_STYLE}>{targetLabel}</dd>
 
         <dt style={TERM_STYLE}>Parent run</dt>
-        <dd style={{ ...DETAIL_STYLE, fontFamily: "var(--nw-font-mono)" }}>
+        <dd style={{ ...DETAIL_STYLE, fontFamily: "var(--nw-font-ui)" }}>
           {handoff.parent_run_id}
         </dd>
 
@@ -259,7 +251,7 @@ export function HandoffCard({
               {handoff.originating_message_id}
             </button>
           ) : (
-            <span style={{ fontFamily: "var(--nw-font-mono)" }}>
+            <span style={{ fontFamily: "var(--nw-font-ui)" }}>
               {handoff.originating_message_id}
             </span>
           )}
@@ -277,7 +269,7 @@ export function HandoffCard({
                 {handoff.result_contribution_id}
               </button>
             ) : (
-              <span style={{ fontFamily: "var(--nw-font-mono)" }}>
+              <span style={{ fontFamily: "var(--nw-font-ui)" }}>
                 {handoff.result_contribution_id}
               </span>
             )

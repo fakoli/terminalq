@@ -6,7 +6,6 @@ import {
   ApiResponseError,
   PROBLEM_MEDIA_TYPE,
   UTF8_ENCODER,
-  hasJsonObjectWithoutDuplicateKeys,
   hasMediaType,
   isIdentifier,
   isRecord,
@@ -19,7 +18,7 @@ import {
   type Timestamp,
 } from "../api/client";
 import {
-  DECIMAL_CURSOR_PATTERN,
+  parseDurableEventEnvelope,
   DEFAULT_POLLING_INTERVAL_MS,
   DEFAULT_RECONNECT_DELAYS_MS,
   MAX_SSE_FRAME_BYTES,
@@ -283,6 +282,24 @@ const NON_RUNTIME_ROOM_EVENT_TYPES: ReadonlySet<string> = new Set([
   "contribution.created",
   "artifact.published",
   "mandate.updated",
+  "room.updated",
+  "room.archived",
+  "room.expired",
+  "member.joined",
+  "member.removed",
+  "invitation.updated",
+  "message.created",
+  "turn.updated",
+  "bot.run.updated",
+  "handoff.created",
+  "pin.updated",
+  "read.state.updated",
+  "service.revoked",
+  "disclosure.requested",
+  "disclosure.resolved",
+  "memory.updated",
+  "deletion.progressed",
+  "portfolio.imported",
 ]);
 const MAX_PROBLEM_PAYLOAD_BYTES = 64 * 1024;
 const RUNTIME_CONFLICT_TYPE = "https://terminalq.local/problems/runtime-conflict";
@@ -935,44 +952,18 @@ function parseRuntimeSseEventFrame(
   eventName: string,
   idField: string | null,
   data: string,
-): RuntimeSseEvent {
-  if (
-    eventName !== "botrun.status" &&
-    eventName !== "toolcall.status" &&
-    eventName !== "approval.requested" &&
-    eventName !== "approval.resolved"
-  ) {
-    throw new ApiPayloadError();
-  }
-  if (idField === null || !DECIMAL_CURSOR_PATTERN.test(idField)) {
-    throw new ApiPayloadError();
-  }
-  const frameSeq = Number(idField);
-  if (!Number.isSafeInteger(frameSeq) || frameSeq < 1 || String(frameSeq) !== idField) {
-    throw new ApiPayloadError();
-  }
-  if (!hasJsonObjectWithoutDuplicateKeys(data)) {
-    throw new ApiPayloadError();
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(data) as unknown;
-  } catch {
-    throw new ApiPayloadError();
+): RuntimeSseEvent | null {
+  // General rooms share one durable stream. Check the envelope before
+  // leaving other subscribers' notifications to their owning surface.
+  const parsed = parseDurableEventEnvelope(expectedRoomId, eventName, idField, data);
+  if (NON_RUNTIME_ROOM_EVENT_TYPES.has(eventName)) {
+    return null;
   }
   if (
-    !isRecord(parsed) ||
-    typeof parsed.event_id !== "string" ||
-    !isIdentifier(parsed.room_id) ||
-    parsed.room_id !== expectedRoomId ||
-    !isSafeIntegerAtLeast(parsed.room_seq, 1) ||
-    parsed.room_seq !== frameSeq ||
-    parsed.event_type !== eventName ||
-    !isIdentifier(parsed.entity_id) ||
-    !isSafeIntegerAtLeast(parsed.entity_revision, 1) ||
-    typeof parsed.occurred_at !== "string" ||
-    !isUtcTimestamp(parsed.occurred_at) ||
-    !isRecord(parsed.payload) ||
+    (eventName !== "botrun.status" &&
+      eventName !== "toolcall.status" &&
+      eventName !== "approval.requested" &&
+      eventName !== "approval.resolved") ||
     !isValidRuntimeEventPayload(eventName, parsed.payload)
   ) {
     throw new ApiPayloadError();
@@ -1006,16 +997,13 @@ function createFetchRuntimeStreamTransport(
               handlers.onReset?.(parsedReset.reset.reason);
               return true;
             }
-            if (NON_RUNTIME_ROOM_EVENT_TYPES.has(rawFrame.event)) {
-              return false;
-            }
             const parsed = parseRuntimeSseEventFrame(
               roomId,
               rawFrame.event,
               rawFrame.id,
               rawFrame.data,
             );
-            handlers.onEvent(parsed);
+            if (parsed) handlers.onEvent(parsed);
             return false;
           },
           onClose: handlers.onClose,

@@ -1,64 +1,249 @@
-# DESIGN.md — TerminalQ Standalone
+---
+name: TerminalQ
+description: A quiet professional workspace for room conversations and evidence.
+colors:
+  canvas: "#FFFFFF"
+  rail-bg: "#F1F4F8"
+  panel-bg: "#FCFDFF"
+  card-bg: "#FFFFFF"
+  ask-bg: "#FFFFFF"
+  input-bg: "#FFFFFF"
+  hover-bg: "#EDF2FA"
+  agent-hover-bg: "#E6EDF7"
+  agent-selected-bg: "#DEE8FA"
+  mark-bg: "#E7ECF4"
+  skeleton-fill: "#E6EBF2"
+  skeleton-stroke: "#CBD5E0"
+  masthead: "#FFFFFF"
+  masthead-ink: "#192941"
+  mast-rule: "#DFE5EC"
+  mast-ink-dim: "#52657B"
+  mast-badge-rule: "#BDCCE0"
+  mast-ink-soft: "#2D3E53"
+  mast-privacy-bg: "#EDF2FA"
+  accent: "#2851AA"
+  profile-bg: "#F8FAFD"
+  accent-hover: "#1B408D"
+  accent-dim: "#345591"
+  accent-tint: "#EDF2FA"
+  ink: "#192941"
+  copy: "#2D3E53"
+  dim: "#506177"
+  micro: "#52657B"
+  muted: "#506177"
+  dim-strong: "#344762"
+  placeholder: "#5A6B80"
+  hairline: "#DFE5EC"
+  hairline-subtle: "#E8EDF3"
+  hairline-accent: "#A5BBE3"
+  field-edge: "#788CA3"
+  system-blue: "#2851AA"
+  system-blue-border: "#839FCE"
+  blue-card-bg: "#F5F8FF"
+  positive-green: "#146A51"
+  positive-green-hover: "#0F573F"
+  positive-border: "#80B4A2"
+  green-card-bg: "#EBF7F1"
+  action-ink: "#FFFFFF"
+  dissent-red: "#9E383B"
+  dissent-ink: "#733034"
+  dissent-detent-ink: "#FFFFFF"
+  dissent-tint: "#FFF5F3"
+  dissent-card-tint: "#FFF5F3"
+  dissent-card-hover: "#FFEEEB"
+  dissent-border: "#C68382"
+  dissent-flag-border: "#C68382"
+  red-card-bg: "#FFF5F3"
+  watching: "#52657B"
+  scroll-thumb: "#7F90A3"
+  scrim: "rgba(25, 41, 65, 0.38)"
+  toast-bg: "#FFFFFF"
+typography:
+  lede:
+    fontFamily: '"Lato", system-ui, -apple-system, "Segoe UI", sans-serif'
+    fontSize: "25px"
+    fontWeight: 700
+    lineHeight: 1.18
+    letterSpacing: "-0.024em"
+  question:
+    fontSize: "19px"
+    fontWeight: 700
+    lineHeight: 1.3
+    letterSpacing: "-0.012em"
+  body:
+    fontSize: "17px"
+    fontWeight: 400
+    lineHeight: 1.52
+  ui-base:
+    fontSize: "15px"
+    lineHeight: 1.5
+  note:
+    fontSize: "14px"
+  label:
+    fontSize: "13px"
+  query:
+    fontFamily: '"Azeret Mono", ui-monospace, monospace'
+    fontSize: "13px"
+    lineHeight: 1.6
+rounded:
+  radius: "8px"
+  composer: "12px"
+  modal: "16px"
+spacing:
+  xs: "4px"
+  sm: "8px"
+  md: "12px"
+  lg: "16px"
+components:
+  button-primary:
+    backgroundColor: "{colors.accent}"
+    textColor: "{colors.action-ink}"
+    rounded: "{rounded.radius}"
+    padding: "4px 10px"
+    typography: "{typography.label}"
+  button-secondary:
+    textColor: "{colors.accent}"
+    rounded: "{rounded.radius}"
+    padding: "4px 10px"
+    typography: "{typography.label}"
+  button-danger:
+    textColor: "{colors.dissent-red}"
+    rounded: "{rounded.radius}"
+    padding: "4px 10px"
+    typography: "{typography.label}"
+  room-selected:
+    backgroundColor: "{colors.agent-selected-bg}"
+    textColor: "{colors.accent}"
+    rounded: "{rounded.radius}"
+    padding: "10px 8px"
+    typography: "{typography.note}"
+  ask:
+    backgroundColor: "{colors.input-bg}"
+    textColor: "{colors.ink}"
+    rounded: "{rounded.composer}"
+    padding: "8px 10px 8px 15px"
+  source:
+    textColor: "{colors.accent}"
+    typography: "{typography.label}"
+  dissent:
+    backgroundColor: "{colors.dissent-tint}"
+    textColor: "{colors.copy}"
+    rounded: "{rounded.radius}"
+    padding: "12px 16px"
+  analysis-toggle:
+    textColor: "{colors.accent}"
+    typography: "{typography.note}"
+---
 
-Authoritative UI taste and interaction rules for TerminalQ Standalone. These rules apply on top of the flat Night Wire carbon/amber token system (`apps/web/src/nightwire/tokens.css`, zero CSS gradients, zero `box-shadow`, `0px` radii).
+# Design System: TerminalQ
 
-> **Relationship to `docs/provenance/DESIGN.md`:** `docs/provenance/DESIGN.md` is an immutable checksummed design archive (never edit it). Where live room chat UX diverges from the early static dispatch-stack mockup (notably chronological Slack/Discord/Telegram chat flow under **Interaction**), this root `DESIGN.md` takes precedence.
+## Overview
 
-## Surfaces
+**Creative North Star: "Quiet professional workspace"**
 
-- **Bots discovery uses a prominent amber-bordered button, illustrated character portraits (`BotAvatar`), and an inline `⚙` settings gear on every bot entry.**
-  Why: Bots are the primary interactive entities in rooms, so finding, visually distinguishing, and configuring them should be immediate without hunting through secondary menus.
-  <!-- 2026-12-27: "the bot button should be a little bit more prominent. And we'd like to make it so that we can create little bot characters for each bot for you to choose from." / "on each of the bots, there should be a little setting icon where we can tweak some of these settings" -->
+Read a room as one conversation. A portrait in the margin identifies the speaker, a heading carries the conclusion and the inspector holds the evidence. Read down from the question to the brief, the disagreement and its sources.
 
-- **Bot and agent creation/configuration modals use a two-column RPG Character Sheet layout (`BotCharacterSheetModal`) with flat opaque Night Wire surfaces.**
-  Left column: fixed character card with portrait, avatar picker, functional attribute stat bars + total points, capability badges, and class presets. Right column: tabbed loadout pane (`Identity & Prompt`, `Internet & Egress`, `Tools & Skills`, `Plugins & MCPs`, `Heartbeat`, `Catalog`). Always give modal shells an opaque carbon surface (`--nw-rail-bg`) and amber hairline border (`--nw-hairline-amber`), dark styled `<select>`/input controls (`--nw-card-bg`, `--nw-bone`), and zero gradients or drop shadows.
-  Why: Framing dense agent configuration (attributes, prompt, egress policy, tools, skills, plugins, MCPs, heartbeat) as a character sheet and equipment loadout makes it scannable and intuitive to tweak.
-  <!-- 2026-12-27: "The creation window should look similar to a creation window in a game where we're setting attributes for the bot." + confirmed full RPG character sheet -->
+This guide governs the appearance of both room shells and supersedes the visual styling in PRDs 06 and 10. Their behavior, accessibility and evidence requirements remain in force. Keep the checksummed archive in `docs/provenance/` unchanged.
 
-## Spacing & layout
+**Key Characteristics:**
 
-- **Keep secondary room and composer controls collapsed behind a single icon trigger popover instead of a permanently visible strip.**
-  Reply policy, responder selection, and broadcast mode live inside the Room Controls popover rather than occupying persistent chrome above the composer.
-  Why: Keeps the chat workspace uncluttered rather than putting configuration controls permanently in front of the reader.
-  <!-- 2026-12-27: "Also, the room policy, select responder, and broadcast, I would want that to be a button that I can press that will give me the option for controlling the room rather than having that information in front of me." -->
+- One reading column between navigation and inspection.
+- Three unboxed decision fields and a signed objection.
+- A composer with Send beside the text at every width.
 
-- **Consolidate Rooms and the active room's Desk/Participants into a single left-rail tree.**
-  Show `Rooms` at the top level of the left panel; expanding/selecting a room reveals its bots and participants indented underneath, with adding participants as a secondary action. Do not split Rooms and Desk into separate competing panels.
-  Why: Frees horizontal and vertical workspace area for the main chat pane and future widgets.
-  <!-- 2026-12-27: "It would just be one panel that has the rooms as like a heading, the name of the different rooms, and then underneath the room, if you click on the room, you should be able to see... what the desk is for that... That way you can free up some more space because we want to have more space for some of the widgets" -->
+## Colors
 
-- **Collapse Privacy, Rooms, and Inspector triggers into a single masthead hamburger menu at mobile widths (`<= 768px`).**
-  Never render separate unaligned top-bar buttons for Privacy, Rooms, and Inspector on narrow mobile viewports (`390×844`).
-  Enforced by: `apps/web/e2e/night-wire-interactions.spec.ts` (mobile `390×844` hamburger & zero-overflow check).
-  Why: Multiple separate top-bar controls misalign and crowd narrow mobile headers.
-  <!-- 2026-12-27: "the privacy room and Inspector, I need to be hidden behind a hamburger button, because as you notice, they're not aligned." -->
+White gives the conversation the brightest surface. Both room shells use the same palette in `apps/web/src/nightwire/tokens.css`, with each color key prefixed by `--nw-`.
 
-- **Keep the chat composer Send button horizontally inline next to the text input at all viewport widths.**
-  `.tq-composer-row` keeps the controls trigger, textarea, and `.tq-composer-send-btn` on a single non-wrapping horizontal row (`align-items: center`) on desktop and mobile; never allow the Send button to wrap beneath the input.
-  Enforced by: `apps/web/e2e/night-wire-interactions.spec.ts` (desktop and `390×844` bounding-box alignment check).
-  Why: Users expect a chat send button directly beside the input (Slack/Telegram/iMessage pattern) so it stays visually coupled and thumb-reachable on mobile.
-  <!-- 2026-12-27: "Also, the send button is not aligned next to the text box." -->
+### Primary
 
-## Interaction
+Use cobalt for actions, selection and keyboard focus. Pair a selected room’s pale blue fill with its selected state. Underline the active desk or inspector tab and increase its weight.
 
-- **Use monochrome inline SVG icons (`13–16px`) with accessible names and hover tooltips (`aria-label` + `title`/`data-tooltip`) — never visible word labels — for self-evident actions and compact panel tabs.**
-  Applies to composer Send (never label it `"File"`), Inspector tabs (`Overview`, `Bot Spec`, `Evidence`, `Receipts`, `Search & Pins`), Close, Settings, and similar obvious chrome buttons.
-  Enforced by: `apps/web/tests/rooms-inspector-a11y.test.tsx`.
-  Why: Obvious controls do not need text cluttering the button, and tooltips explain compact tabs on hover without eating horizontal space.
-  <!-- 2026-12-27: "You have words next to symbols like file, which I think you mean to say enter, but it should just be an icon. We don't need it's like an obvious thing..." / "inspector where it says overview, bot spec, evidence, receipts, I think I want those to be icons with a hover over them telling you what they are." -->
+### Neutral
 
-- **Render main room chat chronologically like Slack, Discord, or Telegram: single-bot replies always appear inline, never collapsed as a thread.**
-  Human messages and 1-on-1 / single-bot replies render directly inline in the main stream. Only multi-specialist fan-outs (2+ specialist dispatches on a single turn) tuck under an expandable `N specialist replies` thread bar, always positioned *after* the visible parent message.
-  Enforced by: `apps/web/tests/chat_threads.test.tsx`.
-  Why: Readers should immediately see what a bot replied on the first turn instead of clicking open a collapsed thread to discover what was said.
-  <!-- 2026-12-27: "I think we still want to have a chat room like feel in the main pane" / "If we imagine what Slack looks like, you're talking to another person, the thread starts after the first message. It should not start directly as a thread and you can't see what's going to be said." / "Try to make this closer to how Slack or Discord or Telegram would look." -->
+Keep navigation cool gray and the inspector almost white. Use navy for decisions and names, slate for prose and a quieter slate for metadata. Give input edges more contrast than dividers.
 
-- **Typing `@` in any room composer opens an inline autocomplete popover showing each bot's avatar, handle, and brief role description.**
-  Keep the popover keyboard-navigable (Arrow keys, Enter/Tab, Escape) and IME-safe.
-  Why: Showing brief role descriptions inline prevents users from having to memorize which specialist handles which domain.
-  <!-- 2026-12-27: "when I do a at sign, it should show me the options of who I can add and maybe that brief description of what the bots do." -->
+### Status
 
-- **Auto-scroll chat streams on incoming bot replies only when the reader is within `120px` of the bottom; otherwise preserve scroll offset and show a `"↓ New reply"` jump pill.**
-  Enforced by: `apps/web/e2e/night-wire-interactions.spec.ts`.
-  Why: Prevents yanking the viewport away while reading earlier messages while still signaling that a new reply landed.
-  <!-- 2026-12-27: Confirmed PRD-10 OQ004 selection -->
+Use green for readiness and positive status, red for dissent, conflicts and destructive actions. Pair each with a sign, name or explicit status. A red signature on a pale coral field picks out the objection on desktop. On phones keep the signature and remove the field.
+
+## Typography
+
+Use self-hosted Lato in regular and bold with system fallbacks. Use Azeret Mono with a monospace fallback for exact queries. Keep actions in sentence case and preserve supplied names, tickers, codes and warnings verbatim.
+
+### Hierarchy
+
+- **Brief and question.** Lead with the question in bold. Give the reply headline the largest size and balance its lines. At 880px and below use 23px for the headline and 17px for the question.
+- **Analysis.** Preserve paragraphs and let lines wrap. Use 16px on compact screens and on desktops up to 820px tall.
+- **Controls and captions.** Use the UI size for room text, note for tabs and roles, label for timestamps and references. Align prices, dates, weights and versions with tabular numerals.
+
+**The Attribution Rule.** Keep each conclusion, objection and receipt attached to its author even when the reader closes the thread.
+
+## Layout
+
+On desktop give Night Wire a 68px header, a flexible center and two independently scrollable rails. Navigation spans 225–274px and inspection 314–402px. At 1120px and below the rails narrow to 207px and 268px. Cap the reading column and composer at 810px. Use 8–12px between controls and 16–24px between groups. The 50px speaker margin leaves room for a 38px portrait.
+
+At 880px and below, Night Wire shows one pane at a time with 16px reading gutters. Move the portrait inline and stack the decision fields between fine rules. General rooms switch at 768px. Keep long forms, transcripts and inspection panels scrollable within the viewport. Allow text to wrap at native zoom.
+
+**First view.** At 1440×900 and 1120×800 the ready synthetic desk must show the question, brief, decision, signed dissent, citations and thread control alongside three ledger entries, the ledger toggle and disclaimer. At 390×844 and 320×844 keep the decision, full objection, sources and thread control above the dock. Limit the phone dock to 108px.
+
+## Elevation & Depth
+
+Use flat, opaque surfaces separated by tone and fine rules. Place dialogs over a translucent navy scrim. Avoid shadows, gradients and nested frames. Keep hover changes brief and honor reduced motion.
+
+## Shapes
+
+Use the standard radius for controls, selected rows and desktop dissent. Give the composer a wider curve and the dialog shell the widest. Keep portraits and presence dots circular. Let text and focus rings clear every edge.
+
+## Components
+
+**Header.** Keep a quiet wordmark, current room, pinned brief version where applicable, truthful synthetic/live mode and privacy count. Group exact session metadata and UTC opening time once. On phones use one menu for Rooms, Inspector and Privacy. Restore focus to a visible control.
+
+**Rooms and desk.** Keep one room tree with the selected room’s members indented. Keep Desk and Rooms views for Night Wire. Reserve flexible width for the room and member names. Keep private, draft and unread states distinct. Use one visible Bots launcher, an inline settings gear and a separate information action per configurable bot. Keep roster selection distinct from addressing.
+
+**Messages.** Keep time order, roles and handles. Show single-bot replies inline. Put the collapsible group for two or more specialist replies after its parent. Preserve live progress, handoffs, stop and approval controls. Never synthesize a missing reply. Distinguish bot availability, configuration status and an individual outcome.
+
+**Brief.** Keep the rationale above the decision on desktop. Align the question and the reply with a speaker margin. Show stance, move and window as one group. On phones start the unabridged rationale collapsed behind **Read full analysis**. Keep the full dissent, references and thread reachable without opening it. Preserve user expansion on refresh. Underline an open citation and show its provenance inline. Open threads at the first reply. Incoming replies may follow the end only within 120px. Otherwise keep the reading position and show New reply.
+
+**Composer.** Send stays beside the field at every width. Use an icon-only SVG button with an accessible name and a keyboard hint. Outline the field group on focus. Keep the desk Enter and slash shortcuts and the room Ctrl+Enter shortcut. Keep recipient, policy and broadcast controls in one popover. Preserve the audience preview, confirmation and invalidation behavior. Preserve @ completion with portraits, handles, roles, arrows, Enter/Tab, Escape and IME composition. The empty desk example fills a draft. Identify suggestions that submit immediately.
+
+**Saved views.** Retain the roster, filters, source provenance, watchlist, portfolio and ledger. Put exact IDs and revisions in Session details or source provenance. When there’s no submit handler, mark the input draft-only, keep its text and explain why Send is unavailable. Offer the same phone disclosure. Omit unavailable portfolio and thread controls.
+
+**Portfolio and versions.** Right-align tabular figures and keep the date, total, mandate, cap warning, target, counts and disclaimer. Activating a holding fills a draft. Highlight conflicts first. Keep all grouped source entries and the server count. Compare both versions side by side or per field on narrow screens. No strikethrough or client-side arithmetic.
+
+**Inspector.** Show a single close control when open, one reopen action when closed and icon-only tabs with accessible names and hints on hover and keyboard focus. Separate declared capability, effective permission, denial, processing destination and access limits. If the selected bot has no matching permission record, say so and keep the inspector focused on that bot. Preserve evidence, query, time, provenance, receipts, history boundaries and pins.
+
+**Privacy.** Always identify the room and revision. Keep Services, Memory, Room privacy and Exports & deletion separate. Show active processing, sharing approval, paid limits and storage before implementation details. Stack labels over selectors when space runs out. Keep destructive actions distinct and preserve acknowledgements and warnings.
+
+**Approvals.** Show the requester, action or summary, audience, processing destination and expiry above Approve once and Deny. Keep tool inputs and single-use limits visible. For sharing, require acknowledgement that publication cannot be undone. Clear it when the proposal ID, content fingerprint or revision changes. On conflict, move focus to the available refresh action.
+
+**Tool receipts.** Keep the bot, tool version, execution status, approval state when supplied and mode visible when collapsed. Let the reader expand the outcome, cost, isolation, evidence, calculation lineage and warnings. Stack paired fields on phones. Zero cost says nothing about where a tool ran.
+
+**Bot configuration.** Use a two-column character sheet with the preview on the left and settings on the right. Retain the illustrated portrait, six portrait choices, four attributes, points, presets, access status and tool counts. Group Profile, Internet, Tools & skills, Plugins & MCP, Schedule and Catalog in a keyboard-operated tablist. Keep individual labels on switches and checkboxes. On phones let the preview collapse to reveal the active fields and keep Save reachable. Warn before a preset replaces draft settings. Show Off when scheduled checks are disabled, even with an interval selected.
+
+**Website access.** Label plugin sites as allowed or blocked according to the current rule. Explain that the rule includes subdomains and that the list has no effect with All public sites. Flag actions that enable internet access in the draft.
+
+**Catalog.** Adding an item changes the catalog immediately and selects it in the draft. Save the bot separately. Confirm deletion inline by name and explain that canceling bot edits won’t restore the item. Announce failures in the sheet and preserve the draft.
+
+**Dialogs and exceptions.** One active layer. Focus enters it, Tab stays inside, Escape dismisses the topmost layer and focus returns. Label icon controls and provide keyboard and pointer hints. Name the affected resource and recovery first. Keep precise server reasons available. Announce pending, empty, deleted, revoked, stale and denied states accurately.
+
+**Buttons and fields.** Fill the primary action with cobalt and darken it on hover. Outline secondary actions and tint them on hover. Use a red outline and name the scope for removal. Disable unavailable actions, keep their reason nearby and preserve the user’s draft.
+
+## Do's and Don'ts
+
+### Do:
+
+- **Do** render server values, statuses, counts, judgments, mandate text and evidence verbatim through the typed API hooks.
+- **Do** maintain 4.5∶1 text contrast, 3∶1 essential control and focus contrast, a visible 2px focus indicator and mobile targets of at least 36px.
+- **Do** preserve audience, history grants, authorization and exact-action approvals through every layout change.
+
+### Don't:
+
+- **Don't** calculate financial results in the browser, infer permission from capability or present synthetic results as live.
+- **Don't** hide dissent or sources inside the analysis, clip a warning or force horizontal page scrolling.
+
+### Release checks
+
+Use the authenticated synthetic backend, real responses and local fonts. Check the first views above, 960px, short landscape and 200% zoom. Exercise keyboard navigation, focus return, reduced motion, target sizes, internal scrolling and axe. Cover the expanded desk, saved views, version comparison, portfolio evidence, general room, inspector, failed bot, privacy and bot settings.
+
+Before replacing any visual baseline, require independent inspection of each unmasked candidate. Record the scope, findings, corrections and explicit decision. Rerun Playwright comparisons with updates disabled and the existing tolerance. A stable comparison alone cannot establish visual approval.

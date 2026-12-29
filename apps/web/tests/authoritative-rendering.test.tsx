@@ -94,7 +94,7 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
     // Server-provided counts render verbatim (never recomputed from array lengths)
-    expect(screen.getByText("9 PARTICIPANTS")).toBeTruthy();
+    expect(screen.getByText("9 participants")).toBeTruthy();
     expect(screen.getByText("42 filed")).toBeTruthy();
     expect(screen.getByText("42 filed · 7 dissents")).toBeTruthy();
     expect(screen.getByText("1 cited · 14 room total")).toBeTruthy();
@@ -115,14 +115,15 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
     expect(screen.queryByText("Morning brief request")).toBeNull();
 
     // Counts remain strictly server-authoritative
-    expect(screen.getByText("9 PARTICIPANTS")).toBeTruthy();
+    expect(screen.getByText("9 participants")).toBeTruthy();
     expect(screen.getByText("42 filed")).toBeTruthy();
     expect(screen.getByText("42 filed · 7 dissents")).toBeTruthy();
     expect(screen.getByText("1 cited · 14 room total")).toBeTruthy();
 
     // Toggle back to All Dispatches
     fireEvent.click(screen.getByRole("button", { name: /ALL DISPATCHES/i }));
-    expect(screen.getByText("Filter · All participants")).toBeTruthy();
+    expect(document.querySelector(".nw-wire-filter-label")).toBeNull();
+    expect(screen.getByRole("button", { name: /All dispatches/i }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByText("Measured watch posture")).toBeTruthy();
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
@@ -168,9 +169,9 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
       />,
     );
 
-    expect(screen.getByText("12 PARTICIPANTS")).toBeTruthy();
+    expect(screen.getByText("12 participants")).toBeTruthy();
     expect(screen.getByText("19 filed")).toBeTruthy();
-    expect(screen.getByText("room_night_wire · seq 42")).toBeTruthy();
+    expect(screen.getByText("room_night_wire · Event 42")).toBeTruthy();
 
     const macroButton = screen.getByRole("button", { name: /Macro Desk/i });
     expect(macroButton.textContent).toContain("reading");
@@ -368,7 +369,7 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
 
     render(<RoomPanel book={emptyBook} hasSnapshot />);
 
-    expect(screen.getByText("No positions recorded in this book.")).toBeTruthy();
+    expect(screen.getByText("No holdings recorded.")).toBeTruthy();
     expect(screen.getByText("0 positions")).toBeTruthy();
     expect(screen.getByText("Total Unavailable")).toBeTruthy();
     expect(
@@ -409,7 +410,7 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
 
     const card = document.querySelector('[data-contribution-id="ctb_dissent_001"]');
     expect(card?.classList.contains("nw-dispatch-card-dissent")).toBe(true);
-    expect(screen.getByText("DISSENT")).toBeTruthy();
+    expect(screen.getByText("Dissent")).toBeTruthy();
     expect(screen.getByText("challenges")).toBeTruthy();
     expect(screen.getByText("Server summary for risk dissent.")).toBeTruthy();
     expect(
@@ -453,7 +454,7 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
     const serverCountNode = document.querySelector("[data-server-evidence-count]");
     expect(serverCountNode?.getAttribute("data-server-evidence-count")).toBe("5");
     expect(screen.getByText("1 cited · 5 room total")).toBeTruthy();
-    expect(screen.getByText("evd_filing_001")).toBeTruthy();
+    expect(document.querySelector('[data-evidence-id="evd_filing_001"]')).toBeTruthy();
     expect(screen.getByText("filing")).toBeTruthy();
     expect(
       screen.getByText("Missing referenced evidence records: evd_absent_002."),
@@ -464,6 +465,7 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
     fireEvent.click(toggle);
 
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("evd_filing_001")).toBeTruthy();
     expect(screen.getByText("2026-01-15T14:20:00Z")).toBeTruthy();
     expect(screen.getByText("2026-01-15T14:29:00Z")).toBeTruthy();
   });
@@ -488,7 +490,7 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
     ).toBeTruthy();
 
     // Book
-    expect(screen.getByRole("heading", { name: "The book" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Portfolio" })).toBeTruthy();
     expect(screen.getByText("16.5%")).toBeTruthy();
     expect(screen.getByText("$165,000")).toBeTruthy();
     expect(screen.getByText("Total $1,000,000")).toBeTruthy();
@@ -545,7 +547,7 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
     expect(screen.getByText("brief_0001")).toBeTruthy();
 
     // Missing Book, Watchlist, Ledger, and Verdict each show PanelErrorState with panel-specific retry
-    const bookPanel = screen.getByRole("heading", { name: "The book" }).closest("section");
+    const bookPanel = screen.getByRole("heading", { name: "Portfolio" }).closest("section");
     const watchlistPanel = screen.getByRole("heading", { name: "Watchlist" }).closest("section");
     const ledgerPanel = screen.getByRole("heading", { name: "Ledger" }).closest("section");
 
@@ -553,7 +555,7 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
     expect(watchlistPanel?.getAttribute("data-panel-state")).toBe("missing");
     expect(ledgerPanel?.getAttribute("data-panel-state")).toBe("missing");
 
-    fireEvent.click(within(bookPanel!).getByRole("button", { name: "Retry The book" }));
+    fireEvent.click(within(bookPanel!).getByRole("button", { name: "Retry Portfolio" }));
     fireEvent.click(within(watchlistPanel!).getByRole("button", { name: "Retry Watchlist" }));
     fireEvent.click(within(ledgerPanel!).getByRole("button", { name: "Retry Ledger" }));
     fireEvent.click(screen.getByRole("button", { name: "Retry Verdict" }));
@@ -588,7 +590,7 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
     expect(onRetry).toHaveBeenCalledTimes(1);
 
     rerender(<VerdictStrip verdict={undefined} hasSnapshot />);
-    expect(screen.getByText("No verdict artifact loaded.")).toBeTruthy();
+    expect(screen.getByText("No verdict available.")).toBeTruthy();
   });
 
   it("owns snapshot fetching, fail-closed validation, room switching, and panel-scoped retry inside useDeskSnapshot", async () => {
@@ -848,7 +850,8 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
       />,
     );
 
-    expect(screen.getByText("Filter · All participants")).toBeTruthy();
+    expect(document.querySelector(".nw-wire-filter-label")).toBeNull();
+    expect(screen.getByRole("button", { name: /All dispatches/i }).getAttribute("aria-pressed")).toBe("true");
     expect(document.querySelector('[data-provenance-id="evd_filing_001"]')).toBeNull();
     expect(document.querySelector('[data-evidence-detail="evd_filing_001"]')).toBeNull();
     expect(
@@ -870,7 +873,8 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
       />,
     );
 
-    expect(screen.getByText("Filter · All participants")).toBeTruthy();
+    expect(document.querySelector(".nw-wire-filter-label")).toBeNull();
+    expect(screen.getByRole("button", { name: /All dispatches/i }).getAttribute("aria-pressed")).toBe("true");
     expect(document.querySelector('[data-provenance-id="evd_filing_001"]')).toBeNull();
     expect(document.querySelector('[data-evidence-detail="evd_filing_001"]')).toBeNull();
     expect(
@@ -914,7 +918,7 @@ describe("Server-authoritative rendering and presentation-only filters (T117)", 
     );
 
     // R2-F5: retryingPanels disables panel retry button and PartialLoadNotice retry button
-    expect(screen.getByRole("button", { name: "Retrying The book…" }).hasAttribute("disabled")).toBe(
+    expect(screen.getByRole("button", { name: "Retrying Portfolio…" }).hasAttribute("disabled")).toBe(
       true,
     );
     expect(
