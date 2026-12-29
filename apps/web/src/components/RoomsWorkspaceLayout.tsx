@@ -1,5 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, KeyboardEventHandler } from "react";
+import { wrapDialogTab } from "./dialogFocus";
 
 import "../styles/rooms.css";
 import type { MastheadPrivacyTriggerProps } from "../AppPrivacyController";
@@ -271,9 +272,6 @@ export interface RoomsWorkspaceLayoutViewProps extends RoomsWorkspaceLayoutProps
 
 const MAX_SEEN_ANNOUNCEMENT_IDS = 500;
 const NEAR_BOTTOM_AUTO_SCROLL_THRESHOLD_PX = 120;
-const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
-
 const PIN_PILL_STYLE: CSSProperties = {
   borderColor: "var(--nw-hairline-accent)",
   color: "var(--nw-accent)",
@@ -657,19 +655,6 @@ function resolveArtifactTargetTab(
     return "rebrief";
   }
   return null;
-}
-
-function isVisibleFocusable(element: HTMLElement): boolean {
-  if (element.hasAttribute("disabled")) {
-    return false;
-  }
-  if (element.tabIndex < 0 || element.getAttribute("tabindex") === "-1") {
-    return false;
-  }
-  if (element.closest("[hidden]")) {
-    return false;
-  }
-  return true;
 }
 
 function extractNewAnnouncements(
@@ -1998,31 +1983,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       handleCloseDrawer();
       return;
     }
-    if (event.key === "Tab") {
-      const container = drawerContainerRef.current;
-      if (!container) {
-        return;
-      }
-      const focusables = Array.from(
-        container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-      ).filter(isVisibleFocusable);
-      if (focusables.length === 0) {
-        event.preventDefault();
-        return;
-      }
-      const first = focusables[0]!;
-      const last = focusables[focusables.length - 1]!;
-      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      if (event.shiftKey) {
-        if (!active || active === first || !container.contains(active)) {
-          event.preventDefault();
-          last.focus();
-        }
-      } else if (!active || active === last || !container.contains(active)) {
-        event.preventDefault();
-        first.focus();
-      }
-    }
+    wrapDialogTab(event, drawerContainerRef.current);
   };
 
   const handleSelectRoomFromWorkspace = (nextRoomId: string) => {

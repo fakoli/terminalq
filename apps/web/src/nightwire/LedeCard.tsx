@@ -433,7 +433,7 @@ export function LedeCardView({
   // Convening skeleton state.
   if (isConvening && !activeBriefing) {
     return (
-      <section className="nightwire-lede" aria-live="polite" aria-busy="true">
+      <section className="nightwire-lede" aria-busy="true">
         <div className="nightwire-lede-slug">
           <span className="nightwire-lede-who">{chiefName}</span>
           <span className="nightwire-lede-sep" aria-hidden="true">
@@ -454,7 +454,7 @@ export function LedeCardView({
   // Idle empty desk state.
   if (!activeBriefing) {
     return (
-      <section className="nightwire-lede" aria-live="polite">
+      <section className="nightwire-lede">
         <div className="nightwire-micro">The desk is idle</div>
         <h2 className="nightwire-lede-state-title">
           Ask the desk a question, or pick a scenario below.
@@ -495,7 +495,6 @@ export function LedeCardView({
       ref={cardRef}
       tabIndex={-1}
       className={isRebriefing ? "nightwire-lede is-rebriefing" : "nightwire-lede"}
-      aria-live="polite"
       data-briefing-id={activeBriefing.artifact_id}
       data-briefing-version={activeBriefing.version}
       data-briefing-status={activeBriefing.status}

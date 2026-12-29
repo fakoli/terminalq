@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { wrapDialogTab } from "./dialogFocus";
 
 interface ModalFrameProps {
   readonly titleId: string;
@@ -23,7 +24,6 @@ function showDialog(dialog: HTMLDialogElement | null) {
   };
 }
 
-/** Native modality keeps focus and pointer interaction inside the active dialog. */
 export function ModalFrame({
   titleId, backdropId, onDismiss, dismissOnBackdrop, children,
 }: ModalFrameProps) {
@@ -36,6 +36,7 @@ export function ModalFrame({
       data-testid={backdropId}
       onCancel={(event) => { event.preventDefault(); onDismiss?.(); }}
       onKeyDown={(event) => {
+        wrapDialogTab(event, event.currentTarget);
         if (event.key === "Escape" && !event.defaultPrevented) {
           event.preventDefault();
           event.stopPropagation();

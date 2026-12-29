@@ -620,6 +620,9 @@ describe("Night Wire workspace integration, version history, and recovery states
         "ready",
       );
       expect(screen.getByText("CAP NOW")).toBeTruthy();
+      const updates = document.querySelector('[data-nightwire-live-region="workspace"]');
+      expect(updates?.textContent).toContain("Briefing v2 published: CAP NOW.");
+      expect(updates?.textContent).toContain("Conservative · 10% cap · 10Y · US+DM");
     });
     expect(
       screen.getByText("−12.1 pts to 10% · ≈\u00A0$14,750", {
@@ -729,6 +732,9 @@ describe("Night Wire workspace integration, version history, and recovery states
     const liveRegion = document.querySelector('[data-nightwire-live-region="workspace"]');
     expect(liveRegion?.getAttribute("aria-live")).toBe("polite");
     expect(liveRegion?.getAttribute("aria-atomic")).toBe("true");
+    // Orca handles a status bar as a UI update before checking for live text.
+    expect(liveRegion?.getAttribute("role")).not.toBe("status");
+    expect(liveRegion?.closest('[aria-busy="true"]')).toBeNull();
     await waitFor(() => {
       expect(liveRegion?.textContent).toContain("The desk is reading your question.");
     });
@@ -1398,7 +1404,7 @@ describe("Night Wire workspace integration, version history, and recovery states
 
     await waitFor(() => {
       const liveRegion = document.querySelector('[data-nightwire-live-region="workspace"]');
-      expect(liveRegion?.textContent).toContain("Briefing v1 published: HOLD & TRIM.");
+      expect(liveRegion?.textContent).toBe("Briefing v1 published: HOLD & TRIM.");
     });
 
     sse.close();
@@ -1601,7 +1607,10 @@ describe("Night Wire workspace integration, version history, and recovery states
     // AskZone submit button and starter chips must also be disabled during in-flight 409 retry refresh (Round 4 F1)
     const askForm = askInput.closest("form")!;
     const askSubmitButton = askForm.querySelector<HTMLButtonElement>('button[type="submit"]')!;
-    expect(askSubmitButton.disabled).toBe(true);
+    expect(askSubmitButton.getAttribute("aria-disabled")).toBe("true");
+    askSubmitButton.focus();
+    expect(document.activeElement).toBe(askSubmitButton);
+    fireEvent.click(askSubmitButton);
     const starterChip = screen.getByRole("button", { name: "AAPL · earnings" }) as HTMLButtonElement;
     expect(starterChip.disabled).toBe(true);
     fireEvent.submit(askForm);

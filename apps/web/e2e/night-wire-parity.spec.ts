@@ -768,8 +768,16 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
         await expect(input).toHaveValue("How exposed am I to AAPL earnings?");
         await expect(input).toBeFocused();
         await expect(page.locator('[data-nightwire-state="idle"]')).toBeVisible();
+        const announcements = page.locator('[data-nightwire-live-region="workspace"]');
+        await expect(announcements).toBeAttached();
+        await page.keyboard.press("Tab");
+        const send = page.getByRole("button", { name: "Send", exact: true });
+        await expect(send).toBeFocused();
         await page.keyboard.press("Enter");
         await expect(page.locator(".nightwire-verdict")).toContainText("HOLD & TRIM");
+        await expect(announcements).toContainText("Briefing v1 published: HOLD & TRIM.");
+        await expect(send).toBeFocused();
+        await expect(page.locator(".nightwire-lede[aria-live]")).toHaveCount(0);
         await expectPhoneBrief(page);
         expect(externalRequests).toEqual([]);
         expect(pageErrors).toEqual([]);
@@ -788,6 +796,11 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
       try {
         await page.locator(".nightwire-rail-new-btn").press("Enter");
         const createRoom = page.getByRole("dialog", { name: /Create room/i });
+        await createRoom.getByRole("radio", { name: /Temporary room/ }).check();
+        await expect(createRoom.getByTestId("create-room-submit")).toBeDisabled();
+        await createRoom.getByRole("button", { name: "Close dialog" }).press("Shift+Tab");
+        await expect(createRoom.getByRole("button", { name: "Cancel" })).toBeFocused();
+        await createRoom.getByRole("radio", { name: "Persistent room" }).check();
         await createRoom.getByLabel(/Room title/i).fill("Earnings research");
         await createRoom.getByRole("button", { name: /Create room/i }).press("Enter");
         await page.getByTestId("open-add-bot-button").first().press("Enter");
@@ -800,6 +813,7 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
         const composer = page.locator(".tq-rooms-composer-dock textarea");
         const question = "Which assumptions should we revisit?";
         await composer.fill(question);
+        await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
         await composer.press("Control+Enter");
         await expect(page.getByRole("article").filter({ hasText: question })).toBeVisible();
         await expect(page.getByRole("heading", { name: "Room overview" })).toBeVisible();
@@ -809,6 +823,14 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
         const configure = page.getByRole("button", { name: "Configure Sentinel settings" });
         await configure.press("Enter");
         await expect(settings).toBeVisible();
+        const close = settings.getByRole("button", { name: "Close bot settings" });
+        const save = settings.getByTestId("sheet-save-button");
+        await expect(save).toBeEnabled();
+        await expect(close).toBeFocused();
+        await page.keyboard.press("Shift+Tab");
+        await expect(save).toBeFocused();
+        await page.keyboard.press("Tab");
+        await expect(close).toBeFocused();
         await expectZeroAxeViolations(page, "desktop bot profile");
         await page.keyboard.press("Escape");
         await expectVisibleFocusIndicator(configure, "configure bot");
@@ -893,9 +915,9 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
         await page.keyboard.press("Enter");
         await expect(atlasButton).toHaveAttribute("aria-pressed", "true");
         await expectVisibleFocusIndicator(atlasButton, "ATLAS button after Enter filter update");
-        await expect(page.locator('[data-nightwire-live-region="workspace"]')).toContainText(
-          "ATLAS",
-        );
+        const announcements = page.locator('[data-nightwire-live-region="workspace"]');
+        await expect(announcements).toHaveText("Filtered dispatches to ATLAS.");
+        await expect(page.locator(".nightwire-dispatch-stack[aria-live]")).toHaveCount(0);
 
         // Tab reaches ATLAS SPEC trigger next, then MARA roster button.
         const atlasSpecButton = page
@@ -908,11 +930,13 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
         await expectVisibleFocusIndicator(maraButton, "MARA roster button");
         await page.keyboard.press("Space");
         await expect(maraButton).toHaveAttribute("aria-pressed", "true");
+        await expect(announcements).toHaveText("Filtered dispatches to MARA.");
         await expectVisibleFocusIndicator(maraButton, "MARA button after Space filter update");
 
         // Escape resets filter while preserving focus on MARA button.
         await page.keyboard.press("Escape");
         await expect(allButton).toHaveAttribute("aria-pressed", "true");
+        await expect(announcements).toHaveText("Showing all dispatches.");
         await expectVisibleFocusIndicator(maraButton, "MARA button after Escape filter reset");
 
         // '/' focuses the Ask input; Tab reaches File submit button.

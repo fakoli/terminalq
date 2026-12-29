@@ -603,7 +603,7 @@
   background: var(--nw-accent);
 }
 .nightwire-ask-send:hover { background: var(--nw-accent-dim); }
-.nightwire-ask-send:disabled, .nightwire-chip:disabled { opacity: .6; }
+.nightwire-ask-send:is(:disabled, [aria-disabled="true"]), .nightwire-chip:disabled { opacity: .6; }
 .nightwire-mention-pop-head { justify-content: space-between; padding: 8px 10px; }
 .nightwire-mention-opt-handle { font-weight: 700; }
 .nightwire-mention-opt-tag { font-size: var(--nw-size-label); color: var(--nw-dim); }

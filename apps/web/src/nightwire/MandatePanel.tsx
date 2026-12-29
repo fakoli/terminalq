@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import type { components } from "../api/schema";
-import type { WireProblem, WireProblemFieldError } from "./mentions";
+import { mandateSummaryText, type WireProblem, type WireProblemFieldError } from "./mentions";
 
 export type MandateField = "risk_band" | "horizon" | "coverage";
 export type MandateProblemView = WireProblem;
@@ -435,7 +435,7 @@ export function MandatePanelView({
         );
       })}
 
-      <div className="nightwire-mandate-status-wrap" aria-live="polite">
+      <div className="nightwire-mandate-status-wrap">
         {isBusy ? <span className="nightwire-sr-only">Updating mandate…</span> : null}
         <div
           key={flashState.token}
@@ -506,11 +506,7 @@ export function MandatePanel({
     setErrorField(null);
   }, [error]);
 
-  const summaryText = mandate
-    ? mandate.summary && mandate.summary.trim().length > 0
-      ? mandate.summary
-      : mandate.mandate_text
-    : "";
+  const summaryText = mandateSummaryText(mandate);
   const currentRoomId = mandate?.room_id ?? null;
   const mandateChangeKey = mandate
     ? `${mandate.room_id}|${mandate.artifact_id}|${mandate.revision}|${summaryText}`

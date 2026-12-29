@@ -40,6 +40,7 @@ import type {
 } from "./api";
 import {
   buildAskSubmitPayload,
+  mandateSummaryText,
   matchVerdictForBriefing,
   type AskZoneSubmitPayload,
   type WireBriefingArtifact,
@@ -1022,6 +1023,16 @@ export function NightWireWorkspacePresentation({
         </section>
       ) : null}
 
+      {/* Keep updates outside busy or hidden panels. Orca treats role="status" as a status bar. */}
+      <div
+        className="nightwire-sr-only"
+        aria-live="polite"
+        aria-atomic="true"
+        data-nightwire-live-region="workspace"
+      >
+        {announcement}
+      </div>
+
       <div className="nightwire-grid">
         <DeskRail
           participants={participants}
@@ -1054,16 +1065,6 @@ export function NightWireWorkspacePresentation({
           data-workspace-state={workspaceStateAttr}
           data-room-id={roomId ?? undefined}
         >
-          <div
-            className="nightwire-sr-only"
-            role="status"
-            aria-live="polite"
-            aria-atomic="true"
-            data-nightwire-live-region="workspace"
-          >
-            {announcement}
-          </div>
-
           <div
             ref={onWireScrollElement}
             className="nightwire-wire-scroll"
@@ -1458,8 +1459,7 @@ export function NightWireWorkspaceView({
   const previousRoomIdRef = useRef<string | null>(roomId);
   const hasHydratedSnapshotRef = useRef(false);
   const previousCurrentBriefingIdRef = useRef<string | null>(null);
-  const previousConveningRef = useRef(false);
-  const previousRebriefingRef = useRef(false);
+  const previousMandateSummaryRef = useRef("");
   const previousUnsupportedIdRef = useRef<string | null>(null);
   const previousThreadFailedRef = useRef(false);
   const pendingMandateLabelRef = useRef<string | null>(null);
@@ -1552,8 +1552,7 @@ export function NightWireWorkspaceView({
     clearPendingAnnouncements();
     hasHydratedSnapshotRef.current = false;
     previousCurrentBriefingIdRef.current = null;
-    previousConveningRef.current = false;
-    previousRebriefingRef.current = false;
+    previousMandateSummaryRef.current = "";
     previousUnsupportedIdRef.current = null;
     previousThreadFailedRef.current = false;
     pendingMandateLabelRef.current = null;
@@ -1663,24 +1662,36 @@ export function NightWireWorkspaceView({
     });
   }, [currentBook, currentLedger, currentMandate]);
 
-  // Batched polite live announcements for convening, re-briefing, scope-sheet, and thread failure.
+  // A first filing also loads the mandate. Only announce changes to an existing summary.
+  const mandateSummary = mandateSummaryText(currentMandate);
   useEffect(() => {
-    const conveningNow = !isRebriefing && (isSubmitting || filingActive);
-    if (conveningNow && !previousConveningRef.current) {
-      enqueueAnnouncement("The desk is reading your question.");
+    const previous = previousMandateSummaryRef.current;
+    previousMandateSummaryRef.current = mandateSummary;
+    if (previous && mandateSummary && previous !== mandateSummary) {
+      enqueueAnnouncement(mandateSummary);
     }
-    previousConveningRef.current = conveningNow;
+  }, [roomId, mandateSummary]);
 
-    if (isRebriefing && !previousRebriefingRef.current) {
-      const label = pendingMandateLabelRef.current ?? resolveMandateBandLabel(currentMandate);
-      enqueueAnnouncement(
-        label
-          ? `Re-briefing the desk for ${label} mandate.`
-          : "Re-briefing the desk for updated mandate.",
-      );
-    }
-    previousRebriefingRef.current = isRebriefing;
+  // Fast filings should speak the result once, without stale progress competing with it.
+  const mandateLabel = resolveMandateBandLabel(currentMandate);
+  useEffect(() => {
+    if (!isSubmitting && !filingActive && !isRebriefing) return;
+    const progress = setTimeout(() => {
+      if (!isRebriefing || (!currentBriefingId && !pendingMandateLabelRef.current)) {
+        enqueueAnnouncement("The desk is reading your question.");
+      } else {
+        const label = pendingMandateLabelRef.current ?? mandateLabel;
+        enqueueAnnouncement(
+          label
+            ? `Re-briefing the desk for ${label} mandate.`
+            : "Re-briefing the desk for updated mandate.",
+        );
+      }
+    }, 300);
+    return () => clearTimeout(progress);
+  }, [roomId, isSubmitting, filingActive, isRebriefing, currentBriefingId, mandateLabel]);
 
+  useEffect(() => {
     const extractedProblem = extractWireProblem(
       submissionProblem,
       "Filing failed",
@@ -1711,8 +1722,6 @@ export function NightWireWorkspaceView({
     previousUnsupportedIdRef.current = visibleUnsupportedId;
   }, [
     activeUnsupportedId,
-    currentMandate,
-    filingActive,
     isRebriefing,
     isSubmitting,
     submissionProblem,
