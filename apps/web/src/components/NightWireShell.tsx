@@ -930,7 +930,8 @@ export function NightWireShell({
   const focusedContributionRef = useRef<{ contributionId: string; index: number } | null>(null);
   const prevContributionIdsRef = useRef<readonly string[]>([]);
 
-  useEffect(() => {
+  // Reset before the roster is interactive so the first selection is never undone.
+  useLayoutEffect(() => {
     selectedFilterRef.current = { roomId: null, principalId: null };
     setSelectedPrincipalId(null);
     setSelectedPrincipalRoomId(null);

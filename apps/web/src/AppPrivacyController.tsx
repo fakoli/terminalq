@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useRef } from "react";
 import type { CSSProperties, KeyboardEvent } from "react";
+import { wrapDialogTab } from "./components/dialogFocus";
 import { CloseIcon, RebriefIcon } from "./components/Icons";
 import "./nightwire/privacy.css";
 
@@ -253,22 +254,6 @@ function buildCitationFromMemory(memory: PanelMemoryItem): PanelMemoryCitation {
     recorded_at: memory.created_at,
     recalled_at: memory.updated_at,
   };
-}
-
-const FOCUSABLE_SELECTOR =
-  'a[href], summary, button:not([disabled]):not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
-
-function isVisibleFocusable(element: HTMLElement): boolean {
-  if (element.hasAttribute("disabled")) {
-    return false;
-  }
-  if (element.getAttribute("aria-hidden") === "true") {
-    return false;
-  }
-  if (element.closest("[hidden]")) {
-    return false;
-  }
-  return true;
 }
 
 interface AppPrivacyDrawerInnerProps extends AppPrivacyDrawerViewProps {
@@ -795,32 +780,7 @@ export function AppPrivacyDrawerView(props: AppPrivacyDrawerViewProps) {
         onCloseDrawer();
         return;
       }
-      if (event.key === "Tab") {
-        const container = drawerContainerRef.current;
-        if (!container) {
-          return;
-        }
-        const focusables = Array.from(
-          container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-        ).filter(isVisibleFocusable);
-        if (focusables.length === 0) {
-          event.preventDefault();
-          return;
-        }
-        const first = focusables[0]!;
-        const last = focusables[focusables.length - 1]!;
-        const active =
-          document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        if (event.shiftKey) {
-          if (!active || active === first || !container.contains(active)) {
-            event.preventDefault();
-            last.focus();
-          }
-        } else if (!active || active === last || !container.contains(active)) {
-          event.preventDefault();
-          first.focus();
-        }
-      }
+      wrapDialogTab(event, drawerContainerRef.current);
     },
     [onCloseDrawer],
   );

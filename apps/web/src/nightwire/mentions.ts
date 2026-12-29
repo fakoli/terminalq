@@ -368,6 +368,13 @@ function parseStrictUtc(iso: string | null | undefined): Date | null {
   return new Date(epochMs);
 }
 
+export function mandateSummaryText(
+  mandate: Pick<components["schemas"]["MandateArtifact"], "summary" | "mandate_text"> | null,
+): string {
+  if (!mandate) return "";
+  return mandate.summary?.trim() ? mandate.summary : mandate.mandate_text;
+}
+
 /** Format an RFC 3339 timestamp strictly in UTC as `HH:MM:SS UTC`. */
 export function formatWireUtcTimestamp(iso: string | null | undefined): string {
   const parsed = parseStrictUtc(iso);

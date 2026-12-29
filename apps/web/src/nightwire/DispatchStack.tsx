@@ -326,7 +326,6 @@ export function DispatchStack({
     <section
       className="nightwire-dispatch-stack"
       aria-label="Dispatches filed"
-      aria-live="polite"
     >
       {visibleRows.length === 0 ? (
         <div className="nightwire-dispatch-empty">

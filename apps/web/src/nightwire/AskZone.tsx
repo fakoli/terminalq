@@ -431,7 +431,8 @@ export function AskZoneView({
         <button
           type="submit"
           className="nightwire-ask-send"
-          disabled={disabled || isSubmitting}
+          disabled={disabled}
+          aria-disabled={isSubmitting || undefined}
           aria-label={submitLabel}
           title="Send (Enter)"
           data-tooltip="Send"

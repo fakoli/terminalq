@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import { useLayoutEffect } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import rawSnapshot from "../../../contracts/examples/room-snapshot.json";
@@ -49,6 +50,23 @@ afterEach(() => {
 });
 
 describe("Server-authoritative rendering and presentation-only filters (T117)", () => {
+  it("keeps a saved desk filter applied as soon as the roster becomes available", () => {
+    function ReadyDesk() {
+      useLayoutEffect(() => {
+        screen.getByRole("button", { name: /Desk Wire/i }).click();
+      }, []);
+      return (
+        <NightWireShell
+          productName="TerminalQ"
+          state={{ status: "ready", roomId: "room_night_wire", snapshot: snapshotFixture, notice: null }}
+        />
+      );
+    }
+    render(<ReadyDesk />);
+    expect(screen.getByRole("button", { name: /Desk Wire/i }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByText("Showing contributions from Desk Wire.")).toBeTruthy();
+  });
+
   it("changes only presentation when roster filters toggle, preserving server counts with zero network requests (AC 1)", async () => {
     const authoritativeSnapshot: RoomSnapshot = {
       ...structuredClone(snapshotFixture),

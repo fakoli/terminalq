@@ -620,6 +620,9 @@ describe("Night Wire workspace integration, version history, and recovery states
         "ready",
       );
       expect(screen.getByText("CAP NOW")).toBeTruthy();
+      const updates = document.querySelector('[data-nightwire-live-region="workspace"]');
+      expect(updates?.textContent).toContain("Briefing v2 published: CAP NOW.");
+      expect(updates?.textContent).toContain("Conservative · 10% cap · 10Y · US+DM");
     });
     expect(
       screen.getByText("−12.1 pts to 10% · ≈\u00A0$14,750", {
@@ -662,6 +665,79 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(screen.getByText("Conservative 10% cap puts both AAPL and MSFT over limit.")).toBeTruthy();
 
     sse.close();
+  });
+
+  it("announces progress only once across the request and active filing", () => {
+    const snapshot = loadGoldenSnapshot();
+    const sending = makeDeskState({ snapshot, isSubmitting: true });
+    const filing = makeDeskState({
+      snapshot: {
+        ...snapshot,
+        contributions: snapshot.contributions.map((item) =>
+          item.kind === "dispatch" ? { ...item, status: "filing" } : item,
+        ),
+      },
+    });
+    vi.useFakeTimers();
+    try {
+      const { rerender } = render(<NightWireWorkspaceView productName="TerminalQ" desk={sending} />);
+      const updates = document.querySelector('[data-nightwire-live-region="workspace"]');
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(updates?.textContent).toBe("The desk is reading your question.");
+      // Only the final filter state should be spoken if keys arrive in one batch.
+      const vigil = document.querySelector('button[data-agent="VIGIL"]')!;
+      fireEvent.click(vigil);
+      fireEvent.click(vigil);
+      fireEvent.click(vigil);
+      expect(vigil.getAttribute("aria-pressed")).toBe("true");
+      act(() => { vi.advanceTimersByTime(1); });
+      rerender(<NightWireWorkspaceView productName="TerminalQ" desk={filing} />);
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(updates?.textContent).toBe("Filtered dispatches to VIGIL.");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([100, 300, 375])("keeps the published verdict when SSE completes %i ms into a retry", (delay) => {
+    const snapshot = loadGoldenSnapshot();
+    const sending = makeDeskState({
+      snapshot: { ...snapshot, contributions: [], artifacts: [], filing: undefined },
+      isSubmitting: true,
+    });
+    const published = makeDeskState({
+      snapshot,
+      currentBriefing: snapshot.artifacts.find((a) => a.kind === "briefing")!,
+      currentVerdict: snapshot.artifacts.find((a) => a.kind === "verdict")!,
+      isSubmitting: true,
+    });
+    vi.useFakeTimers();
+    try {
+      const { rerender } = render(<NightWireWorkspaceView productName="TerminalQ" desk={sending} />);
+      const updates = document.querySelector('[data-nightwire-live-region="workspace"]');
+      // An inline validation error leaves the previous progress message in place.
+      act(() => { vi.advanceTimersByTime(500); });
+      const rejected = makeDeskState({
+        snapshot: sending.snapshot,
+        submissionProblem: {
+          status: 400,
+          code: "validation_error",
+          title: "Invalid question",
+          detail: "Please edit the question.",
+          type: "about:blank",
+          instance: "",
+        },
+      });
+      rerender(<NightWireWorkspaceView productName="TerminalQ" desk={rejected} />);
+      rerender(<NightWireWorkspaceView productName="TerminalQ" desk={sending} />);
+      act(() => { vi.advanceTimersByTime(delay); });
+      rerender(<NightWireWorkspaceView productName="TerminalQ" desk={published} />);
+      fireEvent.click(document.querySelector('button[data-agent="VIGIL"]')!);
+      act(() => { vi.advanceTimersByTime(500); });
+      expect(updates?.textContent).toBe("Briefing v1 published: HOLD & TRIM. Filtered dispatches to VIGIL.");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("renders distinct first-paint skeleton, idle desk, convening, scope-sheet, failed-thread, and panel-isolated retry states with batched aria-live announcements that never steal focus (AC 3)", async () => {
@@ -729,6 +805,9 @@ describe("Night Wire workspace integration, version history, and recovery states
     const liveRegion = document.querySelector('[data-nightwire-live-region="workspace"]');
     expect(liveRegion?.getAttribute("aria-live")).toBe("polite");
     expect(liveRegion?.getAttribute("aria-atomic")).toBe("true");
+    // Orca handles a status bar as a UI update before checking for live text.
+    expect(liveRegion?.getAttribute("role")).not.toBe("status");
+    expect(liveRegion?.closest('[aria-busy="true"]')).toBeNull();
     await waitFor(() => {
       expect(liveRegion?.textContent).toContain("The desk is reading your question.");
     });
@@ -763,6 +842,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     rerender(<NightWireWorkspaceView productName="TerminalQ" desk={scopeDesk} />);
     expect(wire.getAttribute("data-workspace-state")).toBe("scope-sheet");
     expect(document.querySelector('[data-nightwire-state="scope-sheet"]')).not.toBeNull();
+    expect(screen.getByLabelText("Synthetic demo coverage").closest("[aria-live]")).toBeNull();
     expect(screen.getByText(scopeExplanation)).toBeTruthy();
     expect(screen.getByText(/No market analysis was generated\./)).toBeTruthy();
     await waitFor(() => {
@@ -795,8 +875,18 @@ describe("Night Wire workspace integration, version history, and recovery states
     });
     expect(document.activeElement).toBe(askInput);
 
+    // A second fast failure still needs a new live-region mutation.
+    rerender(<NightWireWorkspaceView productName="TerminalQ" desk={conveningDesk} />);
+    rerender(<NightWireWorkspaceView productName="TerminalQ" desk={failedDesk} />);
+    await waitFor(() => expect(liveRegion?.textContent).toBe(""));
+    await waitFor(() => expect(liveRegion?.textContent).toContain("Desk filing failed."));
+
     fireEvent.click(screen.getByRole("button", { name: "Retry filing" }));
     expect(failedDesk.refresh).toHaveBeenCalledTimes(1);
+
+    // A published snapshot supersedes a failure queued in the same turn.
+    rerender(<NightWireWorkspaceView productName="TerminalQ" desk={conveningDesk} />);
+    rerender(<NightWireWorkspaceView productName="TerminalQ" desk={failedDesk} />);
 
     // 6. Isolated panel error with panel-scoped retry (siblings + wire stay readable)
     const onRetryPanel = vi.fn();
@@ -829,6 +919,7 @@ describe("Night Wire workspace integration, version history, and recovery states
       />,
     );
 
+    await waitFor(() => expect(liveRegion?.textContent).toBe("Briefing v1 published: HOLD & TRIM."));
     // Center Wire, Mandate, and Ledger remain fully rendered
     expect(screen.getByText("HOLD & TRIM")).toBeTruthy();
     expect(screen.getByText("Balanced · 15% cap · 10Y · US+DM")).toBeTruthy();
@@ -1398,7 +1489,7 @@ describe("Night Wire workspace integration, version history, and recovery states
 
     await waitFor(() => {
       const liveRegion = document.querySelector('[data-nightwire-live-region="workspace"]');
-      expect(liveRegion?.textContent).toContain("Briefing v1 published: HOLD & TRIM.");
+      expect(liveRegion?.textContent).toBe("Briefing v1 published: HOLD & TRIM.");
     });
 
     sse.close();
@@ -1601,7 +1692,10 @@ describe("Night Wire workspace integration, version history, and recovery states
     // AskZone submit button and starter chips must also be disabled during in-flight 409 retry refresh (Round 4 F1)
     const askForm = askInput.closest("form")!;
     const askSubmitButton = askForm.querySelector<HTMLButtonElement>('button[type="submit"]')!;
-    expect(askSubmitButton.disabled).toBe(true);
+    expect(askSubmitButton.getAttribute("aria-disabled")).toBe("true");
+    askSubmitButton.focus();
+    expect(document.activeElement).toBe(askSubmitButton);
+    fireEvent.click(askSubmitButton);
     const starterChip = screen.getByRole("button", { name: "AAPL · earnings" }) as HTMLButtonElement;
     expect(starterChip.disabled).toBe(true);
     fireEvent.submit(askForm);

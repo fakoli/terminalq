@@ -40,6 +40,7 @@ import type {
 } from "./api";
 import {
   buildAskSubmitPayload,
+  mandateSummaryText,
   matchVerdictForBriefing,
   type AskZoneSubmitPayload,
   type WireBriefingArtifact,
@@ -82,6 +83,7 @@ export interface NightWireActiveRoomContext {
 }
 
 export type NightWireIsolatedPanelKey = "mandate" | "book" | "ledger";
+type AnnouncementTopic = NightWireIsolatedPanelKey | "filing" | "filter" | "history" | "mandate-summary";
 export type NightWirePanelErrors = Partial<Record<NightWireIsolatedPanelKey, WireProblem>>;
 export type NightWireRetryingPanels = Partial<Record<NightWireIsolatedPanelKey, boolean>>;
 
@@ -1022,6 +1024,16 @@ export function NightWireWorkspacePresentation({
         </section>
       ) : null}
 
+      {/* Keep updates outside busy or hidden panels. Orca treats role="status" as a status bar. */}
+      <div
+        className="nightwire-sr-only"
+        aria-live="polite"
+        aria-atomic="true"
+        data-nightwire-live-region="workspace"
+      >
+        {announcement}
+      </div>
+
       <div className="nightwire-grid">
         <DeskRail
           participants={participants}
@@ -1054,16 +1066,6 @@ export function NightWireWorkspacePresentation({
           data-workspace-state={workspaceStateAttr}
           data-room-id={roomId ?? undefined}
         >
-          <div
-            className="nightwire-sr-only"
-            role="status"
-            aria-live="polite"
-            aria-atomic="true"
-            data-nightwire-live-region="workspace"
-          >
-            {announcement}
-          </div>
-
           <div
             ref={onWireScrollElement}
             className="nightwire-wire-scroll"
@@ -1454,12 +1456,12 @@ export function NightWireWorkspaceView({
     ledger: 0,
   });
   const announcementTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingAnnouncementRef = useRef<string[]>([]);
+  const pendingAnnouncementRef = useRef(new Map<AnnouncementTopic, string>());
   const previousRoomIdRef = useRef<string | null>(roomId);
   const hasHydratedSnapshotRef = useRef(false);
   const previousCurrentBriefingIdRef = useRef<string | null>(null);
-  const previousConveningRef = useRef(false);
-  const previousRebriefingRef = useRef(false);
+  const progressHandledRef = useRef(false);
+  const previousMandateSummaryRef = useRef("");
   const previousUnsupportedIdRef = useRef<string | null>(null);
   const previousThreadFailedRef = useRef(false);
   const pendingMandateLabelRef = useRef<string | null>(null);
@@ -1494,10 +1496,10 @@ export function NightWireWorkspaceView({
       clearTimeout(announcementTimerRef.current);
       announcementTimerRef.current = null;
     }
-    pendingAnnouncementRef.current.length = 0;
+    pendingAnnouncementRef.current.clear();
   }
 
-  function enqueueAnnouncement(message: string, expectedEpoch?: number): void {
+  function enqueueAnnouncement(message: string, topic: AnnouncementTopic, expectedEpoch?: number): void {
     if (!mountedRef.current) {
       return;
     }
@@ -1509,23 +1511,31 @@ export function NightWireWorkspaceView({
       return;
     }
     const queue = pendingAnnouncementRef.current;
-    if (queue[queue.length - 1] !== trimmed) {
-      queue.push(trimmed);
-    }
-    if (announcementTimerRef.current !== null) {
-      return;
-    }
+    // One update per topic in this batch. A result replaces progress but keeps other cues.
+    const awaitingFlush = queue.size > 0;
+    queue.set(topic, trimmed);
+    if (awaitingFlush) return;
+    // New information supersedes a delayed repeat from the previous batch.
+    if (announcementTimerRef.current !== null) clearTimeout(announcementTimerRef.current);
     const scheduledEpoch = roomEpochRef.current;
     announcementTimerRef.current = setTimeout(() => {
       announcementTimerRef.current = null;
       if (!mountedRef.current || roomEpochRef.current !== scheduledEpoch) {
-        pendingAnnouncementRef.current.length = 0;
+        queue.clear();
         return;
       }
-      const messages = pendingAnnouncementRef.current.splice(0);
-      if (messages.length > 0) {
-        setAnnouncement(messages.join(" "));
+      const next = [...queue.values()].join(" ");
+      queue.clear();
+      if (next !== announcement) {
+        setAnnouncement(next);
+        return;
       }
+      // Chromium needs time to observe the clear before identical text is reinserted.
+      setAnnouncement("");
+      announcementTimerRef.current = setTimeout(() => {
+        announcementTimerRef.current = null;
+        setAnnouncement(next);
+      }, 150);
     }, 0);
   }
 
@@ -1552,8 +1562,8 @@ export function NightWireWorkspaceView({
     clearPendingAnnouncements();
     hasHydratedSnapshotRef.current = false;
     previousCurrentBriefingIdRef.current = null;
-    previousConveningRef.current = false;
-    previousRebriefingRef.current = false;
+    progressHandledRef.current = false;
+    previousMandateSummaryRef.current = "";
     previousUnsupportedIdRef.current = null;
     previousThreadFailedRef.current = false;
     pendingMandateLabelRef.current = null;
@@ -1618,6 +1628,7 @@ export function NightWireWorkspaceView({
       return;
     }
     if (previousId !== currentBriefingId) {
+      progressHandledRef.current = true;
       setSelectedBriefingId(currentBriefingId);
       pendingQuestionTargetRevisionRef.current = null;
       setPendingQuestion(null);
@@ -1638,6 +1649,7 @@ export function NightWireWorkspaceView({
         stance
           ? `Briefing v${currentBriefingVersion ?? 1} published: ${stance}.`
           : `Briefing v${currentBriefingVersion ?? 1} published.`,
+        "filing",
       );
     }
   }, [currentBriefingId, currentBriefingVersion, desk.currentBriefing, desk.currentVerdict, desk.snapshot]);
@@ -1663,24 +1675,43 @@ export function NightWireWorkspaceView({
     });
   }, [currentBook, currentLedger, currentMandate]);
 
-  // Batched polite live announcements for convening, re-briefing, scope-sheet, and thread failure.
+  // A first filing also loads the mandate. Only announce changes to an existing summary.
+  const mandateSummary = mandateSummaryText(currentMandate);
   useEffect(() => {
-    const conveningNow = !isRebriefing && (isSubmitting || filingActive);
-    if (conveningNow && !previousConveningRef.current) {
-      enqueueAnnouncement("The desk is reading your question.");
+    const previous = previousMandateSummaryRef.current;
+    previousMandateSummaryRef.current = mandateSummary;
+    if (previous && mandateSummary && previous !== mandateSummary) {
+      enqueueAnnouncement(mandateSummary, "mandate-summary");
     }
-    previousConveningRef.current = conveningNow;
+  }, [roomId, mandateSummary]);
 
-    if (isRebriefing && !previousRebriefingRef.current) {
-      const label = pendingMandateLabelRef.current ?? resolveMandateBandLabel(currentMandate);
-      enqueueAnnouncement(
-        label
-          ? `Re-briefing the desk for ${label} mandate.`
-          : "Re-briefing the desk for updated mandate.",
-      );
+  // Fast filings should speak the result once, without stale progress competing with it.
+  const mandateLabel = resolveMandateBandLabel(currentMandate);
+  useEffect(() => {
+    if (!isSubmitting && !filingActive && !isRebriefing) {
+      progressHandledRef.current = false;
+      return;
     }
-    previousRebriefingRef.current = isRebriefing;
+    // A filing can outlive its POST, or publish via SSE before the POST settles.
+    if (progressHandledRef.current) return;
+    const progress = setTimeout(() => {
+      progressHandledRef.current = true;
+      if (!isRebriefing || (!currentBriefingId && !pendingMandateLabelRef.current)) {
+        enqueueAnnouncement("The desk is reading your question.", "filing");
+      } else {
+        const label = pendingMandateLabelRef.current ?? mandateLabel;
+        enqueueAnnouncement(
+          label
+            ? `Re-briefing the desk for ${label} mandate.`
+            : "Re-briefing the desk for updated mandate.",
+          "filing",
+        );
+      }
+    }, 300);
+    return () => clearTimeout(progress);
+  }, [roomId, isSubmitting, filingActive, isRebriefing, currentBriefingId, mandateLabel]);
 
+  useEffect(() => {
     const extractedProblem = extractWireProblem(
       submissionProblem,
       "Filing failed",
@@ -1691,7 +1722,7 @@ export function NightWireWorkspaceView({
       threadError || (extractedProblem && !isInlineValidationProblem(extractedProblem)),
     );
     if (hasThreadFailure && !previousThreadFailedRef.current) {
-      enqueueAnnouncement("Desk filing failed. You can retry or edit your question.");
+      enqueueAnnouncement("Desk filing failed. You can retry or edit your question.", "filing");
     }
     previousThreadFailedRef.current = hasThreadFailure;
 
@@ -1706,13 +1737,12 @@ export function NightWireWorkspaceView({
     if (visibleUnsupportedId !== null && previousUnsupportedIdRef.current !== visibleUnsupportedId) {
       enqueueAnnouncement(
         "This question is outside the demo. Your draft is still available.",
+        "filing",
       );
     }
     previousUnsupportedIdRef.current = visibleUnsupportedId;
   }, [
     activeUnsupportedId,
-    currentMandate,
-    filingActive,
     isRebriefing,
     isSubmitting,
     submissionProblem,
@@ -1879,14 +1909,14 @@ export function NightWireWorkspaceView({
     activeAgentFilterRef.current = principalId;
     setSelectedAgentId(principalId);
     if (principalId === null) {
-      enqueueAnnouncement("Showing all dispatches.");
+      enqueueAnnouncement("Showing all dispatches.", "filter");
       return;
     }
     const matched = (desk.snapshot?.participants ?? []).find(
       (item) => item.principal_id === principalId,
     );
     const label = (matched?.callsign?.trim() || matched?.display_name || "specialist").toUpperCase();
-    enqueueAnnouncement(`Filtered dispatches to ${label}.`);
+    enqueueAnnouncement(`Filtered dispatches to ${label}.`, "filter");
   };
 
   const handleClearFilter = () => {
@@ -1909,6 +1939,7 @@ export function NightWireWorkspaceView({
         chosen.status === "current"
           ? `Viewing current briefing v${chosen.version}.`
           : `Viewing preserved briefing v${chosen.version}.`,
+        "history",
       );
     }
   };
@@ -2210,7 +2241,7 @@ export function NightWireWorkspaceView({
           delete next[panel];
           return next;
         });
-        enqueueAnnouncement(`${label} panel refreshed.`, myEpoch);
+        enqueueAnnouncement(`${label} panel refreshed.`, panel, myEpoch);
       })
       .catch((error: unknown) => {
         if (
@@ -2228,7 +2259,7 @@ export function NightWireWorkspaceView({
         );
         if (problem) {
           setLocalPanelErrors((current) => ({ ...current, [panel]: problem }));
-          enqueueAnnouncement(`${label} panel is unavailable.`, myEpoch);
+          enqueueAnnouncement(`${label} panel is unavailable.`, panel, myEpoch);
         }
       })
       .finally(() => {
