@@ -684,7 +684,12 @@ describe("Night Wire workspace integration, version history, and recovery states
       const updates = document.querySelector('[data-nightwire-live-region="workspace"]');
       act(() => { vi.advanceTimersByTime(500); });
       expect(updates?.textContent).toBe("The desk is reading your question.");
-      fireEvent.click(document.querySelector('button[data-agent="VIGIL"]')!);
+      // Only the final filter state should be spoken if keys arrive in one batch.
+      const vigil = document.querySelector('button[data-agent="VIGIL"]')!;
+      fireEvent.click(vigil);
+      fireEvent.click(vigil);
+      fireEvent.click(vigil);
+      expect(vigil.getAttribute("aria-pressed")).toBe("true");
       act(() => { vi.advanceTimersByTime(1); });
       rerender(<NightWireWorkspaceView productName="TerminalQ" desk={filing} />);
       act(() => { vi.advanceTimersByTime(500); });

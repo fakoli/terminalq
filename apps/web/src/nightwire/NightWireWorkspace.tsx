@@ -83,6 +83,7 @@ export interface NightWireActiveRoomContext {
 }
 
 export type NightWireIsolatedPanelKey = "mandate" | "book" | "ledger";
+type AnnouncementTopic = NightWireIsolatedPanelKey | "filing" | "filter" | "history" | "mandate-summary";
 export type NightWirePanelErrors = Partial<Record<NightWireIsolatedPanelKey, WireProblem>>;
 export type NightWireRetryingPanels = Partial<Record<NightWireIsolatedPanelKey, boolean>>;
 
@@ -1455,7 +1456,7 @@ export function NightWireWorkspaceView({
     ledger: 0,
   });
   const announcementTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingAnnouncementRef = useRef(new Map<string, string>());
+  const pendingAnnouncementRef = useRef(new Map<AnnouncementTopic, string>());
   const previousRoomIdRef = useRef<string | null>(roomId);
   const hasHydratedSnapshotRef = useRef(false);
   const previousCurrentBriefingIdRef = useRef<string | null>(null);
@@ -1498,7 +1499,7 @@ export function NightWireWorkspaceView({
     pendingAnnouncementRef.current.clear();
   }
 
-  function enqueueAnnouncement(message: string, topic = message, expectedEpoch?: number): void {
+  function enqueueAnnouncement(message: string, topic: AnnouncementTopic, expectedEpoch?: number): void {
     if (!mountedRef.current) {
       return;
     }
@@ -1680,7 +1681,7 @@ export function NightWireWorkspaceView({
     const previous = previousMandateSummaryRef.current;
     previousMandateSummaryRef.current = mandateSummary;
     if (previous && mandateSummary && previous !== mandateSummary) {
-      enqueueAnnouncement(mandateSummary);
+      enqueueAnnouncement(mandateSummary, "mandate-summary");
     }
   }, [roomId, mandateSummary]);
 
@@ -1908,14 +1909,14 @@ export function NightWireWorkspaceView({
     activeAgentFilterRef.current = principalId;
     setSelectedAgentId(principalId);
     if (principalId === null) {
-      enqueueAnnouncement("Showing all dispatches.");
+      enqueueAnnouncement("Showing all dispatches.", "filter");
       return;
     }
     const matched = (desk.snapshot?.participants ?? []).find(
       (item) => item.principal_id === principalId,
     );
     const label = (matched?.callsign?.trim() || matched?.display_name || "specialist").toUpperCase();
-    enqueueAnnouncement(`Filtered dispatches to ${label}.`);
+    enqueueAnnouncement(`Filtered dispatches to ${label}.`, "filter");
   };
 
   const handleClearFilter = () => {
@@ -1938,6 +1939,7 @@ export function NightWireWorkspaceView({
         chosen.status === "current"
           ? `Viewing current briefing v${chosen.version}.`
           : `Viewing preserved briefing v${chosen.version}.`,
+        "history",
       );
     }
   };
