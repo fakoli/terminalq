@@ -154,6 +154,7 @@ route/parser consumer tasks land:
 | OpenAPI operation | `roomPrivacyPolicyUpdate` (`PUT /api/v1/rooms/{room_id}/privacy-policy`) | Schema-validated in `contracts/openapi.yaml` (`RoomPrivacyPolicy`; API-test validated in `T405`) |
 | OpenAPI operation | `portfolioImportCreate` (`POST /api/v1/portfolio/imports`) | `contracts/examples/portfolio-import.json` (`PortfolioImportRecord`) |
 | OpenAPI operation | `portfolioImportLatestGet` (`GET /api/v1/portfolio/imports/latest`) | `contracts/examples/portfolio-import.json` (`PortfolioImportRecord`) |
+| OpenAPI operation | `marketHistory` (`POST /api/v1/market/history`) | `contracts/examples/market-history.json` (`MarketHistory`) · Owner-initiated, private live chart only. No room publication, evidence ingestion or service grant. |
 | OpenAPI operation | `liveProvidersStatusGet` (`GET /api/v1/live/providers/status`) | `contracts/examples/provider-status.json` (`LiveProvidersStatus`) |
 | OpenAPI problem response | `ValidationProblem` (`400`, `application/problem+json`) | `contracts/examples/problem.json` |
 | OpenAPI problem response | `RuntimeConflictProblem` (`409`, `application/problem+json`) | Schema- and conflict-variant-validated in `contracts/openapi.yaml` & `contracts/validate.py` |

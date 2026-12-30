@@ -933,7 +933,8 @@ fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
     Some(acc)
 }
 
-fn format_with_commas(value: u64) -> String {
+/// Group integer digits for display without converting large counts to floats.
+pub fn format_with_commas(value: u64) -> String {
     let digits = value.to_string();
     let len = digits.len();
     if len <= 3 {

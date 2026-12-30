@@ -2,6 +2,7 @@ import {
   ApiPayloadError, hasExactKeys, hasMediaType, isIdentifier, isRecord, isSafeIntegerAtLeast,
   isUtcTimestamp, parseProblemResponse, type FetchImplementation,
 } from "./client";
+import { parseMarketHistory, type ChartRequest } from "./marketHistory";
 import { createRoomsApiClient } from "./rooms";
 import type { components } from "./schema";
 import { parseNightWireSessionText, parseStrictJsonPayload, readBoundedResponseText } from "../nightwire/api";
@@ -76,6 +77,9 @@ export function createAccountApi(sessionId?: string) {
   return {
     rooms: createRoomsApiClient({ fetchImplementation: request }),
     request,
+    async marketHistory(query: ChartRequest, signal: AbortSignal) {
+      return parseMarketHistory(await send("market/history", "POST", query, signal), query);
+    },
     async current(signal?: AbortSignal) {
       return parseNightWireSessionText(await send("session", "GET", undefined, signal));
     },

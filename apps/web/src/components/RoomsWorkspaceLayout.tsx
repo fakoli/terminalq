@@ -1,3 +1,4 @@
+import { MarketChartButton } from "./MarketChart";
 import { AccountButton } from "../accounts/AccountButton";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, KeyboardEventHandler } from "react";
@@ -1114,6 +1115,7 @@ export function RoomsWorkspaceLayoutView({
               </div>
             </div>
             <div className="tq-rooms-main-actions">
+              {!sharedRole && activeRoomMode === "live" && <MarketChartButton compact={effectiveViewport === "mobile"} />}
               {primaryHeaderPin ? (
                 <button
                   type="button"

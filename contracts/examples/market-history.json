@@ -1,0 +1,45 @@
+{
+  "symbol": "EXMP",
+  "range": "1mo",
+  "currency": "USD",
+  "source": "Yahoo Finance",
+  "fetched_at": "2026-01-15T22:00:00Z",
+  "note": "Daily prices may be delayed. The latest session may still be trading.",
+  "scale": [
+    "24.00",
+    "22.00",
+    "20.00"
+  ],
+  "bars": [
+    {
+      "slot": 0,
+      "date": "2026-01-14",
+      "open": "21.00",
+      "high": "24.00",
+      "low": "20.00",
+      "close": "23.00",
+      "volume": "400",
+      "direction": "up",
+      "open_y": 7500,
+      "high_y": 0,
+      "low_y": 10000,
+      "close_y": 2500,
+      "volume_height": 10000
+    },
+    {
+      "slot": 1,
+      "date": "2026-01-15",
+      "open": "23.50",
+      "high": "23.50",
+      "low": "21.00",
+      "close": "22.00",
+      "volume": "200",
+      "direction": "down",
+      "open_y": 1250,
+      "high_y": 1250,
+      "low_y": 7500,
+      "close_y": 5000,
+      "volume_height": 5000
+    }
+  ]
+}

@@ -15,6 +15,7 @@ const SOURCE_EXTENSIONS = [
   ".tsx",
   ".mts",
   ".cts",
+  ".d.ts", // Type-only imports include the generated OpenAPI schema.
 ] as const;
 const SOURCE_EXTENSION_SET: ReadonlySet<string> = new Set(SOURCE_EXTENSIONS);
 const IGNORED_DIRECTORIES = new Set(["dist", "node_modules"]);

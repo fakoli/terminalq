@@ -4177,6 +4177,44 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/market/history:
+    post:
+      operationId: marketHistory
+      tags: [live]
+      summary: Read a private daily price chart for an explicitly requested stock or ETF.
+      description: |
+        Live workspace owner only. Sends the ticker and period to Yahoo Finance on
+        demand. No room content, portfolio, account data or bot tools are involved.
+        Does not publish a message, persist evidence or enable a provider binding.
+        Data may be delayed or incomplete. This preview is for personal research.
+      security:
+      - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MarketHistoryRequest'
+      responses:
+        '200':
+          description: Daily price bars and server-computed drawing coordinates.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketHistory'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/live/providers/status:
     get:
       operationId: liveProvidersStatusGet
@@ -11722,6 +11760,102 @@ components:
       pattern: '^[a-z][a-z0-9_.-]{0,63}$'
       description: Stable lowercase identifier for a read-only live financial data or local inference provider.
       example: sec_edgar
+    MarketPeriod:
+      type: string
+      enum: [1mo, 3mo, 6mo, 1y]
+    MarketSymbol:
+      type: string
+      pattern: '^[A-Z0-9][A-Z0-9.-]{0,15}$'
+    MarketHistoryRequest:
+      type: object
+      additionalProperties: false
+      required: [symbol, range]
+      properties:
+        symbol:
+          $ref: '#/components/schemas/MarketSymbol'
+        range:
+          $ref: '#/components/schemas/MarketPeriod'
+    MarketPrice:
+      type: string
+      pattern: '^[0-9]{1,12}\.[0-9]{2,8}$'
+      description: Price at provider display precision. No client-side rounding.
+    MarketCoordinate:
+      type: integer
+      minimum: 0
+      maximum: 10000
+      description: Normalized vertical position from top to bottom, or volume height from the baseline.
+    MarketBar:
+      type: object
+      additionalProperties: false
+      required: [slot, date, open, high, low, close, volume, direction, open_y, high_y, low_y, close_y, volume_height]
+      properties:
+        slot:
+          type: integer
+          minimum: 0
+          maximum: 369
+          description: Index in the source series. Do not connect lines across missing slots.
+        date:
+          type: string
+          format: date
+        open:
+          $ref: '#/components/schemas/MarketPrice'
+        high:
+          $ref: '#/components/schemas/MarketPrice'
+        low:
+          $ref: '#/components/schemas/MarketPrice'
+        close:
+          $ref: '#/components/schemas/MarketPrice'
+        volume:
+          type: string
+          pattern: '^([0-9]{1,3}(,[0-9]{3}){0,6}|Unavailable)$'
+        direction:
+          type: string
+          enum: [up, down, flat]
+          description: Daily close compared with open, at display precision.
+        open_y:
+          $ref: '#/components/schemas/MarketCoordinate'
+        high_y:
+          $ref: '#/components/schemas/MarketCoordinate'
+        low_y:
+          $ref: '#/components/schemas/MarketCoordinate'
+        close_y:
+          $ref: '#/components/schemas/MarketCoordinate'
+        volume_height:
+          $ref: '#/components/schemas/MarketCoordinate'
+    MarketHistory:
+      type: object
+      additionalProperties: false
+      required: [symbol, range, currency, source, fetched_at, note, scale, bars]
+      properties:
+        symbol:
+          $ref: '#/components/schemas/MarketSymbol'
+        range:
+          $ref: '#/components/schemas/MarketPeriod'
+        currency:
+          type: string
+          pattern: '^[A-Za-z]{3}$'
+        source:
+          type: string
+          const: Yahoo Finance
+        fetched_at:
+          $ref: '#/components/schemas/Timestamp'
+        note:
+          type: string
+          minLength: 1
+          maxLength: 240
+        scale:
+          type: array
+          description: Top, middle and bottom price labels.
+          minItems: 3
+          maxItems: 3
+          items:
+            $ref: '#/components/schemas/MarketPrice'
+        bars:
+          type: array
+          minItems: 1
+          maxItems: 370
+          items:
+            $ref: '#/components/schemas/MarketBar'
     LiveProviderKind:
       type: string
       enum: [local_portfolio, market_quotes, macro_fred, sec_edgar, local_anvil]

@@ -1684,6 +1684,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/market/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read a private daily price chart for an explicitly requested stock or ETF.
+         * @description Live workspace owner only. Sends the ticker and period to Yahoo Finance on
+         *     demand. No room content, portfolio, account data or bot tools are involved.
+         *     Does not publish a message, persist evidence or enable a provider binding.
+         *     Data may be delayed or incomplete. This preview is for personal research.
+         */
+        post: operations["marketHistory"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/live/providers/status": {
         parameters: {
             query?: never;
@@ -4599,6 +4622,50 @@ export interface components {
          * @example sec_edgar
          */
         LiveProviderId: string;
+        /** @enum {string} */
+        MarketPeriod: "1mo" | "3mo" | "6mo" | "1y";
+        MarketSymbol: string;
+        MarketHistoryRequest: {
+            symbol: components["schemas"]["MarketSymbol"];
+            range: components["schemas"]["MarketPeriod"];
+        };
+        /** @description Price at provider display precision. No client-side rounding. */
+        MarketPrice: string;
+        /** @description Normalized vertical position from top to bottom, or volume height from the baseline. */
+        MarketCoordinate: number;
+        MarketBar: {
+            /** @description Index in the source series. Do not connect lines across missing slots. */
+            slot: number;
+            /** Format: date */
+            date: string;
+            open: components["schemas"]["MarketPrice"];
+            high: components["schemas"]["MarketPrice"];
+            low: components["schemas"]["MarketPrice"];
+            close: components["schemas"]["MarketPrice"];
+            volume: string;
+            /**
+             * @description Daily close compared with open, at display precision.
+             * @enum {string}
+             */
+            direction: "up" | "down" | "flat";
+            open_y: components["schemas"]["MarketCoordinate"];
+            high_y: components["schemas"]["MarketCoordinate"];
+            low_y: components["schemas"]["MarketCoordinate"];
+            close_y: components["schemas"]["MarketCoordinate"];
+            volume_height: components["schemas"]["MarketCoordinate"];
+        };
+        MarketHistory: {
+            symbol: components["schemas"]["MarketSymbol"];
+            range: components["schemas"]["MarketPeriod"];
+            currency: string;
+            /** @constant */
+            source: "Yahoo Finance";
+            fetched_at: components["schemas"]["Timestamp"];
+            note: string;
+            /** @description Top, middle and bottom price labels. */
+            scale: components["schemas"]["MarketPrice"][];
+            bars: components["schemas"]["MarketBar"][];
+        };
         /**
          * @description Category of read-only live financial data adapter or local Anvil inference provider.
          * @enum {string}
@@ -8057,6 +8124,36 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    marketHistory: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MarketHistoryRequest"];
+            };
+        };
+        responses: {
+            /** @description Daily price bars and server-computed drawing coordinates. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarketHistory"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["Unavailable"];
         };

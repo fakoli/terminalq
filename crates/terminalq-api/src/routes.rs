@@ -479,7 +479,7 @@ pub(crate) fn json_response(status: StatusCode, value: impl Serialize) -> Respon
     response
 }
 
-struct StrictNoDuplicateKeys;
+pub(crate) struct StrictNoDuplicateKeys;
 
 impl<'de> Deserialize<'de> for StrictNoDuplicateKeys {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>

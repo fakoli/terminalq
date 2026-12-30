@@ -126,6 +126,27 @@ async fn send_json(
 }
 
 #[tokio::test]
+async fn private_market_history_rejects_unauthenticated_and_synthetic_requests() {
+    let harness = boot_app("market-history").await;
+    for (cookie, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(harness.cookie.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        let (status, cache, body) = send_json(
+            &harness.app,
+            cookie,
+            Method::POST,
+            "/api/v1/market/history",
+            Some(json!({"symbol":"EXMP","range":"1mo"})),
+        )
+        .await;
+        assert_eq!(status, expected);
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert_eq!(body["instance"], "/api/v1/market/history");
+    }
+}
+
+#[tokio::test]
 async fn catalog_and_loadouts_require_auth_and_seed_starter_defaults() {
     let harness = boot_app("auth-and-seed").await;
 

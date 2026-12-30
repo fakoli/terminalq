@@ -750,6 +750,23 @@ fn prior_session_close(result: &Value) -> Option<f64> {
     prices[previous].as_f64()
 }
 
+pub(crate) fn market_chart_url(symbol: &str, range: &str) -> String {
+    format!("https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range={range}")
+}
+
+pub(crate) async fn fetch_market_chart(
+    url: &str,
+    policy: &BotEgressPolicy,
+) -> Result<(String, String), EgressDenial> {
+    hardened_https_get(
+        url,
+        policy,
+        "application/json",
+        Some("Mozilla/5.0 (compatible; TerminalQ-Quotes/0.1)"),
+    )
+    .await
+}
+
 async fn execute_market_quotes(
     args: &Value,
     policy: &BotEgressPolicy,
@@ -778,16 +795,8 @@ async fn execute_market_quotes(
         );
     }
 
-    let url =
-        format!("https://query1.finance.yahoo.com/v8/finance/chart/{raw_sym}?interval=1d&range=5d");
-    match hardened_https_get(
-        &url,
-        policy,
-        "application/json",
-        Some("Mozilla/5.0 (compatible; TerminalQ-Quotes/0.1)"),
-    )
-    .await
-    {
+    let url = market_chart_url(&raw_sym, "5d");
+    match fetch_market_chart(&url, policy).await {
         Ok((final_url, body)) => {
             let Ok(parsed) = serde_json::from_str::<Value>(&body) else {
                 return failed_outcome(
