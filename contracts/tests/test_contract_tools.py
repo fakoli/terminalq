@@ -6993,10 +6993,16 @@ def _run_parallel_contract_suite(test_file: Path) -> int:
             sys.stderr.write(f"contract matrix error: {error}\n")
         return 1
     controlled = check_traceability._prepare_controlled_results(REPOSITORY_ROOT, rows)
-    # Cargo-backed probes compile isolated fixtures; a bounded pool avoids
-    # resource-pressure flakes while keeping the packet's 60-second budget.
-    worker_count = min(4, len(nodes))
-    groups = [nodes[index::worker_count] for index in range(worker_count)]
+    # This test runs the complete evidence collector, including its own pytest
+    # and Cargo subprocesses. Give it a separate run before competing workers
+    # start. Keep the same timeout and fail the suite if the probe disappears.
+    repository_probe = (
+        f"{test_file}::RepositoryTraceabilityTests::test_default_candidate_scope_has_resolvable_evidence"
+    )
+    parallel = nodes.copy()
+    parallel.remove(repository_probe)
+    worker_count = min(4, len(parallel))
+    groups = [parallel[index::worker_count] for index in range(worker_count)]
     environment = os.environ.copy()
     environment["TERMINALQ_CONTRACT_TOOLS_WORKER"] = "1"
     environment["TERMINALQ_PYTEST_CONTROLLED_RESULTS"] = json.dumps(
@@ -7016,8 +7022,10 @@ def _run_parallel_contract_suite(test_file: Path) -> int:
             check=False,
         )
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
-        completed = list(executor.map(run, groups))
+    completed = [run([repository_probe])]
+    if groups:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
+            completed.extend(executor.map(run, groups))
     for result in completed:
         if result.stdout:
             sys.stdout.write(result.stdout)
@@ -7025,7 +7033,7 @@ def _run_parallel_contract_suite(test_file: Path) -> int:
             sys.stderr.write(result.stderr)
     if any(result.returncode != 0 for result in completed):
         return 1
-    print(f"contract tools tests passed: {len(nodes)} nodes across {worker_count} workers")
+    print(f"contract tools tests passed: {len(nodes)} nodes (repository probe and {worker_count} workers)")
     return 0
 
 
