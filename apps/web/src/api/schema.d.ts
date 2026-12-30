@@ -217,6 +217,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/room-list/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Notify the workspace owner of newly created rooms.
+         * @description A coalescing, owner-only signal separate from durable per-room events.
+         *     On connect, reconnect and every room.created signal, reload roomsList.
+         *     The empty payload carries no room or account data. No replay cursor.
+         */
+        get: operations["roomListEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/rooms": {
         parameters: {
             query?: never;
@@ -2137,6 +2159,8 @@ export interface components {
             unread_counts?: components["schemas"]["UnreadCounts"];
             execution_limits?: components["schemas"]["RoomExecutionLimits"];
         };
+        /** @description The room list must be fetched again using the current session. */
+        RoomListInvalidation: Record<string, never>;
         RoomList: {
             rooms: components["schemas"]["RoomSummary"][];
         };
@@ -5330,6 +5354,37 @@ export interface operations {
                     "application/json": components["schemas"]["Session"];
                 };
             };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomListEvents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Room list notifications as defined in contracts/events.yaml. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    "Content-Type"?: "text/event-stream";
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example event: room.created
+                     *     data: {}
+                     */
+                    "text/event-stream": string;
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             500: components["responses"]["InternalError"];

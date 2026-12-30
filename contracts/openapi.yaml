@@ -482,6 +482,42 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/room-list/events:
+    get:
+      operationId: roomListEvents
+      tags: [events]
+      summary: Notify the workspace owner of newly created rooms.
+      description: |
+        A coalescing, owner-only signal separate from durable per-room events.
+        On connect, reconnect and every room.created signal, reload roomsList.
+        The empty payload carries no room or account data. No replay cursor.
+      security:
+      - cookieAuth: []
+      responses:
+        '200':
+          description: Room list notifications as defined in contracts/events.yaml.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Content-Type:
+              schema:
+                type: string
+                const: text/event-stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: "event: room.created\ndata: {}\n\n"
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/rooms:
     get:
       operationId: roomsList
@@ -5047,6 +5083,10 @@ components:
           $ref: '#/components/schemas/UnreadCounts'
         execution_limits:
           $ref: '#/components/schemas/RoomExecutionLimits'
+      additionalProperties: false
+    RoomListInvalidation:
+      description: The room list must be fetched again using the current session.
+      type: object
       additionalProperties: false
     RoomList:
       type: object

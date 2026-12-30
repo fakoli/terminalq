@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { subscribeRoomList } from "../api/sse";
 import { useAccountApi } from "./useNativeSession";
 import { ApiResponseError } from "../api/client";
 import {
@@ -435,16 +436,20 @@ export function useRoomsWorkspace({
     [resolvedClient],
   );
 
+  const pendingRoomList = useRef<AbortController | null>(null);
   const refreshRooms = useCallback(async (): Promise<void> => {
     const capturedPrincipal = principalIdRef.current;
     if (!capturedPrincipal) {
       return;
     }
+    pendingRoomList.current?.abort();
+    const controller = new AbortController();
+    pendingRoomList.current = controller;
     setLoading(true);
     setError(null);
     try {
-      const list = await resolvedClient.listRooms();
-      if (principalIdRef.current !== capturedPrincipal) {
+      const list = await resolvedClient.listRooms(controller.signal);
+      if (controller.signal.aborted || principalIdRef.current !== capturedPrincipal) {
         return;
       }
       setRooms(list.rooms);
@@ -456,7 +461,7 @@ export function useRoomsWorkspace({
         return pickInitialRoomId(list.rooms, undefined);
       });
     } catch (err) {
-      if (principalIdRef.current !== capturedPrincipal) {
+      if (controller.signal.aborted || principalIdRef.current !== capturedPrincipal) {
         return;
       }
       const authLossReason = authLossReasonFromError(err);
@@ -473,66 +478,36 @@ export function useRoomsWorkspace({
       }
       setError(err instanceof Error ? err.message : "Failed to load rooms");
     } finally {
-      if (principalIdRef.current === capturedPrincipal) {
+      if (!controller.signal.aborted && principalIdRef.current === capturedPrincipal) {
         setLoading(false);
       }
     }
   }, [resolvedClient]);
 
   useEffect(() => {
-    if (!autoLoad || !principalId) {
-      return;
-    }
-    const capturedPrincipal = principalId;
-    const controller = new AbortController();
-    let active = true;
-    setLoading(true);
-    setError(null);
-
-    void resolvedClient
-      .listRooms(controller.signal)
-      .then((list) => {
-        if (!active || principalIdRef.current !== capturedPrincipal) {
-          return;
-        }
-        setRooms(list.rooms);
-        setUnreadByRoomId(unreadMapFromRooms(list.rooms));
-        setActiveRoomId((current) => {
-          if (current && list.rooms.some((r) => r.room_id === current)) {
-            return current;
-          }
-          return pickInitialRoomId(list.rooms, undefined);
-        });
-      })
-      .catch((err) => {
-        if (!active || controller.signal.aborted || principalIdRef.current !== capturedPrincipal) {
-          return;
-        }
-        const authLossReason = authLossReasonFromError(err);
-        if (authLossReason !== null) {
-          setRooms([]);
-          setActiveRoomId(null);
-          setRoomDetailsById({});
-          setUnreadByRoomId({});
-          setPresenceByRoomId({});
-          setInvitationsByRoomId({});
-          setError("Authorization required.");
-          onAuthorizationLostRef.current?.(authLossReason);
-          return;
-        }
-        setError(err instanceof Error ? err.message : "Failed to load rooms");
-      })
-      .finally(() => {
-        if (active && principalIdRef.current === capturedPrincipal) {
-          setLoading(false);
-        }
+    if (!autoLoad || !principalId) return;
+    void refreshRooms();
+    // Register before re-reading so a creation concurrent with first paint or
+    // reconnect cannot fall between the initial list and the first event.
+    let subscription: ReturnType<typeof subscribeRoomList> | undefined;
+    let retry: number | undefined;
+    function connect() {
+      if (!nativeApi) return;
+      subscription = subscribeRoomList(nativeApi.request, refreshRooms, (error) => {
+        if (error instanceof ApiResponseError && [401, 403].includes(error.status)) return;
+        retry = window.setTimeout(() => {
+          void refreshRooms();
+          connect();
+        }, 4000);
       });
-
+    }
+    connect();
     return () => {
-      active = false;
-      controller.abort();
+      pendingRoomList.current?.abort();
+      subscription?.close();
+      window.clearTimeout(retry);
     };
-  }, [autoLoad, principalId, resolvedClient]);
+  }, [autoLoad, principalId, nativeApi, refreshRooms]);
 
   useEffect(() => {
     if (!autoLoad || !principalId || !isCurrentPrincipal || !scopedActiveRoomId) {

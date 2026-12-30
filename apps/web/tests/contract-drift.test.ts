@@ -72,6 +72,7 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "problem.json",
   "provider-status.json",
   "room-detail.json",
+  "room-list-invalidation.json",
   "room-snapshot.json",
   "room-turn.json",
   "rooms.json",
@@ -121,6 +122,7 @@ type ExpectedOperationIds =
   | "modeGet"
   | "sessionBootstrap"
   | "sessionCurrent"
+  | "roomListEvents"
   | "roomsList"
   | "roomsCreate"
   | "roomGet"
@@ -207,6 +209,7 @@ type ExpectedApiPaths =
   | "/api/v1/mode"
   | "/api/v1/session/bootstrap"
   | "/api/v1/session"
+  | "/api/v1/room-list/events"
   | "/api/v1/rooms"
   | "/api/v1/rooms/{room_id}"
   | "/api/v1/rooms/{room_id}/archive"

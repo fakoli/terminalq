@@ -203,12 +203,24 @@ test("native accounts keep the owner, member and read-only participant separate"
     await panel(owner).getByLabel(/Room title/i).fill("Earnings research");
     await panel(owner).getByRole("button", { name: /Create room/i }).click();
     await expect(composer(owner)).toBeVisible();
-    await send(owner, "Earlier research, before invitations.");
+    // An independent creation must be visible without a page reload or changing the active draft.
+    const firstPost = "Earlier research, before invitations.";
+    await composer(owner).fill(firstPost);
+    const created = await owner.request.post(origin + "/api/v1/rooms", {
+      headers: { Origin: origin },
+      data: { title: "Other window", profile: "general", room_kind: "persistent", idempotency_key: crypto.randomUUID() },
+    });
+    expect(created.status()).toBe(201);
+    await expect(button(owner, /Other window/)).toBeVisible();
+    await expect(owner.getByRole("heading", { name: "Earnings research" })).toBeVisible();
+    await expect(composer(owner)).toBeFocused();
+    await expect(composer(owner)).toHaveValue(firstPost);
+    await send(owner, firstPost);
     for (const [index, page] of [member, viewer].entries()) {
       const user = users[index];
       await signIn(page, user.username, user.initial, user.current);
       await expect(page.getByText(/No rooms shared yet/)).toBeVisible();
-      for (const path of ["accounts", "preferences", "diagnostics", "rooms/room_night_wire/snapshot"]) {
+      for (const path of ["accounts", "preferences", "diagnostics", "room-list/events", "rooms/room_night_wire/snapshot"]) {
         expect((await page.request.get(origin + "/api/v1/" + path)).status()).toBe(403);
       }
       expect((await (await page.request.get(origin + "/api/v1/rooms")).json()).rooms).toHaveLength(0);

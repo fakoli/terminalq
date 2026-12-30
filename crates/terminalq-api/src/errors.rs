@@ -807,6 +807,7 @@ pub const fn safe_known_instance(path: &str) -> &'static str {
         b"/api/v1/session/password" => "/api/v1/session/password",
         b"/api/v1/accounts" => "/api/v1/accounts",
         b"/api/v1/invitations" => "/api/v1/invitations",
+        b"/api/v1/room-list/events" => "/api/v1/room-list/events",
         b"/api/v1/rooms" => "/api/v1/rooms",
         b"/api/v1/preferences" => "/api/v1/preferences",
         _ => PROBLEM_FALLBACK_INSTANCE,

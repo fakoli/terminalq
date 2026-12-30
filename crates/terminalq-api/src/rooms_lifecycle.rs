@@ -48,6 +48,7 @@ use terminalq_store::room_lifecycle::{
     preview_temporary_room_retention,
 };
 
+const ROOM_LIST_EVENTS: &str = "/api/v1/room-list/events";
 const ROOMS_COLLECTION_PATH: &str = "/api/v1/rooms";
 const ROOM_ITEM_PATH: &str = "/api/v1/rooms/{room_id}";
 const ROOM_ARCHIVE_PATH: &str = "/api/v1/rooms/{room_id}/archive";
@@ -129,6 +130,7 @@ pub trait RoomPromotionPrivacyHook: Send + Sync {
 pub struct RoomsLifecycleState {
     auth: AuthState,
     store: RoomLifecycleStore,
+    room_created: tokio::sync::watch::Sender<()>,
     clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     promotion_privacy_hook: Option<Arc<dyn RoomPromotionPrivacyHook>>,
 }
@@ -138,6 +140,7 @@ impl RoomsLifecycleState {
         Self {
             auth,
             store,
+            room_created: tokio::sync::watch::channel(()).0,
             clock: Arc::new(|| DateTime::<Utc>::from(std::time::SystemTime::now())),
             promotion_privacy_hook: None,
         }
@@ -173,6 +176,7 @@ pub fn router(auth: AuthState, store: RoomLifecycleStore) -> Router {
 /// Builds the `/api/v1/rooms` lifecycle router from an explicit state handle.
 pub fn router_with_state(state: RoomsLifecycleState) -> Router {
     Router::new()
+        .route(ROOM_LIST_EVENTS, get(room_list_events))
         .route(ROOMS_COLLECTION_PATH, get(list_rooms).post(create_room))
         .route(ROOM_ITEM_PATH, get(get_room).patch(update_room))
         .route(ROOM_ARCHIVE_PATH, post(archive_room))
@@ -437,6 +441,61 @@ async fn enforce_rooms_request_safety(request: Request, next: Next) -> Response 
     response
 }
 
+// Room streams cannot announce a room the browser does not yet know about. The
+// single workspace owner gets an invalidation only. Even on reconnect the
+// authorized list, never the notification, determines which rooms are visible.
+async fn room_list_events(
+    State(state): State<RoomsLifecycleState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let Some(session) = routes::authenticated_session(&state.auth, &headers) else {
+        return routes::unauthorized(ROOM_LIST_EVENTS);
+    };
+    if session.principal.role != "owner" || session.principal.kind != "human" {
+        return routes::forbidden("forbidden", ROOM_LIST_EVENTS);
+    }
+    if uri.query().is_some() {
+        return routes::validation(
+            ROOM_LIST_EVENTS,
+            "$query",
+            "not_allowed",
+            "Query parameters are not allowed.",
+        );
+    }
+    let updates = state.room_created.subscribe();
+    if state.room_created.receiver_count() > crate::sse::DEFAULT_SUBSCRIBER_CAP {
+        return ProblemDetails::unavailable(ROOM_LIST_EVENTS).into_response();
+    }
+    let frames = futures_util::stream::unfold((updates, true), move |(mut updates, opening)| {
+        let auth = state.auth.clone();
+        let headers = headers.clone();
+        async move {
+            let frame = if opening {
+                ": ready\n\n"
+            } else {
+                match tokio::time::timeout(std::time::Duration::from_secs(12), updates.changed())
+                    .await
+                {
+                    Ok(Ok(())) => "event: room.created\ndata: {}\n\n",
+                    Ok(Err(_)) => return None,
+                    Err(_) => ": keep-alive\n\n",
+                }
+            };
+            routes::authenticated_session(&auth, &headers)?;
+            Some((Ok::<_, std::convert::Infallible>(frame), (updates, false)))
+        }
+    });
+    let mut response = Response::new(axum::body::Body::from_stream(frames));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 async fn list_rooms(
     State(state): State<RoomsLifecycleState>,
     uri: Uri,
@@ -500,7 +559,10 @@ async fn create_room(
     };
 
     match state.store.create_room(command).await {
-        Ok(detail) => routes::json_response(StatusCode::CREATED, detail),
+        Ok(detail) => {
+            state.room_created.send_replace(());
+            routes::json_response(StatusCode::CREATED, detail)
+        }
         Err(error) => lifecycle_error_response(ROOMS_COLLECTION_PATH, error, true),
     }
 }
@@ -1270,8 +1332,8 @@ fn parse_room_path(
 }
 
 fn safe_rooms_request_instance(path: &str) -> String {
-    if path == ROOMS_COLLECTION_PATH {
-        return ROOMS_COLLECTION_PATH.to_owned();
+    if matches!(path, ROOMS_COLLECTION_PATH | ROOM_LIST_EVENTS) {
+        return path.to_owned();
     }
     if let Some(rest) = path.strip_prefix("/api/v1/rooms/") {
         let mut segments = rest.split('/');

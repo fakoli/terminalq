@@ -10,6 +10,16 @@ description: |
   authorization changes.
 media_type: text/event-stream
 endpoint: /api/v1/rooms/{room_id}/events
+room_list_notifications:
+  endpoint: /api/v1/room-list/events
+  scope: workspace_owner
+  event: room.created
+  data_schema: openapi.yaml#/components/schemas/RoomListInvalidation
+  rule: |
+    Subscribe before refreshing the list. Notify after a successful room creation.
+    Never include titles, identifiers, recipients or messages. Signals may coalesce.
+    Reload authorized rooms on every open and signal, preserving the selected room.
+    A connection has no room cursor and grants no access to room content.
 auth:
   scheme: cookieAuth
   cookie: tq_session

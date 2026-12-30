@@ -666,37 +666,6 @@ function mapSnapshotStarters(
   }));
 }
 
-function resolveComposerPolicy(
-  activeRoomDetail: WorkspaceActiveDetailView | null,
-  activeRoomProfile: "night_wire" | "general",
-): ComposerPolicy {
-  if (activeRoomDetail) {
-    return {
-      room_kind: activeRoomDetail.policy.room_kind,
-      room_status: activeRoomDetail.policy.room_status,
-      reply_policy: activeRoomDetail.policy.reply_policy,
-      execution_limits: activeRoomDetail.policy.execution_limits,
-      policy_revision: activeRoomDetail.policy.policy_revision,
-      roster_revision: activeRoomDetail.policy.roster_revision,
-    };
-  }
-  return {
-    room_kind: "persistent",
-    room_status: "active",
-    reply_policy: {
-      mode: activeRoomProfile === "night_wire" ? "coordinator_opt_in" : "explicit_only",
-      allow_broadcast: true,
-      allow_handoffs: true,
-      coordinator_principal_id: null,
-    },
-    execution_limits: {
-      max_bot_replies_per_message: 5,
-    },
-    policy_revision: 1,
-    roster_revision: 1,
-  };
-}
-
 function createFallbackRoomDescriptor(
   roomId: string,
   room: NonNullable<LastRoomState["snapshot"]>["room"],
@@ -983,7 +952,8 @@ function RoomsWorkspaceRoomView({
   const pins = mapSnapshotPins(deskSnapshot);
   const starters = mapSnapshotStarters(deskSnapshot);
   const evidence = mapSnapshotEvidence(deskSnapshot);
-  const composerPolicy = resolveComposerPolicy(activeDetail, activeRoomProfile);
+  // A provisional revision can look like a roster change when the real policy arrives.
+  const composerPolicy = activeDetail?.policy ?? null;
   const roomBots = bots.filter(bot => members.some(member =>
     member.principal_id === bot.principal_id && member.status === "active"));
   const hasOtherResponder = (id: string) => members.some(member =>
@@ -995,7 +965,7 @@ function RoomsWorkspaceRoomView({
     const member = members.find(item => item.principal_id === bot.principal_id)!;
     const paused = member.availability_status === "paused";
     const lead = bot.bot_id === "bot_atlas" ||
-      composerPolicy.reply_policy.coordinator_principal_id === bot.principal_id;
+      composerPolicy?.reply_policy.coordinator_principal_id === bot.principal_id;
     const locked = bot.status !== "active" ? "Disabled in this workspace"
       : member.room_role !== "member" ? "Read-only access"
       : lead ? "Always available"
@@ -1011,7 +981,7 @@ function RoomsWorkspaceRoomView({
         internet: botLoadoutBadgesByPrincipalId?.[bot.principal_id]?.internet,
         label: member.availability_label ?? (paused ? "Paused" : bot.status === "active" ? "Active" : "Disabled"),
         locked: canManage ? locked : undefined,
-        setPaused: canManage && !locked
+        setPaused: canManage && composerPolicy && !locked
           ? (value) => onSetBotPaused(activeRoomId, bot.principal_id, value, composerPolicy.roster_revision)
           : undefined,
       },
@@ -1075,14 +1045,17 @@ function RoomsWorkspaceRoomView({
       composerStarters={starters}
       composerBaseUrl={baseUrl}
       draftValue={activeDraftBody}
-      onDraftChange={(roomId, body) => onUpdateDraftBody(roomId, { body })}
+      onDraftChange={(roomId, body) => {
+        onUpdateDraftBody(roomId, { body });
+        // The composer clears only the submitted draft, never a newer edit.
+        if (body === "") void onClearDraft(roomId).catch(() => undefined);
+      }}
       onMessageSent={(result) => {
         if (activeRoomProfile === "general") {
           onRecordCreatedMessage(result);
           void onRefreshFeed().catch(() => undefined);
         }
         void onRefreshDesk().catch(() => undefined);
-        void onClearDraft(activeRoomId).catch(() => undefined);
       }}
       readingPosition={activeReadingPosition}
       onSaveReadingPosition={onSaveReadingPosition}
