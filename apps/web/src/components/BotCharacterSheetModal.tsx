@@ -52,6 +52,7 @@ export interface BotCharacterSheetModalProps {
   readonly onClose: () => void;
   readonly onCreateBot: (payload: CreateCharacterBotPayload) => Promise<void>;
   readonly onSaveBot: (botId: string, payload: PutBotLoadoutPayload) => Promise<void>;
+  readonly onApplyInternet?: (botId: string, payload: PutBotLoadoutPayload) => Promise<BotLoadoutFullResponse>;
   readonly onPulseHeartbeat?: (botId: string, roomId: string | null) => Promise<HeartbeatPulseResponse>;
   readonly onCreateSkill?: (input: UpsertSkillInput) => Promise<CatalogSkillRecord>;
   readonly onDeleteSkill?: (id: string) => Promise<void>;
@@ -281,13 +282,14 @@ function computeEffectiveSummary(
   const skills = new Set(skillIds);
   const mcps = new Set(mcpIds);
   for (const plugin of plugins) {
-    if (pluginIds.includes(plugin.id)) {
+    if (plugin.enabled && pluginIds.includes(plugin.id)) {
       for (const t of plugin.tool_ids) tools.add(t);
       for (const s of plugin.skill_ids) skills.add(s);
       for (const m of plugin.mcp_ids) mcps.add(m);
     }
   }
   return {
+    tools,
     toolCount: tools.size,
     skillCount: skills.size,
     pluginCount: pluginIds.length,
@@ -372,12 +374,14 @@ export interface BotCharacterSheetModalViewProps {
   readonly newMcpAllowLoopback: boolean;
   readonly catalogBusy: boolean;
   readonly effectiveSummary: {
+    readonly tools: ReadonlySet<string>;
     readonly toolCount: number;
     readonly skillCount: number;
     readonly pluginCount: number;
     readonly mcpCount: number;
     readonly totalPoints: number;
   };
+  readonly applySwitchImmediately: boolean;
   readonly hasPulseHandler: boolean;
   readonly hasDiscoverHandler: boolean;
   readonly hasDeleteSkill: boolean;
@@ -496,6 +500,7 @@ export function BotCharacterSheetModalView({
   newMcpAllowLoopback,
   catalogBusy,
   effectiveSummary,
+  applySwitchImmediately,
   hasPulseHandler,
   hasDiscoverHandler,
   hasDeleteSkill,
@@ -557,6 +562,9 @@ export function BotCharacterSheetModalView({
   if (!open) {
     return null;
   }
+
+  const webTools = catalog.tools.filter(tool => tool.requires_internet && effectiveSummary.tools.has(tool.id));
+  const noAllowedSites = egressMode === "allowlist" && egressDomains.length === 0;
 
   return (
     <ModalFrame
@@ -669,7 +677,7 @@ export function BotCharacterSheetModalView({
                       {internetEnabled ? <GlobeIcon /> : <LockIcon />}
                       <span>
                         {internetEnabled
-                          ? WEBSITE_RULES[egressMode]
+                          ? noAllowedSites ? "No websites allowed" : webTools.length === 0 ? "No web tools selected" : WEBSITE_RULES[egressMode]
                           : "Local only, no web access"}
                       </span>
                     </div>
@@ -867,13 +875,32 @@ export function BotCharacterSheetModalView({
                         <div>
                           <strong>Allow internet access</strong>
                           <p>
-                            Let permitted tools search public sites and read pages, market quotes, FRED data and SEC filings over HTTPS.
+                            {applySwitchImmediately
+                              ? "This switch saves immediately for new messages in every room. Closing won’t undo it."
+                              : mode === "create" ? "Applies when you create the bot."
+                              : "Save changes to apply your website and tool choices together."}
+                            {!internetEnabled && webTools.length === 0 &&
+                              " Turning it on adds Web Search and Web Page Reader."}
                           </p>
                         </div>
                       </label>
 
                       <div className="tq-rpg-field-group">
+                        {internetEnabled && <>
+                          <p className="tq-rpg-web-tools">
+                            {noAllowedSites ? "No websites are allowed yet."
+                              : attributes.tool_initiative === 0 ? "Tools are off. Increase tool initiative in Profile."
+                              : webTools.length ? webTools.map(tool => tool.name).join(" · ")
+                              : "No web tools selected."}
+                          </p>
+                          {!effectiveSummary.tools.has("market_quotes") && (
+                            <button type="button" className="tq-rpg-inline-link" onClick={() => onSelectTab("loadout")}>
+                              For stock prices, select Market quotes in Tools &amp; skills
+                            </button>
+                          )}
+                        </>}
                         <span className="tq-rpg-eyebrow">Website access</span>
+                        {internetEnabled && <span className="tq-rpg-muted">Save changes to apply website rules. Requests already sent can’t be recalled.</span>}
                         {!internetEnabled && <span className="tq-rpg-muted">These rules apply only when internet access is on.</span>}
                         <div className="tq-rpg-segmented" role="radiogroup" aria-label="Domain access" onKeyDown={moveChoice}>
                           {(
@@ -1782,6 +1809,7 @@ export function BotCharacterSheetModal({
   onClose,
   onCreateBot,
   onSaveBot,
+  onApplyInternet,
   onPulseHeartbeat,
   onCreateSkill,
   onDeleteSkill,
@@ -1815,6 +1843,8 @@ export function BotCharacterSheetModal({
 
   // Internet & egress policy
   const [internetEnabled, setInternetEnabled] = useState(false);
+  const [applyingInternet, setApplyingInternet] = useState(false);
+  const [savedInternet, setSavedInternet] = useState(initialBot?.loadout);
   const [egressMode, setEgressMode] = useState<EgressMode>("denylist");
   const [egressDomains, setEgressDomains] = useState<string[]>([]);
   const [domainDraft, setDomainDraft] = useState("");
@@ -1871,6 +1901,7 @@ export function BotCharacterSheetModal({
     setLocalError(null);
     setStatusNote(null);
     setLastPulseResult(null);
+    setSavedInternet(initialBot?.loadout);
     setPreviewExpanded(false);
     setActiveTab("identity");
 
@@ -2177,6 +2208,51 @@ export function BotCharacterSheetModal({
     setEgressDomains((prev) => prev.filter((d) => d !== dom));
   };
 
+  const summarizeTools = () => computeEffectiveSummary(
+    toolIds, skillIds, pluginIds, mcpIds, catalog.plugins, attributes,
+  );
+  // Don't publish unsaved site limits, tool changes or presets when a single
+  // switch is clicked. These stay together until the owner saves the form.
+  const canApplySwitch = () => Boolean(mode === "edit" && onApplyInternet && savedInternet &&
+    egressMode === savedInternet.egress_mode && !domainDraft.trim() &&
+    JSON.stringify([egressDomains, toolIds, pluginIds]) === JSON.stringify([
+      savedInternet.egress_domains, savedInternet.tool_ids, savedInternet.plugin_ids,
+    ]));
+  const changeInternet = async (enabled: boolean) => {
+    if (applyingInternet || submitting) return;
+    const effectiveSummary = summarizeTools();
+    const hasWebTool = catalog.tools.some(tool =>
+      tool.requires_internet && effectiveSummary.tools.has(tool.id));
+    const defaults = enabled && !hasWebTool
+      ? catalog.tools.filter(tool => ["web_search", "web_fetch"].includes(tool.id)).map(tool => tool.id)
+      : [];
+    const nextTools = [...toolIds, ...defaults];
+    if (!canApplySwitch() || !initialBot || !onApplyInternet) {
+      setInternetEnabled(enabled);
+      setToolIds(nextTools);
+      return;
+    }
+    setApplyingInternet(true);
+    setLocalError(null);
+    setStatusNote(null);
+    try {
+      const { loadout } = await onApplyInternet(initialBot.bot_id, {
+        internet_enabled: enabled,
+        ...(defaults.length ? { tool_ids: nextTools } : {}),
+      });
+      setSavedInternet(loadout);
+      setInternetEnabled(loadout.internet_enabled);
+      setToolIds([...loadout.tool_ids]);
+      setStatusNote(enabled
+        ? "Internet access saved. New messages use the saved tools and site rules."
+        : "Internet access is off for new requests in every room.");
+    } catch {
+      setLocalError("Couldn’t confirm internet access. Reopen settings to check the saved state.");
+    } finally {
+      setApplyingInternet(false);
+    }
+  };
+
   const handleToggleTool = (toolId: string, requiresInternet: boolean) => {
     const equipped = toolIds.includes(toolId);
     setToolIds((prev) => toggleItem(prev, toolId));
@@ -2277,9 +2353,9 @@ export function BotCharacterSheetModal({
       initialBot={initialBot}
       catalog={catalog}
       loadingInitial={loadingInitial}
-      submitting={submitting}
+      submitting={submitting || applyingInternet}
       visibleError={localError ?? error}
-      statusNote={statusNote}
+      statusNote={applyingInternet ? "Saving internet access…" : statusNote}
       activeTab={activeTab}
       previewExpanded={previewExpanded}
       onTogglePreview={() => setPreviewExpanded((current) => !current)}
@@ -2326,14 +2402,8 @@ export function BotCharacterSheetModal({
       newMcpReadOnly={newMcpReadOnly}
       newMcpAllowLoopback={newMcpAllowLoopback}
       catalogBusy={catalogBusy}
-      effectiveSummary={computeEffectiveSummary(
-        toolIds,
-        skillIds,
-        pluginIds,
-        mcpIds,
-        catalog.plugins,
-        attributes,
-      )}
+      effectiveSummary={summarizeTools()}
+      applySwitchImmediately={canApplySwitch()}
       hasPulseHandler={Boolean(onPulseHeartbeat)}
       hasDiscoverHandler={Boolean(onDiscoverMcp)}
       hasDeleteSkill={Boolean(onDeleteSkill)}
@@ -2349,7 +2419,7 @@ export function BotCharacterSheetModal({
       onAvatarCharacterChange={setAvatarCharacter}
       onAddToRoomChange={setAddToRoom}
       onAttributeChange={handleAttributeChange}
-      onInternetEnabledChange={setInternetEnabled}
+      onInternetEnabledChange={changeInternet}
       onEgressModeChange={setEgressMode}
       onDomainDraftChange={setDomainDraft}
       onAddDomain={handleAddDomain}

@@ -130,6 +130,31 @@ const MARA_DETAIL: BotLoadoutFullResponse = {
 };
 
 describe("BotCharacterSheetModal", () => {
+  it("applies internet access immediately, leaving unrelated edits and site changes for Save", async () => {
+    const loadout = { ...MARA_DETAIL.loadout, internet_enabled: false, tool_ids: ["deterministic_calculate"], plugin_ids: [] };
+    const apply = vi.fn().mockResolvedValue({
+      ...MARA_DETAIL, loadout: { ...loadout, internet_enabled: true, tool_ids: [...loadout.tool_ids, "web_search"] },
+    });
+    const save = vi.fn();
+    render(<BotCharacterSheetModal open mode="edit" roomTitle="Research" activeRoomId="rm_private"
+      defaultModelId="local-model" initialBot={{ ...MARA_DETAIL, loadout }} catalog={SAMPLE_CATALOG}
+      onClose={vi.fn()} onCreateBot={vi.fn()} onSaveBot={save} onApplyInternet={apply} />);
+    fireEvent.change(screen.getByTestId("sheet-bot-name"), { target: { value: "Draft name" } });
+    fireEvent.click(screen.getByTestId("sheet-tab-internet"));
+    fireEvent.click(screen.getByTestId("sheet-internet-toggle"));
+    await screen.findByText(/Internet access saved/);
+    expect(apply).toHaveBeenCalledWith("bot_mara", { internet_enabled: true, tool_ids: ["deterministic_calculate", "web_search"] });
+    fireEvent.click(screen.getByTestId("egress-mode-allowlist"));
+    expect(screen.getByText("No websites are allowed yet.")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("sheet-internet-toggle"));
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("sheet-save-button"));
+    expect(save).toHaveBeenCalledWith("bot_mara", expect.objectContaining({
+      display_name: "Draft name", internet_enabled: false, egress_mode: "allowlist",
+    }));
+  });
+
   it("loads Mara's internet, attributes, and system prompt in edit mode and saves updates", async () => {
     const onSaveBot = vi.fn().mockResolvedValue(undefined);
     render(

@@ -249,6 +249,7 @@
 .tq-rpg-prompt-textarea { min-height: 85px; }
 .tq-rpg-field-group, .tq-rpg-catalog-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
 .tq-rpg-field-group .tq-rpg-eyebrow, .tq-rpg-catalog-form > .tq-rpg-eyebrow { font-size: 18px; }
+.tq-rpg-web-tools { margin: 0; color: var(--nw-copy); overflow-wrap: anywhere; }
 .tq-rpg-toggle-banner, .tq-rpg-equip-card { display: flex; gap: 12px; align-items: flex-start; }
 .tq-rpg-equip-card { padding: 10px 0; }
 .tq-rpg-equip-card:last-child { padding-bottom: 0; }

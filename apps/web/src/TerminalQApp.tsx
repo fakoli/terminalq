@@ -1766,6 +1766,7 @@ function MultiRoomWorkspaceView({
         onClose={() => setCharacterSheetOpen(false)}
         onCreateBot={handleCreateCharacterBot}
         onSaveBot={handleSaveCharacterBot}
+        onApplyInternet={onSaveBotLoadout}
         onPulseHeartbeat={onPulseBotHeartbeat}
         onCreateSkill={onCreateSkill}
         onDeleteSkill={onDeleteSkill}
