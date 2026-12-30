@@ -57,13 +57,19 @@ const OPENAPI_TS_CLI = resolve(WEB_ROOT, "node_modules/openapi-typescript/bin/cl
 const EXPECTED_GOLDEN_FIXTURES = [
   "accounts.json",
   "approval-decision.json",
+  "bot-access-update.json",
+  "bot-catalog.json",
+  "bot-loadout.json",
   "bot-pause.json",
+  "catalog-deletion.json",
   "change-required.json",
   "events.stream.txt",
   "health.json",
+  "heartbeat-pulse.json",
   "invitation-inbox.json",
   "mandate-update.json",
   "market-history.json",
+  "mcp-discovery.json",
   "memories.json",
   "message-create.json",
   "message-preview.json",
@@ -106,13 +112,6 @@ const EXIT_SUPPRESSION_PATTERN =
 
 const YAML_BLOCK_SCALAR_HEADER = /^[|>](?:[+-][1-9]?|[1-9][+-]?)?$/u;
 
-type ExactKeys<Actual extends PropertyKey, Expected extends PropertyKey> =
-  Exclude<Actual, Expected> extends never
-    ? Exclude<Expected, Actual> extends never
-      ? true
-      : never
-    : never;
-
 type AssertTrue<Value extends true> = Value;
 
 type ExactType<Actual, Expected> =
@@ -123,6 +122,13 @@ type ExpectedOperationIds =
   | "diagnosticsGet"
   | "modeGet"
   | "sessionBootstrap"
+  | "sessionLogin"
+  | "sessionLogout"
+  | "sessionChangePassword"
+  | "accountsList"
+  | "accountCreate"
+  | "accountUpdate"
+  | "invitationInbox"
   | "sessionCurrent"
   | "marketHistory"
   | "roomListEvents"
@@ -204,6 +210,21 @@ type ExpectedOperationIds =
   | "roomPrivacyPolicyUpdate"
   | "portfolioImportCreate"
   | "portfolioImportLatestGet"
+  | "catalogGet"
+  | "catalogSkillCreate"
+  | "catalogSkillUpdate"
+  | "catalogSkillDelete"
+  | "catalogPluginCreate"
+  | "catalogPluginUpdate"
+  | "catalogPluginDelete"
+  | "catalogMcpCreate"
+  | "catalogMcpUpdate"
+  | "catalogMcpDelete"
+  | "catalogMcpDiscover"
+  | "botLoadoutsList"
+  | "botLoadoutGet"
+  | "botLoadoutUpdate"
+  | "botHeartbeatPulse"
   | "liveProvidersStatusGet";
 
 type ExpectedApiPaths =
@@ -211,6 +232,12 @@ type ExpectedApiPaths =
   | "/api/v1/diagnostics"
   | "/api/v1/mode"
   | "/api/v1/session/bootstrap"
+  | "/api/v1/session/login"
+  | "/api/v1/session/logout"
+  | "/api/v1/session/password"
+  | "/api/v1/accounts"
+  | "/api/v1/accounts/{principal_id}"
+  | "/api/v1/invitations"
   | "/api/v1/session"
   | "/api/v1/room-list/events"
   | "/api/v1/rooms"
@@ -271,11 +298,22 @@ type ExpectedApiPaths =
   | "/api/v1/portfolio/imports"
   | "/api/v1/portfolio/imports/latest"
   | "/api/v1/market/history"
+  | "/api/v1/catalog"
+  | "/api/v1/catalog/skills"
+  | "/api/v1/catalog/skills/{id}"
+  | "/api/v1/catalog/plugins"
+  | "/api/v1/catalog/plugins/{id}"
+  | "/api/v1/catalog/mcps"
+  | "/api/v1/catalog/mcps/{id}"
+  | "/api/v1/catalog/mcps/{id}/discover"
+  | "/api/v1/bot-loadouts"
+  | "/api/v1/bots/{bot_id}/loadout"
+  | "/api/v1/bots/{bot_id}/heartbeat/pulse"
   | "/api/v1/live/providers/status";
 
 type _ContractTypeAssertions = [
-  AssertTrue<ExactKeys<keyof operations, ExpectedOperationIds>>,
-  AssertTrue<ExactKeys<keyof paths, ExpectedApiPaths>>,
+  AssertTrue<ExactType<keyof operations, ExpectedOperationIds>>,
+  AssertTrue<ExactType<keyof paths, ExpectedApiPaths>>,
   AssertTrue<ExactType<Health, components["schemas"]["Health"]>>,
   AssertTrue<ExactType<Session, components["schemas"]["Session"]>>,
   AssertTrue<ExactType<RoomSnapshot, components["schemas"]["RoomSnapshot"]>>,
@@ -288,10 +326,10 @@ type _ContractTypeAssertions = [
   AssertTrue<ExactType<Artifact, components["schemas"]["Artifact"]>>,
   AssertTrue<ExactType<RoomProfile, components["schemas"]["RoomSummary"]["profile"]>>,
   AssertTrue<ExactType<RoomRole, components["schemas"]["RoomSummary"]["role"]>>,
-  AssertTrue<ExactKeys<keyof RoomSummary, keyof components["schemas"]["RoomSummary"]>>,
-  AssertTrue<ExactKeys<keyof RoomList, keyof components["schemas"]["RoomList"]>>,
+  AssertTrue<ExactType<keyof RoomSummary, keyof components["schemas"]["RoomSummary"]>>,
+  AssertTrue<ExactType<keyof RoomList, keyof components["schemas"]["RoomList"]>>,
   AssertTrue<
-    ExactKeys<
+    ExactType<
       keyof components["schemas"]["ServiceUpdateRequest"],
       | "expected_revision"
       | "account_label"
@@ -305,7 +343,7 @@ type _ContractTypeAssertions = [
     >
   >,
   AssertTrue<
-    ExactKeys<
+    ExactType<
       keyof components["schemas"]["MemoryUpdateRequest"],
       | "expected_revision"
       | "excluded_from_recall"
@@ -319,7 +357,7 @@ type _ContractTypeAssertions = [
     >
   >,
   AssertTrue<
-    ExactKeys<
+    ExactType<
       keyof components["schemas"]["PortfolioImportRequest"],
       | "source_format"
       | "account_label"
@@ -336,7 +374,7 @@ type _ContractTypeAssertions = [
     >
   >,
   AssertTrue<
-    ExactKeys<
+    ExactType<
       keyof components["schemas"]["ProviderHealthSummary"],
       | "provider_id"
       | "provider_kind"
