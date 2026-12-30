@@ -1,0 +1,9 @@
+{
+  "bot_id": "bot_atlas",
+  "room_id": "room_research",
+  "actionable": false,
+  "posted": false,
+  "outcome": "noop: No updates.",
+  "message_id": null,
+  "checked_at": "2026-01-15T14:30:00Z"
+}

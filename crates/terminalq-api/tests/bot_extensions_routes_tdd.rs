@@ -147,6 +147,67 @@ async fn private_market_history_rejects_unauthenticated_and_synthetic_requests()
 }
 
 #[tokio::test]
+async fn bot_settings_reject_invalid_bodies_with_no_store_problems() {
+    let harness = boot_app("strict-input").await;
+    for (media_type, body) in [
+        ("text/plain", "{}"),
+        ("application/json", "[]"),
+        (
+            "application/json",
+            r#"{"internet_enabled":true,"internet_enabled":false}"#,
+        ),
+        (
+            "application/json",
+            r#"{"heartbeat":{"enabled":false,"interval_seconds":120,"prompt":"","post":true}}"#,
+        ),
+        ("application/json", r#"{"extra":true}"#),
+    ] {
+        let request = Request::put("/api/v1/bots/bot_mara/loadout")
+            .header(HOST, LOOPBACK_HOST)
+            .header(ORIGIN, LOOPBACK_ORIGIN)
+            .header(COOKIE, &harness.cookie)
+            .header(CONTENT_TYPE, media_type)
+            .body(Body::from(body))
+            .unwrap();
+        let response = harness.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/problem+json");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let problem: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(problem["status"], 400);
+        assert!(problem["errors"].is_array());
+    }
+}
+
+#[test]
+fn extension_examples_round_trip_through_the_wire_types() {
+    use terminalq_api::bot_extensions_store::{BotLoadoutRecord, ExtensionsCatalogSnapshot};
+    use terminalq_api::bot_heartbeat::HeartbeatPulseResult;
+    use terminalq_api::mcp_bridge::McpToolInfo;
+
+    fn round_trip<T: serde::de::DeserializeOwned + serde::Serialize>(example: &Value) {
+        let record = serde_json::from_value::<T>(example.clone()).expect("decode example");
+        assert_eq!(serde_json::to_value(record).unwrap(), *example);
+    }
+    let example = |body: &str| serde_json::from_str::<Value>(body).expect("example JSON");
+    round_trip::<ExtensionsCatalogSnapshot>(&example(include_str!(
+        "../../../contracts/examples/bot-catalog.json"
+    )));
+    round_trip::<BotLoadoutRecord>(
+        &example(include_str!("../../../contracts/examples/bot-loadout.json"))["loadout"],
+    );
+    round_trip::<HeartbeatPulseResult>(&example(include_str!(
+        "../../../contracts/examples/heartbeat-pulse.json"
+    )));
+    round_trip::<Vec<McpToolInfo>>(
+        &example(include_str!(
+            "../../../contracts/examples/mcp-discovery.json"
+        ))["tools"],
+    );
+}
+
+#[tokio::test]
 async fn catalog_and_loadouts_require_auth_and_seed_starter_defaults() {
     let harness = boot_app("auth-and-seed").await;
 
@@ -369,6 +430,29 @@ async fn catalog_crud_and_bot_loadout_updates_persist_and_version_bot() {
         "editing instructions/name must publish a new immutable bot version"
     );
 
+    let access: Value = serde_json::from_str(include_str!(
+        "../../../contracts/examples/bot-access-update.json"
+    ))
+    .unwrap();
+    let (status, _, restricted) = send_json(
+        &harness.app,
+        Some(&harness.cookie),
+        Method::PUT,
+        &format!("/api/v1/bots/{bot_id}/loadout"),
+        Some(access.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        restricted["loadout"]["internet_enabled"],
+        access["internet_enabled"]
+    );
+    assert_eq!(restricted["loadout"]["tool_ids"], access["tool_ids"]);
+    assert_eq!(
+        restricted["loadout"]["attributes"],
+        after["loadout"]["attributes"]
+    );
+
     // Manual heartbeat pulse fails closed with 403 in synthetic mode (no live LLM endpoint).
     let (status, _, _) = send_json(
         &harness.app,
@@ -390,7 +474,12 @@ async fn catalog_crud_and_bot_loadout_updates_persist_and_version_bot() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(deleted["deleted"], json!(true));
+    let mut expected: Value = serde_json::from_str(include_str!(
+        "../../../contracts/examples/catalog-deletion.json"
+    ))
+    .unwrap();
+    expected["id"] = json!(skill_id);
+    assert_eq!(deleted, expected);
 }
 
 #[tokio::test]

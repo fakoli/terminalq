@@ -17,9 +17,9 @@ A v1 candidate passes `./scripts/check-contract-compat` and records each backwar
 
 | Category | Allowed additive change in v1 | Constraints |
 | --- | --- | --- |
-| `operation` | New path or HTTP method under `/api/v1/*` | Unique `operationId`, `security: [{cookieAuth: []}]`, `Cache-Control: no-store`, required `401`/`403`/`500`/`503` RFC 9457 Problem responses, closed schemas (`additionalProperties: false`), no `Set-Cookie`, no redirects or `default` response, no credential-like fields. |
+| `operation` | New path or HTTP method under `/api/v1/*` | Except for the bounded PRD 11 operations in §3.3, require a unique `operationId`, `security: [{cookieAuth: []}]`, `Cache-Control: no-store`, required `401`/`403`/`500`/`503` RFC 9457 Problem responses, closed schemas (`additionalProperties: false`), no `Set-Cookie`, no redirects or `default` response, no credential-like fields. |
 | `schema` | New optional property on an existing schema (or nested object/array item) | Must not be added to `required`, must not alter locked security/error schemas (`Problem`, `ProblemFieldError`, `BootstrapRequest`, `Principal`, `Session`), must set `additionalProperties: false` for object schemas, and must not expose credential-like names. |
-| `schema` | New component schema under `components.schemas` | Valid JSON Schema 2020-12, closed objects, no credential-like fields. |
+| `schema` | New component schema under `components.schemas` | Valid JSON Schema 2020-12, closed objects, no credential-like fields beyond the fixed inputs in §3.3. |
 | `parameter` | New optional query or header parameter on an existing operation, or new `components.parameters` entry | Must have `required: false`, non-credential name, and must not use `in: cookie` or `in: path`. |
 | `header` | New optional response header on an existing response, or new `components.headers` / `components.responses` entry | Must have `required: false`, must not be `Set-Cookie`, and must not use a credential-like name. |
 | `content` | New negotiated media type on an existing request body or 2xx response, or new `components.requestBodies` entry | Must keep every baseline media type intact; forbidden on 4xx/5xx RFC 9457 Problem responses and on responses whose `Content-Type` header is fixed by `const` (such as `text/event-stream`). |
@@ -50,10 +50,10 @@ Any change in the four classes below is rejected with exit code `1` and `require
 ### 3.3 Authorization & Security Changes (`authorization`)
 
 * Changing any baseline operation's `security` declaration (for example, dropping `cookieAuth`, adding an anonymous `{}` or bearer alternative, or changing public/protected classification).
-* Adding a new unauthenticated v1 operation (`security: []` outside `healthGet` and `sessionBootstrap`), adding a second `securitySchemes` entry, or adding a weakening top-level `security` override.
+* Adding a new unauthenticated v1 operation (`security: []` outside `healthGet`, `sessionBootstrap` and the enrolled workspace’s `sessionLogin`), adding a second `securitySchemes` entry, or adding a weakening top-level `security` override.
 * Changing `cookieAuth` (`type`, `in`, `name`, or weakening `HttpOnly`, `SameSite=Strict`, `Path=/api/v1` semantics).
-* Changing `sessionBootstrap` `Set-Cookie` semantics, or declaring `Set-Cookie` on any other operation or shared component.
-* Declaring `in: cookie` parameters, or exposing credential-like fields, headers, or parameters anywhere outside `BootstrapRequest.secret`.
+* Changing the session cookie contract. Only `200` responses for `sessionBootstrap` and completed `sessionLogin` can issue it. `sessionLogout` and `sessionChangePassword` expire it. The header is forbidden on every other response and shared component.
+* Declaring `in: cookie` parameters or exposing credentials. The only permitted inputs are `BootstrapRequest.secret`, the password and replacement password in `sessionLogin` and `sessionChangePassword`, and the temporary password in `accountCreate` and `accountUpdate`. `PASSWORD_INPUTS` in `validate.py` restricts each write-only field to its own request schema. Responses have no field exceptions.
 * Modifying `events.yaml` `auth` (`scheme`, `cookie`, `scope`, `authorized_only`) or `reset.authorization_change_rule`.
 
 ### 3.4 Behavioral Changes (`behavioral`)

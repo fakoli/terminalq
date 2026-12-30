@@ -9,7 +9,9 @@ use std::collections::BTreeSet;
 use std::time::SystemTime;
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::Request;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -39,6 +41,7 @@ use crate::mcp_bridge::{McpTransport, discover_mcp_tools, validate_stdio_executa
 use crate::policy_guard::{
     AllowedOrigin, apply_no_store_headers, validate_request_host_and_origin,
 };
+use crate::routes::{Input, is_application_json};
 
 #[derive(Clone)]
 pub struct BotExtensionsRoutesState {
@@ -228,6 +231,7 @@ async fn get_catalog(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpsertSkillRequest {
     id: Option<String>,
     name: String,
@@ -252,7 +256,7 @@ const fn default_true() -> bool {
 async fn create_skill(
     State(state): State<BotExtensionsRoutesState>,
     headers: HeaderMap,
-    axum::Json(req): axum::Json<UpsertSkillRequest>,
+    Input(req): Input<UpsertSkillRequest>,
 ) -> Response {
     if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog/skills") {
         return resp;
@@ -296,7 +300,7 @@ async fn update_skill(
     State(state): State<BotExtensionsRoutesState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    axum::Json(req): axum::Json<UpsertSkillRequest>,
+    Input(req): Input<UpsertSkillRequest>,
 ) -> Response {
     if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog/skills") {
         return resp;
@@ -362,6 +366,7 @@ async fn delete_skill(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpsertPluginRequest {
     id: Option<String>,
     name: String,
@@ -383,7 +388,7 @@ struct UpsertPluginRequest {
 async fn create_plugin(
     State(state): State<BotExtensionsRoutesState>,
     headers: HeaderMap,
-    axum::Json(req): axum::Json<UpsertPluginRequest>,
+    Input(req): Input<UpsertPluginRequest>,
 ) -> Response {
     if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog/plugins") {
         return resp;
@@ -423,7 +428,7 @@ async fn update_plugin(
     State(state): State<BotExtensionsRoutesState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    axum::Json(req): axum::Json<UpsertPluginRequest>,
+    Input(req): Input<UpsertPluginRequest>,
 ) -> Response {
     if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog/plugins") {
         return resp;
@@ -477,6 +482,7 @@ async fn delete_plugin(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpsertMcpRequest {
     id: Option<String>,
     name: String,
@@ -511,7 +517,7 @@ const fn default_mcp_timeout() -> u64 {
 async fn create_mcp(
     State(state): State<BotExtensionsRoutesState>,
     headers: HeaderMap,
-    axum::Json(req): axum::Json<UpsertMcpRequest>,
+    Input(req): Input<UpsertMcpRequest>,
 ) -> Response {
     if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog/mcps") {
         return resp;
@@ -565,7 +571,7 @@ async fn update_mcp(
     State(state): State<BotExtensionsRoutesState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    axum::Json(req): axum::Json<UpsertMcpRequest>,
+    Input(req): Input<UpsertMcpRequest>,
 ) -> Response {
     if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog/mcps") {
         return resp;
@@ -774,6 +780,7 @@ async fn get_bot_loadout(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PutBotLoadoutRequest {
     display_name: Option<String>,
     role: Option<String>,
@@ -792,6 +799,7 @@ struct PutBotLoadoutRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HeartbeatUpdatePatch {
     enabled: bool,
     interval_seconds: u64,
@@ -805,7 +813,7 @@ async fn put_bot_loadout(
     State(state): State<BotExtensionsRoutesState>,
     headers: HeaderMap,
     Path(bot_id_raw): Path<String>,
-    axum::Json(req): axum::Json<PutBotLoadoutRequest>,
+    Input(req): Input<PutBotLoadoutRequest>,
 ) -> Response {
     let session = match require_session(&state.auth, &headers, "/api/v1/bots/loadout") {
         Ok(s) => s,
@@ -1024,7 +1032,7 @@ async fn pulse_heartbeat(
     State(state): State<BotExtensionsRoutesState>,
     headers: HeaderMap,
     Path(bot_id): Path<String>,
-    body: Option<axum::Json<PulseHeartbeatRequest>>,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/bots/heartbeat/pulse") {
         return resp;
@@ -1035,7 +1043,17 @@ async fn pulse_heartbeat(
     if state.mode == Mode::Synthetic {
         return forbidden("/api/v1/bots/heartbeat/pulse");
     }
-    let room_id = body.and_then(|b| b.0.room_id);
+    let room_id = match body {
+        Ok(bytes) if bytes.is_empty() => None,
+        other => match Input::<PulseHeartbeatRequest>::parse(
+            "/api/v1/bots/heartbeat/pulse",
+            is_application_json(&headers),
+            other,
+        ) {
+            Ok(Input(request)) => request.room_id,
+            Err(response) => return response,
+        },
+    };
     match execute_bot_heartbeat_pulse(
         &state.pool,
         &state.extensions,

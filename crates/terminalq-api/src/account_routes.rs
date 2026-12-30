@@ -4,20 +4,19 @@ use crate::auth::{AuthState, Session};
 use crate::errors::{ProblemDetails, safe_known_instance};
 use crate::member_access::member_route_allowed;
 use crate::routes::{
-    self, authenticated_session, json_response, requires_secure_cookie, session_success,
+    self, Input, authenticated_session, json_response, requires_secure_cookie, session_success,
 };
-use axum::body::Bytes;
-use axum::extract::{FromRequest, Path, Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::routing::{get, patch, post};
 use axum::{Extension, Router};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use std::sync::Arc;
 
+const ACCOUNT_BODY_LIMIT: usize = 4096;
 const LOGIN: &str = "/api/v1/session/login";
 const ACCOUNTS: &str = "/api/v1/accounts";
 
@@ -82,34 +81,6 @@ pub(crate) async fn authorize(
     next.run(request).await
 }
 
-struct Input<T>(T);
-
-impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Input<T> {
-    type Rejection = Response;
-    async fn from_request(request: Request, state: &S) -> Result<Self, Response> {
-        let instance = safe_known_instance(request.uri().path());
-        let invalid = || {
-            routes::validation(
-                instance,
-                "$body",
-                "invalid_json",
-                "Check the form and try again.",
-            )
-        };
-        if !routes::is_application_json(request.headers()) {
-            return Err(invalid());
-        }
-        let bytes = routes::extract_strict_json_bytes(
-            instance,
-            Bytes::from_request(request, state).await,
-            4096,
-        )?;
-        serde_json::from_slice(&bytes)
-            .map(Input)
-            .map_err(|_| invalid())
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Login {
@@ -152,7 +123,11 @@ struct Update {
 
 type Reply = Result<Response, ProblemDetails>;
 
-async fn login(State(api): State<Api>, headers: HeaderMap, Input(data): Input<Login>) -> Reply {
+async fn login(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Input(data): Input<Login, ACCOUNT_BODY_LIMIT>,
+) -> Reply {
     if authenticated_session(&api.auth, &headers).is_some() {
         return Ok(routes::forbidden("forbidden", LOGIN));
     }
@@ -193,7 +168,7 @@ async fn change_password(
     State(api): State<Api>,
     Extension(session): Extension<Session>,
     headers: HeaderMap,
-    Input(data): Input<PasswordChange>,
+    Input(data): Input<PasswordChange, ACCOUNT_BODY_LIMIT>,
 ) -> Reply {
     api.accounts
         .change_password(&api.auth, &session, data.password, data.new_password)
@@ -208,7 +183,10 @@ async fn list_accounts(State(api): State<Api>) -> Reply {
     ))
 }
 
-async fn create_account(State(api): State<Api>, Input(data): Input<Create>) -> Reply {
+async fn create_account(
+    State(api): State<Api>,
+    Input(data): Input<Create, ACCOUNT_BODY_LIMIT>,
+) -> Reply {
     let account = api
         .accounts
         .create(&data.username, &data.display_name, data.password)
@@ -219,7 +197,7 @@ async fn create_account(State(api): State<Api>, Input(data): Input<Create>) -> R
 async fn update_account(
     State(api): State<Api>,
     path: Result<Path<String>, axum::extract::rejection::PathRejection>,
-    Input(data): Input<Update>,
+    Input(data): Input<Update, ACCOUNT_BODY_LIMIT>,
 ) -> Reply {
     let Path(id) = path.map_err(|_| {
         ProblemDetails::validation_field(

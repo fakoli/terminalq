@@ -505,6 +505,25 @@ class RepositoryTraceabilityTests(unittest.TestCase):
             if isinstance(scenario, dict) and scenario.get("scenario_id") == scenario_id
         )
 
+    def test_matrix_lists_each_http_operation_and_event_once(self) -> None:
+        spec = yaml.safe_load((CONTRACTS_DIR / "openapi.yaml").read_text(encoding="utf-8"))
+        events = yaml.safe_load((CONTRACTS_DIR / "events.yaml").read_text(encoding="utf-8"))
+        rows = (CONTRACTS_DIR / "contract-matrix.md").read_text(encoding="utf-8").splitlines()
+        operations = [
+            f"`{operation['operationId']}` (`{method.upper()} {path}`)"
+            for path, item in spec["paths"].items()
+            for method, operation in item.items()
+            if isinstance(operation, dict) and "operationId" in operation
+        ]
+        frames = [event["name"] for event in events["events"]]
+        frames.extend(("heartbeat", "reset", events["room_list_notifications"]["event"]))
+        self.assertCountEqual(
+            operations, [row.split("|")[2].strip() for row in rows if row.startswith("| OpenAPI operation |")]
+        )
+        self.assertCountEqual(
+            frames, [row.split("|")[2].strip(" `") for row in rows if row.startswith("| SSE ")]
+        )
+
     def test_t518_contract_validation_scenario(self) -> None:
         scenario = self._t518_scenario("t518-contract-validation")
         self.assertEqual(["T518:1", "T518:3"], scenario["acceptance_criteria"])

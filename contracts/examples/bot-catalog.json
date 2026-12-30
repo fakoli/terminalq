@@ -1,0 +1,67 @@
+{
+  "tools": [
+    {
+      "id": "market_history",
+      "name": "Price history",
+      "category": "market",
+      "summary": "Compare dated daily closes.",
+      "requires_internet": true,
+      "builtin": true
+    }
+  ],
+  "skills": [
+    {
+      "id": "skill_comparison",
+      "name": "Compare the closes",
+      "category": "custom",
+      "summary": "Keep dates with prices.",
+      "prompt_markdown": "Include both dates, currency and source.",
+      "tags": [
+        "prices"
+      ],
+      "builtin": false,
+      "enabled": true,
+      "created_at": "2026-01-15T14:30:00Z",
+      "updated_at": "2026-01-15T14:30:00Z"
+    }
+  ],
+  "plugins": [
+    {
+      "id": "plugin_price_notes",
+      "name": "Price notes",
+      "category": "custom",
+      "summary": "Check the closing price and its source.",
+      "tool_ids": [
+        "market_history"
+      ],
+      "skill_ids": [
+        "skill_comparison"
+      ],
+      "mcp_ids": [],
+      "default_domains": [],
+      "builtin": false,
+      "enabled": true,
+      "created_at": "2026-01-15T14:30:00Z",
+      "updated_at": "2026-01-15T14:30:00Z"
+    }
+  ],
+  "mcps": [
+    {
+      "id": "mcp_research",
+      "name": "Research example",
+      "category": "mcp",
+      "summary": "Disabled example.",
+      "transport": "http",
+      "endpoint_or_command": "https://example.test/mcp",
+      "args": [],
+      "allowed_tools": [],
+      "read_only": true,
+      "allow_loopback": false,
+      "timeout_ms": 10000,
+      "builtin": false,
+      "enabled": false,
+      "created_at": "2026-01-15T14:30:00Z",
+      "updated_at": "2026-01-15T14:30:00Z"
+    }
+  ]
+}

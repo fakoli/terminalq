@@ -8,7 +8,7 @@ use crate::errors::{
 use crate::policy_guard::{AllowedOrigin, validate_request_host_and_origin};
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, PathRejection};
-use axum::extract::{Path, Request, State};
+use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_TYPE, COOKIE, ORIGIN, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
 };
@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, SecondsFormat, Utc};
-use serde::de::{MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 use std::fmt;
@@ -38,6 +38,49 @@ const SECURE_COOKIE_SUFFIX: &str = "; HttpOnly; Secure; SameSite=Strict; Path=/a
 
 /// Default maximum HTTP JSON request body size enforced across standard `/api/v1` endpoints.
 pub(crate) const DEFAULT_JSON_BODY_LIMIT_BYTES: usize = 64 * 1024;
+
+/// Strict JSON bodies use the same duplicate-key, size and Problem policy.
+pub(crate) struct Input<T, const LIMIT: usize = DEFAULT_JSON_BODY_LIMIT_BYTES>(pub T);
+
+impl<T: DeserializeOwned, const LIMIT: usize> Input<T, LIMIT> {
+    pub(crate) fn parse(
+        instance: &str,
+        json_content: bool,
+        body: Result<Bytes, BytesRejection>,
+    ) -> Result<Self, Response> {
+        let invalid = || {
+            validation(
+                instance,
+                "$body",
+                "invalid_json",
+                "Check the form and try again.",
+            )
+        };
+        if !json_content {
+            return Err(invalid());
+        }
+        let bytes = extract_strict_json_bytes(instance, body, LIMIT)?;
+        if !bytes.trim_ascii_start().starts_with(b"{") {
+            return Err(invalid());
+        }
+        serde_json::from_slice(&bytes)
+            .map(Input)
+            .map_err(|_| invalid())
+    }
+}
+
+impl<T: DeserializeOwned, S: Send + Sync, const LIMIT: usize> FromRequest<S> for Input<T, LIMIT> {
+    type Rejection = Response;
+    async fn from_request(request: Request, state: &S) -> Result<Self, Response> {
+        let instance = safe_known_instance(request.uri().path());
+        let json_content = is_application_json(request.headers());
+        Self::parse(
+            instance,
+            json_content,
+            Bytes::from_request(request, state).await,
+        )
+    }
+}
 
 #[derive(Clone)]
 struct RouteState {

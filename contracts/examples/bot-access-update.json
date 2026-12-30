@@ -1,0 +1,6 @@
+{
+  "internet_enabled": false,
+  "tool_ids": [
+    "deterministic_calculate"
+  ]
+}
