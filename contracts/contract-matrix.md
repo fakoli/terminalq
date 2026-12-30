@@ -51,6 +51,8 @@ Only response fixtures are stored. Tests create credential inputs in memory.
 | Directory, identity, uniqueness and owner guards | R002 | `python3 crates/terminalq-api/tests/account_directory.py` |
 | Member route policy | R003 | `sh scripts/check-member-access` |
 | Local setup, sessions, owner actions, member consent, restricted history, posting and revocation | R001–R004 | `./scripts/test-e2e e2e/native-accounts.spec.ts` |
+| User-verified passkeys, cancellation, origin checks, restart and removal | R005 | `cargo test --locked -p terminalq-api --lib accounts::passkeys`, `./scripts/test-e2e e2e/native-accounts.spec.ts` |
+| Single-use setup and recovery, verification, invitation reminders and the offline Resend request | R006 | `cargo test --locked -p terminalq-api --lib accounts::mail`, `./scripts/test-e2e --account-email` |
 | Existing unenrolled launcher | R004 | `./scripts/test-e2e e2e/synthetic-journeys.spec.ts` |
 
 ## Contract Operation and Event Coverage Index
@@ -71,6 +73,24 @@ Schema-only rows identify operations without a dedicated golden response.
 | OpenAPI operation | `modeGet` (`GET /api/v1/mode`) | `contracts/examples/mode-status.json` (`ModeStatus`, authenticated) |
 | OpenAPI operation | `sessionBootstrap` (`POST /api/v1/session/bootstrap`) | `contracts/examples/session.json` |
 | OpenAPI operation | `sessionLogin` (`POST /api/v1/session/login`) | `contracts/examples/session.json`, `contracts/examples/change-required.json` |
+| OpenAPI operation | `sessionOptions` (`GET /api/v1/session/options`) | `contracts/examples/sign-in-options.json` |
+| OpenAPI operation | `sessionPasskeyStart` (`POST /api/v1/session/passkey/start`) | Schema-validated `PasskeyChallenge` in the native browser passkey test |
+| OpenAPI operation | `sessionPasskeyFinish` (`POST /api/v1/session/passkey/finish`) | `contracts/examples/session.json` |
+| OpenAPI operation | `sessionRecoveryRequest` (`POST /api/v1/session/recovery/request`) | `contracts/examples/account-action.json` |
+| OpenAPI operation | `sessionRecoveryComplete` (`POST /api/v1/session/recovery/complete`) | `contracts/examples/account-action.json` |
+| OpenAPI operation | `sessionSecurity` (`GET /api/v1/session/security`) | `contracts/examples/account-security.json` |
+| OpenAPI operation | `passkeyRegister` (`POST /api/v1/session/passkeys/register`) | Schema-validated `PasskeyCreation` in the native browser passkey test |
+| OpenAPI operation | `passkeyConfirm` (`POST /api/v1/session/passkeys/confirm`) | `contracts/examples/account-action.json` |
+| OpenAPI operation | `passkeyRemove` (`POST /api/v1/session/passkeys/remove`) | `contracts/examples/account-action.json` |
+| OpenAPI operation | `elevationStart` (`POST /api/v1/session/elevation/start`) | `contracts/examples/mail-delivery.json` |
+| OpenAPI operation | `emailStart` (`POST /api/v1/session/email/start`) | `contracts/examples/mail-delivery.json` |
+| OpenAPI operation | `elevationConfirm` (`POST /api/v1/session/elevation/confirm`) | `contracts/examples/account-action.json` |
+| OpenAPI operation | `emailConfirm` (`POST /api/v1/session/email/confirm`) | `contracts/examples/account-action.json` |
+| OpenAPI operation | `emailRemove` (`POST /api/v1/session/email/remove`) | `contracts/examples/account-action.json` |
+| OpenAPI operation | `accountMail` (`GET /api/v1/accounts/mail`) | `contracts/examples/account-mail.json` |
+| OpenAPI operation | `accountInvite` (`POST /api/v1/accounts/invite`) | `contracts/examples/mail-delivery.json` |
+| OpenAPI operation | `accountResend` (`POST /api/v1/accounts/resend`) | `contracts/examples/mail-delivery.json` |
+| OpenAPI operation | `invitationEmail` (`POST /api/v1/invitations/email`) | `contracts/examples/mail-delivery.json` |
 | OpenAPI operation | `sessionLogout` (`POST /api/v1/session/logout`) | `contracts/examples/signed-out.json` |
 | OpenAPI operation | `sessionChangePassword` (`POST /api/v1/session/password`) | `contracts/examples/signed-out.json` |
 | OpenAPI operation | `accountsList` (`GET /api/v1/accounts`) | `contracts/examples/accounts.json` |

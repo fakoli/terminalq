@@ -34,6 +34,17 @@ live runtime's loopback chat requests (including planning and scheduled
 checks). It is separate from the release smoke adapter. Do not include the
 file, its path, or header values in any verification artifact.
 
+Optional [Resend account email](account-access.md#configure-resend) is a
+separate live service for enrolled workspaces. Synthetic mode ignores its
+settings. The local email journey runs against a test-only in-memory inbox
+and builds the provider request without sending it. Health, startup,
+diagnostics and a successful local test do not prove delivery. Before a
+live send, obtain approval for the sending domain, recipient, message type,
+data and cost. Keep addresses, codes, authorization headers and provider
+responses out of evidence. Record provider acceptance and confirmed receipt
+separately. Physical passkey verification and the public HTTPS origin also
+require separate checks.
+
 Runtime health, diagnostics, and CLI lifecycle boundaries remain distinct from
 live-verification authorization:
 

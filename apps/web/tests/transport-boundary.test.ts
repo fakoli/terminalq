@@ -29,6 +29,9 @@ const SAFE_END_TO_END_EXTERNAL_MODULES = [
   "node:child_process",
   "node:fs",
   "node:path",
+  // Read the Rust fixture’s private stdin pipe and cancel its bounded wait.
+  "node:readline",
+  "node:timers/promises",
 ] as const;
 const SAFE_VITE_CONFIG_EXTERNAL_MODULES = ["vite", "@vitejs/plugin-react"] as const;
 const SAFE_TEST_EXTERNAL_MODULES = [

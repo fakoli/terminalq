@@ -4,6 +4,7 @@ import {
 } from "./client";
 import { parseMarketHistory, type ChartRequest } from "./marketHistory";
 import { createRoomsApiClient } from "./rooms";
+import { accountAccessApi } from "./accountAccess";
 import type { components } from "./schema";
 import { parseNightWireSession, parseNightWireSessionText, parseStrictJsonPayload, readBoundedResponseText } from "../nightwire/api";
 
@@ -75,6 +76,7 @@ export function createAccountApi(sessionId?: string) {
   }
 
   return {
+    ...accountAccessApi(send),
     rooms: createRoomsApiClient({ fetchImplementation: request }),
     request,
     async marketHistory(query: ChartRequest, signal: AbortSignal) {

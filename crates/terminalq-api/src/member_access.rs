@@ -20,6 +20,10 @@ pub(crate) fn member_route_allowed(method: &str, path: &str) -> bool {
     let segments: Vec<_> = route.split('/').take(5).collect();
     match (method, segments.as_slice()) {
         ("GET", ["session" | "rooms" | "invitations"])
+        | ("GET", ["session", "security"])
+        | ("POST", ["session", "passkeys", "register" | "confirm" | "remove"])
+        | ("POST", ["session", "email", "start" | "confirm" | "remove"])
+        | ("POST", ["session", "elevation", "start" | "confirm"])
         | ("POST", ["session", "logout" | "password"]) => true,
         ("GET", ["invitations", id]) | ("POST", ["invitations", id, "accept"]) => {
             safe_id("inv_", id)
@@ -47,6 +51,7 @@ mod tests {
     fn allows_member_get_patterns() {
         for path in [
             "/api/v1/session",
+            "/api/v1/session/security",
             "/api/v1/invitations",
             "/api/v1/invitations/inv_a1",
             "/api/v1/rooms",
@@ -63,6 +68,14 @@ mod tests {
         for path in [
             "/api/v1/session/logout",
             "/api/v1/session/password",
+            "/api/v1/session/passkeys/register",
+            "/api/v1/session/passkeys/confirm",
+            "/api/v1/session/passkeys/remove",
+            "/api/v1/session/email/start",
+            "/api/v1/session/email/confirm",
+            "/api/v1/session/email/remove",
+            "/api/v1/session/elevation/start",
+            "/api/v1/session/elevation/confirm",
             "/api/v1/invitations/inv_a1/accept",
             "/api/v1/rooms/room_a1/messages",
             "/api/v1/rooms/room_a1/messages/preview",
@@ -150,6 +163,14 @@ mod tests {
             "/api/v1/rooms?x=1",
             "/api/v1/admin",
             "/api/v1/admin/accounts",
+            "/api/v1/accounts/mail",
+            "/api/v1/accounts/invite",
+            "/api/v1/accounts/resend",
+            "/api/v1/invitations/email",
+            "/api/v1/session/recovery/request",
+            "/api/v1/session/recovery/complete",
+            "/api/v1/session/passkey/start",
+            "/api/v1/session/passkey/finish",
             "/api/v1/snapshots",
             "/api/v1/rooms/room_a/snapshots",
             "/api/v1/privacy",

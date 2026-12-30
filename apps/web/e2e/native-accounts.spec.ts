@@ -101,7 +101,7 @@ async function inspect(page: Page, label: string, width = 1280) {
   const violations = (await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
     .analyze()).violations.map((v) => [v.id, v.nodes.map((node) => node.target)]);
   if (capture) {
-    const safe = await page.locator('input[autocomplete$="-password"]').evaluateAll(
+    const safe = await page.locator('input[autocomplete$="-password"], input[autocomplete="one-time-code"]').evaluateAll(
       (fields) => fields.every((field) => field instanceof HTMLInputElement && field.value === ""),
     );
     expect(safe, "Never capture a populated password field").toBe(true);
@@ -150,7 +150,7 @@ async function send(page: Page, body: string) {
   await expect(composer(page)).toHaveValue("");
 }
 
-test("native accounts keep the owner, member and read-only participant separate", async ({ browser }) => {
+test("native accounts keep the owner, member and read-only participant separate", async ({ browser, browserName }) => {
   test.setTimeout(120_000);
   const home = mkdtempSync(join(process.env.TMPDIR || "/tmp", "tq-accounts-"));
   const ownerKey = password();
@@ -236,6 +236,17 @@ test("native accounts keep the owner, member and read-only participant separate"
     await inspect(owner, "03-people", 320);
     await owner.keyboard.press("Escape");
     await expect(account(owner)).toBeFocused();
+    if (browserName === "firefox") {
+      // Firefox 159 can terminate the content process on the next room transition
+      // after these six axe scans. Retain all scans and verify session continuity
+      // across a fresh document. Chromium exercises the uninterrupted transition.
+      const currentSession = async () => (await (await owner.request.get(origin + "/api/v1/session")).json()).session_id;
+      const before = await currentSession();
+      expect(typeof before).toBe("string");
+      await owner.reload();
+      await expect(account(owner)).toBeVisible();
+      expect(await currentSession() === before).toBe(true);
+    }
     await createRoom(owner, "Earnings research");
     await expect(composer(owner)).toBeVisible();
     // An independent creation must be visible without a page reload or changing the active draft.
@@ -823,6 +834,125 @@ test("room filters preserve the audience and replies stay under their original m
     await inspect(owner, "09-thread-after-reload");
   } finally {
     await Promise.all([ownerContext.close(), memberContext.close()]);
+    await server?.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("optional passkeys sign in independent accounts across restart and revoke cleanly", async ({ browser, browserName }) => {
+  test.skip(browserName !== "chromium", "The virtual authenticator uses the Chromium testing protocol.");
+  test.setTimeout(100_000);
+  const home = mkdtempSync(join(process.env.TMPDIR || "/tmp", "tq-passkeys-"));
+  const ownerKey = password();
+  const memberKey = password();
+  const owner = await (await browser.newContext()).newPage();
+  const member = await (await browser.newContext()).newPage();
+  const other = await (await browser.newContext()).newPage();
+  let server: Awaited<ReturnType<typeof start>> | undefined;
+  const pages = [owner, member, other];
+  let errors = 0;
+  let external = 0;
+  try {
+    enroll(home, ownerKey);
+    server = await start(home);
+    let origin = server.origin.replace("127.0.0.1", "localhost");
+    for (const page of pages) {
+      page.on("pageerror", () => errors++);
+      page.on("request", (request) => {
+        if (/^https?:/.test(request.url()) && new URL(request.url()).hostname !== "localhost") external++;
+      });
+      const device = await page.context().newCDPSession(page);
+      await device.send("WebAuthn.enable");
+      await device.send("WebAuthn.addVirtualAuthenticator", { options: {
+        protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true,
+        isUserVerified: true, automaticPresenceSimulation: true,
+      } });
+      await page.goto(origin);
+    }
+    await expect(button(owner, "Sign in with a passkey")).toBeVisible();
+    await expect(button(owner, "Forgot password?")).toHaveCount(0);
+    await inspect(owner, "09-passkey-login", 320);
+    await inspect(owner, "09-passkey-login");
+    // With no enrolled credential the prompt stays open until the user cancels.
+    await button(owner, "Sign in with a passkey").press("Enter");
+    await button(owner, "Cancel passkey sign-in").press("Enter");
+    await expect(owner.getByRole("alert")).toContainText("canceled or timed out");
+    await signIn(owner, "alex", ownerKey);
+    const initial = password();
+    const created = await owner.request.post(origin + "/api/v1/accounts", {
+      headers: { Origin: origin }, data: { username: "reader", display_name: "Avery", password: initial },
+    });
+    expect(created.status()).toBe(201);
+    await signIn(member, "reader", initial, memberKey);
+    for (const [page, label, key] of [[owner, "Office laptop", ownerKey], [member, "Personal phone", memberKey]] as const) {
+      await account(page).click();
+      if (page === owner) await button(page, "My account").click();
+      await button(page, "Add passkey").press("Enter");
+      await expect(page.getByLabel(/Passkey name/)).toBeFocused();
+      if (page === owner) {
+        await inspect(page, "10-add-passkey", 320);
+        await inspect(page, "10-add-passkey");
+      }
+      await page.getByLabel(/Passkey name/).fill(label);
+      if (page === member) {
+        await field(page, password());
+        await button(page, "Add passkey").click();
+        await expect(panel(page).getByRole("alert")).toContainText("Check your current entry");
+      }
+      await field(page, key);
+      await button(page, "Add passkey").click();
+      await expect(button(page, "Remove passkey " + label)).toBeVisible();
+      await expect(panel(page)).toContainText("Passkey added");
+      if (page === owner) {
+        await inspect(page, "11-passkey-list", 320);
+        await inspect(page, "11-passkey-list");
+      }
+      await button(page, "Sign out").click();
+      await expect(button(page, "Sign in with a passkey")).toBeVisible();
+    }
+    await server.stop();
+    server = await start(home);
+    origin = server.origin.replace("127.0.0.1", "localhost");
+    await Promise.all(pages.map((page) => page.goto(origin)));
+    await signIn(other, "alex", ownerKey);
+    for (const [page, label] of [[owner, "Office laptop"], [member, "Personal phone"]] as const) {
+      await button(page, "Sign in with a passkey").press("Enter");
+      await expect(account(page)).toBeVisible();
+      const directory = await page.request.get(origin + "/api/v1/accounts");
+      expect(directory.status()).toBe(page === owner ? 200 : 403);
+      const response = await page.request.get(origin + "/api/v1/session/security");
+      expect(response.status()).toBe(200);
+      expect(response.headers()["cache-control"]).toBe("no-store");
+      const summary = await response.json();
+      expect(summary.passkeys.map((entry: { label: string }) => entry.label)).toEqual([label]);
+      expect(Object.keys(summary.passkeys[0]).sort()).toEqual(["created_at", "label", "passkey_id", "rp_id"]);
+    }
+    await account(owner).click();
+    await button(owner, "My account").click();
+    await button(owner, "Remove passkey Office laptop").click();
+    await field(owner, ownerKey);
+    await button(owner, "Remove passkey").click();
+    await expect(panel(owner)).toContainText("Passkey removed");
+    await expect(button(other, "Sign in")).toBeVisible();
+    await expect(account(member)).toBeVisible();
+    await button(owner, "Sign out").click();
+    await button(owner, "Sign in with a passkey").click();
+    await expect(owner.getByRole("alert")).toContainText("Couldn’t verify this passkey");
+    await signIn(owner, "alex", ownerKey);
+    await account(owner).click();
+    await button(owner, "Disable").click();
+    await button(owner, "Disable").click();
+    await expect(button(member, "Sign in")).toBeVisible();
+    await button(owner, "Enable").click();
+    await button(owner, "Enable").click();
+    await expect(button(owner, "Disable")).toBeVisible();
+    await button(member, "Sign in with a passkey").click();
+    await expect(member.getByRole("alert")).toContainText("Couldn’t verify this passkey");
+    await signIn(member, "reader", memberKey);
+    expect(errors).toBe(0);
+    expect(external).toBe(0);
+  } finally {
+    await Promise.all(pages.map((page) => page.context().close()));
     await server?.stop();
     rmSync(home, { recursive: true, force: true });
   }

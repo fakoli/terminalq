@@ -42,6 +42,11 @@ Test without a mouse or trackpad in the target browser:
 
 ### Account, conversation and chart checks
 
+- [ ] Try passkey sign-in with the keyboard. Cancel the device prompt and
+  use the password form. Check the passkey name, site and removal warning.
+  In the local email journey, check the focus order, code paste, retry and
+  status messages at 320px and desktop. Confirm that recovery is reachable
+  from a second browser. Keep all credentials out of evidence.
 - [ ] In separate browser profiles, read sign-in labels, password guidance,
   errors and the first-use password change. Check **People**, invitation
   role, history scope, consent, role changes, withdrawal and sign-out.

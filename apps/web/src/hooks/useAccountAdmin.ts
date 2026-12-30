@@ -1,17 +1,24 @@
 import { useEffect, useState } from "react";
 import type { Account } from "../api/accounts";
+import type { AccountMail, Delivery } from "../api/accountAccess";
 import type { RoomSummary } from "../api/client";
 import {
   inviteWithCurrentRoster, type RoomInvitation, type RoomInvitationCreateRequest, type RoomMemberList,
 } from "../api/rooms";
-import { accountError, useAccountApi } from "./useNativeSession";
+import { accountError, useRequiredAccountApi } from "./useNativeSession";
 
 type Access = { roomId: string; roster: RoomMemberList; pending: RoomInvitation[] };
 
+export function mailNotice(result: Delivery, label: string) {
+  if (result === "accepted") return label + " requested.";
+  if (result === "limited") return "Email limit reached. Wait at least a minute before trying again.";
+  return "Couldn’t send the email. Try sending it again.";
+}
+
 export function useAccountAdmin(enabled: boolean, initialRoom: string | undefined, showingAccess: boolean) {
-  const api = useAccountApi();
-  if (!api) throw new Error("Account settings need a signed-in workspace.");
+  const api = useRequiredAccountApi();
   const [accounts, setAccounts] = useState<Account[]>();
+  const [mail, setMail] = useState<AccountMail>();
   const [rooms, setRooms] = useState<RoomSummary[]>();
   const [selected, selectRoom] = useState(initialRoom);
   const [access, setAccess] = useState<Access>();
@@ -26,16 +33,33 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
     const controller = new AbortController();
     const { signal } = controller;
     setError("");
-    // Room access reads its directory alongside membership. People only needs the directory.
-    const load = showingAccess
-      ? api.rooms.listRooms(signal).then((list) => {
+    let timer: number;
+    // Stop polling as soon as the last member finishes email setup.
+    async function loadPeople() {
+      try {
+        const [directory, delivery] = await Promise.all([api.accounts(signal), api.mailDirectory(signal)]);
+        if (signal.aborted) return;
+        setAccounts(directory);
+        setMail(delivery);
+        setError("");
+        if (delivery.email_enabled && directory.some((account) => account.enabled && delivery.setup.includes(account.principal_id))) {
+          timer = window.setTimeout(loadPeople, 4000);
+        }
+      } catch (error) {
+        if (!signal.aborted) setError(accountError(error));
+      }
+    }
+    if (showingAccess) {
+      void api.rooms.listRooms(signal).then((list) => {
         if (signal.aborted) return;
         setRooms(list.rooms.filter((item) => item.room_role === "owner" &&
           item.room_status === "active" && item.profile === "general"));
-      })
-      : api.accounts(signal).then((directory) => { if (!signal.aborted) setAccounts(directory); });
-    void load.catch((error) => { if (!signal.aborted) setError(accountError(error)); });
-    return () => controller.abort();
+      }).catch((error) => { if (!signal.aborted) setError(accountError(error)); });
+    } else void loadPeople();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
   }, [api, enabled, showingAccess, version]);
 
   useEffect(() => {
@@ -48,13 +72,15 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
     // Only watch the visible list. Keep open forms and confirmations intact.
     const load = async () => {
       try {
-        const [roster, result, directory] = await Promise.all([
+        const [roster, result, directory, delivery] = await Promise.all([
           api.rooms.listMembers(roomId, signal), api.rooms.listInvitations(roomId, signal), api.accounts(signal),
+          api.mailDirectory(signal),
         ]);
         if (signal.aborted) return;
         if (roster.room_id !== roomId || result.room_id !== roomId) throw new Error();
         // Another owner window can create or disable people without a roster change.
         setAccounts(directory);
+        setMail(delivery);
         setAccess({ roomId, roster, pending: result.invitations.filter((item) => item.status === "pending") });
         setAccessError("");
       } catch (error) {
@@ -79,7 +105,7 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
     !pending.some((invite) => a.principal_id === invite.invitee_principal_id)) ?? [];
 
   return {
-    accounts, rooms, room, current, members, pending, eligible, accountError,
+    accounts, mail, rooms, room, current, members, pending, eligible, accountError, mailNotice,
     error: enabled ? error || (showingAccess ? accessError : "") : "",
     refresh() {
       // Retire both revisions before another action can use either one.
@@ -89,8 +115,16 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
     },
     selectRoom,
     create: api.create,
+    inviteAccount: api.inviteAccount,
+    resendSetup: api.resendSetup,
+    emailInvitation: api.emailInvitation,
     update: api.update,
-    invite: (data: RoomInvitationCreateRequest) => inviteWithCurrentRoster(api.rooms, current!.roomId, data),
+    async invite(data: RoomInvitationCreateRequest) {
+      const saved = await inviteWithCurrentRoster(api.rooms, current!.roomId, data);
+      if (saved.invitee_kind !== "human" || !mail?.email_enabled || !mail.verified.includes(saved.invitee_principal_id)) return;
+      // The room invitation already exists even if mail is unavailable. Only retry delivery.
+      return api.emailInvitation(saved.invitation_id).catch(() => "failed" as const);
+    },
     revoke: (id: string) => api.rooms.revokeInvitation(current!.roomId, id, {
       expected_roster_revision: current!.roster.roster_revision, idempotency_key: crypto.randomUUID(),
     }),

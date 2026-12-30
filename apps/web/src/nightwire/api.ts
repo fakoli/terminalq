@@ -483,6 +483,8 @@ function parseExactSafeNonNegativeIntegerLexeme(token: string): number | null {
 
 interface StrictJsonScanOptions {
   readonly integerKeys: ReadonlySet<string>;
+  /** For payloads whose only numbers are a closed set of signed protocol identifiers. */
+  readonly allowedNumberTokens?: ReadonlySet<string>;
   readonly nullableIntegerKeys?: ReadonlySet<string>;
   readonly countsIntegerKeys?: ReadonlySet<string>;
 }
@@ -652,7 +654,7 @@ function scanStrictJsonObject(
       return true;
     }
     const token = parseNumberToken();
-    if (token === null) {
+    if (token === null || (options.allowedNumberTokens && !options.allowedNumberTokens.has(token))) {
       return false;
     }
     if (integerMode !== "none") {

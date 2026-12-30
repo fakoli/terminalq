@@ -440,7 +440,9 @@ it("keeps room focus and hides stale access actions through a failed refresh and
     principal_id: "prn_reviewer_human", display_name: "Desk Reviewer", username: "reviewer",
     role: "member" as const, enabled: true, must_change: false, revision: 1,
   }]);
-  const session = vi.spyOn(nativeSession, "useAccountApi").mockReturnValue({ ...createAccountApi(), rooms, accounts });
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({ ...createAccountApi(), rooms, accounts,
+    mailDirectory: async () => ({ email_enabled: false, setup: [], verified: [] }),
+  });
   vi.useFakeTimers();
   try {
     await act(async () => {

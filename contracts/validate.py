@@ -77,6 +77,24 @@ REQUIRED_OPERATIONS = {
     "sessionBootstrap": ("/session/bootstrap", "post"),
     "sessionCurrent": ("/session", "get"),
     "sessionLogin": ("/session/login", "post"),
+    "sessionOptions": ("/session/options", "get"),
+    "sessionPasskeyStart": ("/session/passkey/start", "post"),
+    "sessionPasskeyFinish": ("/session/passkey/finish", "post"),
+    "sessionRecoveryRequest": ("/session/recovery/request", "post"),
+    "sessionRecoveryComplete": ("/session/recovery/complete", "post"),
+    "sessionSecurity": ("/session/security", "get"),
+    "passkeyRegister": ("/session/passkeys/register", "post"),
+    "passkeyConfirm": ("/session/passkeys/confirm", "post"),
+    "passkeyRemove": ("/session/passkeys/remove", "post"),
+    "elevationStart": ("/session/elevation/start", "post"),
+    "emailStart": ("/session/email/start", "post"),
+    "elevationConfirm": ("/session/elevation/confirm", "post"),
+    "emailConfirm": ("/session/email/confirm", "post"),
+    "emailRemove": ("/session/email/remove", "post"),
+    "accountMail": ("/accounts/mail", "get"),
+    "accountInvite": ("/accounts/invite", "post"),
+    "accountResend": ("/accounts/resend", "post"),
+    "invitationEmail": ("/invitations/email", "post"),
     "sessionLogout": ("/session/logout", "post"),
     "sessionChangePassword": ("/session/password", "post"),
     "accountsList": ("/accounts", "get"),
@@ -329,15 +347,35 @@ REQUIRED_PROBLEM_RESPONSES: dict[str, tuple[int, str]] = {
     "InternalError": (500, "InternalProblem"),
     "Unavailable": (503, "UnavailableProblem"),
 }
-PUBLIC_OPERATIONS = {"healthGet", "sessionBootstrap", "sessionLogin"}
+PUBLIC_OPERATIONS = {
+    "healthGet", "sessionBootstrap", "sessionLogin",
+    "sessionOptions", "sessionPasskeyStart", "sessionPasskeyFinish", "sessionRecoveryRequest", "sessionRecoveryComplete",
+}
 # Only the named operation may consume these inputs. Response scans have no exceptions.
 PASSWORD_INPUTS = {
     "sessionLogin": ("LoginRequest", {"password": 1, "new_password": 15}),
+    "sessionRecoveryComplete": ("RecoveryComplete", {"new_password": 15}),
+    "passkeyRegister": ("PasskeyRegister", {"password": 1}),
+    "passkeyRemove": ("PasskeyRemove", {"password": 1}),
+    "emailStart": ("EmailStart", {"password": 1}),
+    "emailRemove": ("EmailRemove", {"password": 1}),
     "sessionChangePassword": ("ChangePasswordRequest", {"password": 1, "new_password": 15}),
     "accountCreate": ("AccountCreateRequest", {"password": 15}),
     "accountUpdate": ("AccountUpdateRequest", {"password": 15}),
 }
+# Verification codes and browser proofs may never appear in any response or example.
+PROOF_INPUTS = {
+    "sessionRecoveryComplete": ("RecoveryComplete", {"verification_code": 10}),
+    "emailConfirm": ("EmailConfirm", {"verification_code": 10}),
+    "elevationConfirm": ("EmailConfirm", {"verification_code": 10}),
+    "sessionPasskeyFinish": ("PasskeyAssertion", {
+        "id": 1400, "authenticator_data": 8192, "client_data": 8192, "signature": 2048, "user_handle": 86,
+    }),
+    "passkeyConfirm": ("PasskeyAttestation", {"id": 1400, "client_data": 8192, "attestation_object": 48000}),
+}
+PRIVATE_REQUESTS = {op: schema for op, (schema, _) in (PASSWORD_INPUTS | PROOF_INPUTS).items()}
 FORBIDDEN_CREDENTIAL_NORMALIZED = {
+    "verificationcode", "signature", "authenticatordata", "clientdata", "attestationobject",
     "accesstoken",
     "refreshtoken",
     "bearertoken",
@@ -418,6 +456,11 @@ KNOWN_SCHEMA_KEYWORDS = {
 EXAMPLE_SCHEMA_MAP = {
     "health": "Health",
     "session": "Session",
+    "sign-in-options": "SignInOptions",
+    "account-security": "AccountSecurity",
+    "account-mail": "AccountMail",
+    "mail-delivery": "MailDelivery",
+    "account-action": "AccountAction",
     "accounts": "AccountList",
     "bot-pause": "RoomMemberUpdateRequest",
     "invitation-inbox": "InvitationInbox",
@@ -1302,8 +1345,8 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         # Scan inline and referenced request/response schemas for credential-like fields.
         request_body = operation.get("requestBody")
         exempt_inputs = EXEMPT_SECRET_REQUEST_SCHEMAS if op_id == "sessionBootstrap" else set()
-        if op_id in PASSWORD_INPUTS:
-            schema_name = PASSWORD_INPUTS[op_id][0]
+        if op_id in PRIVATE_REQUESTS:
+            schema_name = PRIVATE_REQUESTS[op_id]
             exempt_inputs = {schema_name}
             expected_body = {"required": True, "content": {"application/json": {
                 "schema": {"$ref": f"#/components/schemas/{schema_name}"}
@@ -1425,22 +1468,32 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
     # Output schemas must not carry credential-like fields anywhere in their
     # reachable graph. Passwords must be bounded, write-only inputs with no examples.
     password_schemas = dict(PASSWORD_INPUTS.values())
+    proof_schemas = dict(PROOF_INPUTS.values())
     for schema_name, schema in schemas.items():
         if not isinstance(schema, dict):
             continue
-        if schema_name in password_schemas:
+        if schema_name in password_schemas or schema_name in proof_schemas:
             if schema.keys() & {"example", "examples", "default", "enum", "const"}:
                 _error(errors, f"openapi.yaml: {schema_name} must not contain sample credentials")
             properties = optional_mapping(schema, "properties", f"schema {schema_name}", errors)
-            for field, minimum in password_schemas[schema_name].items():
-                expected = {"type": "string", "writeOnly": True, "minLength": minimum, "maxLength": 128}
+            inputs = {
+                field: {"type": "string", "writeOnly": True, "minLength": minimum, "maxLength": 128}
+                for field, minimum in password_schemas.get(schema_name, {}).items()
+            }
+            for field, maximum in proof_schemas.get(schema_name, {}).items():
+                code = field == "verification_code"
+                inputs[field] = {
+                    "type": "string", "writeOnly": True, "minLength": 10 if code else 1, "maxLength": maximum,
+                    "pattern": "^[a-fA-F0-9]{10}$" if code else "^[a-zA-Z0-9_-]+$",
+                }
+            for field, expected in inputs.items():
                 actual = properties.get(field)
                 if actual != expected or actual.get("writeOnly") is not True or not all(
                     is_integer(actual.get(bound)) for bound in ("minLength", "maxLength")
                 ):
                     _error(errors, f"openapi.yaml: {schema_name}.{field} must be a bounded write-only input")
             schema = {**schema, "properties": {
-                key: value for key, value in properties.items() if key not in password_schemas[schema_name]
+                key: value for key, value in properties.items() if key not in inputs
             }}
         if schema_name in EXEMPT_SECRET_REQUEST_SCHEMAS:
             _require_closed_objects(schema, f"openapi.yaml: schema {schema_name}", errors)
@@ -1764,7 +1817,7 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             set_cookie_headers = [
                 name for name in headers if isinstance(name, str) and name.lower() == "set-cookie"
             ]
-            if op_id in {"sessionBootstrap", "sessionLogin", "sessionChangePassword", "sessionLogout"} and str(status) == "200":
+            if op_id in {"sessionBootstrap", "sessionLogin", "sessionPasskeyFinish", "sessionChangePassword", "sessionLogout"} and str(status) == "200":
                 if len(set_cookie_headers) != 1 or set_cookie_headers != ["Set-Cookie"]:
                     _error(
                         errors,
@@ -1810,7 +1863,7 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                     f"openapi.yaml: component response {response_name!r} must not declare Set-Cookie",
                 )
 
-    for op_id in ("sessionBootstrap", "sessionLogin", "sessionLogout", "sessionChangePassword"):
+    for op_id in ("sessionBootstrap", "sessionLogin", "sessionPasskeyFinish", "sessionLogout", "sessionChangePassword"):
         if op_id not in operations:
             continue
         _, _, operation = operations[op_id]

@@ -1,4 +1,5 @@
 //! Native sign-in and account administration. Mounted only for an enrolled workspace.
+mod security;
 use crate::accounts::Accounts;
 use crate::auth::{AuthState, Session};
 use crate::errors::{ProblemDetails, safe_known_instance};
@@ -27,7 +28,7 @@ struct Api {
 }
 
 pub(crate) fn router(auth: AuthState, accounts: Arc<Accounts>) -> Router {
-    Router::new()
+    security::router()
         .route(LOGIN, post(login))
         .route("/api/v1/session/logout", post(logout))
         .route("/api/v1/session/password", post(change_password))
@@ -58,10 +59,19 @@ pub(crate) async fn authorize(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    if !path.starts_with("/api/v1/") || path == "/api/v1/health" || path == LOGIN {
+    if !path.starts_with("/api/v1/")
+        || path == "/api/v1/health"
+        || path == "/api/v1/session/options"
+    {
         return next.run(request).await;
     }
     let instance = safe_known_instance(path);
+    if path == LOGIN || security::signed_out_route(path) {
+        if authenticated_session(&auth, request.headers()).is_some() {
+            return routes::forbidden("forbidden", instance);
+        }
+        return next.run(request).await;
+    }
     let Some(session) = authenticated_session(&auth, request.headers()) else {
         return routes::unauthorized(instance);
     };
@@ -128,9 +138,6 @@ async fn login(
     headers: HeaderMap,
     Input(data): Input<Login, ACCOUNT_BODY_LIMIT>,
 ) -> Reply {
-    if authenticated_session(&api.auth, &headers).is_some() {
-        return Ok(routes::forbidden("forbidden", LOGIN));
-    }
     let result = api
         .accounts
         .login(&api.auth, &data.username, data.password, data.new_password)

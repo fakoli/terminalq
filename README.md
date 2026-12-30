@@ -55,19 +55,27 @@ digits, underscores or hyphens starting with an ASCII letter. Use a password
 of 15–128 characters. Open the loopback URL printed by `start`. On subsequent
 runs use just the last command. Workspaces without accounts keep the launcher.
 
-1. Select your initials, then **People** and **Add member**. Share the
-   temporary password privately. The member chooses a new one at first sign-in.
-2. Create a general room and use **Room access** to invite a person as a
+1. Open **My account** from your initials and choose **Add passkey** on a
+   supported device. For local testing, use the **Open localhost to use
+   passkeys** link before signing in. Password sign-in stays available.
+2. Select **People** and **Add member**. Share the temporary password
+   privately. The member chooses a new one at first sign-in. In a live
+   workspace with email enabled, you can send a setup code instead.
+3. Create a general room and use **Room access** to invite a person as a
    **Member** (read and post) or **Read only**. They review the room and
    history scope before accepting. Night Wire stays private to the owner.
-3. Revoke a pending invitation, change a role or remove access in **Room
+4. Revoke a pending invitation, change a role or remove access in **Room
    access**. Under **People**, disabling an account or resetting its password
-   ends its sessions. Enabling it restores access to existing memberships.
-   Changing your own password signs you out on every device.
+   ends its sessions and removes its passkeys. An owner reset also removes
+   the member’s recovery address. Enabling the member restores existing
+   memberships. Changing your own password signs you out on every device.
 
 Accounts are local to the chosen home and mode. No public signup, external
 identity provider or live data service is required. Keep the owner password
-safe. There is no owner reset flow.
+safe. For self-service password recovery, first verify an address under
+**My account** in a workspace with email enabled. Without that address
+there is no owner password reset. See [passkeys, email and
+recovery](docs/account-access.md) for setup and resend instructions.
 
 With the app stopped, back up the private mode directory and the matching
 enrollment record in the workspace home, either `synthetic.accounts-required`
@@ -156,6 +164,12 @@ When the router grants a specific model alias, set `model_id` under `[live]`
 in the workspace’s `live/config.toml` before the first live start. For example,
 use `model_id = "llm.primary"` for a grant restricted to that alias. A healthy
 router can reject chat requests for the default `local-configured` model.
+
+Email is optional. A live workspace with native accounts can use Resend
+with an approved HTTPS origin, `TERMINALQ_MAIL_FROM` and
+`TERMINALQ_RESEND_KEY_FILE`. Review [what leaves the workspace and how to
+configure delivery](docs/account-access.md#configure-resend) before enabling
+it. Synthetic mode never sends email.
 
 To import a local portfolio, use
 `tq portfolio import --mode live --file PATH` with a supported CSV or JSON

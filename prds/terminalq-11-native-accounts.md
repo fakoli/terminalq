@@ -21,6 +21,8 @@ An operator enables local accounts for one workspace. People sign in directly, w
 - R002: Store account state privately and separately for each data mode. Prevent identity aliasing, owner lockout and stale updates. A disabled or reset account loses prior sessions.
 - R003: Make members subject to an explicit surface policy as well as the existing membership, role and history checks. Serving a member must never implicitly grant owner access.
 - R004: Integrate local owner setup, sign-in and sign-out, password changes and resets, member management and invitation acceptance with the existing browser and contract. Preserve strict origin checks and opaque HttpOnly SameSite cookies. Keep release sign-off separate.
+- R005: Offer optional discoverable WebAuthn passkeys to every active account after initial setup. Enforce user verification, an exact trusted origin, one-use challenges and the same session and permission checks as passwords. Keep password sign-in available.
+- R006: Support optional Resend email for initial setup, password recovery, verification and human room invitations. Bound retries. Preserve invitation identity, history, expiry, role and consent on resend. Keep synthetic testing local.
 
 ## Risks
 
@@ -32,6 +34,8 @@ An operator enables local accounts for one workspace. People sign in directly, w
 - D001: Account mode is opt-in and independent of the data source. Initial testing uses real accounts with isolated synthetic data. Existing workspaces keep launcher authentication until enrolled locally.
 - D002: Keep the single workspace owner. Membership in one room never grants access to another. A viewer may read permitted history and may not post. A member can post in an authorized room. Human sharing requires explicit, identity-bound consent.
 - D003: Codex Board authors and independently verifies the separable policy and storage components below. The coordinator owns the cross-component contract, hashing, runtime, CLI, web integration and end-to-end tests. Integration is local pending owner review.
+- D004: Mirror Authelia’s device sign-in and short-lived confirmation patterns in the native directory. A passkey is an alternative sign-in method. Email provides confirmation and recovery. Neither changes room authorization. No SSO service, shared identity or passkey migration is required.
+- D005: Keep verification codes out of URLs. Only the latest issued code for an account and purpose is usable. Set a password before first sign-in and sign in again after recovery. A personal password change or recovery preserves registered passkeys. Owner resets clear the member’s email and keys. Disabling an account removes its keys. See [account access](../docs/account-access.md) for timing and delivery rules.
 
 ## Features
 
@@ -97,8 +101,8 @@ Implement a small standard-library Rust policy module with inline tests. Expose 
 
 **Acceptance criteria:**
 
-- When a workspace member uses GET, then allow exactly /api/v1/session, /api/v1/invitations, /api/v1/invitations/{invitation_id}, /api/v1/rooms, /api/v1/rooms/{room_id}, /api/v1/rooms/{room_id}/members and /api/v1/rooms/{room_id}/messages.
-- When a member uses POST, then allow exactly /api/v1/session/logout, /api/v1/session/password, /api/v1/invitations/{invitation_id}/accept, /api/v1/rooms/{room_id}/messages and /api/v1/rooms/{room_id}/messages/preview. No other methods, paths, empty or malformed segments, encoded separators, admin endpoints, snapshots, privacy data, tools or financial routes are permitted.
+- When a workspace member uses GET, then allow exactly /api/v1/session, /api/v1/session/security, /api/v1/invitations, /api/v1/invitations/{invitation_id}, /api/v1/rooms, /api/v1/rooms/{room_id}, /api/v1/rooms/{room_id}/members and /api/v1/rooms/{room_id}/messages.
+- When a member uses POST, allow /api/v1/session/logout, /api/v1/session/password, /api/v1/invitations/{invitation_id}/accept, /api/v1/rooms/{room_id}/messages and /api/v1/rooms/{room_id}/messages/preview. Under /api/v1/session/ also allow only their own passkeys/{register,confirm,remove}, email/{start,confirm,remove} and elevation/{start,confirm}. No other authenticated methods, paths, empty or malformed segments, encoded separators, admin endpoints, snapshots, privacy data, tools or financial routes are permitted.
 - When a path contains an identifier, then accept a single safe ASCII identifier segment matching room_[a-z0-9][a-z0-9_.-]* for room IDs and inv_[a-z0-9][a-z0-9_.-]* for invitation IDs, anchored at both ends. Reject path aliases. Cover the positive and negative cases. Provide a standalone sh check script that compiles and runs the inline tests in a temporary directory and cleans up.
 
 **Verification:**
@@ -106,5 +110,7 @@ Implement a small standard-library Rust policy module with inline tests. Expose 
 - `sh scripts/check-member-access` (covers 1, 2, 3)
 
 ## Integration acceptance
+
+Use `./scripts/test-e2e e2e/native-accounts.spec.ts` to verify passkey registration, cancellation, sign-in across restart, removal and password fallback. Use `./scripts/test-e2e --account-email` to verify the local inbox, setup, cross-browser reset, confirmation, resend and human invitation scope. No external email, physical device or live service is implied.
 
 Use separate browser contexts with a fresh private workspace. Verify local-only enrollment, invalid sign-in, sign-out, password rotation, account disable and re-enable, invitation scope and revocation, member posting, viewer denial, no owner data for a new member, restart and the unchanged launcher. Verify contracts, Rust, browser type checks, accessibility, keyboard, reflow and approved baselines. Account acceptance is separate from [release qualification](../docs/qualification-signoff.md).
