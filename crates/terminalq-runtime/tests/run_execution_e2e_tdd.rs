@@ -1701,6 +1701,12 @@ async fn bounded_correction_retry_recovers_within_limit_and_fails_explicitly_whe
         res_fail.run.completion_outcome,
         Some(CompletionOutcome::FailedInvalidOutput)
     );
+    let room_result =
+        terminalq_runtime::scheduler::outcome_from_run_execution_result(&res_fail, false);
+    assert!(matches!(room_result,
+        terminalq_runtime::scheduler::BotExecutionOutcome::Failed { detail, .. }
+            if detail.contains("workspace checks") && !detail.contains("invalid_output")
+    ));
     assert_eq!(res_fail.validation_attempts, 2);
     assert_eq!(harness_fail.calls(), 2);
     assert!(res_fail.validated_contribution.is_none());
