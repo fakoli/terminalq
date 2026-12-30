@@ -35,8 +35,9 @@ fixtures, migrations, tests, and configuration are authored here.
   scoped to exactly `/api/v1`. Use the one-time launcher handoff by default.
   In a workspace enrolled with `tq setup --accounts`, only native sign-in
   issues sessions. Keep the directory outside the room database and never
-  fall back to launcher access on a directory error. Check credential presence
-  only and never print values.
+  fall back to launcher access on a directory error. Preserve the mode-specific
+  enrollment record in the home directory across setup, restart and restore.
+  Check credential presence only and never print values.
 - **Truthful evidence.** Never claim a live capability or completed check from a
   skipped, missing, partial, or stale run. Live verification is explicit,
   capability/destination/data-scope/cost-bound, default-deny, and documented in
@@ -108,6 +109,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace              # full Rust workspace
 sh scripts/check-account-policy
 sh scripts/check-member-access
+python3 -m unittest discover -s crates/terminalq-api/tests -p '*account_directory*.py'
 npm --prefix apps/web run check:types        # Generated API types match the contract
 npm --prefix apps/web run typecheck
 npm --prefix apps/web test                   # pretest verifies dependency manifest digest

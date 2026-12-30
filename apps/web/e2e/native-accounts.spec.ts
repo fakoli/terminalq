@@ -31,6 +31,8 @@ for prompt, value in [(b"Owner username", b"alex"), (b"Display name", b"Alex Riv
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 `, binary, ...setup], { input: passphrase, timeout: 20_000 });
   expect(result.status, "local owner enrollment").toBe(0);
+  expect(statSync(join(home, "synthetic.accounts-required")).mode & 0o077).toBe(0);
+  expect(existsSync(join(home, "live.accounts-required"))).toBe(false);
   const duplicate = spawnSync(binary, setup, { encoding: "utf8", timeout: 12_000 });
   expect(duplicate.status).toBe(1);
   expect(duplicate.stderr).toContain("An owner already exists.");
@@ -456,6 +458,48 @@ test("native accounts keep the owner, member and read-only participant separate"
   } finally {
     await Promise.all(pages.map((page) => page.context().close()));
     await server?.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("enrolled synthetic homes require restored accounts after local data loss", async () => {
+  const home = mkdtempSync(join(process.env.TMPDIR || "/tmp", "tq-account-restore-"));
+  const root = join(home, "synthetic");
+  const requirement = join(home, "synthetic.accounts-required");
+  const blocked = (args: string[]) => {
+    const attempt = spawnSync(binary, [...args, ...syntheticHome(home)], {
+      encoding: "utf8", timeout: 8_000, env: { ...process.env, TERMINALQ_BROWSER: "false" },
+    });
+    expect(attempt.status).toBe(1);
+    expect(attempt.stderr).toContain("Account files are incomplete");
+    expect(attempt.stdout).not.toContain("TerminalQ ready");
+  };
+
+  try {
+    enroll(home, password());
+
+    // A healthy directory enrolled by an older build is adopted at startup.
+    rmSync(requirement);
+    const running = await start(home);
+    await running.stop();
+    expect(existsSync(requirement)).toBe(true);
+
+    for (const file of ["accounts.enabled", "accounts.sqlite3"]) {
+      renameSync(join(root, file), join(home, file));
+    }
+    blocked(["start", "--port", "0", "--allowed-origin", "https://desk.example.test"]);
+    blocked(["setup", "--accounts"]);
+    for (const file of ["accounts.enabled", "accounts.sqlite3"]) {
+      renameSync(join(home, file), join(root, file));
+    }
+    renameSync(root, join(home, "saved-mode"));
+    blocked(["start", "--port", "0"]);
+    expect(existsSync(root)).toBe(false);
+
+    renameSync(join(home, "saved-mode"), root);
+    const restored = await start(home);
+    await restored.stop();
+  } finally {
     rmSync(home, { recursive: true, force: true });
   }
 });

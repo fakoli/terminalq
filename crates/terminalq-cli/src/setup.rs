@@ -258,6 +258,10 @@ pub fn prepare(config: &AppConfig) -> io::Result<SetupReport> {
     let preexisting = config.home.exists();
     create_private_dir(&config.home)?;
     tighten_dir_permissions(&config.home)?;
+    // Check before recreating a missing mode directory. Startup rechecks under
+    // the store lock before choosing the sign-in method.
+    reject_unsafe_dir(config.active_root())?;
+    account_path(config)?;
     for root in [&config.synthetic_root, &config.live_root] {
         create_private_dir(root)?;
         tighten_dir_permissions(root)?;
@@ -337,22 +341,31 @@ pub fn prepare(config: &AppConfig) -> io::Result<SetupReport> {
     })
 }
 
-/// Keep the enrollment marker separate so losing the private database cannot
-/// accidentally restore the launcher sign-in path.
+// This record must survive loss of the entire enrolled mode directory.
+fn account_requirement(config: &AppConfig) -> std::path::PathBuf {
+    config
+        .home
+        .join(format!("{}.accounts-required", config.mode.as_str()))
+}
+
+/// Only an unenrolled workspace may use launcher sign-in.
 pub(crate) fn account_path(config: &AppConfig) -> io::Result<Option<std::path::PathBuf>> {
     let root = config.active_root();
     let db = root.join("accounts.sqlite3");
     let marker = root.join("accounts.enabled");
-    for path in [&db, &marker] {
+    let required = account_requirement(config);
+    for path in [&db, &marker, &required] {
         reject_unsafe_file(path)?;
     }
     for suffix in ["-journal", "-shm", "-wal"] {
         reject_unsafe_file(&root.join(format!("accounts.sqlite3{suffix}")))?;
     }
     match (db.try_exists()?, marker.try_exists()?) {
-        (false, false) => Ok(None),
+        (false, false) if !required.try_exists()? => Ok(None),
         (true, true) => {
             tighten_file_permissions(&db)?;
+            // Adopt complete directories from earlier builds, including restores.
+            create_if_absent(&required, "1\n")?;
             Ok(Some(db))
         }
         _ => Err(io::Error::other(
@@ -399,6 +412,7 @@ pub async fn enroll_owner(config: &AppConfig) -> io::Result<()> {
         fs::remove_file(db)?;
         return Err(io::Error::other(error));
     }
+    create_if_absent(&account_requirement(config), "1\n")?;
     create_if_absent(&config.active_root().join("accounts.enabled"), "1\n")?;
     println!("Owner created. Start the workspace and sign in with your username.");
     Ok(())

@@ -46,6 +46,11 @@ jobs:
           components: rustfmt, clippy
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
+      - name: Check native account policy, storage and member access
+        run: |
+          sh scripts/check-account-policy
+          sh scripts/check-member-access
+          python3 -m unittest discover -s crates/terminalq-api/tests -p '*account_directory*.py'
       - name: Lint Rust workspace with Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test Rust workspace
