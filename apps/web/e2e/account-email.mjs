@@ -233,6 +233,11 @@ try {
   stage = "A remote approval empties the list without stranding focus";
   await expect(button(observer, "People")).toBeFocused({ timeout: 20000 });
   await expect(dialog(observer)).toContainText("No pending access requests.");
+  stage = "The second People window shows the newly approved account without reopening";
+  const approvedMember = dialog(observer).locator(".account-row").filter({ hasText: "@sam" });
+  await expect(approvedMember).toContainText("@sam · Awaiting setup", { timeout: 8000 });
+  await expect(button(approvedMember, "Resend setup email")).toBeVisible();
+  await expect(button(observer, "People")).toBeFocused();
   await observer.context().close();
   console.log("Public form, duplicate suppression, owner review, decline and account-only approval passed.");
   stage = "Owner invites another account manually";

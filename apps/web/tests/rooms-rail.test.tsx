@@ -714,6 +714,47 @@ it.each(["approve", "decline"])("recovers People after one missed directory read
   }
 });
 
+it.each(["idle", "in flight", "denied", "stopped"])("refreshes People after a remote decision with reads %s", async (state) => {
+  let requests = [pendingRequest];
+  const accessRequests = vi.fn(async () => ({ enabled: true, requests }));
+  const member: Account = { principal_id: "prn_reader", display_name: "Reader", username: "reader",
+    role: "member", enabled: true, must_change: false, revision: 1 };
+  const accounts = vi.fn(async () => [member]);
+  let finish!: () => void;
+  if (state === "idle") accounts.mockResolvedValueOnce([]);
+  else if (state === "in flight") accounts.mockImplementationOnce(
+    () => new Promise<Account[]>((resolve) => { finish = () => resolve([]); }));
+  else accounts.mockRejectedValueOnce(new ApiResponseError(state === "denied" ? 403 : 409));
+  const mailDirectory = vi.fn(async () => ({ email_enabled: true, setup: [], verified: [] }));
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), accounts, accessRequests, mailDirectory,
+  });
+  const advance = async () => act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+  vi.useFakeTimers();
+  try {
+    const { result } = renderHook(() => useAccountAdmin(true, undefined, false));
+    await advance();
+    expect(accounts).toHaveBeenCalledTimes(1);
+    // A second request can arrive in the same interval. Compare identities, not counts.
+    requests = [{ ...pendingRequest, request_id: "req_" + "b".repeat(32) }];
+    await advance();
+    if (state === "in flight") {
+      expect(accounts).toHaveBeenCalledTimes(1);
+      await act(async () => finish());
+    }
+    await advance();
+    const active = state === "idle" || state === "in flight";
+    expect(accounts).toHaveBeenCalledTimes(active ? 2 : 1);
+    expect(mailDirectory).toHaveBeenCalledTimes(active ? 2 : 1);
+    expect(result.current.accounts).toEqual(active ? [member] : undefined);
+    expect(accessRequests).toHaveBeenCalledTimes(state === "denied" ? 1 : 4);
+  } finally {
+    cleanup();
+    session.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 it("watches a paused queue until the last request disappears in another window", async () => {
   const requests = [pendingRequest];
   const accessRequests = vi.fn(async () => ({ enabled: false, requests: [...requests] }));
@@ -983,10 +1024,10 @@ it.each(["accepted", "limited", "failed"] as const)("does not reopen People when
   }
 });
 
-it("waits for setup email delivery before opening another member form", async () => {
+it.each(["accepted", "limited", "failed"] as const)("waits for setup resend and explains the %s outcome", async (outcome) => {
   const principal = "prn_reviewer_human";
-  let finish!: (value: "accepted") => void;
-  const delivery = new Promise<"accepted">((resolve) => { finish = resolve; });
+  let finish!: () => void;
+  const delivery = new Promise<typeof outcome>((resolve) => { finish = () => resolve(outcome); });
   const resendSetup = vi.fn(() => delivery);
   const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
     ...createAccountApi(), resendSetup, accessRequests: async () => ({ enabled: true, requests: [] }),
@@ -1009,8 +1050,16 @@ it("waits for setup email delivery before opening another member form", async ()
     expect(add().disabled).toBe(true);
     fireEvent.click(add());
     expect(screen.queryByLabelText("Display name")).toBeNull();
-    await act(async () => finish("accepted"));
-    expect(screen.getByRole("status").textContent).toBe("Email requested.");
+    await act(async () => finish());
+    const notice = screen.getByRole(outcome === "accepted" ? "status" : "alert").textContent;
+    if (outcome === "accepted") expect(notice).toBe("Email requested.");
+    if (outcome === "limited") expect(notice).toBe("Email limit reached. Wait at least a minute before trying again.");
+    if (outcome === "failed") {
+      expect(notice).toContain("couldn’t confirm delivery");
+      expect(notice).toContain("check their inbox before you use Resend setup email");
+      expect(notice).not.toContain("Account created");
+    }
+    expect(resendSetup).toHaveBeenCalledExactlyOnceWith(principal);
     expect(document.activeElement).toBe(resend);
     expect(resend.hasAttribute("aria-disabled")).toBe(false);
     expect(add().disabled).toBe(false);

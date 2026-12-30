@@ -124,7 +124,8 @@ export function AccountDialog(props: AccountDialogProps) {
       if (delivery === "accepted" || delivery === "failed" || delivery === "limited") {
         show();
         const setup = action === "Review request" || action === "Add member";
-        const result = setup && delivery === "failed"
+        const setupResend = view === "People" && !action;
+        const result = (setup || setupResend) && delivery === "failed"
           ? "We couldn’t confirm delivery. Ask the member to check their inbox before you use Resend setup email."
           : admin.mailNotice(delivery, setup ? "Setup email" : "Email");
         const status = [message, result].filter(Boolean).join(" ");
@@ -132,7 +133,7 @@ export function AccountDialog(props: AccountDialogProps) {
         else setError(status);
         // Resending setup changes no directory rows. A late delivery result
         // must not restart People reads after an intervening denial.
-        if (action || view !== "People") admin.refresh();
+        if (!setupResend) admin.refresh();
       } else if (message) {
         show();
         setNotice(message);

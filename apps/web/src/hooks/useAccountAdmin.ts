@@ -42,6 +42,9 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
     const { signal } = controller;
     let queueTimer: number;
     let peopleTimer: number;
+    let pendingIds = new Set<string>();
+    let peopleIdle = false;
+    let removedDuringRead = false;
     setError("");
     function stop() {
       controller.abort();
@@ -67,6 +70,14 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
         if (signal.aborted) return;
         setQueue(result);
         setQueueError("");
+        // Another window may have approved a request. Wake an idle directory
+        // once, or let its existing read or scheduled retry pick up the change.
+        const ids = new Set(result.requests.map(request => request.request_id));
+        if ([...pendingIds].some(id => !ids.has(id))) {
+          if (peopleIdle) void loadPeople();
+          else removedDuringRead = true;
+        }
+        pendingIds = ids;
         // Another owner window can still decline a pending request while approvals are paused.
         if (!result.enabled && result.requests.length === 0) return;
       } catch (error) {
@@ -82,6 +93,8 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
     }
 
     async function loadPeople() {
+      peopleIdle = false;
+      removedDuringRead = false;
       const [directory, delivery] = await Promise.allSettled([
         api.accounts(signal).catch(stopIfAccessDenied),
         api.mailDirectory(signal).catch(stopIfAccessDenied),
@@ -96,12 +109,20 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
         }
         setError("Couldn’t refresh People. Trying again shortly.");
       } else {
+        // A response begun before the decision can omit the new member.
+        if (removedDuringRead) {
+          void loadPeople();
+          return;
+        }
         setAccounts(directory.value);
         setMail(delivery.value);
         setError("");
         const pendingSetup = delivery.value.email_enabled && directory.value.some(account =>
           account.enabled && delivery.value.setup.includes(account.principal_id));
-        if (!pendingSetup) return;
+        if (!pendingSetup) {
+          peopleIdle = true;
+          return;
+        }
       }
       peopleTimer = window.setTimeout(loadPeople, 4000);
     }
