@@ -106,8 +106,8 @@ Core checks:
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace              # full Rust workspace
-./scripts/check-account-policy
-./scripts/check-member-access
+sh scripts/check-account-policy
+sh scripts/check-member-access
 npm --prefix apps/web run check:types        # Generated API types match the contract
 npm --prefix apps/web run typecheck
 npm --prefix apps/web test                   # pretest verifies dependency manifest digest
