@@ -30,13 +30,18 @@ interface AccountDialogProps {
   changePassword: (current: string, next: string) => Promise<void>;
 }
 
-export function AccountDialog(props: AccountDialogProps) {
-  const { principal, initialRoom, access, changePassword } = props;
-  const owner = principal.role === "owner";
-  const admin = useAccountAdmin(owner, initialRoom);
-  const titleId = useId();
+function useAccountPanel(owner: boolean, { initialRoom, access }: AccountDialogProps) {
   const [view, setView] = useState<View>(owner ? access ? "Room access" : "People" : "My account");
   const [action, setAction] = useState<Action>();
+  const admin = useAccountAdmin(owner, initialRoom, view === "Room access" && !action);
+  return { view, setView, action, setAction, admin };
+}
+
+export function AccountDialog(props: AccountDialogProps) {
+  const { principal, changePassword } = props;
+  const owner = principal.role === "owner";
+  const titleId = useId();
+  const { view, setView, action, setAction, admin } = useAccountPanel(owner, props);
   const [person, setPerson] = useState<Person>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");

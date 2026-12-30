@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
 import type { Account } from "../api/accounts";
 import type { RoomSummary } from "../api/client";
-import type { RoomInvitation, RoomInvitationCreateRequest, RoomMemberList } from "../api/rooms";
+import {
+  inviteWithCurrentRoster, type RoomInvitation, type RoomInvitationCreateRequest, type RoomMemberList,
+} from "../api/rooms";
 import { accountError, useAccountApi } from "./useNativeSession";
 
 type Access = { roomId: string; roster: RoomMemberList; pending: RoomInvitation[] };
 
-export function useAccountAdmin(enabled: boolean, initialRoom?: string) {
+export function useAccountAdmin(enabled: boolean, initialRoom: string | undefined, showingAccess: boolean) {
   const api = useAccountApi();
   if (!api) throw new Error("Account settings need a signed-in workspace.");
   const [accounts, setAccounts] = useState<Account[]>();
@@ -14,6 +16,7 @@ export function useAccountAdmin(enabled: boolean, initialRoom?: string) {
   const [selected, selectRoom] = useState(initialRoom);
   const [access, setAccess] = useState<Access>();
   const [error, setError] = useState("");
+  const [accessError, setAccessError] = useState("");
   const [version, reload] = useState(0);
   const room = rooms?.find((item) => item.room_id === selected) ?? rooms?.[0];
   const roomId = room?.room_id;
@@ -33,18 +36,35 @@ export function useAccountAdmin(enabled: boolean, initialRoom?: string) {
   }, [api, enabled, version]);
 
   useEffect(() => {
-    if (!enabled || !roomId) return;
+    if (!enabled || !roomId || !showingAccess) return;
     const controller = new AbortController();
     const { signal } = controller;
+    let timer: number;
     setAccess(undefined);
-    void Promise.all([api.rooms.listMembers(roomId, signal), api.rooms.listInvitations(roomId, signal)])
-      .then(([roster, result]) => {
+    setAccessError("");
+    // Only watch the visible list. Keep open forms and confirmations intact.
+    const load = async () => {
+      try {
+        const [roster, result] = await Promise.all([
+          api.rooms.listMembers(roomId, signal), api.rooms.listInvitations(roomId, signal),
+        ]);
         if (signal.aborted) return;
         if (roster.room_id !== roomId || result.room_id !== roomId) throw new Error();
         setAccess({ roomId, roster, pending: result.invitations.filter((item) => item.status === "pending") });
-      }).catch((error) => { if (!signal.aborted) setError(accountError(error)); });
-    return () => controller.abort();
-  }, [api, enabled, roomId, version]);
+        setAccessError("");
+      } catch (error) {
+        if (signal.aborted) return;
+        setAccess(undefined);
+        setAccessError(accountError(error));
+      }
+      timer = window.setTimeout(load, 2500);
+    };
+    void load();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [api, enabled, roomId, showingAccess, version]);
 
   const current = roomId === access?.roomId ? access : undefined;
   const members = current?.roster.members.filter((m) => m.status === "active" && m.kind === "human" && m.room_role !== "owner") ?? [];
@@ -54,7 +74,8 @@ export function useAccountAdmin(enabled: boolean, initialRoom?: string) {
     !pending.some((invite) => a.principal_id === invite.invitee_principal_id)) ?? [];
 
   return {
-    accounts, rooms, room, current, error, members, pending, eligible, accountError,
+    accounts, rooms, room, current, members, pending, eligible, accountError,
+    error: error || (showingAccess ? accessError : ""),
     refresh() {
       // Retire both revisions before another action can use either one.
       setAccounts(undefined);
@@ -64,7 +85,7 @@ export function useAccountAdmin(enabled: boolean, initialRoom?: string) {
     selectRoom,
     create: api.create,
     update: api.update,
-    invite: (data: RoomInvitationCreateRequest) => api.rooms.createInvitation(current!.roomId, data),
+    invite: (data: RoomInvitationCreateRequest) => inviteWithCurrentRoster(api.rooms, current!.roomId, data),
     revoke: (id: string) => api.rooms.revokeInvitation(current!.roomId, id, {
       expected_roster_revision: current!.roster.roster_revision, idempotency_key: crypto.randomUUID(),
     }),

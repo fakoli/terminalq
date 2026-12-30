@@ -211,6 +211,34 @@ export interface RoomsApiClient {
   ): Promise<RoomPresenceSnapshot>;
 }
 
+// An invitation can stay open while another person joins. Read the guard at
+// submission time without changing the chosen recipient, role or history.
+export async function inviteWithCurrentRoster(
+  client: Pick<RoomsApiClient, "listMembers" | "createInvitation">,
+  roomId: Identifier,
+  request: RoomInvitationCreateRequest,
+): Promise<RoomInvitation> {
+  async function currentRevision() {
+    const roster = await client.listMembers(roomId);
+    if (roster.room_id !== roomId || roster.roster_revision < (request.expected_roster_revision ?? 0)) {
+      throw new ApiPayloadError();
+    }
+    return roster.roster_revision;
+  }
+
+  const revision = await currentRevision();
+  try {
+    return await client.createInvitation(roomId, { ...request, expected_roster_revision: revision });
+  } catch (error) {
+    // Only this rejection proves the write lost a race and did not commit.
+    // Do not replay an ambiguous failure, or repeat the bot acceptance step.
+    if (!isRoomConflictProblemError(error) || error.code !== "stale_roster_revision") throw error;
+    const latest = await currentRevision();
+    if (latest <= revision) throw error;
+    return client.createInvitation(roomId, { ...request, expected_roster_revision: latest });
+  }
+}
+
 function assertIdentifier(value: string, label: string): Identifier {
   if (!IDENTIFIER_PATTERN.test(value)) {
     throw new RangeError(`Invalid ${label}`);

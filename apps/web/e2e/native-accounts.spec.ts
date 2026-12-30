@@ -279,7 +279,6 @@ test("native accounts keep the owner, member and read-only participant separate"
     await invite(users[1]);
     const [replacement] = (await (await viewer.request.get(inbox)).json()).invitations;
     expect(replacement.invitation_id).not.toBe(withdrawn.invitation_id);
-    await button(owner, "Close dialog").click();
     const pending = (await (await member.request.get(inbox)).json()).invitations;
     expect(pending).toHaveLength(1);
     expect([403, 404]).toContain((await viewer.request.get(inbox + "/" + pending[0].invitation_id)).status());
@@ -295,6 +294,11 @@ test("native accounts keep the owner, member and read-only participant separate"
       await expect(thread(page)).toBeVisible();
       await expect(thread(page)).not.toContainText("Earlier research");
     }
+    // The owner's open access list must follow acceptances from both other sessions.
+    await expect(panel(owner).getByLabel("Access for Sam Chen")).toHaveValue("member");
+    await expect(panel(owner).getByLabel("Access for Jules Park")).toHaveValue("viewer");
+    await expect(panel(owner)).not.toContainText("Invited");
+    await button(owner, "Close dialog").click();
     await expect(thread(member)).toContainText("3 participants");
     await send(member, "What changed in the latest guidance?");
     await expect(thread(viewer)).toContainText("What changed");
@@ -503,6 +507,95 @@ test("enrolled synthetic homes require restored accounts after local data loss",
     const restored = await start(home);
     await restored.stop();
   } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("open invitations use the current roster after someone joins, for people and bots", async ({ browser }) => {
+  test.setTimeout(90_000);
+  const home = mkdtempSync(join(process.env.TMPDIR || "/tmp", "tq-invites-"));
+  const ownerKey = password();
+  const pages = await Promise.all([0, 1, 2].map(async () => (await browser.newContext()).newPage()));
+  const [owner, member, reader] = pages;
+  let server: Awaited<ReturnType<typeof start>> | undefined;
+  try {
+    enroll(home, ownerKey);
+    server = await start(home);
+    const { origin } = server;
+    await Promise.all(pages.map((page) => page.goto(origin)));
+    await signIn(owner, "alex", ownerKey);
+    for (const [username, page] of [["sam", member], ["jules", reader]] as const) {
+      const initial = password();
+      const created = await owner.request.post(origin + "/api/v1/accounts", {
+        headers: { Origin: origin }, data: { username, display_name: username, password: initial },
+      });
+      expect(created.status()).toBe(201);
+      await signIn(page, username, initial, password());
+    }
+
+    async function createRoom(title: string) {
+      await owner.getByTestId("rail-new-room-button").or(owner.getByTestId("open-create-room-button")).first().click();
+      await panel(owner).getByLabel(/Room title/i).fill(title);
+      await panel(owner).getByRole("button", { name: /Create room/i }).click();
+      await expect(owner.getByRole("heading", { name: title, exact: true })).toBeVisible();
+    }
+    // Put one bot in the library before opening the shared room.
+    await createRoom("Private research");
+    await owner.getByTestId("open-add-bot-button").first().click();
+    await owner.getByTestId("open-character-creator-tab").click();
+    await owner.getByTestId("archetype-risk_sentinel").click();
+    await owner.getByTestId("sheet-bot-name").fill("Sentinel");
+    await owner.getByTestId("sheet-save-button").click();
+    await expect(owner.getByTestId("bot-character-sheet-modal")).toBeHidden();
+    await createRoom("Reading group");
+    const { rooms } = await (await owner.request.get(origin + "/api/v1/rooms")).json();
+    const roomId = rooms.find((room: { title: string }) => room.title === "Reading group").room_id;
+    const roomUrl = origin + "/api/v1/rooms/" + roomId;
+    async function prepareInvite(username: string, role: "member" | "viewer") {
+      await button(owner, "Invite").click();
+      await panel(owner).getByLabel("Person", { exact: true }).selectOption({ label: username + " (@" + username + ")" });
+      await panel(owner).getByLabel("Room role").selectOption(role);
+    }
+    async function accept(page: Page) {
+      await button(page, "Review invitation").click();
+      await panel(page).getByRole("checkbox").check();
+      await button(page, "Accept and join room").click();
+      await expect(thread(page)).toBeVisible();
+    }
+    async function inviteWithCurrentRoster(action: string, kind: "human" | "bot", role: "member" | "viewer") {
+      const roster = await (await owner.request.get(roomUrl + "/members")).json();
+      const response = owner.waitForResponse((r) => r.url() === roomUrl + "/invitations" && r.request().method() === "POST");
+      await panel(owner).getByRole("button", { name: action, exact: true }).click();
+      const result = await response;
+      expect(result.request().postDataJSON()).toMatchObject({
+        invitee_kind: kind, room_role: role, history_mode: "future_only",
+        expected_roster_revision: roster.roster_revision,
+      });
+      expect(result.status()).toBe(201);
+    }
+    const draft = "Keep this unsent while the room changes.";
+    await composer(owner).fill(draft);
+    await button(owner, "Invite participant").click();
+    await prepareInvite("sam", "member");
+    await button(owner, "Send invitation").click();
+    await expect(panel(owner)).toContainText("Invitation sent.");
+    await prepareInvite("jules", "viewer");
+    await accept(member);
+    await inviteWithCurrentRoster("Send invitation", "human", "viewer");
+    await expect(panel(owner).getByLabel("Access for sam")).toHaveValue("member");
+    await button(owner, "Close dialog").click();
+
+    await owner.getByTestId("open-add-bot-button").first().click();
+    await expect(panel(owner)).toContainText("Sentinel");
+    await accept(reader);
+    await inviteWithCurrentRoster("Add", "bot", "member");
+    await expect(thread(member)).toContainText("4 participants");
+    await expect(composer(owner)).toHaveValue(draft);
+    await expect(thread(member)).not.toContainText(draft);
+    await expect(composer(reader)).toHaveCount(0);
+  } finally {
+    await Promise.all(pages.map((page) => page.context().close()));
+    await server?.stop();
     rmSync(home, { recursive: true, force: true });
   }
 });
