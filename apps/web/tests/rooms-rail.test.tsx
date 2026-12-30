@@ -2,10 +2,14 @@ import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@t
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { AccountDialog } from "../src/accounts/AccountDialog";
+import { createAccountApi } from "../src/api/accounts";
 import { ApiPayloadError } from "../src/api/client";
 import {
   createRoomsApiClient,
+  inviteWithCurrentRoster,
   isRoomConflictProblemError,
+  RoomConflictProblemError,
   type RoomDetail,
   type RoomInvitationPreview,
   type RoomMember,
@@ -16,10 +20,78 @@ import {
 import { RoomCreateDialog } from "../src/components/RoomCreateDialog";
 import { RoomInviteDialog, type InvitableBotCandidate } from "../src/components/RoomInviteDialog";
 import { RoomsRail } from "../src/components/RoomsRail";
+import * as nativeSession from "../src/hooks/useNativeSession";
 import { useRoomsWorkspace } from "../src/hooks/useRoomsWorkspace";
 
 afterEach(() => {
   cleanup();
+});
+
+describe("invitation roster checks", () => {
+  const roomId = "room_research";
+  const request = {
+    invitee_principal_id: "prn_reader", invitee_kind: "human", room_role: "viewer",
+    history_mode: "explicit_range", history_visible_from_seq: 19,
+    expected_roster_revision: 1, idempotency_key: "idem_reader",
+  } as const;
+  const roster = (revision: number) => ({ room_id: roomId, roster_revision: revision, members: [] });
+  const conflict = (code: "stale_roster_revision" | "invitation_unavailable") =>
+    new RoomConflictProblemError({
+      type: "https://terminalq.local/problems/room-conflict", title: "Conflict", status: 409,
+      instance: "/api/v1/rooms/room_research/invitations", code,
+      detail: "The room operation could not be completed because of a conflict.",
+    }, code);
+
+  it("rechecks the same room once when a join races the write, preserving consent and the operation key", async () => {
+    const listMembers = vi.fn().mockResolvedValueOnce(roster(2)).mockResolvedValueOnce(roster(3));
+    const createInvitation = vi.fn().mockRejectedValueOnce(conflict("stale_roster_revision"))
+      .mockResolvedValueOnce({ invitation_id: "inv_reader" });
+    await expect(inviteWithCurrentRoster({ listMembers, createInvitation }, roomId, request))
+      .resolves.toEqual({ invitation_id: "inv_reader" });
+    expect(createInvitation.mock.calls).toEqual([
+      [roomId, { ...request, expected_roster_revision: 2 }],
+      [roomId, { ...request, expected_roster_revision: 3 }],
+    ]);
+  });
+
+  it("stops after a second race instead of repeatedly submitting a bot invitation", async () => {
+    const listMembers = vi.fn().mockResolvedValueOnce(roster(2)).mockResolvedValueOnce(roster(3));
+    const error = conflict("stale_roster_revision");
+    const createInvitation = vi.fn().mockRejectedValue(error);
+    const bot = {
+      invitee_principal_id: "prn_bot", invitee_kind: "bot", confirm_bot_disclosure: true,
+      room_role: "member", history_mode: "future_only", idempotency_key: "idem_bot",
+    } as const;
+    await expect(inviteWithCurrentRoster({ listMembers, createInvitation }, roomId, bot)).rejects.toBe(error);
+    expect(createInvitation).toHaveBeenCalledTimes(2);
+    expect(createInvitation).toHaveBeenLastCalledWith(roomId, { ...bot, expected_roster_revision: 3 });
+  });
+
+  it.each([
+    ["an unrelated conflict", conflict("invitation_unavailable")],
+    ["an uncertain outcome", new Error("Connection lost")],
+    ["a stale rejection without a newer revision", conflict("stale_roster_revision")],
+  ])(
+    "does not repeat a write after %s", async (_, error) => {
+      const listMembers = vi.fn().mockResolvedValue(roster(2));
+      const createInvitation = vi.fn().mockRejectedValue(error);
+      await expect(inviteWithCurrentRoster({ listMembers, createInvitation }, roomId, request)).rejects.toBe(error);
+      expect(createInvitation).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    roster(0), { ...roster(2), room_id: "room_other" },
+    { ...roster(2), roster_revision: undefined }, { ...roster(2), roster_revision: "2" },
+  ])(
+    "rejects an old, mismatched or malformed roster from $room_id at revision $roster_revision", async (members) => {
+      const listMembers = vi.fn().mockResolvedValue(members);
+      const createInvitation = vi.fn();
+      await expect(inviteWithCurrentRoster({ listMembers, createInvitation }, roomId, request))
+        .rejects.toBeInstanceOf(ApiPayloadError);
+      expect(createInvitation).not.toHaveBeenCalled();
+    },
+  );
 });
 
 const ROOM_A: RoomSummary = {
@@ -357,6 +429,41 @@ function createStubRoomsClient(): RoomsApiClient {
     updatePresence: vi.fn(async () => PRESENCE_FIXTURE),
   };
 }
+
+it("keeps room focus and hides stale access actions through a failed refresh and recovery", async () => {
+  const rooms = createStubRoomsClient();
+  vi.mocked(rooms.listMembers).mockResolvedValue({
+    room_id: ROOM_B.room_id, roster_revision: 1, members: [...MEMBERS_FIXTURE],
+  });
+  vi.mocked(rooms.listInvitations).mockResolvedValue({ room_id: ROOM_B.room_id, invitations: [] });
+  const accounts = vi.fn(async () => [{
+    principal_id: "prn_reviewer_human", display_name: "Desk Reviewer", username: "reviewer",
+    role: "member" as const, enabled: true, must_change: false, revision: 1,
+  }]);
+  const session = vi.spyOn(nativeSession, "useAccountApi").mockReturnValue({ ...createAccountApi(), rooms, accounts });
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      render(<AccountDialog principal={{ display_name: "Demo Owner", role: "owner" }} access
+        initialRoom={ROOM_B.room_id} inbox={null} close={vi.fn()} signOut={vi.fn()} changePassword={vi.fn()} />);
+    });
+    screen.getByLabelText("Access for Desk Reviewer").focus();
+    expect(accounts).toHaveBeenCalledTimes(1);
+    vi.mocked(rooms.listInvitations).mockRejectedValueOnce(new Error("Connection interrupted"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
+    expect(document.activeElement).toBe(screen.getByLabelText("Room"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByLabelText("Access for Desk Reviewer")).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByLabelText("Room"));
+    expect(accounts).toHaveBeenCalledTimes(3);
+  } finally {
+    session.mockRestore();
+    vi.useRealTimers();
+  }
+});
 
 describe("Typed room REST client (apps/web/src/api/rooms.ts)", () => {
   it("calls room lifecycle, draft, read-state, and presence endpoints with same-origin credentials", async () => {

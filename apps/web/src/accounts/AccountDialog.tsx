@@ -1,4 +1,6 @@
-import { useId, useState, type FormEvent, type FormEventHandler, type ReactNode } from "react";
+import {
+  useId, useLayoutEffect, useRef, useState, type FormEvent, type FormEventHandler, type ReactNode,
+} from "react";
 import { CloseIcon } from "../components/Icons";
 import { ModalFrame } from "../components/ModalFrame";
 import { RoomInviteDialog, type InviteCreatePayload } from "../components/RoomInviteDialog";
@@ -30,13 +32,33 @@ interface AccountDialogProps {
   changePassword: (current: string, next: string) => Promise<void>;
 }
 
-export function AccountDialog(props: AccountDialogProps) {
-  const { principal, initialRoom, access, changePassword } = props;
-  const owner = principal.role === "owner";
-  const admin = useAccountAdmin(owner, initialRoom);
-  const titleId = useId();
+function useAccountPanel(owner: boolean, { initialRoom, access }: AccountDialogProps) {
   const [view, setView] = useState<View>(owner ? access ? "Room access" : "People" : "My account");
   const [action, setAction] = useState<Action>();
+  const admin = useAccountAdmin(owner && !action && view !== "My account", initialRoom, view === "Room access");
+  const titleId = useId();
+  const focusedControl = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const previous = focusedControl.current;
+    if (!previous || previous.isConnected) return;
+    focusedControl.current = null;
+    // Only repair focus lost when a live refresh removes a control.
+    if (document.activeElement !== document.body) return;
+    const accessId = previous.dataset.accessId;
+    const access = accessId && document.getElementById(accessId);
+    (access || document.getElementById(titleId + "-room"))?.focus();
+  }, [admin.current, titleId]);
+
+  function trackFocus(control: HTMLElement) {
+    focusedControl.current = !action && view === "Room access" ? control : null;
+  }
+  return { view, setView, action, setAction, admin, titleId, trackFocus };
+}
+
+export function AccountDialog(props: AccountDialogProps) {
+  const { principal, changePassword } = props;
+  const owner = principal.role === "owner";
+  const { view, setView, action, setAction, admin, titleId, trackFocus } = useAccountPanel(owner, props);
   const [person, setPerson] = useState<Person>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -96,11 +118,11 @@ export function AccountDialog(props: AccountDialogProps) {
 
   return <AccountDialogView {...props} owner={owner} titleId={titleId}
     admin={admin} view={view} setView={setView} person={person} action={action} show={show} submit={submit}
-    error={error} busy={busy} notice={notice} run={run} />;
+    trackFocus={trackFocus} error={error} busy={busy} notice={notice} run={run} />;
 }
 
 function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, admin, view, setView, person, action,
-  show, submit, error, busy, notice, run }: AccountDialogProps & {
+  show, submit, trackFocus, error, busy, notice, run }: AccountDialogProps & {
     owner: boolean;
     titleId: string;
     admin: {
@@ -122,6 +144,7 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
     action?: Action;
     show: (action?: Action, person?: Person) => void;
     submit: FormEventHandler;
+    trackFocus: (control: HTMLElement) => void;
     error: string;
     busy: boolean;
     notice: string;
@@ -151,7 +174,8 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
           {tabs.map((tab) => <button key={tab} disabled={busy} aria-current={tab === view ? "page" : undefined}
             onClick={() => { show(); setView(tab); }}>{tab}</button>)}
         </nav>}
-        <div className="account-body" key={action ?? view}>
+        <div className="account-body" key={action ?? view}
+          onFocusCapture={(event) => trackFocus(event.target)}>
           {notice && <p className="account-success" role="status">{notice}</p>}
           {(error || admin.error) && <p className="account-error" role="alert">{error || admin.error}</p>}
           {!action && !owner && inbox}
@@ -187,8 +211,7 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
                 <button type="button" className="account-action" onClick={cancel} disabled={busy}>Cancel</button>
               </div>
             </form>
-          ) : owner && view !== "My account" && (!admin.accounts ||
-            (view === "Room access" && admin.room && !admin.current)) ? (
+          ) : owner && ((view === "People" && !admin.accounts) || (view === "Room access" && !admin.rooms)) ? (
             !admin.error && !notice && <p role="status">Loading {view.toLowerCase()}…</p>
           ) : view === "People" ? <>
             <div className="account-row">
@@ -212,11 +235,12 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
             !admin.rooms ? null : !admin.room ? <p>Create a general room from Rooms to invite someone. Night Wire stays private.</p> :
             <>
               <label className="account-field">Room
-                <select value={admin.room.room_id} disabled={busy}
+                <select id={titleId + "-room"} value={admin.room.room_id} disabled={busy}
                   onChange={(event) => { show(); admin.selectRoom(event.target.value); }}>
                   {admin.rooms.map((room) => <option value={room.room_id} key={room.room_id}>{room.title}</option>)}
                 </select>
               </label>
+              {!admin.current && !admin.error && !notice && <p role="status">Loading room access…</p>}
               {admin.current && <>
                 <div className="account-row">
                   <p>Members can read and post. Read-only access lets people follow the conversation.</p>
@@ -230,7 +254,8 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
                   return item && <div key={item.principal_id} className="account-row">
                     <div><strong>{item.display_name}</strong><small>@{item.username}{!item.enabled && " · Disabled"}</small></div>
                     <div className="account-actions">
-                      <select value={member.room_role} aria-label={`Access for ${item.display_name}`} disabled={busy}
+                      <select id={`${titleId}-access-${item.principal_id}`} value={member.room_role}
+                        aria-label={`Access for ${item.display_name}`} disabled={busy}
                         onChange={(event) => {
                           const role = event.target.value === "member" ? "member" : "viewer";
                           void run(() => admin.setRole(item.principal_id, role), "Room access updated.");
@@ -247,7 +272,8 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
                   return item && <div key={invite.invitation_id} className="account-row">
                     <div><strong>{item.display_name}</strong>
                       <small>Invited · {invite.room_role === "viewer" ? "Read only" : "Member"}</small></div>
-                    <button className="account-action" disabled={busy} onClick={() => show("Revoke", { ...item, invitation: invite })}>Revoke</button>
+                    <button className="account-action" disabled={busy} data-access-id={`${titleId}-access-${item.principal_id}`}
+                      onClick={() => show("Revoke", { ...item, invitation: invite })}>Revoke</button>
                   </div>;
                 })}
               </>}

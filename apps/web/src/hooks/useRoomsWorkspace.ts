@@ -5,6 +5,7 @@ import { useAccountApi } from "./useNativeSession";
 import { ApiResponseError } from "../api/client";
 import {
   createRoomsApiClient,
+  inviteWithCurrentRoster,
   type AddressingSelection,
   type Identifier,
   type RoomArchiveRequest,
@@ -997,7 +998,7 @@ export function useRoomsWorkspace({
       request: RoomInvitationCreateRequest,
     ): Promise<RoomInvitation> => {
       const capturedPrincipal = principalIdRef.current;
-      const invitation = await resolvedClient.createInvitation(roomId, request);
+      const invitation = await inviteWithCurrentRoster(resolvedClient, roomId, request);
       if (principalIdRef.current === capturedPrincipal) {
         setInvitationsByRoomId((prev) => ({
           ...prev,
