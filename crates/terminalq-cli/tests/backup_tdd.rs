@@ -976,6 +976,8 @@ async fn busy_current_destination_is_not_misclassified_as_damaged_or_downgraded(
 
 #[tokio::test]
 async fn recovery_snapshot_includes_commits_that_precede_the_destination_lock() {
+    use std::task::Poll;
+
     let directory = TestDirectory::new();
     let source_path = directory.path().join("source.sqlite3");
     let backup_path = directory.path().join("source.backup.sqlite3");
@@ -1003,25 +1005,34 @@ async fn recovery_snapshot_includes_commits_that_precede_the_destination_lock() 
         .await
         .unwrap();
 
-    let backup_for_restore = backup_path.clone();
-    let destination_for_restore = destination_path.clone();
-    let digest = trusted.sha256.clone();
-    let restore = async move {
-        restore_verified_backup(&backup_for_restore, &digest, &destination_for_restore).await
-    };
-    let release_writer = async {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
-        while recovery_artifacts(directory.path(), &destination_path).is_empty()
-            && std::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
-        drop(writer);
-    };
+    let restore = || restore_verified_backup(&backup_path, &trusted.sha256, &destination_path);
+    // BEGIN IMMEDIATE allows inspection, but recovery must wait for the exclusive lock.
+    let blocked = restore().await.expect_err("writer must block restore");
+    assert!(
+        matches!(&blocked, BackupError::Sqlite(sqlx::Error::Database(error)) if error.code().as_deref() == Some("5")),
+        "expected SQLITE_BUSY, got {blocked:?}"
+    );
+    assert!(recovery_artifacts(directory.path(), &destination_path).is_empty());
 
-    let (restored, ()) = tokio::join!(restore, release_writer);
-    let restored = restored.expect("restore after the raw writer commits");
+    // Pause this restore after staging and commit before letting it request the lock.
+    // The writer never has to beat SQLite's busy timeout.
+    let mut pending_restore = std::pin::pin!(restore());
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(result) = pending_restore.as_mut().poll(cx) {
+            panic!("restore finished before the writer committed: {result:?}");
+        }
+        if restore_workspace_has_file(directory.path(), &destination_path, "replacement.sqlite3") {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    sqlx::query("COMMIT").execute(&mut *writer).await.unwrap();
+    drop(writer);
+    let restored = pending_restore
+        .await
+        .expect("restore after the raw writer commits");
     destination.close().await;
     let recovery = restored.recovery.expect("existing destination recovery");
     let recovery_pool = connect_read_only(&recovery.path).await;
