@@ -209,6 +209,7 @@ test("native accounts keep the owner, member and read-only participant separate"
     await owner.getByTestId("rail-new-room-button").click();
     await panel(owner).getByLabel(/Room title/i).fill("Earnings research");
     await panel(owner).getByRole("button", { name: /Create room/i }).click();
+    await expect(owner.getByRole("heading", { name: "Earnings research" })).toBeVisible();
     await expect(composer(owner)).toBeVisible();
     // An independent creation must be visible without a page reload or changing the active draft.
     const firstPost = "Earlier research, before invitations.";
