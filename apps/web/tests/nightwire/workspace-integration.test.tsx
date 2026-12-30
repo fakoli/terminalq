@@ -436,6 +436,8 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(submittedBodies[0]?.addressed_principal_ids).toEqual(["prn_mara_bot"]);
     expect(typeof submittedBodies[0]?.idempotency_key).toBe("string");
 
+    await waitFor(() => expect(askInput.value).toBe(""));
+
     // Escape clears active roster filter without wiping typed ask draft text
     fireEvent.change(askInput, { target: { value: "keep my draft" } });
     fireEvent.keyDown(document, { key: "Escape" });
@@ -449,8 +451,29 @@ describe("Night Wire workspace integration, version history, and recovery states
     await waitFor(() => expect(submittedBodies).toHaveLength(2));
     expect(submittedBodies[1]?.starter_id).toBe("str_portfolio_drift");
     expect(submittedBodies[1]?.prompt).toBe("Where has the book drifted from the mandate?");
+    await waitFor(() => expect(askInput.closest("form")!.querySelector("[aria-busy=true]")).toBeNull());
+    expect(askInput.value).toBe("keep my draft");
 
     sse.close();
+  });
+
+  it("keeps a newer draft when the first question finishes, even after retyping the same text", async () => {
+    const snapshot = loadGoldenSnapshot();
+    let finish!: (result: SubmissionResult) => void;
+    const submitPrompt = vi.fn(() => new Promise<SubmissionResult>((resolve) => { finish = resolve; }));
+    const desk = makeDeskState({ snapshot, submitPrompt });
+    render(<NightWireWorkspaceView productName="TerminalQ" desk={desk} />);
+    const input = screen.getByLabelText("Ask the desk") as HTMLInputElement;
+    const first = "  AAPL earnings  ";
+    fireEvent.change(input, { target: { value: first } });
+    fireEvent.submit(input.closest("form")!);
+    await waitFor(() => expect(submitPrompt).toHaveBeenCalledTimes(1));
+
+    fireEvent.change(input, { target: { value: "" } });
+    fireEvent.change(input, { target: { value: first } });
+    await act(async () => { finish(makeFiledSubmissionResult("sub_delayed", snapshot)); });
+    expect(input.value).toBe(first);
+    expect(submitPrompt).toHaveBeenCalledTimes(1);
   });
 
   it("moves focus into standalone mobile panels when there are no mode tabs", async () => {
@@ -934,7 +957,7 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(onRetryPanel).toHaveBeenCalledWith("book");
   });
 
-  it("reuses idempotency_key on 503 retry, refreshes revision on 409 retry, keeps 400 validation errors inline, preserves askDraft on unsupported scope, and returns to activeBriefing when dismissing ThreadErrorCard (F3, F5)", async () => {
+  it.each(["typed", "starter"])("retries a %s question after 503, refreshes on 409, and recovers from validation and scope errors", async (source) => {
     const golden = loadGoldenSnapshot();
     const goldenSession = loadGoldenSession();
     const sse = createControlledSseResponse();
@@ -1091,9 +1114,13 @@ describe("Night Wire workspace integration, version history, and recovery states
     });
     expect(askInput.value).toBe("What about Bitcoin?");
 
-    // 3. 503 failure surfaces ThreadErrorCard; Retry filing reuses exact same idempotency_key (attempt 4)
+    // 3. A starter uses its own prompt even when the reader has a draft.
     fireEvent.change(askInput, { target: { value: "Check AAPL cap" } });
-    fireEvent.submit(askInput.closest("form")!);
+    if (source === "starter") {
+      fireEvent.click(screen.getByRole("button", { name: "Portfolio drift" }));
+    } else {
+      fireEvent.submit(askInput.closest("form")!);
+    }
 
     await waitFor(() => {
       expect(screen.getByText("The store is temporarily unavailable.")).toBeTruthy();
@@ -1102,7 +1129,12 @@ describe("Night Wire workspace integration, version history, and recovery states
     // Retry filing reuses exact same idempotency_key (attempt 4)
     fireEvent.click(screen.getByRole("button", { name: "Retry filing" }));
     await waitFor(() => expect(receivedRequests).toHaveLength(4));
-    expect(receivedRequests[3]?.idempotency_key).toBe(receivedRequests[2]?.idempotency_key);
+    expect(receivedRequests[2]?.prompt).toBe(
+      source === "starter" ? "Where has the book drifted from the mandate?" : "Check AAPL cap",
+    );
+    expect(receivedRequests[3]).toEqual(receivedRequests[2]);
+    await waitFor(() => expect(askInput.closest("form")!.querySelector("[aria-busy=true]")).toBeNull());
+    expect(askInput.value).toBe(source === "starter" ? "Check AAPL cap" : "");
     await waitFor(() => expect(screen.getByText("HOLD & TRIM")).toBeTruthy());
 
     // 5. 409 stale revision conflict refreshes revision and uses a fresh key + new expected_revision on retry (F5)
@@ -1703,6 +1735,8 @@ describe("Night Wire workspace integration, version history, and recovery states
     // Retry must still be waiting for the slow refresh (not sent with stale expected_revision: 8)
     expect(receivedRequests).toHaveLength(1);
 
+    const nextDraft = "  Another question while retry waits  ";
+    fireEvent.change(askInput, { target: { value: nextDraft } });
     resolveSlowRefresh(jsonResponse(refreshedSnapshot, 200));
 
     await waitFor(() => expect(receivedRequests).toHaveLength(2));
@@ -1713,6 +1747,8 @@ describe("Night Wire workspace integration, version history, and recovery states
     expect(receivedRequests).toHaveLength(2);
     expect(receivedRequests[1]?.prompt).toBe("@risk Revised prompt after conflict");
     expect(receivedRequests[1]?.expected_revision).toBe(12);
+    await waitFor(() => expect(askSubmitButton.hasAttribute("aria-busy")).toBe(false));
+    expect(askInput.value).toBe(nextDraft);
     expect(receivedRequests[1]?.idempotency_key).not.toBe(receivedRequests[0]?.idempotency_key);
     expect(receivedRequests[1]?.addressed_principal_ids).toEqual([riskParticipant!.principal_id]);
 

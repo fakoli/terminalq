@@ -1442,7 +1442,6 @@ export function NightWireWorkspaceView({
   const askInputRef = useRef<HTMLInputElement | null>(null);
   const idempotencySeqRef = useRef(0);
   const latestRevisionRef = useRef<number | null>(snapshotRevision);
-  const latestAskDraftRef = useRef("");
   const pendingRetrySubmissionRef = useRef<PendingSubmissionRetry | null>(null);
   const pendingConflictRefreshRef = useRef<Promise<NightWireWorkspaceSnapshot | null> | null>(
     null,
@@ -1480,7 +1479,8 @@ export function NightWireWorkspaceView({
   const [mobilePanel, setMobilePanel] = useState<DeskPanel>("wire");
   const [sideTab, setSideTab] = useState<"brief" | "bot_spec">("brief");
   const [inspectedBotPrincipalId, setInspectedBotPrincipalId] = useState<string | null>(null);
-  const [askDraft, setAskDraft] = useState("");
+  // Each edit owns a distinct draft, even if the reader types the same question again.
+  const [askDraft, setAskDraft] = useState({ text: "" });
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
   const [pendingMandateLabel, setPendingMandateLabel] = useState<string | null>(null);
   const [dismissedUnsupportedId, setDismissedUnsupportedId] = useState<string | null>(null);
@@ -1570,7 +1570,6 @@ export function NightWireWorkspaceView({
     pendingMandateLabelRef.current = null;
     activeAgentFilterRef.current = null;
     dismissedUnsupportedIdRef.current = null;
-    latestAskDraftRef.current = "";
     pendingRetrySubmissionRef.current = null;
     pendingConflictRefreshRef.current = null;
     retryingSubmissionRef.current = false;
@@ -1586,7 +1585,7 @@ export function NightWireWorkspaceView({
     setMobilePanel("wire");
     setSideTab("brief");
     setInspectedBotPrincipalId(null);
-    setAskDraft("");
+    setAskDraft({ text: "" });
     setPendingQuestion(null);
     setPendingMandateLabel(null);
     setDismissedUnsupportedId(null);
@@ -1946,10 +1945,9 @@ export function NightWireWorkspaceView({
   };
 
   const handlePrefillDraft = (prompt: string) => {
-    latestAskDraftRef.current = prompt;
     pendingRetrySubmissionRef.current = null;
     pendingConflictRefreshRef.current = null;
-    setAskDraft(prompt);
+    setAskDraft({ text: prompt });
     if (mobilePanel === "side") {
       setMobilePanel("wire");
       requestAnimationFrame(() => askInputRef.current?.focus());
@@ -1959,8 +1957,7 @@ export function NightWireWorkspaceView({
   };
 
   const handleAskDraftChange = (nextValue: string) => {
-    latestAskDraftRef.current = nextValue;
-    setAskDraft(nextValue);
+    setAskDraft({ text: nextValue });
     const problem = extractWireProblem(
       desk.submissionProblem,
       "Filing failed",
@@ -1995,8 +1992,9 @@ export function NightWireWorkspaceView({
       if (result.status === "filed") {
         dismissedUnsupportedIdRef.current = null;
         setDismissedUnsupportedId(null);
-        latestAskDraftRef.current = "";
-        setAskDraft("");
+        if (request.starter_id == null && askDraft.text.trim() === request.prompt) {
+          setAskDraft((current) => current === askDraft ? { text: "" } : current);
+        }
         // Check latestRevisionRef (not closed-over desk.revision) because submitPrompt awaits refresh.
         if (latestRevisionRef.current !== null && latestRevisionRef.current >= result.revision) {
           pendingQuestionTargetRevisionRef.current = null;
@@ -2076,7 +2074,8 @@ export function NightWireWorkspaceView({
       const myEpoch = roomEpochRef.current;
       const myRetrySeq = submissionRetrySeqRef.current + 1;
       submissionRetrySeqRef.current = myRetrySeq;
-      const editedDraft = latestAskDraftRef.current.trim();
+      // A starter submits its own prompt. The text field may contain an unrelated draft.
+      const editedDraft = pending.request.starter_id == null ? askDraft.text.trim() : "";
       const draftWasEdited = editedDraft.length > 0 && editedDraft !== pending.request.prompt;
 
       retryingSubmissionRef.current = true;
@@ -2349,7 +2348,7 @@ export function NightWireWorkspaceView({
       selectedBriefingId={selectedBriefingId}
       expandedThreadsByTurnId={expandedThreadsByTurnId}
       showNewReplyPill={showNewReplyPill}
-      askDraft={askDraft}
+      askDraft={askDraft.text}
       pendingQuestion={pendingQuestion}
       pendingMandateLabel={pendingMandateLabel}
       dismissedUnsupportedId={dismissedUnsupportedId}
