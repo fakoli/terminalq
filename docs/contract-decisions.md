@@ -50,7 +50,7 @@ room-native `/api/v1` contract (`contracts/openapi.yaml` and
 | 6 | Provenance (sources on every dispatch/lede, ledger, linked dissent) | **Revised** | Generalized to `RoomSnapshot.evidence[]`, `LedgerArtifact`, and `VerdictArtifact.dissent[]` linked by stable IDs (`evidence_ids`, `linked_contribution_ids`); removes hardcoded "first three ledger entries" and "VIGIL-only dissent" constraints. |
 | 7 | Errors (RFC 9457 `application/problem+json`, field errors, 404/409) | **Revised** | Retains RFC 9457 `application/problem+json`, `404` (`NotFoundProblem`), and `409` (`SubmissionConflictProblem`, `StaleRevisionConflictProblem`). Revises validation errors from `422` to `400` (`ValidationProblem`) and adds strict status-to-code schema contracts plus non-echoing guarantees (`R011`). |
 | 8 | SSE (<= 15s heartbeat, monotonic ids, >= 24h / 10,000 events replay, reset) | **Revised** | Retains `<= 15s` heartbeat, monotonic `id`, `Last-Event-ID` replay, and `>= 24h` / `10,000` event retention. Revises stream to room-scoped `/api/v1/rooms/{room_id}/events` (no global stream or `thread_id` query filter), structured `heartbeat` / `reset` control frames, and explicit bounded subscriber queue (`64`) with non-blocking writers (`R010`). |
-| 9 | Privacy & local binding (`127.0.0.1:8787`, no secrets in logs/URLs, `Authorization: Bearer`) | **Revised** | Retains loopback-only binding (default `127.0.0.1:7313`, or `0` for an ephemeral loopback port) and zero secrets/holdings/chat text in logs, URLs, or bundles. **Retires** `Authorization: Bearer` in favor of a one-time bootstrap secret exchanged via `POST /api/v1/session/bootstrap` for an `HttpOnly; SameSite=Strict; Path=/api/v1` `tq_session` cookie (with conditional `; Secure` when bootstrapped from an opt-in HTTPS origin) plus strict `Host`/`Origin` validation (`R002`). Explicit remote TLS-proxy access uses `tq start --allowed-origin https://desk.example.test:7313` (or `TERMINALQ_ALLOWED_ORIGIN`), which keeps loopback binding, writes a private `0600` one-time remote handoff file with a 10-minute (`600s`) TTL, and skips local browser launch. |
+| 9 | Privacy & local binding (`127.0.0.1:8787`, no secrets in logs/URLs, `Authorization: Bearer`) | **Revised** | Retains loopback-only binding (default `127.0.0.1:7313`, or `0` for an ephemeral loopback port) and zero secrets/holdings/chat text in logs, URLs, or bundles. Browser sign-in uses the `tq_session` cookie scoped to `/api/v1`. Launcher workspaces exchange a one-time handoff. Workspaces enrolled with `tq setup --accounts` accept native sign-in only. Both validate the host and origin, and require a Secure cookie for the approved HTTPS origin. See decisions 5 and 7 below. |
 | 10 | Response hygiene (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, UTF-8 JSON, UTC `Z`) | **Retained** | Runtime request-safety middleware (`enforce_request_safety` / `apply_no_store_headers` in `crates/terminalq-api/src/policy_guard.rs`) emits both `Cache-Control: no-store` and `X-Content-Type-Options: nosniff` on every `/api/v1` response (including error responses), alongside UTF-8 JSON and RFC 3339 UTC `Z` timestamps. In `contracts/openapi.yaml`, `Cache-Control: no-store` is required on every `/api/v1` response (`components/headers/CacheControlNoStore`) and `X-Content-Type-Options: nosniff` is declared via `components/headers/XContentTypeOptions` (`required: false` to stay strictly additive against `contracts/v1-baseline.json`). |
 
 ## Predecessor Backend Obligations — SHOULD (#1–#5)
@@ -142,12 +142,14 @@ exist in the predecessor matrix:
      origin (canonicalizing `:443` away and rejecting non-HTTPS schemes, paths,
      queries, fragments, credentials, wildcards, raw IP literals, or loopback
      hostnames).
-   - The HTTP listener remains bound strictly to `127.0.0.1`. Instead of
+   - The HTTP listener stays on `127.0.0.1`. In launcher mode, instead of
      launching a local browser with the 60-second local handoff file, `tq start`
      writes a private `0600` one-time remote bootstrap handoff file under the
      runtime directory with a 10-minute (`600s`) TTL
      (`REMOTE_BOOTSTRAP_LIFETIME`).
-   - `POST /api/v1/session/bootstrap` exchanges that one-time secret for a
+   - An enrolled workspace skips the handoff file and the browser launch.
+     Use the configured origin to sign in with a workspace account.
+   - In launcher mode, `POST /api/v1/session/bootstrap` exchanges that one-time secret for a
      `tq_session` cookie carrying `HttpOnly; Secure; SameSite=Strict; Path=/api/v1`
      when the request `Origin` matches the configured HTTPS `--allowed-origin`
      (versus `HttpOnly; SameSite=Strict; Path=/api/v1` for loopback
@@ -158,3 +160,25 @@ exist in the predecessor matrix:
    nullable fields (`source_currency`, `source_market_value`, `fx_rate_applied`,
    `fx_as_of`) so mixed-currency books normalize deterministically into the base
    currency while preserving full original-value provenance.
+
+7. **Workspace sign-in and shared rooms ([PRD 11](../prds/terminalq-11-native-accounts.md)).**
+   Enrollment belongs to one home and mode. A temporary password must be
+   replaced before a session starts. Signing out ends that browser session.
+   A password change, administrative reset or disable ends all sessions for
+   that person. A room invitation proposes a role and a history boundary.
+   Acceptance is tied to that invitation. A new grant cannot silently widen
+   consent. The owner manages accounts. The member API allows sessions, invitations,
+   joined rooms, rosters and authorized messages. A read-only participant
+   cannot post. Member clients refresh this view without an owner event stream.
+8. **Discovery and bot controls.** The list stream signals a change to the
+   authorized room list. Refetch it without selecting a new room. A bot's
+   room availability, saved configuration and effective tools are separate
+   values. Catalog changes persist independently of unsaved bot edits.
+   The [matrix](../contracts/contract-matrix.md) covers catalog writes, MCP
+   discovery, bot settings and manual heartbeat checks. A disabled connector
+   or failed discovery is not proof of an empty tool list.
+9. **Market data.** The owner's live chart is a private request. Bot quotes
+   and price history require their own grants. A history answer belongs to
+   the room. Compare dated closes over available sessions and retain provider
+   labels, omissions and the possibility of an incomplete final session.
+   The server supplies the figures. The chart renders those values.

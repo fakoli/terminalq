@@ -1,0 +1,17 @@
+{
+  "mcp_id": "mcp_research",
+  "ok": true,
+  "tools": [
+    {
+      "name": "list_reports",
+      "description": "List available reports.",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "read_only_hint": true,
+      "destructive_hint": false
+    }
+  ]
+}

@@ -36,6 +36,29 @@ Test without a mouse or trackpad in the target browser:
   - [ ] `#night-wire-ask-input` with typed draft text (focus and draft text remain intact).
 - [ ] **Focus not obscured:** At `390×844` and `320×640`, tabbing down the page never hides the focused control behind the sticky composer dock (`.nw-ask-dock`).
 
+### Account, conversation and chart checks
+
+- [ ] In separate browser profiles, read sign-in labels, password guidance,
+  errors and the first-use password change. Check **People**, invitation
+  role, history scope, consent, role changes, withdrawal and sign-out.
+  Ensure a read-only user hears the restriction in place of the composer.
+- [ ] Return from a person or bot filter to the whole room by activating its
+  title. Create another room in an owner window and verify that the original
+  selection, focus and draft survive. Use the keyboard to reply to a person
+  and a bot, read each reply in context and close Markdown preview.
+- [ ] In the inspector, read the availability and role of each bot, the
+  reason the desk chief stays on, the saved Internet setting and any
+  pending tool changes. Confirm a dialog returns focus on close.
+- [ ] With separate permission for a live chart, check the provider
+  disclosure, keyboard date selection, OHLC values, volume, omissions and
+  **Candles** / **Line** controls at 320px and desktop. Keep private market
+  selections out of the evidence. When no live call is authorized, mark
+  that check untested. A fixture cannot prove live access.
+
+Record each browser and assistive technology pairing in
+[qualification sign-off](qualification-signoff.md) only after the owner
+has reviewed it. Audio samples and automated checks alone cannot sign it off.
+
 ## 3. Manual Screen-Reader Verification: VoiceOver (macOS)
 
 Verify in **macOS Chromium and Firefox** with **VoiceOver** enabled (`Cmd + F5`):

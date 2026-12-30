@@ -1684,6 +1684,256 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read available tools, skills, plugins and MCP servers.
+         * @description Owner only. Reading the catalog neither discovers remote tools nor grants a bot
+         *     access.
+         */
+        get: operations["catalogGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/catalog/skills": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Save a skill in the catalog.
+         * @description Owner only. Uses a supplied ID or derives one from the name. Saving an existing ID
+         *     updates its entry.
+         */
+        post: operations["catalogSkillCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/catalog/skills/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a skill from the catalog.
+         * @description Owner only. Removing a catalog entry does not rewrite historical contributions.
+         */
+        delete: operations["catalogSkillDelete"];
+        options?: never;
+        head?: never;
+        /**
+         * Update an existing skill.
+         * @description Owner only. The path selects the entry. Include the required fields and any lists to
+         *     retain. Omitted lists reset to their defaults.
+         */
+        patch: operations["catalogSkillUpdate"];
+        trace?: never;
+    };
+    "/api/v1/catalog/plugins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Save a plugin in the catalog.
+         * @description Owner only. Uses a supplied ID or derives one from the name. Saving an existing ID
+         *     updates its entry.
+         */
+        post: operations["catalogPluginCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/catalog/plugins/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a plugin from the catalog.
+         * @description Owner only. Removing a catalog entry does not rewrite historical contributions.
+         */
+        delete: operations["catalogPluginDelete"];
+        options?: never;
+        head?: never;
+        /**
+         * Update an existing plugin.
+         * @description Owner only. The path selects the entry. Include the required fields and any lists to
+         *     retain. Omitted lists reset to their defaults.
+         */
+        patch: operations["catalogPluginUpdate"];
+        trace?: never;
+    };
+    "/api/v1/catalog/mcps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Save a MCP server in the catalog.
+         * @description Owner only. Uses a supplied ID or derives one from the name. Saving an existing ID
+         *     updates its entry.
+         */
+        post: operations["catalogMcpCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/catalog/mcps/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Remove a MCP server from the catalog.
+         * @description Owner only. Removing a catalog entry does not rewrite historical contributions.
+         */
+        delete: operations["catalogMcpDelete"];
+        options?: never;
+        head?: never;
+        /**
+         * Update an existing MCP server.
+         * @description Owner only. The path selects the entry. Include the required fields and any lists to
+         *     retain. Omitted lists reset to their defaults.
+         */
+        patch: operations["catalogMcpUpdate"];
+        trace?: never;
+    };
+    "/api/v1/catalog/mcps/{id}/discover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Discover the tools advertised by one MCP server.
+         * @description Owner only, live mode. Applies transport restrictions, allowed tool names and
+         *     read-only hints. Inspect ok before using tools. Discovery failures can return a 200
+         *     result with ok set to false.
+         */
+        post: operations["catalogMcpDiscover"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/bot-loadouts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List saved bot settings.
+         * @description Owner only. Lists the saved configuration without expanding plugins.
+         */
+        get: operations["botLoadoutsList"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/bots/{bot_id}/loadout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read one bot’s settings and resolved capabilities.
+         * @description Owner only. The resolved IDs reflect catalog selections. Each call still requires the
+         *     appropriate room and tool permissions.
+         */
+        get: operations["botLoadoutGet"];
+        /**
+         * Apply the supplied bot settings.
+         * @description Owner only. Omitted or null fields retain their values. Lists replace previous
+         *     selections. Changes to name, role, instructions or model publish a new bot version. An
+         *     Internet change applies to subsequent requests and does not expand the site list.
+         */
+        put: operations["botLoadoutUpdate"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/bots/{bot_id}/heartbeat/pulse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run one heartbeat check now.
+         * @description Owner only, live mode with a configured local endpoint. May post a message to an
+         *     eligible room. An omitted room uses the bot’s primary active room. Check posted and
+         *     outcome.
+         */
+        post: operations["botHeartbeatPulse"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/market/history": {
         parameters: {
             query?: never;
@@ -1747,6 +1997,225 @@ export interface components {
          * @example 2026-01-15T14:30:00Z
          */
         Timestamp: string;
+        CatalogToolDescriptor: {
+            id: string;
+            name: string;
+            category: string;
+            summary: string;
+            requires_internet: boolean;
+            builtin: boolean;
+        };
+        CatalogSkillRecord: {
+            id: string;
+            name: string;
+            category: string;
+            summary: string;
+            prompt_markdown: string;
+            tags: string[];
+            builtin: boolean;
+            enabled: boolean;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Omitted category defaults to custom. Omitted lists default to empty and enabled defaults to true. */
+        UpsertSkillRequest: {
+            id?: string | null;
+            name: string;
+            category?: string;
+            summary: string;
+            prompt_markdown: string;
+            tags?: string[];
+            enabled?: boolean;
+        };
+        CatalogPluginRecord: {
+            id: string;
+            name: string;
+            category: string;
+            summary: string;
+            tool_ids: string[];
+            skill_ids: string[];
+            mcp_ids: string[];
+            default_domains: string[];
+            builtin: boolean;
+            enabled: boolean;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Omitted category defaults to custom. Omitted lists default to empty and enabled defaults to true. */
+        UpsertPluginRequest: {
+            id?: string | null;
+            name: string;
+            category?: string;
+            summary: string;
+            tool_ids?: string[];
+            skill_ids?: string[];
+            mcp_ids?: string[];
+            default_domains?: string[];
+            enabled?: boolean;
+        };
+        CatalogMcpRecord: {
+            id: string;
+            name: string;
+            category: string;
+            summary: string;
+            /** @enum {string} */
+            transport: "http" | "stdio";
+            endpoint_or_command: string;
+            args: string[];
+            allowed_tools: string[];
+            read_only: boolean;
+            allow_loopback: boolean;
+            timeout_ms: number;
+            builtin: boolean;
+            enabled: boolean;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Use credential-free values. Only operator-approved executables are eligible. Discovery is separate. */
+        UpsertMcpRequest: {
+            id?: string | null;
+            name: string;
+            category?: string;
+            summary?: string;
+            /** @enum {string} */
+            transport: "http" | "stdio";
+            endpoint_or_command: string;
+            args?: string[];
+            allowed_tools?: string[];
+            read_only?: boolean;
+            allow_loopback?: boolean;
+            timeout_ms?: number;
+            enabled?: boolean;
+        };
+        ExtensionsCatalogSnapshot: {
+            tools: components["schemas"]["CatalogToolDescriptor"][];
+            skills: components["schemas"]["CatalogSkillRecord"][];
+            plugins: components["schemas"]["CatalogPluginRecord"][];
+            mcps: components["schemas"]["CatalogMcpRecord"][];
+        };
+        CatalogDeletion: {
+            /** @constant */
+            deleted: true;
+            id: string;
+        };
+        McpDiscoveredTool: {
+            name: string;
+            description: string;
+            /** @description Opaque JSON Schema supplied by the server. Treat it as untrusted data. */
+            input_schema: unknown;
+            read_only_hint: boolean | null;
+            destructive_hint: boolean | null;
+        };
+        McpDiscoverySuccess: {
+            mcp_id: string;
+            /** @constant */
+            ok: true;
+            tools: components["schemas"]["McpDiscoveredTool"][];
+        };
+        McpDiscoveryFailure: {
+            mcp_id: string;
+            /** @constant */
+            ok: false;
+            code: string;
+            error: string;
+            tools: components["schemas"]["McpDiscoveredTool"][];
+        };
+        McpDiscoveryResult: components["schemas"]["McpDiscoverySuccess"] | components["schemas"]["McpDiscoveryFailure"];
+        BotAttributes: {
+            rigor: number;
+            depth: number;
+            skepticism: number;
+            tool_initiative: number;
+        };
+        BotAttributeInput: {
+            rigor: number;
+            depth: number;
+            skepticism: number;
+            tool_initiative: number;
+        };
+        /** @description Intervals are clamped to 60–86400 seconds. An enabled heartbeat is active unless paused. Disabling sets its status to off. */
+        HeartbeatUpdate: {
+            enabled: boolean;
+            interval_seconds: number;
+            prompt: string;
+            suppress_noop?: boolean;
+            status?: string | null;
+        };
+        BotHeartbeatConfig: {
+            enabled: boolean;
+            interval_seconds: number;
+            prompt: string;
+            suppress_noop: boolean;
+            /** @enum {string} */
+            status: "off" | "paused" | "active";
+            last_checked_at: components["schemas"]["Timestamp"] | null;
+            last_fired_at: components["schemas"]["Timestamp"] | null;
+            last_outcome: string | null;
+            fire_count: number;
+            noop_count: number;
+        };
+        BotLoadoutRecord: {
+            bot_id: components["schemas"]["Identifier"];
+            avatar_character: string;
+            attributes: components["schemas"]["BotAttributes"];
+            internet_enabled: boolean;
+            /** @enum {string} */
+            egress_mode: "allowlist" | "denylist" | "unrestricted";
+            egress_domains: string[];
+            tool_ids: string[];
+            skill_ids: string[];
+            plugin_ids: string[];
+            mcp_ids: string[];
+            heartbeat: components["schemas"]["BotHeartbeatConfig"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        BotLoadoutList: {
+            items: components["schemas"]["BotLoadoutRecord"][];
+        };
+        BotLoadoutDetail: {
+            bot_id: components["schemas"]["Identifier"];
+            principal_id: components["schemas"]["Identifier"];
+            display_name: string;
+            role: string;
+            instructions: string;
+            model_id: string;
+            provider_alias: string;
+            current_version: number;
+            revision: number;
+            loadout: components["schemas"]["BotLoadoutRecord"];
+            effective_tool_ids: string[];
+            effective_skill_ids: string[];
+            effective_mcp_ids: string[];
+        };
+        /** @description Use a partial update. Attribute values are capped at 100 when stored. */
+        PutBotLoadoutRequest: {
+            display_name?: string | null;
+            role?: string | null;
+            instructions?: string | null;
+            model_id?: string | null;
+            avatar_character?: string | null;
+            attributes?: components["schemas"]["BotAttributeInput"] | null;
+            internet_enabled?: boolean | null;
+            egress_mode?: ("allowlist" | "denylist" | "unrestricted") | null;
+            egress_domains?: string[] | null;
+            tool_ids?: string[] | null;
+            skill_ids?: string[] | null;
+            plugin_ids?: string[] | null;
+            mcp_ids?: string[] | null;
+            heartbeat?: components["schemas"]["HeartbeatUpdate"] | null;
+        };
+        PulseHeartbeatRequest: {
+            room_id?: components["schemas"]["Identifier"] | null;
+        };
+        HeartbeatPulseResult: {
+            bot_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"] | null;
+            actionable: boolean;
+            posted: boolean;
+            outcome: string;
+            message_id: components["schemas"]["Identifier"] | null;
+            checked_at: components["schemas"]["Timestamp"];
+        };
         ProblemFieldError: {
             /**
              * @description JSON pointer or request field name that failed validation; never the submitted value.
@@ -8124,6 +8593,451 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    catalogGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current catalog. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtensionsCatalogSnapshot"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    catalogSkillCreate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpsertSkillRequest"];
+            };
+        };
+        responses: {
+            /** @description Saved catalog entry. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogSkillRecord"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    catalogSkillDelete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description ID of the deleted entry. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogDeletion"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    catalogSkillUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpsertSkillRequest"];
+            };
+        };
+        responses: {
+            /** @description Saved catalog entry. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogSkillRecord"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    catalogPluginCreate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpsertPluginRequest"];
+            };
+        };
+        responses: {
+            /** @description Saved catalog entry. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogPluginRecord"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    catalogPluginDelete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description ID of the deleted entry. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogDeletion"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    catalogPluginUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpsertPluginRequest"];
+            };
+        };
+        responses: {
+            /** @description Saved catalog entry. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogPluginRecord"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    catalogMcpCreate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpsertMcpRequest"];
+            };
+        };
+        responses: {
+            /** @description Saved catalog entry. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogMcpRecord"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    catalogMcpDelete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description ID of the deleted entry. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogDeletion"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    catalogMcpUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpsertMcpRequest"];
+            };
+        };
+        responses: {
+            /** @description Saved catalog entry. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogMcpRecord"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    catalogMcpDiscover: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Discovery success or reported failure. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpDiscoveryResult"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    botLoadoutsList: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Saved bot settings. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BotLoadoutList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    botLoadoutGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                bot_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current version, settings and resolved capabilities. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BotLoadoutDetail"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    botLoadoutUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                bot_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PutBotLoadoutRequest"];
+            };
+        };
+        responses: {
+            /** @description Current version, settings and resolved capabilities. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BotLoadoutDetail"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    botHeartbeatPulse: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                bot_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["PulseHeartbeatRequest"];
+            };
+        };
+        responses: {
+            /** @description Outcome of this check. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HeartbeatPulseResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["Unavailable"];
         };

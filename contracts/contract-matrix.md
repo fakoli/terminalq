@@ -55,11 +55,14 @@ Only response fixtures are stored. Tests create credential inputs in memory.
 
 ## Contract Operation and Event Coverage Index
 
-All 84 OpenAPI operations and all 28 SSE frame types declared in
-`contracts/openapi.yaml` and `contracts/events.yaml` are accounted for below.
-Operations and additive SSE events without a dedicated golden payload or
-transcript frame yet are explicitly marked as schema-validated only until their
-route/parser consumer tasks land:
+The index covers all 108 HTTP operations, 26 durable room events, two room
+control frames and the separate owner notification `room.created`. The notification
+carries only `{}` and prompts a fresh authorized list read. It has no room cursor.
+
+`crates/terminalq-api/tests/bot_extensions_routes_tdd.rs` exercises the catalog
+and bot settings with authenticated HTTP requests. A catalog entry describes
+what can be selected. Network and room authorization still apply at execution.
+Schema-only rows identify operations without a dedicated golden response.
 
 | Surface | Identifier | Golden fixture / validation status |
 |---|---|---|
@@ -154,6 +157,21 @@ route/parser consumer tasks land:
 | OpenAPI operation | `roomPrivacyPolicyUpdate` (`PUT /api/v1/rooms/{room_id}/privacy-policy`) | Schema-validated in `contracts/openapi.yaml` (`RoomPrivacyPolicy`; API-test validated in `T405`) |
 | OpenAPI operation | `portfolioImportCreate` (`POST /api/v1/portfolio/imports`) | `contracts/examples/portfolio-import.json` (`PortfolioImportRecord`) |
 | OpenAPI operation | `portfolioImportLatestGet` (`GET /api/v1/portfolio/imports/latest`) | `contracts/examples/portfolio-import.json` (`PortfolioImportRecord`) |
+| OpenAPI operation | `catalogGet` (`GET /api/v1/catalog`) | `contracts/examples/bot-catalog.json` |
+| OpenAPI operation | `catalogSkillCreate` (`POST /api/v1/catalog/skills`) | `contracts/examples/bot-catalog.json` (`CatalogSkillRecord` item) |
+| OpenAPI operation | `catalogSkillUpdate` (`PATCH /api/v1/catalog/skills/{id}`) | `contracts/examples/bot-catalog.json` (`CatalogSkillRecord` item) |
+| OpenAPI operation | `catalogSkillDelete` (`DELETE /api/v1/catalog/skills/{id}`) | `contracts/examples/catalog-deletion.json` |
+| OpenAPI operation | `catalogPluginCreate` (`POST /api/v1/catalog/plugins`) | `contracts/examples/bot-catalog.json` (`CatalogPluginRecord` item) |
+| OpenAPI operation | `catalogPluginUpdate` (`PATCH /api/v1/catalog/plugins/{id}`) | `contracts/examples/bot-catalog.json` (`CatalogPluginRecord` item) |
+| OpenAPI operation | `catalogPluginDelete` (`DELETE /api/v1/catalog/plugins/{id}`) | `contracts/examples/catalog-deletion.json` |
+| OpenAPI operation | `catalogMcpCreate` (`POST /api/v1/catalog/mcps`) | `contracts/examples/bot-catalog.json` (`CatalogMcpRecord` item) |
+| OpenAPI operation | `catalogMcpUpdate` (`PATCH /api/v1/catalog/mcps/{id}`) | `contracts/examples/bot-catalog.json` (`CatalogMcpRecord` item) |
+| OpenAPI operation | `catalogMcpDelete` (`DELETE /api/v1/catalog/mcps/{id}`) | `contracts/examples/catalog-deletion.json` |
+| OpenAPI operation | `catalogMcpDiscover` (`POST /api/v1/catalog/mcps/{id}/discover`) | `contracts/examples/mcp-discovery.json` |
+| OpenAPI operation | `botLoadoutsList` (`GET /api/v1/bot-loadouts`) | `contracts/examples/bot-loadout.json` (nested `loadout` item) |
+| OpenAPI operation | `botLoadoutGet` (`GET /api/v1/bots/{bot_id}/loadout`) | `contracts/examples/bot-loadout.json` |
+| OpenAPI operation | `botLoadoutUpdate` (`PUT /api/v1/bots/{bot_id}/loadout`) | `contracts/examples/bot-loadout.json` and `contracts/examples/bot-access-update.json` |
+| OpenAPI operation | `botHeartbeatPulse` (`POST /api/v1/bots/{bot_id}/heartbeat/pulse`) | `contracts/examples/heartbeat-pulse.json` |
 | OpenAPI operation | `marketHistory` (`POST /api/v1/market/history`) | `contracts/examples/market-history.json` (`MarketHistory`) · Owner-initiated, private live chart only. No room publication, evidence ingestion or service grant. |
 | OpenAPI operation | `liveProvidersStatusGet` (`GET /api/v1/live/providers/status`) | `contracts/examples/provider-status.json` (`LiveProvidersStatus`) |
 | OpenAPI problem response | `ValidationProblem` (`400`, `application/problem+json`) | `contracts/examples/problem.json` |
@@ -186,5 +204,6 @@ route/parser consumer tasks land:
 | SSE durable event | `memory.updated` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
 | SSE durable event | `deletion.progressed` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
 | SSE durable event | `portfolio.imported` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE room list signal | `room.created` | `contracts/examples/room-list-invalidation.json` on `roomListEvents` |
 | SSE control frame | `heartbeat` | `contracts/examples/events.stream.txt` (interleaved keep-alive frames) |
 | SSE control frame | `reset` | `contracts/examples/events.stream.txt` (terminal `replay_expired` frame) |

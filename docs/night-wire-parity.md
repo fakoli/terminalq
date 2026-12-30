@@ -5,16 +5,24 @@ Night Wire five-agent finance desk (`PRD-terminalq-06-night-wire`, requirements
 `R016` and `R017`, task `T612`). The current [visual system](../DESIGN.md) governs the appearance
 of both Night Wire and the saved briefing. The design archive is read-only.
 
-Every browser test in this suite runs against a **real authenticated synthetic
+Night Wire parity uses a **real authenticated synthetic
 `tq` backend** bound to an ephemeral `127.0.0.1` loopback port with a real
 one-time bootstrap handoff and `HttpOnly; SameSite=Strict; Path=/api/v1`
 session cookie. Mock Service Worker (`msw`), Playwright `page.route()`
 interception, and external network requests are strictly prohibited.
 
+The main Playwright project also covers [workspace accounts](../apps/web/e2e/native-accounts.spec.ts).
+It enrolls a temporary owner and signs three independent browser contexts
+into the same synthetic service. It checks sign-in, consent, room roles,
+draft separation, revocation and restart. A separate launcher journey
+checks that new rooms appear without stealing focus or the active room.
+These tests exercise the browser and server together. They do not approve
+live feeds, visual changes, release promotion or human screen-reader checks.
+
 ## Running the Qualification Suite
 
 Run the complete E2E qualification gate (both foundation qualification and the
-unmasked Night Wire v2 parity + live interactive suites) from the repository root:
+unmasked Night Wire v2 parity and interactive suites) from the repository root:
 
 ```bash
 npm --prefix apps/web run typecheck
@@ -86,7 +94,7 @@ removed from the DOM to stabilize an image.
 ## Interactive Matrix and Behavioral Coverage
 
 `apps/web/e2e/night-wire-interactions.spec.ts` executes every scenario × risk-band
-cell against the live synthetic Rust server (`D001`, `D004`, `D008`):
+cell against the running synthetic Rust server (`D001`, `D004`, `D008`):
 
 | Scenario | Conservative (`10%` cap) | Balanced (`15%` cap) | Active (`22%` cap) |
 | --- | --- | --- | --- |
@@ -94,7 +102,7 @@ cell against the live synthetic Rust server (`D001`, `D004`, `D008`):
 | `Portfolio drift` (`str_portfolio_drift`) | `CAP, THEN REBALANCE` (`$11,200 to BND + cap at 10%`) | `REBALANCE` (`$11,200`) | `TOLERATE DRIFT` (`trim only above 96%`) |
 | `NVDA · the print` (`str_nvda_print`) | `HOLD · NO ADD` (`no change · 8.0% weight`) | `HOLD THROUGH PRINT` (`no change · 8.0% weight`) | `HOLD · ADD AFTER` (`add only after guide`) |
 
-Additional live interactive assertions:
+Additional synthetic interaction checks
 
 - **Non-destructive re-briefing (`D004`):** Effective `PATCH /api/v1/rooms/room_night_wire/mandate`
   updates increment the briefing version, preserve prior briefings in

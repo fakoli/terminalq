@@ -4177,6 +4177,572 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/catalog:
+    get:
+      operationId: catalogGet
+      tags: [bots]
+      summary: Read available tools, skills, plugins and MCP servers.
+      description: |
+        Owner only. Reading the catalog neither discovers remote tools nor grants a bot
+        access.
+      security:
+      - cookieAuth: []
+      responses:
+        '200':
+          description: Current catalog.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtensionsCatalogSnapshot'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/catalog/skills:
+    post:
+      operationId: catalogSkillCreate
+      tags: [bots]
+      summary: Save a skill in the catalog.
+      description: |
+        Owner only. Uses a supplied ID or derives one from the name. Saving an existing ID
+        updates its entry.
+      security:
+      - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertSkillRequest'
+      responses:
+        '201':
+          description: Saved catalog entry.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogSkillRecord'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/catalog/skills/{id}:
+    patch:
+      operationId: catalogSkillUpdate
+      tags: [bots]
+      summary: Update an existing skill.
+      description: |
+        Owner only. The path selects the entry. Include the required fields and any lists to
+        retain. Omitted lists reset to their defaults.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertSkillRequest'
+      responses:
+        '200':
+          description: Saved catalog entry.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogSkillRecord'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      operationId: catalogSkillDelete
+      tags: [bots]
+      summary: Remove a skill from the catalog.
+      description: |
+        Owner only. Removing a catalog entry does not rewrite historical contributions.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: ID of the deleted entry.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogDeletion'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/catalog/plugins:
+    post:
+      operationId: catalogPluginCreate
+      tags: [bots]
+      summary: Save a plugin in the catalog.
+      description: |
+        Owner only. Uses a supplied ID or derives one from the name. Saving an existing ID
+        updates its entry.
+      security:
+      - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertPluginRequest'
+      responses:
+        '201':
+          description: Saved catalog entry.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogPluginRecord'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/catalog/plugins/{id}:
+    patch:
+      operationId: catalogPluginUpdate
+      tags: [bots]
+      summary: Update an existing plugin.
+      description: |
+        Owner only. The path selects the entry. Include the required fields and any lists to
+        retain. Omitted lists reset to their defaults.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertPluginRequest'
+      responses:
+        '200':
+          description: Saved catalog entry.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogPluginRecord'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      operationId: catalogPluginDelete
+      tags: [bots]
+      summary: Remove a plugin from the catalog.
+      description: |
+        Owner only. Removing a catalog entry does not rewrite historical contributions.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: ID of the deleted entry.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogDeletion'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/catalog/mcps:
+    post:
+      operationId: catalogMcpCreate
+      tags: [bots]
+      summary: Save a MCP server in the catalog.
+      description: |
+        Owner only. Uses a supplied ID or derives one from the name. Saving an existing ID
+        updates its entry.
+      security:
+      - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertMcpRequest'
+      responses:
+        '201':
+          description: Saved catalog entry.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogMcpRecord'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/catalog/mcps/{id}:
+    patch:
+      operationId: catalogMcpUpdate
+      tags: [bots]
+      summary: Update an existing MCP server.
+      description: |
+        Owner only. The path selects the entry. Include the required fields and any lists to
+        retain. Omitted lists reset to their defaults.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpsertMcpRequest'
+      responses:
+        '200':
+          description: Saved catalog entry.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogMcpRecord'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      operationId: catalogMcpDelete
+      tags: [bots]
+      summary: Remove a MCP server from the catalog.
+      description: |
+        Owner only. Removing a catalog entry does not rewrite historical contributions.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: ID of the deleted entry.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogDeletion'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/catalog/mcps/{id}/discover:
+    post:
+      operationId: catalogMcpDiscover
+      tags: [bots]
+      summary: Discover the tools advertised by one MCP server.
+      description: |
+        Owner only, live mode. Applies transport restrictions, allowed tool names and
+        read-only hints. Inspect ok before using tools. Discovery failures can return a 200
+        result with ok set to false.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Discovery success or reported failure.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/McpDiscoveryResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/bot-loadouts:
+    get:
+      operationId: botLoadoutsList
+      tags: [bots]
+      summary: List saved bot settings.
+      description: |
+        Owner only. Lists the saved configuration without expanding plugins.
+      security:
+      - cookieAuth: []
+      responses:
+        '200':
+          description: Saved bot settings.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BotLoadoutList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/bots/{bot_id}/loadout:
+    get:
+      operationId: botLoadoutGet
+      tags: [bots]
+      summary: Read one bot’s settings and resolved capabilities.
+      description: |
+        Owner only. The resolved IDs reflect catalog selections. Each call still requires the
+        appropriate room and tool permissions.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: bot_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      responses:
+        '200':
+          description: Current version, settings and resolved capabilities.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BotLoadoutDetail'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    put:
+      operationId: botLoadoutUpdate
+      tags: [bots]
+      summary: Apply the supplied bot settings.
+      description: |
+        Owner only. Omitted or null fields retain their values. Lists replace previous
+        selections. Changes to name, role, instructions or model publish a new bot version. An
+        Internet change applies to subsequent requests and does not expand the site list.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: bot_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PutBotLoadoutRequest'
+      responses:
+        '200':
+          description: Current version, settings and resolved capabilities.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BotLoadoutDetail'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/bots/{bot_id}/heartbeat/pulse:
+    post:
+      operationId: botHeartbeatPulse
+      tags: [bots]
+      summary: Run one heartbeat check now.
+      description: |
+        Owner only, live mode with a configured local endpoint. May post a message to an
+        eligible room. An omitted room uses the bot’s primary active room. Check posted and
+        outcome.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: bot_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PulseHeartbeatRequest'
+      responses:
+        '200':
+          description: Outcome of this check.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HeartbeatPulseResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/market/history:
     post:
       operationId: marketHistory
@@ -4403,6 +4969,284 @@ components:
       description: UTC timestamp in RFC 3339 format ending with `Z`.
       pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
       example: '2026-01-15T14:30:00Z'
+    CatalogToolDescriptor:
+      type: object
+      additionalProperties: false
+      required: [id, name, category, summary, requires_internet, builtin]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        category: {type: string}
+        summary: {type: string}
+        requires_internet: {type: boolean}
+        builtin: {type: boolean}
+    CatalogSkillRecord:
+      type: object
+      additionalProperties: false
+      required: [id, name, category, summary, prompt_markdown, tags, builtin, enabled, created_at, updated_at]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        category: {type: string}
+        summary: {type: string}
+        prompt_markdown: {type: string}
+        tags: {type: array, items: {type: string}}
+        builtin: {type: boolean}
+        enabled: {type: boolean}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        updated_at: {$ref: '#/components/schemas/Timestamp'}
+    UpsertSkillRequest:
+      type: object
+      additionalProperties: false
+      description: Omitted category defaults to custom. Omitted lists default to empty and enabled defaults to true.
+      required: [name, summary, prompt_markdown]
+      properties:
+        id: {anyOf: [{type: string}, {type: 'null'}]}
+        name: {type: string}
+        category: {type: string}
+        summary: {type: string}
+        prompt_markdown: {type: string}
+        tags: {type: array, items: {type: string}}
+        enabled: {type: boolean}
+    CatalogPluginRecord:
+      type: object
+      additionalProperties: false
+      required: [id, name, category, summary, tool_ids, skill_ids, mcp_ids, default_domains, builtin, enabled, created_at, updated_at]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        category: {type: string}
+        summary: {type: string}
+        tool_ids: {type: array, items: {type: string}}
+        skill_ids: {type: array, items: {type: string}}
+        mcp_ids: {type: array, items: {type: string}}
+        default_domains: {type: array, items: {type: string}}
+        builtin: {type: boolean}
+        enabled: {type: boolean}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        updated_at: {$ref: '#/components/schemas/Timestamp'}
+    UpsertPluginRequest:
+      type: object
+      additionalProperties: false
+      description: Omitted category defaults to custom. Omitted lists default to empty and enabled defaults to true.
+      required: [name, summary]
+      properties:
+        id: {anyOf: [{type: string}, {type: 'null'}]}
+        name: {type: string}
+        category: {type: string}
+        summary: {type: string}
+        tool_ids: {type: array, items: {type: string}}
+        skill_ids: {type: array, items: {type: string}}
+        mcp_ids: {type: array, items: {type: string}}
+        default_domains: {type: array, items: {type: string}}
+        enabled: {type: boolean}
+    CatalogMcpRecord:
+      type: object
+      additionalProperties: false
+      required: [id, name, category, summary, transport, endpoint_or_command, args, allowed_tools, read_only, allow_loopback, timeout_ms, builtin, enabled, created_at, updated_at]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        category: {type: string}
+        summary: {type: string}
+        transport: {type: string, enum: [http, stdio]}
+        endpoint_or_command: {type: string}
+        args: {type: array, items: {type: string}}
+        allowed_tools: {type: array, items: {type: string}}
+        read_only: {type: boolean}
+        allow_loopback: {type: boolean}
+        timeout_ms: {type: integer, minimum: 1000, maximum: 30000}
+        builtin: {type: boolean}
+        enabled: {type: boolean}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        updated_at: {$ref: '#/components/schemas/Timestamp'}
+    UpsertMcpRequest:
+      type: object
+      additionalProperties: false
+      description: Use credential-free values. Only operator-approved executables are eligible. Discovery is separate.
+      required: [name, transport, endpoint_or_command]
+      properties:
+        id: {anyOf: [{type: string}, {type: 'null'}]}
+        name: {type: string}
+        category: {type: string}
+        summary: {type: string}
+        transport: {type: string, enum: [http, stdio]}
+        endpoint_or_command: {type: string}
+        args: {type: array, items: {type: string}}
+        allowed_tools: {type: array, items: {type: string}}
+        read_only: {type: boolean}
+        allow_loopback: {type: boolean}
+        timeout_ms: {type: integer, minimum: 0}
+        enabled: {type: boolean}
+    ExtensionsCatalogSnapshot:
+      type: object
+      additionalProperties: false
+      required: [tools, skills, plugins, mcps]
+      properties:
+        tools: {type: array, items: {$ref: '#/components/schemas/CatalogToolDescriptor'}}
+        skills: {type: array, items: {$ref: '#/components/schemas/CatalogSkillRecord'}}
+        plugins: {type: array, items: {$ref: '#/components/schemas/CatalogPluginRecord'}}
+        mcps: {type: array, items: {$ref: '#/components/schemas/CatalogMcpRecord'}}
+    CatalogDeletion:
+      type: object
+      additionalProperties: false
+      required: [deleted, id]
+      properties:
+        deleted: {type: boolean, const: true}
+        id: {type: string}
+    McpDiscoveredTool:
+      type: object
+      additionalProperties: false
+      required: [name, description, input_schema, read_only_hint, destructive_hint]
+      properties:
+        name: {type: string}
+        description: {type: string}
+        input_schema: {description: 'Opaque JSON Schema supplied by the server. Treat it as untrusted data.'}
+        read_only_hint: {anyOf: [{type: boolean}, {type: 'null'}]}
+        destructive_hint: {anyOf: [{type: boolean}, {type: 'null'}]}
+    McpDiscoverySuccess:
+      type: object
+      additionalProperties: false
+      required: [mcp_id, ok, tools]
+      properties:
+        mcp_id: {type: string}
+        ok: {type: boolean, const: true}
+        tools: {type: array, items: {$ref: '#/components/schemas/McpDiscoveredTool'}}
+    McpDiscoveryFailure:
+      type: object
+      additionalProperties: false
+      required: [mcp_id, ok, code, error, tools]
+      properties:
+        mcp_id: {type: string}
+        ok: {type: boolean, const: false}
+        code: {type: string}
+        error: {type: string}
+        tools: {type: array, maxItems: 0, items: {$ref: '#/components/schemas/McpDiscoveredTool'}}
+    McpDiscoveryResult:
+      oneOf:
+      - {$ref: '#/components/schemas/McpDiscoverySuccess'}
+      - {$ref: '#/components/schemas/McpDiscoveryFailure'}
+    BotAttributes:
+      type: object
+      additionalProperties: false
+      required: [rigor, depth, skepticism, tool_initiative]
+      properties:
+        rigor: {type: integer, minimum: 0, maximum: 100}
+        depth: {type: integer, minimum: 0, maximum: 100}
+        skepticism: {type: integer, minimum: 0, maximum: 100}
+        tool_initiative: {type: integer, minimum: 0, maximum: 100}
+    BotAttributeInput:
+      type: object
+      additionalProperties: false
+      required: [rigor, depth, skepticism, tool_initiative]
+      properties:
+        rigor: {type: integer, minimum: 0, maximum: 255}
+        depth: {type: integer, minimum: 0, maximum: 255}
+        skepticism: {type: integer, minimum: 0, maximum: 255}
+        tool_initiative: {type: integer, minimum: 0, maximum: 255}
+    HeartbeatUpdate:
+      type: object
+      additionalProperties: false
+      description: Intervals are clamped to 60–86400 seconds. An enabled heartbeat is active unless paused. Disabling sets its status to off.
+      required: [enabled, interval_seconds, prompt]
+      properties:
+        enabled: {type: boolean}
+        interval_seconds: {type: integer, minimum: 0}
+        prompt: {type: string}
+        suppress_noop: {type: boolean}
+        status: {anyOf: [{type: string}, {type: 'null'}]}
+    BotHeartbeatConfig:
+      type: object
+      additionalProperties: false
+      required: [enabled, interval_seconds, prompt, suppress_noop, status, last_checked_at, last_fired_at, last_outcome, fire_count, noop_count]
+      properties:
+        enabled: {type: boolean}
+        interval_seconds: {type: integer, minimum: 60, maximum: 86400}
+        prompt: {type: string}
+        suppress_noop: {type: boolean}
+        status: {type: string, enum: ['off', paused, active]}
+        last_checked_at: {anyOf: [{$ref: '#/components/schemas/Timestamp'}, {type: 'null'}]}
+        last_fired_at: {anyOf: [{$ref: '#/components/schemas/Timestamp'}, {type: 'null'}]}
+        last_outcome: {anyOf: [{type: string}, {type: 'null'}]}
+        fire_count: {type: integer, minimum: 0}
+        noop_count: {type: integer, minimum: 0}
+    BotLoadoutRecord:
+      type: object
+      additionalProperties: false
+      required: [bot_id, avatar_character, attributes, internet_enabled, egress_mode, egress_domains, tool_ids, skill_ids, plugin_ids, mcp_ids, heartbeat, updated_at]
+      properties:
+        bot_id: {$ref: '#/components/schemas/Identifier'}
+        avatar_character: {type: string}
+        attributes: {$ref: '#/components/schemas/BotAttributes'}
+        internet_enabled: {type: boolean}
+        egress_mode: {type: string, enum: [allowlist, denylist, unrestricted]}
+        egress_domains: {type: array, items: {type: string}}
+        tool_ids: {type: array, items: {type: string}}
+        skill_ids: {type: array, items: {type: string}}
+        plugin_ids: {type: array, items: {type: string}}
+        mcp_ids: {type: array, items: {type: string}}
+        heartbeat: {$ref: '#/components/schemas/BotHeartbeatConfig'}
+        updated_at: {$ref: '#/components/schemas/Timestamp'}
+    BotLoadoutList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/BotLoadoutRecord'}}
+    BotLoadoutDetail:
+      type: object
+      additionalProperties: false
+      required: [bot_id, principal_id, display_name, role, instructions, model_id, provider_alias, current_version, revision, loadout, effective_tool_ids, effective_skill_ids, effective_mcp_ids]
+      properties:
+        bot_id: {$ref: '#/components/schemas/Identifier'}
+        principal_id: {$ref: '#/components/schemas/Identifier'}
+        display_name: {type: string}
+        role: {type: string}
+        instructions: {type: string}
+        model_id: {type: string}
+        provider_alias: {type: string}
+        current_version: {type: integer, minimum: 1}
+        revision: {type: integer, minimum: 1}
+        loadout: {$ref: '#/components/schemas/BotLoadoutRecord'}
+        effective_tool_ids: {type: array, items: {type: string}}
+        effective_skill_ids: {type: array, items: {type: string}}
+        effective_mcp_ids: {type: array, items: {type: string}}
+    PutBotLoadoutRequest:
+      type: object
+      additionalProperties: false
+      description: Use a partial update. Attribute values are capped at 100 when stored.
+      properties:
+        display_name: {anyOf: [{type: string}, {type: 'null'}]}
+        role: {anyOf: [{type: string}, {type: 'null'}]}
+        instructions: {anyOf: [{type: string}, {type: 'null'}]}
+        model_id: {anyOf: [{type: string}, {type: 'null'}]}
+        avatar_character: {anyOf: [{type: string}, {type: 'null'}]}
+        attributes: {anyOf: [{$ref: '#/components/schemas/BotAttributeInput'}, {type: 'null'}]}
+        internet_enabled: {anyOf: [{type: boolean}, {type: 'null'}]}
+        egress_mode: {anyOf: [{type: string, enum: [allowlist, denylist, unrestricted]}, {type: 'null'}]}
+        egress_domains: {anyOf: [{type: array, items: {type: string}}, {type: 'null'}]}
+        tool_ids: {anyOf: [{type: array, items: {type: string}}, {type: 'null'}]}
+        skill_ids: {anyOf: [{type: array, items: {type: string}}, {type: 'null'}]}
+        plugin_ids: {anyOf: [{type: array, items: {type: string}}, {type: 'null'}]}
+        mcp_ids: {anyOf: [{type: array, items: {type: string}}, {type: 'null'}]}
+        heartbeat: {anyOf: [{$ref: '#/components/schemas/HeartbeatUpdate'}, {type: 'null'}]}
+    PulseHeartbeatRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        room_id: {anyOf: [{$ref: '#/components/schemas/Identifier'}, {type: 'null'}]}
+    HeartbeatPulseResult:
+      type: object
+      additionalProperties: false
+      required: [bot_id, room_id, actionable, posted, outcome, message_id, checked_at]
+      properties:
+        bot_id: {$ref: '#/components/schemas/Identifier'}
+        room_id: {anyOf: [{$ref: '#/components/schemas/Identifier'}, {type: 'null'}]}
+        actionable: {type: boolean}
+        posted: {type: boolean}
+        outcome: {type: string}
+        message_id: {anyOf: [{$ref: '#/components/schemas/Identifier'}, {type: 'null'}]}
+        checked_at: {$ref: '#/components/schemas/Timestamp'}
     ProblemFieldError:
       type: object
       additionalProperties: false

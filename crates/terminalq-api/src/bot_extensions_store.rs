@@ -116,6 +116,7 @@ impl CatalogMcpRecord {
 /// Functional RPG-style behavioral attributes (0..=100 each) that calibrate a
 /// bot's analytical posture, prompt directives, and tool eagerness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BotAttributes {
     /// Strictness of factual grounding, source attribution, and numeric precision.
     pub rigor: u8,

@@ -24,8 +24,8 @@ implicitly. Adapter diagnostics are reduced to fixed credential-free categories
 before they can enter CLI output or release evidence.
 
 The lifecycle settings `TERMINALQ_LIVE_OPT_IN` and `TERMINALQ_LIVE_ENDPOINT`
-only describe whether `tq` live-mode readiness can reach a configured loopback
-service. They do **not** authorize release verification, and a live-mode
+configure the opt-in loopback service used for runtime readiness and live
+chat. They do **not** authorize release verification. A live-mode
 `GET /api/v1/health` response with `status: "ok"` is runtime readiness only —
 never live-verification evidence.
 
@@ -56,15 +56,20 @@ live-verification authorization:
   `mode`, and matching `instance_id`) plus local disk state without requiring a
   session cookie or reading private data.
 - **`tq start [--home PATH] [--mode synthetic|live] [--port N] [--allowed-origin HTTPS_ORIGIN]`:**
-  Binds strictly to `127.0.0.1` (default port `7313`). Enabling an opt-in remote
-  TLS-terminating reverse-proxy origin via
-  `tq start --allowed-origin https://desk.example.test:7313` (or
-  `TERMINALQ_ALLOWED_ORIGIN=https://desk.example.test:7313`) suppresses local
-  browser launch, writes a private `0600` one-time remote bootstrap handoff file
-  with a 10-minute (`600s`) TTL, enforces exact `Host`/`Origin` matching, and
-  adds `; Secure` to `tq_session` cookies bootstrapped from that HTTPS origin.
-  It never enables non-loopback listening or live-verification authorization.
-- **`tq setup` and `tq portfolio import`:** `tq setup [--home PATH] [--mode synthetic|live]`
+  Binds strictly to `127.0.0.1` (default port `7313`). One explicit
+  HTTPS origin via `--allowed-origin` or `TERMINALQ_ALLOWED_ORIGIN` enables
+  a TLS reverse proxy, enforces exact host and origin checks, suppresses
+  browser launch and sets Secure on cookies for that origin. Launcher mode
+  writes a private remote handoff file valid for ten minutes. Enrolled
+  workspaces require native sign-in and issue no handoff. The switch does
+  not create a tunnel, DNS entry or authorization for live verification.
+- **Live tools and charts.** An owner chart sends the requested symbol and
+  range to the market provider. A bot can independently request market data
+  or public pages according to its tools, internet setting and site rules.
+  Record authorization separately for outbound tests. A successful live
+  conversation or chart says nothing about smoke authorization, commercial
+  rights, or a release. See [integration coverage](integration-gap.md).
+- **`tq setup` and `tq portfolio import`:** `tq setup [--home PATH] [--mode synthetic|live] [--accounts]`
   prepares isolated mode directories, and `tq portfolio import --file PATH [--targets PATH] [--watchlist PATH] [--home PATH] [--mode live] [--idempotency-key KEY] [--vault-ref REF] [--json]`
   ingests local holdings into the isolated `live/` SQLite store (refusing
   synthetic mode). Neither command authorizes live release smoke execution.

@@ -1,0 +1,48 @@
+{
+  "bot_id": "bot_atlas",
+  "principal_id": "prn_atlas_bot",
+  "display_name": "Atlas",
+  "role": "Desk chief & synthesis lead",
+  "instructions": "Explain the source and its limitations.",
+  "model_id": "llm.primary",
+  "provider_alias": "local_anvil",
+  "current_version": 1,
+  "revision": 1,
+  "loadout": {
+    "bot_id": "bot_atlas",
+    "avatar_character": "atlas",
+    "attributes": {
+      "rigor": 80,
+      "depth": 70,
+      "skepticism": 65,
+      "tool_initiative": 60
+    },
+    "internet_enabled": false,
+    "egress_mode": "allowlist",
+    "egress_domains": [],
+    "tool_ids": [
+      "deterministic_calculate"
+    ],
+    "skill_ids": [],
+    "plugin_ids": [],
+    "mcp_ids": [],
+    "heartbeat": {
+      "enabled": false,
+      "interval_seconds": 900,
+      "prompt": "Report material changes only.",
+      "suppress_noop": true,
+      "status": "off",
+      "last_checked_at": null,
+      "last_fired_at": null,
+      "last_outcome": null,
+      "fire_count": 0,
+      "noop_count": 0
+    },
+    "updated_at": "2026-01-15T14:30:00Z"
+  },
+  "effective_tool_ids": [
+    "deterministic_calculate"
+  ],
+  "effective_skill_ids": [],
+  "effective_mcp_ids": []
+}

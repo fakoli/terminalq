@@ -1,176 +1,43 @@
-# TerminalQ Standalone
+# TerminalQ
 
-A fresh, independently runnable rebuild of TerminalQ: a local-first application
-where **multiple bots join rooms and work together in chat**, bringing tools,
-memory, and services tied to their users.
+TerminalQ is a local-first research workspace. Ask a question in a room,
+bring in a specialist, and follow the reply back to its sources. Invite
+colleagues to a discussion while keeping your portfolio and chart lookups
+private. TerminalQ has no trading or money movement controls.
 
-This repository is the new project. No implementation from the former TerminalQ
-Claude Code plugin repository is retained or imported. The approved Night Wire
-mockup, its design documents, research, product/design guidance, legacy contract
-design docs, and design tickets are preserved read-only as **design provenance**
-under `docs/provenance/` with a checksum manifest; verify them with
-`./scripts/verify-design-provenance`. The PRDs below and the fresh root
-`contracts/` take precedence where provenance and the new project differ: the
-PRDs record what is deliberately carried forward, what is rebuilt, and what is
-dropped.
+![Night Wire showing a research question, the desk’s answer and specialist discussion](apps/web/e2e/night-wire-baselines/night-wire-1440x900-chromium.png)
 
-Contributors and coding agents: read `AGENTS.md` for repository layout,
-verification commands, contract rules, and design provenance boundaries.
+*Night Wire uses synthetic research and illustrative holdings in this example.*
 
-## License
+## Start locally
 
-TerminalQ’s original code and the six bot portraits are available under the
-[Apache License 2.0](LICENSE), including for commercial use. Third-party
-software and fonts retain their own licenses. See the [license inventory and
-distribution notes](docs/licensing.md) for attribution, archived design
-material and the separate rights needed for live data.
+From the repository root, use Rust 1.85 or newer. The browser app is embedded
+in the binary. A first build needs access to the locked dependencies.
+
+```sh
+cargo build --locked --bin tq
+./target/debug/tq setup --mode synthetic
+./target/debug/tq start --mode synthetic
+```
+
+The launcher opens a local browser. In a fresh workspace, choose **Try a
+draft** and send the example AAPL question. Open **5 specialist replies**
+and inspect a source. In **Brief**, switch the mandate
+from Balanced to Active and compare the two briefings. Both versions stay
+available. These are scripted scenarios. Synthetic research makes no
+external calls and needs no provider credentials.
+
+For a team trial, use [workspace accounts](#workspace-accounts) below.
+For real model requests and market data, see [live mode](#live-mode).
+Use `./target/debug/tq` wherever the examples below say `tq` unless it is
+already on your path.
 
 ## Product direction
 
-- **Rooms, not a single desk.** Persistent and temporary rooms with human and
-  bot members, explicit invites, history/context grants, and independent read
-  state.
-- **Multi-bot conversation.** Direct mentions, selected recipients, explicit
-  broadcast, bounded parallel replies, and attributable bot-to-bot handoffs —
-  no uncontrolled chatter.
-- **Bots with tools, memory, and services.** Versioned bot definitions and
-  harness adapters, operator-approved tool manifests, exact-action approvals,
-  user/room/bot memory scopes, and user-owned service bindings (portfolio,
-  market data, watchlists, notifications) with consent-separated disclosure.
-- **Quiet professional workspace.** A shared conversation layout for every
-  room. Night Wire keeps specialist research, visible dissent, inspectable
-  evidence and versioned briefings. [DESIGN.md](DESIGN.md) governs appearance.
-- **Deterministic qualification.** Synthetic mode exercises the real database,
-  migrations, authorization, scheduler, event log, and SSE with blocked
-  external networking and no credentials.
-- **Local-first and explicit.** Loopback binding, authenticated principals,
-  credentials in an OS store/broker, paid execution disabled unless authorized,
-  no trading or money movement.
-
-## Architecture & PRDs
-
-PRDs 01–10 are complete (**132/132** active tasks done, **0** open, **5**
-withdrawn after scope splits). [PRD 11](prds/terminalq-11-native-accounts.md)
-adds [optional workspace accounts](#workspace-accounts) and shared room access.
-
-| PRD ID | Title | Scope | Rev | Status | Total | Done | Open | Waves |
-| --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| `terminalq-01-foundation` | App Foundation & Night Wire Rebuild | New Rust/Browser app, fresh contract, durable store, ownership primitives, rebuilt shell, synthetic boot | 10 | complete | 29 | 25 | 0 | 0 |
-| `terminalq-02-rooms` | Rooms & Multi-Bot Conversation | Room membership/invites, messages/runs/turns, routing, artifacts, room-scoped events, chat UI | 7 | complete | 14 | 14 | 0 | 0 |
-| `terminalq-03-runtime` | Bot Harness, Tools & Grounded Execution | Bot versions/adapters, context assembly, tool registry/approvals/isolation, run lifecycle, provenance | 7 | complete | 14 | 14 | 0 | 0 |
-| `terminalq-04-memory-services` | User-Scoped Memory, Services & Privacy | Principals/authorization, ServiceBindings, disclosure consent, memory lifecycle, revocation, backup/restore | 7 | complete | 13 | 13 | 0 | 0 |
-| `terminalq-05-qualification` | Deterministic Qualification, Contracts & Release | Contract-first workflow, synthetic real-path mode, scenario matrix, CI gates, live qualification separation | 11 | complete | 19 | 18 | 0 | 0 |
-| `terminalq-06-night-wire` | Night Wire Finance Room & Impeccable Visual Parity | Pure `terminalq-finance` valuation/cap/drift engine, 5-agent preset, versioned mandate re-briefing, pixel-faithful Night Wire UI | 3 | complete | 12 | 12 | 0 | 0 |
-| `terminalq-07-live-intelligence` | Live Local Intelligence, Portfolio Ingestion & Market Adapters | Isolated live CSV/JSON portfolio ingestion, read-only Market/FRED/SEC adapters, conflict ledger, local Anvil 5-agent live orchestration | 1 | complete | 10 | 10 | 0 | 0 |
-| `terminalq-08-spine-security-contracts` | Event Spine, Security & Contract Hardening | Privacy SSE isolation, deletion-safe replay, SQLite concurrency, MSRV 1.85, worker custody, health/diagnostics/mode, CI gates | 2 | complete | 9 | 9 | 0 | 0 |
-| `terminalq-09-runtime-live-wiring` | Live Runtime Wiring & Chat-Room Orchestration | `tq start` runtime/lifecycle wiring, live SSE, FX-normalized portfolio unity, revocation/FRED fixes, collapsed threads, `APPROVE ONCE` resume | 3 | complete | 9 | 9 | 0 | 0 |
-| `terminalq-10-chat-room-ui-v2` | Night Wire v2 Chat-Room UI & Visual Parity Gate | Visible privacy drawer, `rooms.css` consolidation, collapsed specialist threads, `@mention` preview, unmasked fold/PNG/axe E2E, `assets/web/` rebuild | 3 | complete | 8 | 8 | 0 | 0 |
-
-**All open decisions are resolved** — no `## Open Questions` remain. Every PRD
-records its full decision log under `## Decisions`.
-
-## Planned task queue (approved PRDs)
-
-**137 total tasks** across all 10 approved PRDs (**132 done**, **0 open**, and
-**5 withdrawn** after splitting into smaller scoped tasks). All tasks carried a
-priority score and coverage-marked verification commands.
-
-Scoring rubric: **critical** = release-gating invariant, security, data-loss or
-contract gate; **high** = core user-visible path or integration; **medium** =
-policy/guard support. Earlier oversized tasks were split into focused units:
-
-- `T101` → `T119`–`T122` (workspace/domain, store+runtime, API+CLI, browser+CI)
-- `T105` → `T123`–`T125` (contract+validator, golden REST examples, SSE transcript+matrix)
-- `T113` → `T126`–`T127` (server persistence/API, browser reopen)
-- `T116` → `T128`–`T129` (visual shell, recovery states)
-- `T501` → `T518`–`T519` (contract/traceability scripts, CI drift gates)
-- `T804` → `T804`, `T808`; `T807` → `T807`, `T809` (MSRV 1.85 and CI/docs scope splits)
-- `T903` → `T908`, `T903`; `T906` → `T909`, `T906` (FX normalization and room-policy/rebrief scope splits)
-- `T1001` → `T1008`, `T1001` (Rust HTML shell ready-banner vs React shell mount)
-
-Priority split across all 137 tasks (**72 critical / 62 high / 3 medium**):
-
-- `terminalq-01-foundation`: 9 critical / 20 high (25 done, 0 open, 4 withdrawn)
-- `terminalq-02-rooms`: 9 critical / 5 high (14 done, 0 open)
-- `terminalq-03-runtime`: 11 critical / 3 high (14 done, 0 open)
-- `terminalq-04-memory-services`: 10 critical / 3 high (13 done, 0 open)
-- `terminalq-05-qualification`: 10 critical / 7 high / 2 medium (18 done, 0 open, 1 withdrawn)
-- `terminalq-06-night-wire`: 7 critical / 5 high (12 done, 0 open)
-- `terminalq-07-live-intelligence`: 5 critical / 5 high (10 done, 0 open)
-- `terminalq-08-spine-security-contracts`: 4 critical / 4 high / 1 medium (9 done, 0 open)
-- `terminalq-09-runtime-live-wiring`: 4 critical / 5 high (9 done, 0 open)
-- `terminalq-10-chat-room-ui-v2`: 3 critical / 5 high (8 done, 0 open)
-
-## Locked decisions (folded into PRDs)
-
-Owner decisions recorded under `## Decisions` in the PRDs:
-
-- **Stack:** Rust Cargo workspace (Axum + Tokio, SQLite WAL, SQLx migrations)
-  backend + React 19 / TypeScript / Vite browser application; OpenAPI 3.1 + SSE
-  contract unchanged.
-- **Delivery:** local-first browser application served on `127.0.0.1` first
-  (`tq setup`, `tq start`, `tq diagnose`); hosted deployment out of scope.
-  Native packaging deferred; later native client is GPUI, not Tauri.
-- **Sign-in.** Local workspaces keep their original launcher. Enrolled
-  workspaces use [native accounts](#workspace-accounts). Both issue an
-  HttpOnly, SameSite=Strict cookie.
-- **Identity.** One local owner manages accounts. People join individual
-  general rooms by invitation and can post or read according to their room role.
-- **Routing:** selected recipients and resolved @mentions by default;
-  coordinator-led replies opt-in by the owner.
-- **Room layout.** The owner refreshed the visual system after PRDs 06 and 10.
-  Follow the [current component rules](DESIGN.md#components) and
-  [browser checks](docs/night-wire-parity.md). Keep finance panels specific to
-  Night Wire and each contribution attributable to its author.
-- **Runtime:** deterministic synthetic bots first; first live adapter is the
-  self-hosted local Anvil router model over OpenAI-compatible HTTP; initial
-  tools are read-only (documents, permissioned portfolio inspection,
-  deterministic calculations).
-- **Memory:** SQLite FTS5 full-text first; local embeddings only if evaluated
-  recall quality warrants them.
-- **Platform qualification:** desktop Chromium-based browsers (Chrome/Edge) and
-  Firefox on macOS and Linux; mobile responsive behavior best-effort.
-
-## Commands
-
-### TerminalQ local application
-
-```bash
-# Prepare isolated synthetic and live state under ~/.terminalq-standalone (or TERMINALQ_HOME)
-tq setup [--home PATH] [--mode synthetic|live] [--accounts]
-
-# Serve the local browser application on 127.0.0.1:7313 (use --port 0 for ephemeral)
-tq start [--home PATH] [--mode synthetic|live] [--port N] [--allowed-origin URL]
-
-# Report startup stage, versions, mode and remediation without reading private data
-tq diagnose [--home PATH] [--mode synthetic|live] [--port N]
-
-tq --help
-```
-
-Defaults: synthetic mode, loopback port `7313`, home `$TERMINALQ_HOME` or
-`~/.terminalq-standalone`. `TERMINALQ_MODE` sets a default mode; an explicit
-`--mode` overrides it. Set `TERMINALQ_BROWSER` to the browser launcher executable
-when overriding the platform default (`xdg-open` on Linux or `open` on macOS);
-the launcher receives only a private one-time handoff file path. Synthetic and
-live stores, caches and configuration live in separate `synthetic/` and `live/`
-directories. Live mode reports an unconfigured readiness state until the opt-in
-local Anvil smoke adapter (`TERMINALQ_LIVE_OPT_IN` plus
-`TERMINALQ_LIVE_ENDPOINT`) is supplied. Health, diagnostics and browser chrome
-share the same mode and status vocabulary.
-
-For an authenticated local router, point `TERMINALQ_LIVE_ROUTER_KEY_FILE`
-at a private file outside the checkout with the router key on one line.
-Use an absolute path to a regular file with owner-only permissions (0600 on Unix).
-Limit the grant to the configured local chat model and chat completions. This
-setting requires live opt-in and the exact configured loopback endpoint.
-It is ignored in synthetic mode. Restart the live process after rotating
-the key. No paid provider or external fallback is enabled.
-
-When the router grants a specific model alias, set `model_id` under `[live]`
-in the workspace’s `live/config.toml` before the first live start. For example,
-use `model_id = "llm.primary"` for a grant restricted to that alias. A healthy
-router can reject chat requests for the default `local-configured` model.
+Use a general room for a conversation with people and bots. Night Wire is
+the owner's research desk. It keeps the decision, mandate, dissent, portfolio
+constraints and evidence together. On a phone, **Read full analysis** opens
+the longer rationale.
 
 ### Workspace accounts
 
@@ -215,6 +82,80 @@ On touch screens the action stays visible. Use **Format message** to apply
 headings or lists, then **Preview** to check the result. Bot handles in inline
 code or fenced examples are literal.
 
+To ask a specific bot, address it explicitly. Filtering a conversation does
+not change who receives a post. Check the audience before sending. Replies
+keep their parent. An unsent draft stays with its room and signed-in person.
+Save a private copy before signing out or restarting the server.
+
+### Bot controls
+
+Expand a bot in the inspector to see its role and availability. Pausing a
+responder applies to this room. The desk chief stays available. Open settings
+to change a bot’s instructions, tools, websites or schedule. For a saved bot,
+check the confirmation after switching **Internet**. Other edits take effect
+after **Save changes**. Editing the shared catalog is a separate operation.
+A bot must have the tool, internet permission and access to the relevant site
+for an online lookup. A configured integration can still be unavailable.
+
+## Commands
+
+### TerminalQ local application
+
+```bash
+# Prepare workspace state under ~/.terminalq-standalone (or TERMINALQ_HOME)
+tq setup [--home PATH] [--mode synthetic|live] [--accounts]
+
+# Serve the local browser application on 127.0.0.1:7313 (use --port 0 for ephemeral)
+tq start [--home PATH] [--mode synthetic|live] [--port N] [--allowed-origin URL]
+
+# Report startup stage, versions, mode and remediation without reading private data
+tq diagnose [--home PATH] [--mode synthetic|live] [--port N]
+
+tq --help
+```
+
+Defaults: synthetic mode, loopback port `7313`, home `$TERMINALQ_HOME` or
+`~/.terminalq-standalone`. `TERMINALQ_MODE` sets a default mode; an explicit
+`--mode` overrides it. Set `TERMINALQ_BROWSER` to the browser launcher executable
+when overriding the platform default (`xdg-open` on Linux or `open` on macOS);
+the launcher receives only a private one-time handoff file path. Synthetic and
+live stores, caches and configuration live in separate `synthetic/` and `live/`
+directories. For access behind an HTTPS reverse proxy, supply the one exact
+origin with `--allowed-origin`. The listener stays on loopback. In launcher
+mode the remote handoff expires in ten minutes. An enrolled workspace uses
+its own sign-in page. See [origin and session rules](docs/contract-decisions.md).
+
+### Live mode
+
+Prepare a separate live workspace with `tq setup --mode live --accounts`.
+Configure the local model before running `tq start --mode live`. Set
+`TERMINALQ_LIVE_OPT_IN=1` and `TERMINALQ_LIVE_ENDPOINT` to the base URL
+`http://127.0.0.1:<port>` of an authorized local service that accepts
+`/v1/chat/completions`. Use `tq diagnose --mode live` to check readiness.
+A reachable port alone cannot verify the model, tools or data rights.
+
+For an authenticated local router, point `TERMINALQ_LIVE_ROUTER_KEY_FILE`
+at a private file outside the checkout with the router key on one line.
+Use an absolute path to a regular file with owner-only permissions (0600 on Unix).
+Limit the grant to the configured local chat model and chat completions. This
+setting requires live opt-in and the exact configured loopback endpoint.
+It is ignored in synthetic mode. Restart the live process after rotating
+the key. No paid provider or external fallback is enabled.
+
+When the router grants a specific model alias, set `model_id` under `[live]`
+in the workspace’s `live/config.toml` before the first live start. For example,
+use `model_id = "llm.primary"` for a grant restricted to that alias. A healthy
+router can reject chat requests for the default `local-configured` model.
+
+To import a local portfolio, use
+`tq portfolio import --mode live --file PATH` with a supported CSV or JSON
+file. Optional `--targets` and `--watchlist` files belong to that same
+workspace. Store private data outside the checkout. See
+[live intelligence](prds/terminalq-07-live-intelligence.md) for the import
+and conflict rules.
+
+### Charts and shared research
+
 In a live workspace the owner can open **Chart** in the room header, enter a
 stock or ETF ticker and choose **View chart**. Choose a period from one month
 to one year, then use **Candles** or **Line**. Point at a session or move
@@ -237,9 +178,44 @@ its own request. Everyone with access to the reply can read the result.
 The history tool compares available closing prices, excludes dividends and
 reports gaps. The latest session can still be in progress.
 
+See [the integration inventory](docs/integration-gap.md) for the differences
+from the former plugin, missing feeds and options for additional public data.
+
+## Architecture & PRDs
+
+| Area | Reference |
+| --- | --- |
+| Application lifecycle, rooms and bot coordination | [Foundation](prds/terminalq-01-foundation.md), [rooms](prds/terminalq-02-rooms.md), [runtime](prds/terminalq-03-runtime.md) |
+| Consent, memory, events and permissions | [Services](prds/terminalq-04-memory-services.md), [events](prds/terminalq-08-spine-security-contracts.md), [accounts](prds/terminalq-11-native-accounts.md) |
+| Research, portfolio and live tools | [Night Wire](prds/terminalq-06-night-wire.md), [live intelligence](prds/terminalq-07-live-intelligence.md), [live runtime](prds/terminalq-09-runtime-live-wiring.md) |
+| Appearance, interaction and qualification | [Design](DESIGN.md), [room UI](prds/terminalq-10-chat-room-ui-v2.md), [qualification](prds/terminalq-05-qualification.md) |
+| HTTP and event contracts | [OpenAPI](contracts/openapi.yaml), [events](contracts/events.yaml), [coverage matrix](contracts/contract-matrix.md), [decisions](docs/contract-decisions.md) |
+
+### Verification
+
+Use the [contributor guide](AGENTS.md) for setup, builds and checks. For
+browser changes run [the Playwright suites](docs/night-wire-parity.md) and
+[accessibility checklist](docs/accessibility-checklist.md). Visual baseline
+changes require independent human review. A screenshot comparison measures
+change. It cannot judge the quality of the design.
+
+A successful local test or merge does not promote a release. Promotion
+requires [the recorded manual checks](docs/qualification-signoff.md) in
+both browsers on Linux and macOS, along with the applicable
+[qualification evidence](docs/live-verification.md).
+
 ## Design review provenance
 
-Pre-PRD ticket, room UX, and architecture reviews are preserved as read-only
-design provenance under `docs/astra-review/`. The PRD decision logs cover
-platform rules, limits, retention, CI, visual tolerance, accessibility
-sign-off, service scopes, and live-smoke policy.
+TerminalQ is independently implemented. The [former Claude plugin](https://github.com/fakoli/terminalq-legacy)
+supplies historical context only. The [design archive](docs/provenance/)
+and [pre-PRD reviews](docs/astra-review/) remain read-only. Verify the
+archive with `./scripts/verify-design-provenance`. Current PRDs and root
+contracts govern the application.
+
+## License
+
+TerminalQ’s original code and the six bot portraits are available under the
+[Apache License 2.0](LICENSE), including for commercial use. Third-party
+software and fonts retain their own licenses. See the [license inventory and
+distribution notes](docs/licensing.md) for attribution, archived design
+material and the separate rights needed for live data.
