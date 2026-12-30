@@ -66,7 +66,7 @@ Implement a small standard-library Rust module with focused inline tests. Expose
 
 **Verification:**
 
-- `sh -ec 'build=$(mktemp -d); rustc --edition=2024 --test crates/terminalq-api/src/account_policy.rs -o "$build/check"; "$build/check"; rm "$build/check"; rmdir "$build"'` (covers 1, 2, 3)
+- `./scripts/check-account-policy` (covers 1, 2, 3)
 
 ### T002: Constrain the private SQLite account directory
 
@@ -84,7 +84,7 @@ Author the initial private SQLite schema and exercise the actual DDL with Python
 
 **Verification:**
 
-- `python3 -B crates/terminalq-api/tests/account_directory.py` (covers 1, 2)
+- `python3 crates/terminalq-api/tests/account_directory.py` (covers 1, 2)
 
 ### T003: Enforce the workspace member surface
 
@@ -103,7 +103,7 @@ Implement a small standard-library Rust policy module with inline tests. Expose 
 
 **Verification:**
 
-- `sh -ec 'build=$(mktemp -d); rustc --edition=2024 --test crates/terminalq-api/src/member_access.rs -o "$build/check"; "$build/check"; rm "$build/check"; rmdir "$build"'` (covers 1, 2, 3)
+- `./scripts/check-member-access` (covers 1, 2, 3)
 
 ## Integration acceptance
 

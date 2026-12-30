@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+build=$(mktemp -d)
+trap 'rm -f "$build/check"; rmdir "$build"' EXIT
+rustc --edition=2024 --test crates/terminalq-api/src/member_access.rs -o "$build/check"
+"$build/check"
