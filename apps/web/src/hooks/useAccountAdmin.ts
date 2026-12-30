@@ -50,23 +50,27 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
       setQueue(undefined);
       setQueueError("");
     }
-    function stopIfAccessDenied(error: unknown) {
-      if (!(error instanceof ApiResponseError) || (error.status !== 401 && error.status !== 403)) return false;
-      stop();
-      setAccounts(undefined);
-      setMail(undefined);
-      setError(accountError(error));
-      return true;
+    // A denial on any read immediately retires this view, even if another
+    // read is still pending. An old view cannot revoke its replacement.
+    function stopIfAccessDenied(error: unknown): never {
+      if (!signal.aborted && error instanceof ApiResponseError && (error.status === 401 || error.status === 403)) {
+        stop();
+        setAccounts(undefined);
+        setMail(undefined);
+        setError(accountError(error));
+      }
+      throw error;
     }
     async function loadRequests() {
       try {
-        const result = await api.accessRequests(signal);
+        const result = await api.accessRequests(signal).catch(stopIfAccessDenied);
         if (signal.aborted) return;
         setQueue(result);
         setQueueError("");
-        if (!result.enabled) return;
+        // Another owner window can still decline a pending request while approvals are paused.
+        if (!result.enabled && result.requests.length === 0) return;
       } catch (error) {
-        if (signal.aborted || stopIfAccessDenied(error)) return;
+        if (signal.aborted) return;
         setQueue(undefined);
         if (!isTransientReadError(error)) {
           setQueueError(accountError(error));
@@ -78,13 +82,14 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
     }
 
     async function loadPeople() {
-      // A missed read must not hide a simultaneous loss of permission.
-      const [directory, delivery] = await Promise.allSettled([api.accounts(signal), api.mailDirectory(signal)]);
+      const [directory, delivery] = await Promise.allSettled([
+        api.accounts(signal).catch(stopIfAccessDenied),
+        api.mailDirectory(signal).catch(stopIfAccessDenied),
+      ]);
       if (signal.aborted) return;
       if (directory.status === "rejected" || delivery.status === "rejected") {
         const failures: unknown[] = [directory, delivery].flatMap(result =>
           result.status === "rejected" ? [result.reason] : []);
-        if (failures.some(stopIfAccessDenied)) return;
         if (!failures.every(isTransientReadError)) {
           setError(accountError(failures[0]));
           return;

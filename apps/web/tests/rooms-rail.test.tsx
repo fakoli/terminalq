@@ -677,6 +677,32 @@ it.each(["approve", "decline"])("recovers People after one missed directory read
   }
 });
 
+it("watches a paused queue until the last request disappears in another window", async () => {
+  const requests = [pendingRequest];
+  const accessRequests = vi.fn(async () => ({ enabled: false, requests: [...requests] }));
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), accounts: async () => [], accessRequests,
+    mailDirectory: async () => ({ email_enabled: false, setup: [], verified: [] }),
+  });
+  const advance = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  vi.useFakeTimers();
+  try {
+    const { result } = renderHook(() => useAccountAdmin(true, undefined, false));
+    await advance(10000);
+    expect(accessRequests).toHaveBeenCalledTimes(2);
+    expect(result.current.queue?.requests).toEqual([pendingRequest]);
+    requests.pop();
+    await advance(10000);
+    expect(result.current.queue?.requests).toEqual([]);
+    await advance(30000);
+    expect(accessRequests).toHaveBeenCalledTimes(3);
+  } finally {
+    cleanup();
+    session.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 it("lets the owner decline a request while approvals are paused", async () => {
   const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
     ...createAccountApi(), accounts: async () => [],
@@ -730,6 +756,82 @@ it.each([
     cleanup();
     session.mockRestore();
     vi.useRealTimers();
+  }
+});
+
+it.each(["accounts", "mail"])("clears People as soon as %s denies access while the other read stalls", async (source) => {
+  const directory: Account[] = [{ principal_id: "prn_reader", display_name: "Reader", username: "reader",
+    role: "member", enabled: true, must_change: true, revision: 1 }];
+  const mail = { email_enabled: true, verified: [], setup: ["prn_reader"] };
+  const accounts = vi.fn(async (_signal?: AbortSignal) => directory);
+  const mailDirectory = vi.fn(async (_signal?: AbortSignal) => mail);
+  const accessRequests = vi.fn(async () => ({ enabled: true, requests: [pendingRequest] }));
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), accounts, mailDirectory, accessRequests,
+  });
+  let finish!: () => void;
+  const delayed = new Promise<void>((resolve) => { finish = resolve; });
+  const denied = new ApiResponseError(source === "accounts" ? 401 : 403);
+  const advance = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  vi.useFakeTimers();
+  try {
+    const { result } = renderHook(() => useAccountAdmin(true, undefined, false));
+    await advance(0);
+    expect(result.current.accounts).toEqual(directory);
+    expect(result.current.mail).toEqual(mail);
+    expect(result.current.queue?.requests).toEqual([pendingRequest]);
+    if (source === "accounts") {
+      accounts.mockRejectedValueOnce(denied);
+      mailDirectory.mockImplementationOnce(async () => { await delayed; return mail; });
+    } else {
+      mailDirectory.mockRejectedValueOnce(denied);
+      accounts.mockImplementationOnce(async () => { await delayed; return directory; });
+    }
+    await advance(4000);
+    expect(result.current.error).toBe(nativeSession.accountError(denied));
+    expect(result.current.accounts).toBeUndefined();
+    expect(result.current.mail).toBeUndefined();
+    expect(result.current.queue).toBeUndefined();
+    for (const read of [accounts, mailDirectory]) expect(read.mock.lastCall?.[0]?.aborted).toBe(true);
+    await advance(30000);
+    expect(accounts).toHaveBeenCalledTimes(2);
+    expect(mailDirectory).toHaveBeenCalledTimes(2);
+    expect(accessRequests).toHaveBeenCalledTimes(1);
+    await act(async () => finish());
+    await advance(30000);
+    expect(result.current.error).toBe(nativeSession.accountError(denied));
+    expect(result.current.accounts).toBeUndefined();
+    expect(result.current.mail).toBeUndefined();
+    expect(result.current.queue).toBeUndefined();
+    expect(accessRequests).toHaveBeenCalledTimes(1);
+  } finally {
+    finish();
+    cleanup();
+    session.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it("ignores a late denial from a People view that has already closed", async () => {
+  let deny!: (error: ApiResponseError) => void;
+  const late = new Promise<Account[]>((_, reject) => { deny = reject; });
+  const accounts = vi.fn(async (): Promise<Account[]> => []).mockReturnValueOnce(late);
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), accounts,
+    mailDirectory: async () => ({ email_enabled: true, verified: [], setup: [] }),
+    accessRequests: async () => ({ enabled: true, requests: [pendingRequest] }),
+  });
+  try {
+    const { result, rerender } = renderHook((visible: boolean) => useAccountAdmin(visible, undefined, false), { initialProps: true });
+    rerender(false);
+    await act(async () => rerender(true));
+    expect(result.current.queue?.requests).toEqual([pendingRequest]);
+    await act(async () => deny(new ApiResponseError(403)));
+    expect(result.current.error).toBe("");
+    expect(result.current.accounts).toEqual([]);
+    expect(result.current.queue?.requests).toEqual([pendingRequest]);
+  } finally {
+    session.mockRestore();
   }
 });
 
