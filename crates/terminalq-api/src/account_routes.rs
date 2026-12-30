@@ -1,4 +1,5 @@
 //! Native sign-in and account administration. Mounted only for an enrolled workspace.
+mod access_requests;
 mod security;
 use crate::accounts::Accounts;
 use crate::auth::{AuthState, Session};
@@ -7,6 +8,7 @@ use crate::member_access::member_route_allowed;
 use crate::routes::{
     self, Input, authenticated_session, json_response, requires_secure_cookie, session_success,
 };
+pub(crate) use access_requests::public_router;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::middleware::Next;
@@ -29,6 +31,7 @@ struct Api {
 
 pub(crate) fn router(auth: AuthState, accounts: Arc<Accounts>) -> Router {
     security::router()
+        .merge(access_requests::owner_router())
         .route(LOGIN, post(login))
         .route("/api/v1/session/logout", post(logout))
         .route("/api/v1/session/password", post(change_password))

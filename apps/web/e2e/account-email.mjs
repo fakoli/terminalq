@@ -16,7 +16,7 @@ const read = async () => {
     return JSON.parse(line.value);
   } finally { controller.abort(); }
 };
-const { origin, password } = await read();
+const { origin, password, website } = await read();
 const browserName = process.env.TERMINALQ_ACCOUNT_BROWSER ?? "chromium";
 if (!["firefox", "chromium"].includes(browserName)) throw new Error("Unknown account browser");
 const virtualDevice = browserName === "chromium";
@@ -44,7 +44,7 @@ const code = async (name, subject) => {
   return value;
 };
 const check = async (page, name) => {
-  for (const width of [1280, 320]) {
+  for (const width of name.startsWith("request-") ? [1280, 390, 320] : [1280, 320]) {
     await page.setViewportSize({ width, height: 800 });
     await page.evaluate(() => document.fonts.ready.then(() => undefined));
     const violations = (await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
@@ -83,8 +83,84 @@ try {
   await expect(button(owner, "Forgot password?")).toBeVisible();
   await check(owner, "12-email-sign-in");
   await login(owner, "alex", password);
-  stage = "Owner invites two accounts";
+  stage = "Visitors request access on the separate public site";
   await account(owner).click();
+  await expect(dialog(owner)).toContainText("No pending access requests.");
+  const visitor = await (await browser.newContext()).newPage();
+  visitor.setDefaultTimeout(10_000);
+  visitor.on("pageerror", () => errors++);
+  visitor.on("request", (request) => {
+    const url = new URL(request.url());
+    if (![website, origin].includes(url.origin)) external++;
+    if (url.origin === origin && (url.pathname !== "/api/v1/access-requests" || url.search ||
+        request.headers().authorization || request.headers().cookie)) errors++;
+  });
+  const ask = async (name, email, reason, linkIndex) => {
+    await visitor.goto(website);
+    await visitor.getByRole("link", { name: "Request access", exact: true }).nth(linkIndex).click();
+    await visitor.waitForURL(website + "/request-access/");
+    if (name === "Sam Lee") {
+      await check(visitor, "request-form");
+      await click(visitor, "Send request");
+      await expect(visitor.getByLabel("Name", { exact: true })).toBeFocused();
+    }
+    await fill(visitor, "display_name", name);
+    await fill(visitor, "email", email);
+    await visitor.locator("textarea").fill(reason);
+    if (name === "Taylor") {
+      await visitor.context().setOffline(true);
+      await click(visitor, "Send request");
+      await expect(visitor.getByRole("alert")).toContainText("Try again");
+      await expect(visitor.locator("textarea")).toHaveValue(reason);
+      await visitor.context().setOffline(false);
+    }
+    await visitor.getByRole("button", { name: "Send request" }).press("Enter");
+    await expect(visitor.getByRole("heading", { name: "Request received" })).toBeFocused();
+    if (visitor.url() !== website + "/request-access/") throw new Error("Visitor left the request form");
+  };
+  await ask("Taylor", "taylor@example.test", "I want to try research briefs.", 0);
+  await ask("Sam Lee", "sam@example.test", "Compare earnings forecasts with the filing.", 1);
+  await check(visitor, "request-confirmed");
+  await ask("Different person", "SAM@example.test", "A repeated request.", 0);
+  await visitor.context().close();
+  stage = "Owner declines a request without sending mail";
+  // Keep People open across submissions. No page reload or manual refresh.
+  await dialog(owner).getByText("Access requests (2)", { exact: true }).click({ timeout: 20000 });
+  await check(owner, "request-queue");
+  await click(owner, "Review request from Taylor");
+  stage = "Cancel decline without losing account edits";
+  await fill(owner, "username", "taylor-sample");
+  await click(owner, "Decline");
+  await expect(button(owner, "Decline request")).toBeVisible();
+  await click(owner, "Cancel");
+  await expect(inputField(owner, "username")).toHaveValue("taylor-sample");
+  stage = "Open decline confirmation";
+  await click(owner, "Decline");
+  await expect(dialog(owner)).toContainText("without sending an email");
+  await check(owner, "request-decline");
+  await expect(button(owner, "Decline request")).toBeVisible();
+  stage = "Confirm decline";
+  await click(owner, "Decline request");
+  stage = "Only one request remains";
+  await expect(dialog(owner)).toContainText("Request declined.");
+  await dialog(owner).getByText("Access requests (1)", { exact: true }).click();
+  stage = "Review the unchanged request";
+  await click(owner, "Review request from Sam Lee");
+  await expect(dialog(owner)).toContainText("Compare earnings forecasts with the filing.");
+  await expect(dialog(owner)).not.toContainText("A repeated request.");
+  await check(owner, "request-review");
+  stage = "Approve once and invite without room access";
+  await expect(inputField(owner, "username")).toHaveValue("sam-lee");
+  await fill(owner, "username", "alex");
+  await click(owner, "Approve and invite");
+  await expect(dialog(owner).getByRole("alert")).toContainText("different username");
+  await fill(owner, "username", "sam");
+  await click(owner, "Approve and invite");
+  await expect(dialog(owner)).toContainText("Account created. Setup email requested.");
+  await expect(dialog(owner)).toContainText("No pending access requests.");
+  const memberSetup = await code("sam", "Set up");
+  console.log("Public form, duplicate suppression, owner review, decline and account-only approval passed.");
+  stage = "Owner invites another account manually";
   const setup = async (username) => {
     await click(owner, "Add member");
     if (username === "avery") await check(owner, "13-invite-account");
@@ -97,7 +173,6 @@ try {
   };
   const oldSetup = await setup("avery");
   const earliestSetup = Date.now() + 60_500;
-  const memberSetup = await setup("sam");
   const avery = dialog(owner).locator(".account-row").filter({ hasText: "@avery" });
   await click(avery, "Resend setup email");
   await expect(dialog(owner).getByRole("alert")).toContainText("Email limit");
@@ -113,10 +188,10 @@ try {
   await login(member, "sam", memberPassword);
   await expect(member.getByText(/No rooms shared yet/)).toBeVisible();
   await expect(dialog(owner).locator(".account-row").filter({ hasText: "@sam" })).toContainText("@sam · Member", { timeout: 8000 });
-  for (const route of ["accounts", "accounts/mail"]) {
+  for (const route of ["accounts", "accounts/mail", "accounts/requests"]) {
     if ((await member.request.get(origin + "/api/v1/" + route)).status() !== 403) throw new Error("Member directory");
   }
-  for (const route of ["accounts/resend", "accounts/invite", "invitations/email", "session/passkey/start",
+  for (const route of ["accounts/resend", "accounts/invite", "accounts/requests/approve", "accounts/requests/decline", "invitations/email", "session/passkey/start",
     "session/recovery/request", "session/recovery/complete"]) {
     const denied = await member.request.post(origin + "/api/v1/" + route, { headers: { Origin: origin }, data: {} });
     if (denied.status() !== 403 || denied.headers()["set-cookie"]) throw new Error("Shared account boundary");
@@ -162,7 +237,7 @@ try {
   await expect(owner.getByRole("heading", { name: title, exact: true })).toBeVisible();
   await click(owner, "Invite participant");
   await click(owner, "Invite");
-  await dialog(owner).getByLabel("Person", { exact: true }).selectOption({ label: "sam (@sam)" });
+  await dialog(owner).getByLabel("Person", { exact: true }).selectOption({ label: "Sam Lee (@sam)" });
   await dialog(owner).getByLabel("Room role").selectOption("viewer");
   await click(owner, "Send invitation");
   await expect(dialog(owner)).toContainText("Email requested.");

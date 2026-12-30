@@ -1,15 +1,17 @@
 import {
   useId, useLayoutEffect, useRef, useState, type FormEvent, type FormEventHandler, type ReactNode,
 } from "react";
+import { AccessRequests, MemberFields, RequestReview, type Review } from "./AccessRequests";
 import { CloseIcon } from "../components/Icons";
 import { ModalFrame } from "../components/ModalFrame";
+import type { AccessRequestList } from "../api/accountAccess";
 import { RoomInviteDialog, type InviteCreatePayload } from "../components/RoomInviteDialog";
 import { useAccountAdmin } from "../hooks/useAccountAdmin";
 import { EmailField, PasswordField } from "./Fields";
 import { AccountSecurityPanel } from "./AccountSecurityPanel";
 
 type View = "People" | "Room access" | "My account";
-type Action = "Add member" | "Reset password" | "Disable" | "Enable" | "Remove" | "Revoke" | "Invite" | "Change password";
+type Action = "Review request" | "Add member" | "Reset password" | "Disable" | "Enable" | "Remove" | "Revoke" | "Invite" | "Change password";
 
 interface Person {
   invitation?: { invitation_id: string; room_role: string };
@@ -61,6 +63,7 @@ export function AccountDialog(props: AccountDialogProps) {
   const { principal, changePassword } = props;
   const owner = principal.role === "owner";
   const { view, setView, action, setAction, admin, titleId, trackFocus } = useAccountPanel(owner, props);
+  const [selection, selectRequest] = useState<Review>();
   const [person, setPerson] = useState<Person>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -68,6 +71,7 @@ export function AccountDialog(props: AccountDialogProps) {
 
   function show(next?: Action, target?: Person) {
     setAction(next);
+    if (next !== "Review request") selectRequest(undefined);
     setPerson(target);
     setError("");
     setNotice("");
@@ -82,7 +86,11 @@ export function AccountDialog(props: AccountDialogProps) {
       const delivery = await task();
       if (delivery === "accepted" || delivery === "failed" || delivery === "limited") {
         show();
-        const status = [message, admin.mailNotice(delivery, "Email")].filter(Boolean).join(" ");
+        const setup = action === "Review request" || action === "Add member";
+        const result = setup && delivery === "failed"
+          ? "Couldn’t send the email. Choose Resend setup email beside the member."
+          : admin.mailNotice(delivery, setup ? "Setup email" : "Email");
+        const status = [message, result].filter(Boolean).join(" ");
         if (delivery === "accepted") setNotice(status);
         else setError(status);
         admin.refresh();
@@ -129,16 +137,21 @@ export function AccountDialog(props: AccountDialogProps) {
   }
 
   return <AccountDialogView {...props} owner={owner} titleId={titleId}
+    selection={selection} review={(entry) => { selectRequest(entry); show("Review request"); }}
     admin={admin} view={view} setView={setView} person={person} action={action} show={show} submit={submit}
     trackFocus={trackFocus} error={error} busy={busy} notice={notice} run={run} />;
 }
 
 function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, admin, view, setView, person, action,
-  show, submit, trackFocus, error, busy, notice, run }: AccountDialogProps & {
+  show, submit, trackFocus, error, busy, notice, run, selection, review }: AccountDialogProps & {
     owner: boolean;
     titleId: string;
     admin: {
       accounts?: Person[];
+      queue?: AccessRequestList;
+      queueError: string;
+      approveRequest: (id: string, username: string, displayName: string) => Promise<unknown>;
+      declineRequest: (id: string) => Promise<unknown>;
       mail?: { email_enabled: boolean; setup: string[]; verified: string[] };
       resendSetup: (id: string) => Promise<unknown>;
       emailInvitation: (id: string) => Promise<unknown>;
@@ -153,6 +166,8 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
       setRole: (id: string, role: "viewer" | "member") => Promise<unknown>;
       selectRoom: (id: string) => void;
     };
+    selection?: Review;
+    review: (entry: Review) => void;
     view: View;
     setView: (view: View) => void;
     person?: Person;
@@ -196,19 +211,15 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
           {notice && <p className="account-success" role="status">{notice}</p>}
           {(error || admin.error) && <p className="account-error" role="alert">{error || admin.error}</p>}
           {!action && !owner && inbox}
-          {action ? (
+          {action === "Review request" && selection ? (
+            <RequestReview hint={titleId + "-username"} selection={selection} busy={busy} cancel={cancel}
+              approve={(username, displayName) => run(() =>
+                admin.approveRequest(selection.request.request_id, username, displayName), "Account created.")}
+              decline={() => run(() => admin.declineRequest(selection.request.request_id), "Request declined. No email sent.")} />
+          ) : action ? (
             <form className="account-form" onSubmit={submit} method="post">
               {person && <strong>{person.display_name} · @{person.username}</strong>}
-              {action === "Add member" && <>
-                <label className="account-field">Display name
-                  <input name="display_name" autoComplete="off" required maxLength={80} />
-                </label>
-                <label className="account-field">Username
-                  <input name="username" required autoComplete="off" spellCheck={false} autoCapitalize="none"
-                    pattern="[a-zA-Z][a-zA-Z0-9_\-]{2,31}" aria-describedby={titleId + "-username"} />
-                  <small id={titleId + "-username"}>Start with a letter. Use 3–32 letters, numbers, dashes or underscores.</small>
-                </label>
-              </>}
+              {action === "Add member" && <MemberFields hint={titleId + "-username"} />}
               {action === "Add member" && <MemberSetup emailEnabled={!!admin.mail?.email_enabled} />}
               {action === "Reset password" && <>
                 <PasswordField label="Temporary password" />
@@ -231,6 +242,8 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
           ) : owner && ((view === "People" && !admin.accounts) || (view === "Room access" && !admin.rooms)) ? (
             !admin.error && !notice && <p role="status">Loading {view.toLowerCase()}…</p>
           ) : view === "People" ? <>
+            {admin.queueError && <p role="alert" className="account-error">{admin.queueError}</p>}
+            {admin.queue && <AccessRequests queue={admin.queue} review={review} busy={busy} />}
             <div className="account-row">
               <p>New members start without room access.</p>
               <button className="account-primary" disabled={busy} onClick={() => show("Add member")}>Add member</button>

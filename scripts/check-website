@@ -12,6 +12,8 @@ WEB = ROOT / "apps/web"
 ORIGIN = "https://terminalq.ai/"
 SANDBOX = "https://test.terminalq.dev/"
 CONTACT = "https://sekoudoumbouya.com/contact/"
+REQUEST = "/request-access/"
+INTAKE = SANDBOX + "api/v1/access-requests"
 
 
 def require(condition, message):
@@ -22,7 +24,7 @@ def require(condition, message):
 def local_path(url):
     require(url.startswith("/") and not url.startswith("//"), f"unexpected resource {url}")
     path = SITE / url.removeprefix("/")
-    if path == SITE:
+    if url.endswith("/"):
         path /= "index.html"
     require(path.resolve().is_relative_to(SITE) and path.is_file(), f"missing resource {url}")
     return path
@@ -31,6 +33,10 @@ def local_path(url):
 class Page(HTMLParser):
     def __init__(self, path):
         super().__init__()
+        self.access_page = path == SITE / "request-access/index.html"
+        self.forms = 0
+        self.scripts = 0
+        self.fields = []
         self.ids = set()
         self.links = []
         self.canonical = None
@@ -46,7 +52,21 @@ class Page(HTMLParser):
 
     def handle_starttag(self, tag, attributes):
         attrs = dict(attributes)
-        require(tag not in {"script", "iframe", "form", "input", "object", "embed"}, tag)
+        require(tag not in {"iframe", "object", "embed", "base"}, tag)
+        if tag in {"script", "form", "input", "textarea", "button", "select"}:
+            require(self.access_page, f"{tag} outside request form")
+            require(not any(key.startswith("form") for key in attrs), "unexpected form override")
+            if tag == "script":
+                require(attrs == {"src": REQUEST + "form.js", "defer": None}, "unexpected script")
+                self.scripts += 1
+            elif tag == "form":
+                require(attrs == {"hidden": None, "method": "post", "action": INTAKE}, "form destination")
+                self.forms += 1
+            elif tag == "button":
+                require(attrs.get("type") == "submit" and "name" not in attrs, "submit only")
+            else:
+                require("required" in attrs and "value" not in attrs, "empty required inputs")
+                self.fields.append((tag, attrs.get("name"), attrs.get("type"), attrs.get("maxlength")))
         require(not any(key.startswith("on") for key in attrs), "unexpected script handler")
         if "id" in attrs:
             require(attrs["id"] not in self.ids, f"duplicate {attrs['id']}")
@@ -72,6 +92,15 @@ for entry in SITE.rglob("*"):
 
 home = Page(SITE / "index.html")
 Page(SITE / "404.html")
+access = Page(local_path(REQUEST))
+require(home.links.count(REQUEST) == 2, "both Request access links must open the form")
+require(access.canonical == ORIGIN.rstrip("/") + REQUEST, "canonical request page")
+require(access.forms == access.scripts == 1, "one anonymous form and one local handler")
+require(access.fields == [
+    ("input", "display_name", None, "80"), ("input", "email", "email", "254"),
+    ("textarea", "reason", None, "360"),
+], "request only a name, email and reason")
+require({CONTACT, SANDBOX, "/"} <= set(access.links), "missing request page destination")
 require(home.canonical == ORIGIN, "canonical homepage")
 require({SANDBOX, CONTACT, "#client-login", "#private-installation", "#example", "#how-it-works"}
         <= set(home.links), "missing visitor destination")

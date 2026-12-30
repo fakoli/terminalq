@@ -8,6 +8,8 @@ export type SignInOptions = Data["SignInOptions"];
 export type AccountSecurity = Data["AccountSecurity"];
 export type AccountMail = Data["AccountMail"];
 export type PasskeySummary = Data["PasskeySummary"];
+export type AccessRequestList = Data["AccessRequestList"];
+export type PendingRequest = AccessRequestList["requests"][number];
 export type Delivery = Data["MailDelivery"]["delivery"];
 
 type Send = (path: string, method: "GET" | "POST", body?: unknown, signal?: AbortSignal) => Promise<string>;
@@ -16,6 +18,17 @@ type Send = (path: string, method: "GET" | "POST", body?: unknown, signal?: Abor
 const protocolNumbers = new Set(["-7", "-8"]);
 function parse(raw: string) {
   return parseStrictJsonPayload(raw, 1024 * 1024, { integerKeys: new Set(), allowedNumberTokens: protocolNumbers }).parsed;
+}
+
+function isPendingRequest(value: unknown): value is PendingRequest {
+  return isRecord(value) && hasExactKeys(value, ["request_id", "display_name", "email", "reason", "created_at"]) &&
+    typeof value.request_id === "string" && /^req_[0-9a-f]{32}$/.test(value.request_id) &&
+    typeof value.display_name === "string" && !!value.display_name && value.display_name.trim() === value.display_name &&
+    !/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(value.display_name) && [...value.display_name].length <= 80 &&
+    typeof value.email === "string" && value.email.length <= 254 && /^[^@\s]+@[^@\s]+$/.test(value.email) &&
+    typeof value.reason === "string" && !!value.reason && value.reason.trim() === value.reason &&
+    !/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(value.reason.replaceAll("\n", "")) && [...value.reason].length <= 360 &&
+    typeof value.created_at === "string" && isUtcTimestamp(value.created_at);
 }
 
 function isPasskey(value: unknown): value is PasskeySummary {
@@ -85,6 +98,16 @@ export function accountAccessApi(send: Send) {
     async security(signal?: AbortSignal) {
       return security(parse(await send("session/security", "GET", undefined, signal)));
     },
+    async accessRequests(signal: AbortSignal): Promise<AccessRequestList> {
+      const data = parse(await send("accounts/requests", "GET", undefined, signal));
+      if (!isRecord(data) || !hasExactKeys(data, ["enabled", "requests"]) || typeof data.enabled !== "boolean" ||
+          !Array.isArray(data.requests) || data.requests.length > 100 || !data.requests.every(isPendingRequest) ||
+          new Set(data.requests.map(item => item.request_id)).size !== data.requests.length ||
+          new Set(data.requests.map(item => item.email.toLowerCase())).size !== data.requests.length) throw new ApiPayloadError();
+      return { enabled: data.enabled, requests: data.requests };
+    },
+    approveRequest: (data: Data["AccessRequestApproval"]) => deliver("accounts/requests/approve", data),
+    declineRequest: (request_id: string) => done("accounts/requests/decline", { request_id }),
     async mailDirectory(signal?: AbortSignal): Promise<AccountMail> {
       const data = parse(await send("accounts/mail", "GET", undefined, signal));
       if (!isRecord(data) || !hasExactKeys(data, ["email_enabled", "setup", "verified"]) ||

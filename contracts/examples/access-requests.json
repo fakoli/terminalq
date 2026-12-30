@@ -1,0 +1,12 @@
+{
+  "enabled": true,
+  "requests": [
+    {
+      "request_id": "req_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "display_name": "Robin Lee",
+      "email": "robin@example.test",
+      "reason": "I want to compare the sources behind two earnings estimates.",
+      "created_at": "2026-01-10T12:00:00Z"
+    }
+  ]
+}

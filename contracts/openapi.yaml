@@ -700,6 +700,128 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/access-requests:
+    post:
+      operationId: accessRequest
+      tags: [session]
+      summary: Accept a request for owner review from an explicitly configured website. No session, account, email or invitation is issued. Existing and duplicate addresses receive the same response.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccessRequest'
+      responses:
+        '200':
+          description: Accept a request for owner review from an explicitly configured website. No session, account, email or invitation is issued. Existing and duplicate addresses receive the same response.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountAction'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/accounts/requests:
+    get:
+      operationId: accessRequestList
+      tags: [session]
+      summary: List unexpired requests in the private directory. Owner only.
+      security: [{cookieAuth: []}]
+      responses:
+        '200':
+          description: List unexpired requests in the private directory. Owner only.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessRequestList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/accounts/requests/approve:
+    post:
+      operationId: accessRequestApprove
+      tags: [session]
+      summary: Create a member for the saved address and request setup email. No rooms are granted. Retry failed email on the saved account. Owner only.
+      security: [{cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccessRequestApproval'
+      responses:
+        '201':
+          description: Create a member for the saved address and request setup email. No rooms are granted. Retry failed email on the saved account. Owner only.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MailDelivery'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/accounts/requests/decline:
+    post:
+      operationId: accessRequestDecline
+      tags: [session]
+      summary: Delete a pending request without sending mail. Owner only.
+      security: [{cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccessRequestDecline'
+      responses:
+        '200':
+          description: Delete a pending request without sending mail. Owner only.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountAction'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/accounts/mail:
     get:
       operationId: accountMail
@@ -6340,6 +6462,50 @@ components:
         username: {type: string, minLength: 1, maxLength: 128}
         verification_code: {type: string, writeOnly: true, minLength: 10, maxLength: 10, pattern: '^[a-fA-F0-9]{10}$'}
         new_password: {type: string, writeOnly: true, minLength: 15, maxLength: 128}
+    AccessRequest:
+      type: object
+      additionalProperties: false
+      required: [display_name, email, reason]
+      properties:
+        display_name: {type: string, minLength: 1, maxLength: 80}
+        email: {type: string, format: email, maxLength: 254}
+        reason: {type: string, minLength: 1, maxLength: 360}
+    AccessRequestId:
+      type: string
+      pattern: '^req_[a-f0-9]{32}$'
+    AccessRequestApproval:
+      type: object
+      additionalProperties: false
+      required: [request_id, username, display_name]
+      properties:
+        request_id: {$ref: '#/components/schemas/AccessRequestId'}
+        username: {type: string, pattern: '^[a-zA-Z][a-zA-Z0-9_-]{2,31}$'}
+        display_name: {type: string, minLength: 1, maxLength: 80}
+    AccessRequestDecline:
+      type: object
+      additionalProperties: false
+      required: [request_id]
+      properties:
+        request_id: {$ref: '#/components/schemas/AccessRequestId'}
+    AccessRequestList:
+      type: object
+      additionalProperties: false
+      required: [enabled, requests]
+      properties:
+        enabled: {type: boolean}
+        requests:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [request_id, display_name, email, reason, created_at]
+            properties:
+              request_id: {$ref: '#/components/schemas/AccessRequestId'}
+              display_name: {type: string, minLength: 1, maxLength: 80}
+              email: {type: string, format: email, maxLength: 254}
+              reason: {type: string, minLength: 1, maxLength: 360}
+              created_at: {$ref: '#/components/schemas/Timestamp'}
     AccountInvite:
       type: object
       additionalProperties: false

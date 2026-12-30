@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { Account } from "../api/accounts";
-import type { AccountMail, Delivery } from "../api/accountAccess";
+import type { AccessRequestList, AccountMail, Delivery } from "../api/accountAccess";
 import type { RoomSummary } from "../api/client";
 import {
   inviteWithCurrentRoster, type RoomInvitation, type RoomInvitationCreateRequest, type RoomMemberList,
@@ -18,6 +18,8 @@ export function mailNotice(result: Delivery, label: string) {
 export function useAccountAdmin(enabled: boolean, initialRoom: string | undefined, showingAccess: boolean) {
   const api = useRequiredAccountApi();
   const [accounts, setAccounts] = useState<Account[]>();
+  const [queue, setQueue] = useState<AccessRequestList>();
+  const [queueError, setQueueError] = useState("");
   const [mail, setMail] = useState<AccountMail>();
   const [rooms, setRooms] = useState<RoomSummary[]>();
   const [selected, selectRoom] = useState(initialRoom);
@@ -27,6 +29,36 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
   const [version, reload] = useState(0);
   const room = rooms?.find((item) => item.room_id === selected) ?? rooms?.[0];
   const roomId = room?.room_id;
+
+  // Only the owner’s visible People list needs private inquiries. Never
+  // replace the person under review when another window changes the queue.
+  useEffect(() => {
+    if (!enabled || showingAccess) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: number;
+    async function loadRequests() {
+      try {
+        const result = await api.accessRequests(signal);
+        if (signal.aborted) return;
+        setQueue(result);
+        setQueueError("");
+        if (!result.enabled) return;
+      } catch {
+        if (signal.aborted) return;
+        setQueue(undefined);
+        setQueueError("Couldn’t load access requests. Trying again shortly.");
+      }
+      timer = window.setTimeout(loadRequests, 10000);
+    }
+    void loadRequests();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      setQueue(undefined);
+      setQueueError("");
+    };
+  }, [api, enabled, showingAccess, version]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -105,7 +137,7 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
     !pending.some((invite) => a.principal_id === invite.invitee_principal_id)) ?? [];
 
   return {
-    accounts, mail, rooms, room, current, members, pending, eligible, accountError, mailNotice,
+    accounts, queue, queueError, mail, rooms, room, current, members, pending, eligible, accountError, mailNotice,
     error: enabled ? error || (showingAccess ? accessError : "") : "",
     refresh() {
       // Retire both revisions before another action can use either one.
@@ -115,6 +147,9 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
     },
     selectRoom,
     create: api.create,
+    approveRequest: (request_id: string, username: string, display_name: string) =>
+      api.approveRequest({ request_id, username, display_name }),
+    declineRequest: api.declineRequest,
     inviteAccount: api.inviteAccount,
     resendSetup: api.resendSetup,
     emailInvitation: api.emailInvitation,

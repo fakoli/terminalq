@@ -23,6 +23,7 @@ An operator enables local accounts for one workspace. People sign in directly, w
 - R004: Integrate local owner setup, sign-in and sign-out, password changes and resets, member management and invitation acceptance with the existing browser and contract. Preserve strict origin checks and opaque HttpOnly SameSite cookies. Keep release sign-off separate.
 - R005: Offer optional discoverable WebAuthn passkeys to every active account after initial setup. Show passkey actions only at the configured HTTPS site or, for a local-only workspace, at localhost. Enforce user verification, an exact trusted origin, one-use challenges and the same session and permission checks as passwords. Keep password sign-in available.
 - R006: Support optional Resend email for initial setup, password recovery, verification and human room invitations. Bound retries. Preserve invitation identity, history, expiry, role and consent on resend. Keep synthetic testing local.
+- R007: Accept a name, email address and reason from an explicitly enabled website for owner review. Create no account, session or message on submission. Only the owner may read the queue, decline without email or approve a member and send account setup to the submitted address. Never grant a room through this flow.
 
 ## Risks
 
@@ -36,6 +37,7 @@ An operator enables local accounts for one workspace. People sign in directly, w
 - D003: Codex Board authors and independently verifies the separable policy and storage components below. The coordinator owns the cross-component contract, hashing, runtime, CLI, web integration and end-to-end tests. Integration is local pending owner review.
 - D004: Mirror Authelia’s device sign-in and short-lived confirmation patterns in the native directory. A passkey is an alternative sign-in method. Email provides confirmation and recovery. Neither changes room authorization. No SSO service, shared identity or passkey migration is required.
 - D005: Keep verification codes out of URLs. Only the latest issued code for an account and purpose is usable. Set a password before first sign-in and sign in again after recovery. A personal password change or recovery preserves registered passkeys. Owner resets clear the member’s email and keys. Disabling an account removes its keys. See [account access](../docs/account-access.md) for timing and delivery rules.
+- D006: Keep requests in the private directory for at most 30 days of review. Bound the queue and submission rate. Return the same receipt for existing accounts and repeated addresses. Consume a request and create the member together. Retry failed delivery through the existing setup resend action. Allow cross-origin browser access only for the credential-free submission on configured sites.
 
 ## Features
 
@@ -111,6 +113,6 @@ Implement a small standard-library Rust policy module with inline tests. Expose 
 
 ## Integration acceptance
 
-Use `./scripts/test-e2e e2e/native-accounts.spec.ts` to verify site-specific guidance, passkey registration, cancellation, sign-in across restart, removal and password fallback. Use `./scripts/test-e2e --account-email` to verify the local inbox, setup, cross-browser reset, confirmation, resend and human invitation scope. No external email, physical device or live service is implied.
+Use `./scripts/test-e2e e2e/native-accounts.spec.ts` to verify site-specific guidance, passkey registration, cancellation, sign-in across restart, removal and password fallback. Use `./scripts/test-e2e --account-email` to verify the website form, owner review, account-only approval, the local inbox, setup, cross-browser reset, confirmation, resend and human invitation scope. No external email, physical device or live service is implied.
 
 Use separate browser contexts with a fresh private workspace. Verify local-only enrollment, invalid sign-in, sign-out, password rotation, account disable and re-enable, invitation scope and revocation, member posting, viewer denial, no owner data for a new member, restart and the unchanged launcher. Verify contracts, Rust, browser type checks, accessibility, keyboard, reflow and approved baselines. Account acceptance is separate from [release qualification](../docs/qualification-signoff.md).

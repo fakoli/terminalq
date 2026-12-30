@@ -1455,6 +1455,9 @@ fn router_with_components(
     if let Some(cancel_router) = run_cancel_fallback {
         app = app.fallback_service(cancel_router);
     }
+    let intake = native_auth
+        .as_ref()
+        .and_then(|(_, accounts)| crate::account_routes::public_router(accounts.clone()));
     if let Some((auth, accounts)) = native_auth {
         app = app
             .merge(crate::account_routes::router(auth.clone(), accounts))
@@ -1469,10 +1472,16 @@ fn router_with_components(
         .layer(middleware::from_fn(
             crate::policy_guard::enforce_request_safety,
         ));
-    if let Some(allowed_origin) = allowed_origin {
+    let app = if let Some(allowed_origin) = allowed_origin {
         app.layer(Extension(allowed_origin))
     } else {
         app
+    };
+    // Only the optional, credential-free intake has its own origin policy.
+    // Never apply the public website's origin list to any workspace action.
+    match intake {
+        Some(route) => app.merge(route),
+        None => app,
     }
 }
 

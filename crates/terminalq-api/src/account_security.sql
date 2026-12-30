@@ -27,3 +27,14 @@ BEGIN
     DELETE FROM account_email WHERE principal_id = NEW.principal_id
         AND NEW.must_change = 1 AND NEW.password_phc <> OLD.password_phc;
 END;
+
+-- A pending inquiry is neither an account nor a room invitation. The address
+-- is immutable until the owner declines or consumes the request.
+CREATE TABLE IF NOT EXISTS access_requests (
+    request_id TEXT PRIMARY KEY NOT NULL CHECK (length(request_id) = 36),
+    display_name TEXT NOT NULL CHECK (length(display_name) BETWEEN 1 AND 80),
+    email TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK (length(email) BETWEEN 3 AND 254),
+    reason TEXT NOT NULL CHECK (length(reason) BETWEEN 1 AND 360),
+    created_at TEXT NOT NULL CHECK (unixepoch(created_at) IS NOT NULL)
+) STRICT;
+DELETE FROM access_requests WHERE unixepoch(created_at) <= unixepoch('now', '-30 days');

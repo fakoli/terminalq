@@ -61,6 +61,34 @@ describe("native sign-in and delivery contracts", () => {
     await expect(reply('{"ok":true,"known":true}').requestRecovery("reader")).rejects.toThrow(ApiPayloadError);
   });
 
+  it("reads the private queue strictly and sends only the reviewed ID and account fields", async () => {
+    const signal = new AbortController().signal;
+    const raw = golden("access-requests");
+    const queue = JSON.parse(raw);
+    const item = queue.requests[0];
+    expect(await reply(raw).accessRequests(signal)).toEqual(queue);
+    for (const change of [
+      { request_id: "other" }, { created_at: "tomorrow" }, { display_name: " " },
+      { email: "no address" }, { reason: "bad\u202eorder" }, { reason: "x".repeat(361) }, { room_id: "extra" },
+    ]) await expect(reply(JSON.stringify({ ...queue, requests: [{ ...item, ...change }] }))
+      .accessRequests(signal)).rejects.toThrow(ApiPayloadError);
+    for (const items of [[item, item], [item, { ...item, request_id: "req_" + "b".repeat(32) }]]) {
+      await expect(reply(JSON.stringify({ ...queue, requests: items })).accessRequests(signal)).rejects.toThrow(ApiPayloadError);
+    }
+    const calls: unknown[] = [];
+    const api = accountAccessApi(async (path, method, data) => {
+      calls.push({ path, method, data });
+      return path.endsWith("approve") ? golden("mail-delivery") : golden("account-action");
+    });
+    const decision = { request_id: item.request_id, username: "robin", display_name: item.display_name };
+    expect(await api.approveRequest(decision)).toBe("accepted");
+    await api.declineRequest(item.request_id);
+    expect(calls).toEqual([
+      { path: "accounts/requests/approve", method: "POST", data: decision },
+      { path: "accounts/requests/decline", method: "POST", data: { request_id: item.request_id } },
+    ]);
+  });
+
   it("validates the server's public options before invoking a device", async () => {
     const challenge = { challenge: "a".repeat(43), flow_id: "flow_" + "a".repeat(32), rp_id: location.hostname };
     const signal = new AbortController().signal;

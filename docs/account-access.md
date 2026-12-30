@@ -23,6 +23,34 @@ the saved entry from your device or password manager separately if needed.
 A different site needs a new registration. An authenticator must support
 discoverable credentials and user verification.
 
+## Review sandbox requests
+
+Visitors choose **Request access** on the [TerminalQ site](https://terminalq.ai/request-access/).
+The form asks for a name, an email address and what the visitor wants to try.
+Leave out private research, financial data and account details. A receipt
+means the form reached TerminalQ. It gives no access and sends no email.
+
+1. As the workspace owner, open your initials, then **People** and
+   **Access requests**. Choose **Review** beside the person. The name and
+   reason come from the visitor. The email address is still unverified.
+2. Check the address, display name and suggested username. Edit the name
+   or username if needed. **Approve and invite** creates one member and
+   asks Resend to send the setup code to the original address. If sending
+   fails, use **Resend setup email** beside that member.
+3. To remove a request instead, choose **Decline**, then **Decline request**.
+   This sends no message. **Cancel** returns to the review.
+4. Members set a password and sign in before they can use their accounts.
+   Give them access to a shared room separately under **Room access**.
+   The owner’s private desk stays private.
+
+Only the owner sees pending requests. TerminalQ stores them in the private
+account directory, outside room history. It ignores repeat submissions for
+the same address while a request is pending or an account has that address.
+A repeated submission cannot edit a request or extend its lifetime. Approval
+and decline remove the request. After 30 days a request can no longer be
+approved. Startup, new submissions and queue reads clear expired entries.
+Protect backups of this directory like other private account records.
+
 ## Set up an account or reset a password
 
 | Goal | Where to start | What happens |
@@ -79,7 +107,17 @@ to the live process and restarts it after changes.
 | `TERMINALQ_MAIL_FROM` | A single plain sender address on a verified domain. Omit display names. |
 | `TERMINALQ_RESEND_KEY_FILE` | Absolute path outside the checkout to a private regular file containing one [Resend sending key](https://resend.com/docs/dashboard/api-keys/permissions) restricted to the sending domain. On Unix use mode 0600 and no links. |
 
-Omit both mail settings to turn delivery off. An incomplete pair, an
+To accept requests, also set `TERMINALQ_ACCESS_REQUEST_ORIGINS` to one
+through four distinct HTTPS website origins separated by commas. Use exact,
+lowercase origins without spaces, paths, wildcards or a trailing slash.
+Keep the workspace origin separate. Omit this setting to disable intake.
+Only the anonymous JSON submission accepts the configured website origins.
+It rejects cookies and authentication headers. The owner reviews requests
+on the signed-in workspace origin. The queue holds up to 100 requests.
+The server admits up to 12 submissions per minute across all visitors.
+If either limit is reached, the form asks the visitor to try again.
+
+Omit the request origins and both mail settings to turn delivery off. An incomplete pair, an
 invalid sender, a missing origin or an unreadable key stops startup in an
 opted-in live account workspace. A local configuration check cannot prove
 that the provider accepts the key or delivers the message.
@@ -109,6 +147,12 @@ for the idle desk and check the Mandate, Portfolio and Sources regions
 before the desktop and phone accessibility scans. The owner continues from
 People to room creation without reloading. The threaded reply test checks
 that the same owner session survives a reload.
+
+The email tests serve the marketing page and workspace on separate loopback
+origins. They check that a second submission preserves the first, a canceled
+decline keeps edits, a confirmed decline sends nothing, and an approved member
+starts without a shared room. They also check that the member cannot read or
+manage the queue.
 
 Allow just over a minute for the real resend cooldown. The test passes
 codes over a private pipe and never opens an external mailbox. These

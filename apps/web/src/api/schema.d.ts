@@ -349,6 +349,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/access-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Accept a request for owner review from an explicitly configured website. No session, account, email or invitation is issued. Existing and duplicate addresses receive the same response. */
+        post: operations["accessRequest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/accounts/requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List unexpired requests in the private directory. Owner only. */
+        get: operations["accessRequestList"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/accounts/requests/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create a member for the saved address and request setup email. No rooms are granted. Retry failed email on the saved account. Owner only. */
+        post: operations["accessRequestApprove"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/accounts/requests/decline": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Delete a pending request without sending mail. Owner only. */
+        post: operations["accessRequestDecline"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/accounts/mail": {
         parameters: {
             query?: never;
@@ -2856,6 +2924,32 @@ export interface components {
             username: string;
             verification_code: string;
             new_password: string;
+        };
+        AccessRequest: {
+            display_name: string;
+            /** Format: email */
+            email: string;
+            reason: string;
+        };
+        AccessRequestId: string;
+        AccessRequestApproval: {
+            request_id: components["schemas"]["AccessRequestId"];
+            username: string;
+            display_name: string;
+        };
+        AccessRequestDecline: {
+            request_id: components["schemas"]["AccessRequestId"];
+        };
+        AccessRequestList: {
+            enabled: boolean;
+            requests: {
+                request_id: components["schemas"]["AccessRequestId"];
+                display_name: string;
+                /** Format: email */
+                email: string;
+                reason: string;
+                created_at: components["schemas"]["Timestamp"];
+            }[];
         };
         AccountInvite: {
             username: string;
@@ -6497,6 +6591,122 @@ export interface operations {
         };
         responses: {
             /** @description Remove your recovery email and invalidate issued codes. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountAction"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    accessRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccessRequest"];
+            };
+        };
+        responses: {
+            /** @description Accept a request for owner review from an explicitly configured website. No session, account, email or invitation is issued. Existing and duplicate addresses receive the same response. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountAction"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    accessRequestList: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List unexpired requests in the private directory. Owner only. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessRequestList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    accessRequestApprove: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccessRequestApproval"];
+            };
+        };
+        responses: {
+            /** @description Create a member for the saved address and request setup email. No rooms are granted. Retry failed email on the saved account. Owner only. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MailDelivery"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    accessRequestDecline: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccessRequestDecline"];
+            };
+        };
+        responses: {
+            /** @description Delete a pending request without sending mail. Owner only. */
             200: {
                 headers: {
                     "Cache-Control": components["headers"]["CacheControlNoStore"];
