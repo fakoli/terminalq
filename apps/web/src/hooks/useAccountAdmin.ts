@@ -88,11 +88,11 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
       ]);
       if (signal.aborted) return;
       if (directory.status === "rejected" || delivery.status === "rejected") {
-        const failures: unknown[] = [directory, delivery].flatMap(result =>
-          result.status === "rejected" ? [result.reason] : []);
-        if (!failures.every(isTransientReadError)) {
-          setError(accountError(failures[0]));
-          return;
+        for (const result of [directory, delivery]) {
+          if (result.status === "rejected" && !isTransientReadError(result.reason)) {
+            setError(accountError(result.reason));
+            return;
+          }
         }
         setError("Couldn’t refresh People. Trying again shortly.");
       } else {

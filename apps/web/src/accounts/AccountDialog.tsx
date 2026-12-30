@@ -58,11 +58,10 @@ function useAccountPanel(owner: boolean, { initialRoom, access }: AccountDialogP
     const accessId = previous.control.dataset.accessId;
     const access = accessId && document.getElementById(accessId);
     (access || document.getElementById(titleId + "-room"))?.focus();
-  }, [action, view, admin.current, admin.queue, titleId]);
+  }, [action, view, admin.current, admin.queue, admin.accounts, admin.mail, titleId]);
 
   function trackFocus(control: HTMLElement) {
-    const inQueue = view === "People" && control.closest(".request-queue");
-    focusedControl.current = !action && (inQueue || view === "Room access") ? { control, view } : null;
+    focusedControl.current = !action && (view === "People" || view === "Room access") ? { control, view } : null;
   }
   return { view, setView, action, setAction, admin, titleId, trackFocus, selection, selectRequest };
 }

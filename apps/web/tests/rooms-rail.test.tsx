@@ -521,6 +521,43 @@ it("repairs lost request focus during polling without taking focus from survivin
   }
 });
 
+it.each([
+  ["setup complete", "Resend setup email", "request list"],
+  ["setup complete", "Add member", "Add member"],
+  ["setup complete", "Close dialog", "Close dialog"],
+  ["denied", "Add member", "People"],
+  ["denied", "Resend setup email", "People"],
+])("keeps focus in People on %s when %s was focused", async (change, focused, expected) => {
+  const directory: Account[] = [{ principal_id: "prn_reader", display_name: "Reader", username: "reader",
+    role: "member", enabled: true, must_change: true, revision: 1 }];
+  const mailDirectory = vi.fn(async () => ({ email_enabled: true, setup: ["prn_reader"], verified: [] as string[] }));
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), accounts: async () => directory, mailDirectory,
+    accessRequests: async () => ({ enabled: true, requests: [pendingRequest] }),
+  });
+  const button = (name: string) => screen.getByRole("button", { name });
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      render(<AccountDialog principal={{ display_name: "Owner", role: "owner" }}
+        inbox={null} close={vi.fn()} signOut={vi.fn()} changePassword={vi.fn()} />);
+    });
+    const summary = screen.getByText("Access requests (1)");
+    const resend = button("Resend setup email");
+    resend.focus();
+    button(focused).focus();
+    if (change === "denied") mailDirectory.mockRejectedValueOnce(new ApiResponseError(403));
+    else mailDirectory.mockResolvedValueOnce({ email_enabled: true, setup: [], verified: ["prn_reader"] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+    expect(resend.isConnected).toBe(false);
+    expect(document.activeElement).toBe(expected === "request list" ? summary : button(expected));
+  } finally {
+    cleanup();
+    session.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 it.each(["stay", "move", "move and return"])("restores a review after a failed read only if focus stayed in place (%s)", async (choice) => {
   const accessRequests = vi.fn(async () => ({ enabled: true, requests: [pendingRequest] }));
   const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
@@ -752,6 +789,26 @@ it.each([
     expect(result.current.accounts).toBeUndefined();
     expect(result.current.error).toBe(nativeSession.accountError(new ApiResponseError(status)));
     for (const read of [accounts, mailDirectory, accessRequests]) expect(read).toHaveBeenCalledTimes(1);
+  } finally {
+    cleanup();
+    session.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it.each([[409, 503], [503, 409]])("reports what stopped People retries for account %i and mail %i", async (directory, mail) => {
+  const accounts = vi.fn(async () => { throw new ApiResponseError(directory); });
+  const mailDirectory = vi.fn(async () => { throw new ApiResponseError(mail); });
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), accounts, mailDirectory, accessRequests: async () => ({ enabled: false, requests: [] }),
+  });
+  vi.useFakeTimers();
+  try {
+    const { result } = renderHook(() => useAccountAdmin(true, undefined, false));
+    await act(async () => { await vi.advanceTimersByTimeAsync(12000); });
+    expect(result.current.error).toBe(nativeSession.accountError(new ApiResponseError(409)));
+    expect(accounts).toHaveBeenCalledTimes(1);
+    expect(mailDirectory).toHaveBeenCalledTimes(1);
   } finally {
     cleanup();
     session.mockRestore();

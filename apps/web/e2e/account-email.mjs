@@ -252,6 +252,10 @@ try {
   await click(avery, "Resend setup email");
   await expect(dialog(owner).getByRole("alert")).toContainText("Email limit");
   stage = "Member sets password and signs in";
+  const sam = dialog(owner).locator(".account-row").filter({ hasText: "@sam" });
+  const resendSam = button(sam, "Resend setup email");
+  await resendSam.focus();
+  await expect(resendSam).toBeFocused();
   const memberPassword = crypto.randomUUID();
   await click(member, "Set up account");
   await check(member, "14-first-setup");
@@ -262,7 +266,10 @@ try {
   await expect(member.locator(".account-entry").getByRole("status")).toContainText("Account ready");
   await login(member, "sam", memberPassword);
   await expect(member.getByText(/No rooms shared yet/)).toBeVisible();
-  await expect(dialog(owner).locator(".account-row").filter({ hasText: "@sam" })).toContainText("@sam · Member", { timeout: 8000 });
+  stage = "Completing setup returns focus to People when Resend disappears";
+  await expect(sam).toContainText("@sam · Member", { timeout: 8000 });
+  await expect(resendSam).toHaveCount(0);
+  await expect(button(owner, "People")).toBeFocused();
   for (const route of ["accounts", "accounts/mail", "accounts/requests"]) {
     if ((await member.request.get(origin + "/api/v1/" + route)).status() !== 403) throw new Error("Member directory");
   }
