@@ -706,7 +706,8 @@ it.each(["approve", "decline"])("recovers People after one missed directory read
     expect(approveRequest).toHaveBeenCalledTimes(decision === "approve" ? 1 : 0);
     expect(declineRequest).toHaveBeenCalledTimes(decision === "decline" ? 1 : 0);
     expect(resendSetup).not.toHaveBeenCalled();
-    if (decision === "decline") expect(accounts).toHaveBeenCalledTimes(3);
+    // After decline, the idle directory refreshes only with the three queue polls.
+    if (decision === "decline") expect(accounts).toHaveBeenCalledTimes(6);
   } finally {
     cleanup();
     session.mockRestore();
@@ -714,40 +715,75 @@ it.each(["approve", "decline"])("recovers People after one missed directory read
   }
 });
 
-it.each(["idle", "in flight", "denied", "stopped"])("refreshes People after a remote decision with reads %s", async (state) => {
-  let requests = [pendingRequest];
-  const accessRequests = vi.fn(async () => ({ enabled: true, requests }));
+it.each(["normal", "missed queue", "missed directory"])("finds an approval between two empty queue reads (%s)", async (state) => {
   const member: Account = { principal_id: "prn_reader", display_name: "Reader", username: "reader",
-    role: "member", enabled: true, must_change: false, revision: 1 };
-  const accounts = vi.fn(async () => [member]);
+    role: "member", enabled: true, must_change: true, revision: 1 };
+  const accounts = vi.fn(async () => [member]).mockResolvedValueOnce([]);
+  const mail = { email_enabled: true, setup: [member.principal_id], verified: [] };
+  const mailDirectory = vi.fn(async () => mail).mockResolvedValueOnce({ ...mail, setup: [] });
+  const accessRequests = vi.fn(async () => ({ enabled: true, requests: [] }));
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), accounts, mailDirectory, accessRequests,
+  });
+  const advance = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  vi.useFakeTimers();
+  try {
+    const { result } = renderHook(() => useAccountAdmin(true, undefined, false));
+    await advance(9999);
+    expect(accounts).toHaveBeenCalledTimes(1);
+    expect(result.current.accounts).toEqual([]);
+    expect(result.current.queue?.requests).toEqual([]);
+    if (state === "missed queue") accessRequests.mockRejectedValueOnce(new TypeError("Offline"));
+    if (state === "missed directory") accounts.mockRejectedValueOnce(new ApiResponseError(503));
+    await advance(1);
+    if (state === "missed queue") {
+      expect(accounts).toHaveBeenCalledTimes(1);
+      await advance(10000);
+    } else if (state === "missed directory") {
+      expect(result.current.error).toContain("Trying again");
+      await advance(4000);
+    }
+    expect(result.current.queue?.requests).toEqual([]);
+    expect(result.current.accounts).toEqual([member]);
+    expect(result.current.mail).toEqual(mail);
+    expect(result.current.error).toBe("");
+    expect(result.current.queueError).toBe("");
+    const reads = state === "missed directory" ? 3 : 2;
+    expect(accounts).toHaveBeenCalledTimes(reads);
+    expect(mailDirectory).toHaveBeenCalledTimes(reads);
+    // Pending setup still gets the faster four-second check.
+    await advance(4000);
+    expect(accounts).toHaveBeenCalledTimes(reads + 1);
+  } finally {
+    cleanup();
+    session.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it.each(["in flight", "denied", "stopped"])("does not start another People read while %s", async (state) => {
+  const accessRequests = vi.fn(async () => ({ enabled: true, requests: [] }));
+  const accounts = vi.fn(async (): Promise<Account[]> => []);
   let finish!: () => void;
-  if (state === "idle") accounts.mockResolvedValueOnce([]);
-  else if (state === "in flight") accounts.mockImplementationOnce(
+  if (state === "in flight") accounts.mockImplementationOnce(
     () => new Promise<Account[]>((resolve) => { finish = () => resolve([]); }));
   else accounts.mockRejectedValueOnce(new ApiResponseError(state === "denied" ? 403 : 409));
   const mailDirectory = vi.fn(async () => ({ email_enabled: true, setup: [], verified: [] }));
   const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
     ...createAccountApi(), accounts, accessRequests, mailDirectory,
   });
-  const advance = async () => act(async () => { await vi.advanceTimersByTimeAsync(10000); });
   vi.useFakeTimers();
   try {
-    const { result } = renderHook(() => useAccountAdmin(true, undefined, false));
-    await advance();
+    renderHook(() => useAccountAdmin(true, undefined, false));
+    await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
     expect(accounts).toHaveBeenCalledTimes(1);
-    // A second request can arrive in the same interval. Compare identities, not counts.
-    requests = [{ ...pendingRequest, request_id: "req_" + "b".repeat(32) }];
-    await advance();
+    expect(mailDirectory).toHaveBeenCalledTimes(1);
+    expect(accessRequests).toHaveBeenCalledTimes(state === "denied" ? 1 : 3);
     if (state === "in flight") {
-      expect(accounts).toHaveBeenCalledTimes(1);
       await act(async () => finish());
+      await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+      expect(accounts).toHaveBeenCalledTimes(2);
     }
-    await advance();
-    const active = state === "idle" || state === "in flight";
-    expect(accounts).toHaveBeenCalledTimes(active ? 2 : 1);
-    expect(mailDirectory).toHaveBeenCalledTimes(active ? 2 : 1);
-    expect(result.current.accounts).toEqual(active ? [member] : undefined);
-    expect(accessRequests).toHaveBeenCalledTimes(state === "denied" ? 1 : 4);
   } finally {
     cleanup();
     session.mockRestore();
@@ -758,8 +794,9 @@ it.each(["idle", "in flight", "denied", "stopped"])("refreshes People after a re
 it("watches a paused queue until the last request disappears in another window", async () => {
   const requests = [pendingRequest];
   const accessRequests = vi.fn(async () => ({ enabled: false, requests: [...requests] }));
+  const accounts = vi.fn(async () => []);
   const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
-    ...createAccountApi(), accounts: async () => [], accessRequests,
+    ...createAccountApi(), accounts, accessRequests,
     mailDirectory: async () => ({ email_enabled: false, setup: [], verified: [] }),
   });
   const advance = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
@@ -774,6 +811,7 @@ it("watches a paused queue until the last request disappears in another window",
     expect(result.current.queue?.requests).toEqual([]);
     await advance(30000);
     expect(accessRequests).toHaveBeenCalledTimes(3);
+    expect(accounts).toHaveBeenCalledTimes(1);
   } finally {
     cleanup();
     session.mockRestore();

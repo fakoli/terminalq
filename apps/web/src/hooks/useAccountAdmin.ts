@@ -42,9 +42,7 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
     const { signal } = controller;
     let queueTimer: number;
     let peopleTimer: number;
-    let pendingIds = new Set<string>();
     let peopleIdle = false;
-    let removedDuringRead = false;
     setError("");
     function stop() {
       controller.abort();
@@ -64,20 +62,15 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
       }
       throw error;
     }
-    async function loadRequests() {
+    async function loadRequests(initial = false) {
       try {
         const result = await api.accessRequests(signal).catch(stopIfAccessDenied);
         if (signal.aborted) return;
         setQueue(result);
         setQueueError("");
-        // Another window may have approved a request. Wake an idle directory
-        // once, or let its existing read or scheduled retry pick up the change.
-        const ids = new Set(result.requests.map(request => request.request_id));
-        if ([...pendingIds].some(id => !ids.has(id))) {
-          if (peopleIdle) void loadPeople();
-          else removedDuringRead = true;
-        }
-        pendingIds = ids;
+        // An entire request and approval can happen between two empty lists.
+        // Reuse the intake poll only when People has no read or retry pending.
+        if (!initial && result.enabled && peopleIdle) void loadPeople();
         // Another owner window can still decline a pending request while approvals are paused.
         if (!result.enabled && result.requests.length === 0) return;
       } catch (error) {
@@ -94,7 +87,6 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
 
     async function loadPeople() {
       peopleIdle = false;
-      removedDuringRead = false;
       const [directory, delivery] = await Promise.allSettled([
         api.accounts(signal).catch(stopIfAccessDenied),
         api.mailDirectory(signal).catch(stopIfAccessDenied),
@@ -109,11 +101,6 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
         }
         setError("Couldn’t refresh People. Trying again shortly.");
       } else {
-        // A response begun before the decision can omit the new member.
-        if (removedDuringRead) {
-          void loadPeople();
-          return;
-        }
         setAccounts(directory.value);
         setMail(delivery.value);
         setError("");
@@ -126,7 +113,7 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
       }
       peopleTimer = window.setTimeout(loadPeople, 4000);
     }
-    void loadRequests();
+    void loadRequests(true);
     void loadPeople();
     return stop;
   }, [api, enabled, showingAccess, version]);
