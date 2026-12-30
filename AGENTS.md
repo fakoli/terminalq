@@ -106,6 +106,9 @@ Core checks:
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace              # full Rust workspace
+./scripts/check-account-policy
+./scripts/check-member-access
+npm --prefix apps/web run check:types        # Generated API types match the contract
 npm --prefix apps/web run typecheck
 npm --prefix apps/web test                   # pretest verifies dependency manifest digest
 npm --prefix apps/web run build
@@ -124,6 +127,10 @@ freshness, and promotion-gate checks.
   are in `contracts/events.yaml`. Golden examples live in `contracts/examples/`.
   `contracts/validate.py` rejects invalid specs, unrecognized/malformed/
   symlinked examples, baseline/digest drift, and validation failures by name.
+- Regenerate browser declarations with `npm --prefix apps/web run generate:types`
+  after OpenAPI changes. Keep catalog, bot settings, chart, account and invitation
+  operations in the same matrix as the rest of the API. See the
+  [integration inventory](docs/integration-gap.md) for capability boundaries.
 - When `apps/web/src/**` changes, rebuild the embedded static bundle with
   `npm --prefix apps/web run build` so `crates/terminalq-api/assets/web/` stays
   in sync.
