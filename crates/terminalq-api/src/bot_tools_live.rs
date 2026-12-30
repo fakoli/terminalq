@@ -720,6 +720,36 @@ async fn execute_web_fetch(
     }
 }
 
+/// A multi-session chart's chartPreviousClose predates the entire window.
+/// Only use an explicit previous close or the immediately preceding session
+/// when the current quote and the last bar share an exchange-local date.
+fn prior_session_close(result: &Value) -> Option<f64> {
+    let meta = result.get("meta")?;
+    if let Some(previous) = meta.get("previousClose").and_then(Value::as_f64) {
+        return Some(previous);
+    }
+    let offset = meta.get("gmtoffset")?.as_i64()?;
+    if !(-86400..=86400).contains(&offset) {
+        return None;
+    }
+    let session_day = |ts: &Value| {
+        ts.as_i64()?
+            .checked_add(offset)
+            .map(|t| t.div_euclid(86400))
+    };
+    let timestamps = result.get("timestamp")?.as_array()?;
+    let prices = result.pointer("/indicators/quote/0/close")?.as_array()?;
+    let previous = timestamps.len().checked_sub(2)?;
+    let day = session_day(meta.get("regularMarketTime")?)?;
+    if timestamps.len() != prices.len()
+        || session_day(timestamps.last()?)? != day
+        || session_day(&timestamps[previous])? >= day
+    {
+        return None;
+    }
+    prices[previous].as_f64()
+}
+
 async fn execute_market_quotes(
     args: &Value,
     policy: &BotEgressPolicy,
@@ -769,7 +799,8 @@ async fn execute_market_quotes(
                     started,
                 );
             };
-            let Some(meta) = parsed.pointer("/chart/result/0/meta") else {
+            let result = &parsed["chart"]["result"][0];
+            let Some(meta) = result.get("meta").filter(|v| v.is_object()) else {
                 return failed_outcome(
                     LIVE_TOOL_MARKET_QUOTES,
                     "symbol_not_found",
@@ -780,14 +811,17 @@ async fn execute_market_quotes(
                 );
             };
             let price = meta.get("regularMarketPrice").and_then(Value::as_f64);
-            let prev = meta
-                .get("chartPreviousClose")
-                .or_else(|| meta.get("previousClose"))
-                .and_then(Value::as_f64);
+            let prev = prior_session_close(result);
+            let observation = meta
+                .get("regularMarketTime")
+                .and_then(Value::as_i64)
+                .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+                .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                .unwrap_or_else(|| "unavailable".to_owned());
             let currency = meta
                 .get("currency")
                 .and_then(Value::as_str)
-                .unwrap_or("USD");
+                .unwrap_or("(currency unspecified)");
             let exchange = meta
                 .get("fullExchangeName")
                 .or_else(|| meta.get("exchangeName"))
@@ -815,6 +849,9 @@ async fn execute_market_quotes(
                 ),
             };
 
+            let content = format!(
+                "{content} Regular market observation time: {observation}. Data may be delayed."
+            );
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             LiveToolExecutionOutcome {
                 tool_id: LIVE_TOOL_MARKET_QUOTES.to_owned(),
@@ -1388,6 +1425,20 @@ fn floor_char_boundary(s: &str, idx: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daily_change_uses_the_previous_trading_session_not_the_start_of_the_chart() {
+        let mut result = json!({
+            "meta": {"gmtoffset": -18000, "regularMarketTime": 428400, "chartPreviousClose": 28.0},
+            "timestamp": [105000, 364000],
+            "indicators": {"quote": [{"close": [36.5, null]}]}
+        });
+        assert_eq!(prior_session_close(&result), Some(36.5));
+        result["timestamp"][1] = json!(190000);
+        assert_eq!(prior_session_close(&result), None);
+        result["meta"]["previousClose"] = json!(32.5);
+        assert_eq!(prior_session_close(&result), Some(32.5));
+    }
 
     #[test]
     fn arithmetic_evaluator_handles_financial_expressions_safely() {
