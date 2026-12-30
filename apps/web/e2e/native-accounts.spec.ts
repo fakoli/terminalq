@@ -899,27 +899,38 @@ test("optional passkeys sign in independent accounts across restart and revoke c
     enroll(home, ownerKey);
     server = await start(home);
     let origin = server.origin.replace("127.0.0.1", "localhost");
-    for (const page of pages) {
+    const openWithDevice = async (page: Page) => {
       page.on("pageerror", () => errors++);
       page.on("request", (request) => {
         if (/^https?:/.test(request.url()) && new URL(request.url()).hostname !== "localhost") external++;
       });
       const device = await page.context().newCDPSession(page);
       await device.send("WebAuthn.enable");
-      await device.send("WebAuthn.addVirtualAuthenticator", { options: {
+      // Hold the owner's first prompt open. An automatic response from an empty
+      // device can dismiss the prompt before the keyboard reaches Cancel.
+      const { authenticatorId } = await device.send("WebAuthn.addVirtualAuthenticator", { options: {
         protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true,
-        isUserVerified: true, automaticPresenceSimulation: true,
+        isUserVerified: true, automaticPresenceSimulation: page !== owner,
       } });
       await page.goto(origin);
-    }
+      return { device, authenticatorId };
+    };
+    const { device, authenticatorId } = await openWithDevice(owner);
+    await openWithDevice(member);
+    await openWithDevice(other);
     await expect(button(owner, "Sign in with a passkey")).toBeVisible();
     await expect(button(owner, "Forgot password?")).toHaveCount(0);
     await inspect(owner, "09-passkey-login", 320);
     await inspect(owner, "09-passkey-login");
-    // With no enrolled credential the prompt stays open until the user cancels.
-    await button(owner, "Sign in with a passkey").press("Enter");
+    const [challenge] = await Promise.all([
+      owner.waitForResponse((response) => response.url() === origin + "/api/v1/session/passkey/start"),
+      button(owner, "Sign in with a passkey").press("Enter"),
+    ]);
+    expect(challenge.status()).toBe(200);
     await button(owner, "Cancel passkey sign-in").press("Enter");
     await expect(owner.getByRole("alert")).toContainText("canceled or timed out");
+    expect((await owner.request.get(origin + "/api/v1/session")).status()).toBe(401);
+    await device.send("WebAuthn.setAutomaticPresenceSimulation", { authenticatorId, enabled: true });
     await signIn(owner, "alex", ownerKey);
     const initial = password();
     const created = await owner.request.post(origin + "/api/v1/accounts", {
