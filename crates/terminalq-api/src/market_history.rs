@@ -252,8 +252,13 @@ fn price_evidence(request: &ChartRequest, body: &str, fetched: DateTime<Utc>) ->
     };
     let dated = |bar: &SessionBar| format!("{} {:.precision$}", bar.date, bar.close);
     let comparison = |base: &SessionBar| {
-        let change = (latest.close - base.close) / base.close * 100.0;
-        format!("{} to {} ({change:+.2}%)", dated(base), dated(latest))
+        let delta = latest.close - base.close;
+        let change = delta / base.close * 100.0;
+        format!(
+            "{} to {} ({change:+.2}%, {delta:+.precision$} {currency})",
+            dated(base),
+            dated(latest)
+        )
     };
     let mut lines = vec![
         format!(
@@ -356,7 +361,7 @@ mod tests {
         let project = |series: &Value| parse_chart(&request, &body(series), now);
         assert_eq!(project(&result).unwrap(), expected);
         let summary = price_evidence(&request, &body(&result), now).unwrap();
-        assert!(summary.contains("2026-01-14 23.00 to 2026-01-15 22.00 (-4.35%)"));
+        assert!(summary.contains("2026-01-14 23.00 to 2026-01-15 22.00 (-4.35%, -1.00 USD)"));
         assert!(summary.contains("Price changes exclude dividends."));
         assert!(!summary.contains("19.00"));
         result["indicators"]["quote"][0]["close"][0] = Value::Null;
@@ -399,9 +404,9 @@ mod tests {
         };
         let prices = evidence(&series);
         assert!(prices.contains("One session with incomplete prices was omitted"));
-        assert!(
-            prices.contains("5 trading sessions: 1970-01-03 4.00 to 1970-01-08 6.00 (+50.00%)")
-        );
+        assert!(prices.contains(
+            "5 trading sessions: 1970-01-03 4.00 to 1970-01-08 6.00 (+50.00%, +2.00 USD)"
+        ));
         series["indicators"]["quote"][0]["close"][1] = Value::Null;
         assert!(!evidence(&series).contains("5 trading sessions"));
     }
