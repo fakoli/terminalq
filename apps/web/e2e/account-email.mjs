@@ -249,8 +249,10 @@ try {
   const oldSetup = await setup("avery");
   const earliestSetup = Date.now() + 60_500;
   const avery = dialog(owner).locator(".account-row").filter({ hasText: "@avery" });
-  await click(avery, "Resend setup email");
+  const resendAvery = button(avery, "Resend setup email");
+  await resendAvery.press("Enter");
   await expect(dialog(owner).getByRole("alert")).toContainText("Email limit");
+  await expect(resendAvery).toBeFocused();
   stage = "Member sets password and signs in";
   const sam = dialog(owner).locator(".account-row").filter({ hasText: "@sam" });
   const resendSam = button(sam, "Resend setup email");
@@ -392,8 +394,10 @@ try {
 
   stage = "New setup code invalidates the old code";
   await delay(Math.max(0, earliestSetup - Date.now()));
-  await click(avery, "Resend setup email");
+  await resendAvery.press("Enter");
   const latest = await code("avery", "Set up");
+  await expect(dialog(owner).getByRole("status")).toContainText("Email requested.");
+  await expect(resendAvery).toBeFocused();
   await click(guest, "Set up account");
   await fill(guest, "username", "avery");
   await fill(guest, "verification_code", oldSetup);

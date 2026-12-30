@@ -929,13 +929,67 @@ it("cancels People retries and ignores an outstanding retry after leaving the vi
   }
 });
 
+it.each(["accepted", "limited", "failed"] as const)("does not reopen People when a late setup resend is %s", async (delivery) => {
+  let finish!: () => void;
+  const resendSetup = vi.fn(() => new Promise<typeof delivery>((resolve) => { finish = () => resolve(delivery); }));
+  const accounts = vi.fn(async (): Promise<Account[]> => [{
+    principal_id: "prn_reader", display_name: "Reader", username: "reader",
+    role: "member", enabled: true, must_change: true, revision: 1,
+  }]);
+  const mailDirectory = vi.fn(async () => ({ email_enabled: true, setup: ["prn_reader"], verified: [] }));
+  const accessRequests = vi.fn(async () => ({ enabled: true, requests: [pendingRequest] }));
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), accounts, mailDirectory, accessRequests, resendSetup, rooms: createStubRoomsClient(),
+  });
+  const button = (name: string) => screen.getByRole("button", { name });
+  const reads = () => [accounts, mailDirectory, accessRequests].map(read => read.mock.calls.length);
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      render(<AccountDialog principal={{ display_name: "Owner", role: "owner" }}
+        inbox={null} close={vi.fn()} signOut={vi.fn()} changePassword={vi.fn()} />);
+    });
+    const resend = button("Resend setup email");
+    resend.focus();
+    fireEvent.click(resend);
+    fireEvent.click(resend);
+    expect(resendSetup).toHaveBeenCalledTimes(1);
+    expect(resend.getAttribute("aria-disabled")).toBe("true");
+    expect(document.activeElement).toBe(resend);
+    accounts.mockRejectedValueOnce(new ApiResponseError(403));
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+    expect(screen.getByRole("alert").textContent).toContain("You don’t have access");
+    expect(reads()).toEqual([2, 2, 1]);
+    const people = button("People");
+    expect(people.getAttribute("aria-disabled")).toBe("true");
+    expect(document.activeElement).toBe(people);
+    fireEvent.click(people);
+    await act(async () => finish());
+    await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
+    expect(reads()).toEqual([2, 2, 1]);
+    expect(resendSetup).toHaveBeenCalledTimes(1);
+    expect(people.hasAttribute("aria-disabled")).toBe(false);
+    expect(document.activeElement).toBe(people);
+    expect(screen.getByRole("alert").textContent).toContain("You don’t have access");
+    expect(screen.queryByRole("button", { name: "Add member" })).toBeNull();
+    await act(async () => { fireEvent.click(button("Room access")); });
+    await act(async () => { fireEvent.click(button("People")); });
+    expect(button("Add member")).toBeTruthy();
+    expect(accessRequests).toHaveBeenCalledTimes(2);
+  } finally {
+    cleanup();
+    session.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 it("waits for setup email delivery before opening another member form", async () => {
   const principal = "prn_reviewer_human";
   let finish!: (value: "accepted") => void;
   const delivery = new Promise<"accepted">((resolve) => { finish = resolve; });
   const resendSetup = vi.fn(() => delivery);
   const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
-    ...createAccountApi(), resendSetup,
+    ...createAccountApi(), resendSetup, accessRequests: async () => ({ enabled: true, requests: [] }),
     accounts: async () => [{
       principal_id: principal, display_name: "Desk Reviewer", username: "reviewer",
       role: "member", enabled: true, must_change: true, revision: 1,
@@ -945,13 +999,20 @@ it("waits for setup email delivery before opening another member form", async ()
   try {
     render(<AccountDialog principal={{ display_name: "Demo Owner", role: "owner" }}
       inbox={null} close={vi.fn()} signOut={vi.fn()} changePassword={vi.fn()} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Resend setup email" }));
+    const resend = await screen.findByRole("button", { name: "Resend setup email" });
+    resend.focus();
+    fireEvent.click(resend);
     expect(resendSetup).toHaveBeenCalledWith(principal);
+    expect(document.activeElement).toBe(resend);
+    expect(resend.getAttribute("aria-disabled")).toBe("true");
     const add = () => screen.getByRole<HTMLButtonElement>("button", { name: "Add member" });
     expect(add().disabled).toBe(true);
     fireEvent.click(add());
     expect(screen.queryByLabelText("Display name")).toBeNull();
     await act(async () => finish("accepted"));
+    expect(screen.getByRole("status").textContent).toBe("Email requested.");
+    expect(document.activeElement).toBe(resend);
+    expect(resend.hasAttribute("aria-disabled")).toBe(false);
     expect(add().disabled).toBe(false);
     fireEvent.click(add());
     expect(screen.getByLabelText("Display name")).toBeTruthy();

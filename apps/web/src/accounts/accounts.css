@@ -51,7 +51,7 @@
 button.account-primary { background: var(--nw-accent); color: white; padding: 10px 18px; min-height: 42px; }
 button.account-primary:hover { background: var(--nw-accent-hover); }
 .account-entry .account-primary { min-height: 46px; font-size: 16px; }
-.account-entry button:disabled, .account-dialog button:disabled { opacity: .65; cursor: wait; }
+.account-entry button:disabled, .account-dialog button:is(:disabled, [aria-disabled="true"]) { opacity: .65; cursor: wait; }
 .account-entry .account-help, .account-field small, .account-row small, .account-dialog footer {
   display: block;
   font: 400 14px/1.45 var(--nw-font-ui);

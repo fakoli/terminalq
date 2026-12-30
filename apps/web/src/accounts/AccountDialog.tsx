@@ -130,7 +130,9 @@ export function AccountDialog(props: AccountDialogProps) {
         const status = [message, result].filter(Boolean).join(" ");
         if (delivery === "accepted") setNotice(status);
         else setError(status);
-        admin.refresh();
+        // Resending setup changes no directory rows. A late delivery result
+        // must not restart People reads after an intervening denial.
+        if (action || view !== "People") admin.refresh();
       } else if (message) {
         show();
         setNotice(message);
@@ -250,9 +252,13 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
           </button>
         </header>
         {owner && !action && <nav aria-label="Workspace settings">
-          {tabs.map((tab) => <button key={tab} id={tab === "People" ? titleId + "-people" : undefined}
-            disabled={busy} aria-current={tab === view ? "page" : undefined}
-            onClick={() => { show(); setView(tab); }}>{tab}</button>)}
+          {tabs.map((tab) => {
+            // People must still accept focus if the pending resend loses its row.
+            const keepFocus = busy && tab === "People" && view === tab;
+            return <button key={tab} id={tab === "People" ? titleId + "-people" : undefined}
+              disabled={busy && !keepFocus} aria-disabled={keepFocus || undefined} aria-current={tab === view ? "page" : undefined}
+              onClick={() => { if (!busy) { show(); setView(tab); } }}>{tab}</button>;
+          })}
         </nav>}
         <div className="account-body" key={action ?? view}
           onFocusCapture={(event) => trackFocus(event.target)}>
@@ -306,7 +312,7 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
                       item.must_change ? "Temporary password" : "Member"}</small></div>
                 {item.role === "member" && <div className="account-actions">
                   {item.enabled && admin.mail?.email_enabled && admin.mail.setup.includes(item.principal_id) &&
-                    <button className="account-action" disabled={busy}
+                    <button className="account-action" aria-disabled={busy || undefined}
                       onClick={() => run(() => admin.resendSetup(item.principal_id))}>Resend setup email</button>}
                   {item.enabled && <button className="account-action" disabled={busy}
                     onClick={() => show("Reset password", item)}>Reset password</button>}
