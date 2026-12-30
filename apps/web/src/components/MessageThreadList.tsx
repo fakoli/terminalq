@@ -1,5 +1,5 @@
 import { ChevronIcon, EvidenceIcon, ReplyIcon } from "./Icons";
-import { formatWireUtcTimestamp, messageProse } from "../nightwire/mentions";
+import { messageProse, wireUtcTimestampParts } from "../nightwire/mentions";
 import { MessageBody } from "./MessageBody";
 import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, KeyboardEventHandler } from "react";
@@ -378,6 +378,41 @@ export interface MessageThreadListViewProps extends MessageThreadListProps {
   ) => KeyboardEventHandler<HTMLElement>;
 }
 
+// Group visible prompts by the second the reader hears. Mention the date
+// only if that clock time recurs on another day. A prompt can have several responses.
+function buildRequestContexts(
+  messages: readonly ThreadContribution[],
+  turnsByTriggerId: ReadonlyMap<string, readonly TurnActivityData[]>,
+) {
+  type PromptResponses = readonly TurnActivityData[];
+  const promptsByClock = new Map<string, Map<string, PromptResponses[]>>();
+  for (const message of messages) {
+    const responses = turnsByTriggerId.get(message.contribution_id);
+    if (!responses?.length) continue;
+    const { time, date } = wireUtcTimestampParts(message.created_at);
+    const days = promptsByClock.get(time) ?? new Map<string, PromptResponses[]>();
+    const prompts = days.get(date) ?? [];
+    prompts.push(responses);
+    days.set(date, prompts);
+    promptsByClock.set(time, days);
+  }
+
+  const contexts = new Map<TurnActivityData, TurnRequestContext>();
+  for (const [clock, days] of promptsByClock) {
+    for (const [date, prompts] of days) {
+      const time = days.size > 1 ? `${clock} on ${date}` : clock;
+      prompts.forEach((responses, promptIndex) => {
+        responses.forEach((turn, responseIndex) => contexts.set(turn, {
+          time,
+          position: prompts.length > 1 ? promptIndex + 1 : undefined,
+          responsePosition: responses.length > 1 ? responseIndex + 1 : undefined,
+        }));
+      });
+    }
+  }
+  return contexts;
+}
+
 export function MessageThreadListView({
   contributions,
   turns = [],
@@ -425,22 +460,8 @@ export function MessageThreadListView({
 
   const filterSet = new Set(filterPrincipalIds);
 
-  // Snapshot times can change on refresh. Number simultaneous requests by
-  // visible prompt order before applying the reader’s temporary filter.
-  const requestsByTime = new Map<string, TurnActivityData[]>();
-  for (const message of mainContributions) {
-    const linked = turnsByTriggerId.get(message.contribution_id);
-    if (!linked?.length) continue;
-    const time = formatWireUtcTimestamp(message.created_at);
-    const group = requestsByTime.get(time) ?? [];
-    group.push(...linked);
-    requestsByTime.set(time, group);
-  }
-  const requestContext = new Map<TurnActivityData, TurnRequestContext>();
-  for (const [time, group] of requestsByTime) {
-    group.forEach((turn, index) => requestContext.set(turn,
-      group.length > 1 ? { time, position: index + 1 } : { time }));
-  }
+  // Use filing order after history restrictions and before temporary filters.
+  const requestContext = buildRequestContexts(mainContributions, turnsByTriggerId);
 
   // Group main-stream contributions into one-level threads:
   // Level 0 = root human messages, inline synthesis/Brief cards, and top-level messages.

@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { CSSProperties } from "react";
+import { cancellableBotTasks, CANCELLABLE_TASK_LABELS } from "../botTasks";
 import { BotAvatar, type BotCharacterId } from "./BotAvatar";
 import { CheckIcon, ChevronIcon } from "./Icons";
 
@@ -121,12 +122,6 @@ const CAPABILITY_LABELS: Readonly<Record<BadgeBotCapability, string>> = {
   publish_contribution: "Publish contribution",
 };
 
-const CANCELLABLE_TASK_LABELS: ReadonlyMap<BadgeRuntimeBotRunStatus, string> = new Map([
-  ["queued", "Queued"],
-  ["running", "Running"],
-  ["awaiting_approval", "Awaiting approval"],
-]);
-
 function formatDestination(destination: BadgeProcessingDestination): string {
   if (destination.kind === "local") {
     return destination.endpoint_id
@@ -225,8 +220,7 @@ function BotCapabilityBadgeView({
     ? formatDestination(effective.effective_processing_policy.default_destination)
     : null;
 
-  const botRuns = activeRuns.filter((run) => run.bot_id === bot.bot_id);
-  const cancellableRuns = botRuns.filter((run) => CANCELLABLE_TASK_LABELS.has(run.status));
+  const cancellableRuns = cancellableBotTasks(activeRuns, bot.bot_id);
 
   const room = bot.roomAvailability;
   const status = bot.status === "disabled" ? "Disabled" : room?.label ?? "Active";
@@ -455,11 +449,8 @@ export function BotCapabilityBadge({
   const detailsId = useId();
   const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
 
-  const hasCancelConflict = activeRuns.some(
-    (run) =>
-      run.bot_id === bot.bot_id &&
-      CANCELLABLE_TASK_LABELS.has(run.status) &&
-      Boolean(cancelConflictByRunId?.[run.run_id]?.requiresRefresh),
+  const hasCancelConflict = cancellableBotTasks(activeRuns, bot.bot_id).some(
+    run => cancelConflictByRunId?.[run.run_id]?.requiresRefresh,
   );
 
   useEffect(() => {

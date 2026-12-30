@@ -1433,6 +1433,34 @@ describe("Chronological chat stream & Slack-style collapsed specialist threads (
       .not.toMatch(/request [0-9]/);
   });
 
+  it("distinguishes matching UTC clock times on different days without numbering unrelated requests", () => {
+    const tomorrow = {
+      ...DESK_PROMPT, order: DESK_PROMPT.order + 1, contribution_id: "ctb_tomorrow",
+      root_contribution_id: "ctb_tomorrow", created_at: "2026-12-24T00:41:08+02:00",
+    };
+    const turn = buildRunningDeskTurn();
+    const nextTurn = {
+      ...turn, turn_id: "trn_tomorrow", trigger_contribution_id: tomorrow.contribution_id,
+      root_contribution_id: tomorrow.contribution_id,
+    };
+    render(<MessageThreadList contributions={[DESK_PROMPT, tomorrow]} turns={[turn, nextTurn]}
+      onCancelTurn={vi.fn()} participantsById={PARTICIPANTS_BY_ID} />);
+    for (const day of ["2026-12-22", "2026-12-23"]) {
+      expect(screen.getByRole("button", { name: `Cancel request from YOU at 22:41:08 UTC on ${day}` })).toBeTruthy();
+    }
+  });
+
+  it("numbers responses to one prompt separately from the request and stops the selected response", () => {
+    const turn = buildRunningDeskTurn();
+    const onCancelTurn = vi.fn();
+    render(<MessageThreadList contributions={[DESK_PROMPT]} turns={[turn, { ...turn, turn_id: "trn_other" }]}
+      onCancelTurn={onCancelTurn} participantsById={PARTICIPANTS_BY_ID} />);
+    const request = "Cancel request from YOU at 22:41:08 UTC";
+    expect(screen.getByRole("button", { name: `${request}, response 1` })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: `${request}, response 2` }));
+    expect(onCancelTurn).toHaveBeenCalledExactlyOnceWith("trn_other");
+  });
+
   it("honors server default_collapsed=false while preserving manual collapse and clean ARIA attributes (F09, F13)", () => {
     const expandedByDefaultTurn: TurnActivityData = {
       ...buildCompletedDeskTurn(),

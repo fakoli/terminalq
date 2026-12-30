@@ -135,6 +135,7 @@ export interface TurnActivityData {
 export interface TurnRequestContext {
   readonly time: string;
   readonly position?: number;
+  readonly responsePosition?: number;
 }
 
 export interface TurnActivityBarProps {
@@ -614,7 +615,9 @@ export function TurnActivityBarView({
     : undefined;
   const requestTime = requestContext?.time ?? formatWireUtcTimestamp(turn.created_at);
   const position = requestContext?.position;
-  const request = `request${position ? ` ${position}` : ""}${requester ? ` from ${requester}` : ""} at ${requestTime}`;
+  const responsePosition = requestContext?.responsePosition;
+  const response = responsePosition ? `, response ${responsePosition}` : "";
+  const request = `request${position ? ` ${position}` : ""}${requester ? ` from ${requester}` : ""} at ${requestTime}${response}`;
   const cancelAction = isCancellingTurn ? "Cancelling" : compactChat ? "Stop" : "Cancel";
   const renderCancelRequest = (target = request) => canCancel && turnActive && onCancelTurn ? (
     <button
@@ -953,7 +956,7 @@ export function TurnActivityBarView({
         ? participantsById[botId]?.display_name
         : undefined) ??
       "Bot";
-    const reply = position
+    const reply = position || responsePosition
       ? `${botName}’s reply to ${request}`
       : `${botName}’s reply${requester ? ` to ${requester}` : ""} at ${requestTime}`;
     const missing = turn.missing_contributions[0];

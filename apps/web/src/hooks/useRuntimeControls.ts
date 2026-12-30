@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { cancellableBotTasks } from "../botTasks";
 
 import {
   ApiPayloadError,
@@ -1623,7 +1624,15 @@ export function useRuntimeControls(
       }
       const stateEpoch = stateEpochRef.current;
       setBusyRunIds((current) => new Set(current).add(runId));
+      setAnnouncement(null);
       setError(null);
+
+      // Capture the clicked task's position before live updates change the list.
+      const target = runs.find(run => run.run_id === runId && run.room_id === targetRoomId);
+      const botName = bots.find(bot => bot.bot_id === target?.bot_id)?.definition.display_name;
+      const tasks = target ? cancellableBotTasks(runs, target.bot_id) : [];
+      const index = tasks.findIndex(task => task.run_id === runId);
+      const taskLabel = tasks.length > 1 && index >= 0 ? `, task ${index + 1}` : "";
 
       const payload: RoomCancelRequest = {
         reason: request.reason ?? "Cancelled by room participant",
@@ -1680,10 +1689,8 @@ export function useRuntimeControls(
         });
         setLastCancelResult(result);
         const stopped = result.cancelled_run_ids.length;
-        const target = runs.find(run => run.run_id === runId && run.room_id === targetRoomId);
-        const botName = bots.find(bot => bot.bot_id === target?.bot_id)?.definition.display_name;
         const resultText = `${stopped} ${stopped === 1 ? "task" : "tasks"} stopped.`;
-        setAnnouncement(botName ? `${botName}. ${resultText}` : resultText);
+        setAnnouncement(botName ? `${botName}${taskLabel}. ${resultText}` : resultText);
         return result;
       } catch (err) {
         if (
