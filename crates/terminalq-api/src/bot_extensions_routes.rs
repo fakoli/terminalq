@@ -1023,9 +1023,27 @@ async fn put_bot_loadout(
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PulseHeartbeatRequest {
     room_id: Option<String>,
+}
+
+#[test]
+fn pulse_rejects_a_misspelled_target_instead_of_selecting_the_default_room() {
+    let parse = |body: &'static str| {
+        Input::<PulseHeartbeatRequest>::parse(
+            "/api/v1/bots/heartbeat/pulse",
+            true,
+            Ok(Bytes::from_static(body.as_bytes())),
+        )
+    };
+    let explicit = parse(r#"{"room_id":"room_research"}"#).unwrap();
+    assert_eq!(explicit.0.room_id.as_deref(), Some("room_research"));
+    assert!(parse("{}").unwrap().0.room_id.is_none());
+    assert!(
+        matches!(parse(r#"{"room":"room_research"}"#), Err(response) if response.status() == StatusCode::BAD_REQUEST)
+    );
 }
 
 async fn pulse_heartbeat(
