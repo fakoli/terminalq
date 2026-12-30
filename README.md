@@ -209,10 +209,11 @@ browser changes run [the Playwright suites](docs/night-wire-parity.md) and
 changes require independent human review. A screenshot comparison measures
 change. It cannot judge the quality of the design.
 
-A successful local test or merge does not promote a release. Promotion
-requires [the recorded manual checks](docs/qualification-signoff.md) in
-both browsers on Linux and macOS, along with the applicable
-[qualification evidence](docs/live-verification.md).
+Release candidates require passing automated accessibility and browser
+checks, [approval of the visual baselines](docs/qualification-signoff.md)
+and the applicable [qualification evidence](docs/live-verification.md).
+VoiceOver and Orca walkthroughs are optional. Record only results observed
+on the candidate.
 
 ## Design review provenance
 

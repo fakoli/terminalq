@@ -89,5 +89,5 @@ permission for the intended access, retention, display and redistribution.
   for the specific deployment.
 
 This inventory supports packaging review. Obtain legal advice for the actual
-product and data agreements before launch. The [manual accessibility release
-gate](qualification-signoff.md) remains independent.
+product and data agreements before launch. The [browser qualification
+and visual review requirements](qualification-signoff.md) apply independently.

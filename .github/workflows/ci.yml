@@ -70,7 +70,9 @@ jobs:
         run: npm --prefix apps/web run check:types
       - name: Typecheck browser package
         run: npm --prefix apps/web run typecheck
-      - name: Test browser package
+      - name: Test browser package and enforce visual approvals
+        env:
+          TERMINALQ_ENFORCE_RELEASE_SIGNOFF: "1"
         run: npm --prefix apps/web test
       - name: Build browser package
         run: npm --prefix apps/web run build

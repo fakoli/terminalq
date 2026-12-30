@@ -1,15 +1,17 @@
 # TerminalQ Browser Accessibility Release Checklist (WCAG 2.2 AA)
 
-This checklist records the required automated and manual assistive-technology verification for every release of the TerminalQ Night Wire browser application (`R012`, `R014`, `R015`).
+The automated accessibility checks are required for each release (`R012`,
+`R014`, `R015`). The VoiceOver and Orca walkthroughs are optional. Use
+them to assess spoken output, landmark announcements and focus behavior.
+Automated results alone cannot establish screen-reader behavior or full
+WCAG conformance.
 
-Automated tests verify structural accessibility, contrast, keyboard focus, reduced motion, and `320px` reflow on every change. Manual **VoiceOver (macOS)** and **Orca (Linux)** passes remain mandatory before tagging a release because screen-reader speech output, landmark announcements, and focus ergonomics cannot be verified by DOM heuristics alone.
-
-## 1. Automated Gate (Run Before Manual Sign-Off)
+## 1. Required automated checks
 
 Run both commands against a freshly built web bundle (`npm --prefix apps/web run build`):
 
 ```bash
-npm --prefix apps/web test
+TERMINALQ_ENFORCE_RELEASE_SIGNOFF=1 npm --prefix apps/web test
 ./scripts/test-e2e
 ```
 
@@ -55,11 +57,10 @@ Test without a mouse or trackpad in the target browser:
   selections out of the evidence. When no live call is authorized, mark
   that check untested. A fixture cannot prove live access.
 
-Record each browser and assistive technology pairing in
-[qualification sign-off](qualification-signoff.md) only after the owner
-has reviewed it. Audio samples and automated checks alone cannot sign it off.
+If you perform an optional walkthrough, include the relevant account and
+room checks above. Distinguish untested combinations from observed results.
 
-## 3. Manual Screen-Reader Verification: VoiceOver (macOS)
+## 3. Optional VoiceOver walkthrough on macOS
 
 Verify in **macOS Chromium and Firefox** with **VoiceOver** enabled (`Cmd + F5`):
 
@@ -71,7 +72,7 @@ Verify in **macOS Chromium and Firefox** with **VoiceOver** enabled (`Cmd + F5`)
 - [ ] **Composer and evidence.** Verify that the field announces “Ask the desk” with its keyboard help or draft-only explanation, the icon announces “Send” and source controls announce their state.
 - [ ] **Degraded & recovery states:** Loading (`aria-busy="true"`), empty, interrupted, unavailable, unauthorized, and partial-panel error states announce clear titles, status messages, and panel-specific retry controls (`Retry Portfolio`, `Retry Ledger`, etc.).
 
-## 4. Manual Screen-Reader Verification: Orca (Linux)
+## 4. Optional Orca walkthrough on Linux
 
 Verify in **Linux Chromium and Firefox** with **Orca** enabled:
 
@@ -88,10 +89,15 @@ Verify in **Linux Chromium and Firefox** with **Orca** enabled:
 - [ ] **Mobile reflow.** At 390×844 and 320×844 the active desk shows the decision, dissent, sources and thread above the composer. Open Rooms, Inspector and Privacy with the menu. Check the saved briefing separately.
 - [ ] **Reflow at `320px` and `200%` browser zoom:** Zero horizontal scrolling (`scrollWidth <= clientWidth`), all text wraps without clipping, and every control remains operable.
 
-## 6. Per-Release Verification Record
+## 6. Record the results
 
-Record each release candidate here. Record the reviewer and date for each browser and screen reader in [the qualification record](qualification-signoff.md).
+Include the candidate commit, date, platforms and automated results with
+the release evidence. Keep the [visual approval log](qualification-signoff.md)
+up to date. Record a manual result only when a reviewer has performed the
+walkthrough and identified the browser and screen reader. Leave untested
+combinations unverified.
 
-| Release | Commit SHA | Date (UTC) | Automated Gate (`test` + `test-e2e`) | VoiceOver (macOS) | Orca (Linux) | Reduced Motion & 320px Reflow | Reviewer | Notes |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `0.1.0-foundation` | _pending release tag_ | _YYYY-MM-DD_ | _pass / fail_ | _pass / pending_ | _pass / pending_ | _pass / fail_ | _initials_ | Initial Night Wire foundation checklist (`T118`) |
+For each optional walkthrough, record the following details.
+
+| Candidate commit | Date (UTC) | Reviewer | OS and screen reader | Browser | Result and issues |
+| --- | --- | --- | --- | --- | --- |

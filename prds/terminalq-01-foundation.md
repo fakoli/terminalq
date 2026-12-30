@@ -387,7 +387,7 @@ Meet the browser accessibility and responsive requirements for the shared shell 
 
 - When a keyboard-first reader navigates the roster, filters contributions, expands sources and prepares a question, then all controls are reachable with visible focus and focus is preserved during live updates.
 - When the browser uses reduced motion or a narrow viewport, then motion is suppressed, the desktop rails reflow to a conversation-first layout at the reviewed widths and the interface remains usable at 320 CSS pixels.
-- When automated accessibility checks run, then WCAG 2.2 AA keyboard, contrast and axe checks pass, and the manual VoiceOver/Orca checklist is recorded per release.
+- When automated accessibility checks run, then WCAG 2.2 AA keyboard, contrast and axe checks pass. The VoiceOver and Orca walkthroughs are optional.
 
 **Verification:**
 
@@ -653,6 +653,6 @@ Before upgrades, create and verify a consistent private SQLite backup. Roll back
 - D005: One shared amber-on-carbon editorial shell applies to all rooms; TerminalQ is a rooms workspace with Night Wire as the first finance profile and finance panels profile-specific.
 - D006: Initial qualification covers desktop Chromium-based browsers (Chrome/Edge) and Firefox on macOS and Linux; mobile responsive behavior is best-effort.
 - D007: The initial Night Wire profile includes Mandate, Book, Ledger, the verdict/dissent strip and watchlist.
-- D008: Manual accessibility verification records macOS VoiceOver and Linux Orca sessions against the Chromium-based browser and Firefox per release.
+- D008: Under the 2026-12-30 owner decision, macOS VoiceOver and Linux Orca walkthroughs in Chromium and Firefox are optional. Record only observed results. Automated accessibility checks remain required.
 - D009: Keep the TerminalQ application name; Night Wire remains the first room profile.
 - D010: Release targets: startup ≤5s cold, first paint ≤2s, crash recovery ≤30s, a 2-week pilot, and event retention ≥24h / 10,000 events.
