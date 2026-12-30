@@ -410,19 +410,34 @@ describe("BotCapabilityBadge & run cancellation", () => {
     expect(screen.getAllByText(/Local \(anvil-local-router\)/).length).toBeGreaterThanOrEqual(1);
 
     const cancelButton = screen.getByRole("button", {
-      name: "Cancel run run_demo_01 for Risk Desk Analyst",
+      name: "Cancel task for Risk Desk Analyst",
     });
     fireEvent.click(cancelButton);
 
     await waitFor(() => {
-      expect(screen.getByText(/Cancelled run run_demo_01/)).toBeTruthy();
+      expect(screen.getByText("1 task stopped.")).toBeTruthy();
     });
     expect(
-      screen.queryByRole("button", { name: "Cancel run run_demo_01 for Risk Desk Analyst" }),
+      screen.queryByRole("button", { name: "Cancel task for Risk Desk Analyst" }),
     ).toBeNull();
   });
 
-  it("disables Cancel run on 409 conflict and exposes a focused Refresh runtime state recovery button", () => {
+  it("distinguishes concurrent tasks by position and reserves run IDs for technical details", () => {
+    const onCancelRun = vi.fn();
+    render(<BotCapabilityBadge bot={makeBot()} activeRuns={[
+      makeRun(), makeRun({ run_id: "run_second", turn_id: "turn_second", revision: 7, status: "awaiting_approval" }),
+    ]} onCancelRun={onCancelRun} />);
+    expect(screen.getByRole("button", { name: "Cancel task 1 for Risk Desk Analyst" })).toBeTruthy();
+    const second = screen.getByRole("button", { name: "Cancel task 2 for Risk Desk Analyst" });
+    expect(screen.getByText("Task 2 · Awaiting approval")).toBeTruthy();
+    const details = screen.getByText("run_second").closest("details");
+    expect(details?.open).toBe(false);
+    expect(screen.getByText("turn_second").closest("details")).toBe(details);
+    fireEvent.click(second);
+    expect(onCancelRun).toHaveBeenCalledWith("run_second", 7);
+  });
+
+  it("disables Cancel task on 409 conflict and exposes a focused Refresh runtime state recovery button", () => {
     const onRefreshState = vi.fn();
     render(
       <BotCapabilityBadge
@@ -441,7 +456,7 @@ describe("BotCapabilityBadge & run cancellation", () => {
     );
 
     const cancelButton = screen.getByRole("button", {
-      name: "Cancel run run_demo_01 for Risk Desk Analyst",
+      name: "Cancel task for Risk Desk Analyst",
     }) as HTMLButtonElement;
     expect(cancelButton.disabled).toBe(true);
 

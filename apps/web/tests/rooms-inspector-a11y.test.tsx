@@ -38,6 +38,9 @@ import {
 import type { ThreadContribution } from "../src/components/MessageThreadList";
 import type { RailRoomMember, RailRoomSummary } from "../src/components/RoomsRail";
 
+import { buildRoomInspectorBots } from "../src/TerminalQApp";
+import type { BadgeBotSummary } from "../src/components/BotCapabilityBadge";
+
 const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 afterEach(() => {
@@ -552,6 +555,99 @@ function createStubComposerTransport(): ComposerPreviewTransport {
     },
   };
 }
+
+describe("RoomInspector bot availability", () => {
+  function inspector({ principalId = "prn_owner", paused = false, lastResponder = false } = {}) {
+    const room = {
+      room_id: "room_reading", title: "Reading", profile: "general" as const,
+      owner_principal_id: "prn_owner", revision: 5,
+    };
+    const onSetBotPaused = vi.fn().mockResolvedValue(undefined);
+    const members: RailRoomMember[] = [
+      MEMBERS_FIXTURE[1],
+      { ...MEMBERS_FIXTURE[2], availability_status: paused ? "paused" : "available",
+        availability_label: paused ? "Paused" : "Available" },
+      { ...MEMBERS_FIXTURE[1], principal_id: "prn_atlas", display_name: "Atlas" },
+    ];
+    const bots = members.map<BadgeBotSummary>(member => {
+      const botId = member.principal_id.replace("prn_", "bot_");
+      const createdAt = "2026-01-15T21:30:00Z";
+      return {
+        bot_id: botId, principal_id: member.principal_id, status: "active",
+        current_version: 1, revision: 1, updated_at: createdAt,
+        definition: {
+          bot_id: botId, version: 1, operator_principal_id: room.owner_principal_id,
+          display_name: member.display_name, role: member.specialty ?? "Desk chief",
+          instructions_summary: "Review the discussion.", instructions_digest: "a".repeat(64),
+          harness_id: "synthetic", model_selection: { provider_alias: "synthetic", model_id: "synthetic-v1" },
+          declared_capabilities: ["read_room_context"], required_tools: [], created_at: createdAt,
+          processing_policy: {
+            default_destination: { kind: "local", endpoint_id: "synthetic" },
+            allowed_local_endpoints: ["synthetic"], selected_external_destinations: [],
+            paid_api_opt_in: false, paid_api_disabled_in_v1: true,
+          },
+        },
+      };
+    });
+    const policy: ComposerPolicy = lastResponder ? COMPOSER_POLICY_FIXTURE : {
+      ...COMPOSER_POLICY_FIXTURE, reply_policy: {
+        ...COMPOSER_POLICY_FIXTURE.reply_policy, mode: "coordinator_opt_in", coordinator_principal_id: "prn_wire_bot",
+      },
+    };
+    const inspectorBots = buildRoomInspectorBots({
+      activeRoomDetail: { room, policy }, principalId, onSetBotPaused, bots,
+      activeMembers: lastResponder ? [members[1]] : members,
+    });
+    render(<RoomInspector roomProfile="general" evidence={[]} activeTab="bot_spec" bots={inspectorBots} />);
+    return onSetBotPaused;
+  }
+
+  function expandBot(name: string) {
+    const summary = screen.getByRole("button", { name, expanded: false });
+    fireEvent.click(summary);
+    expect(summary.getAttribute("aria-expanded")).toBe("true");
+    const details = document.getElementById(summary.getAttribute("aria-controls")!)!;
+    expect(details.hidden).toBe(false);
+    return { summary, details: within(details) };
+  }
+
+  it("shows availability before expansion and lets the owner pause only this room’s eligible responder", async () => {
+    const onSetBotPaused = inspector();
+    expect(screen.queryByRole("switch")).toBeNull();
+    const { summary, details } = expandBot("Risk Desk Available");
+    expect(details.getByText("mandate")).toBeTruthy();
+    expect(details.getByText("Permissions and processing")).toBeTruthy();
+    const toggle = details.getByRole("switch", { name: "Risk Desk active in this room", checked: true });
+    fireEvent.click(toggle);
+    expect(onSetBotPaused).toHaveBeenCalledExactlyOnceWith("room_reading", "prn_risk_bot", true, 7);
+    await waitFor(() => expect(toggle).not.toHaveProperty("disabled", true));
+    fireEvent.click(summary);
+    expect(screen.queryByRole("switch")).toBeNull();
+  });
+
+  it("keeps both the desk chief and coordinator available", () => {
+    inspector();
+    for (const name of ["Atlas Available", "Desk Wire Available"]) {
+      const { details } = expandBot(name);
+      expect(details.getByText("Always available")).toBeTruthy();
+      expect(details.queryByRole("switch")).toBeNull();
+    }
+  });
+
+  it("protects the last available responder even with other bots in the library", () => {
+    inspector({ lastResponder: true });
+    const { details } = expandBot("Risk Desk Available");
+    expect(details.getByText("Keep one bot available")).toBeTruthy();
+    expect(screen.queryByRole("switch")).toBeNull();
+  });
+
+  it("shows paused status to other people without exposing owner controls", () => {
+    inspector({ principalId: "prn_member", paused: true });
+    const { details } = expandBot("Risk Desk Paused");
+    expect(details.getByText("mandate")).toBeTruthy();
+    expect(screen.queryByRole("switch")).toBeNull();
+  });
+});
 
 describe("RoomInspector — claims, evidence, verdict/DISSENT, conflicts, book, receipts & focus (R015, R016)", () => {
   it("renders synthesis verdict fields verbatim, labelled DISSENT beside conclusion, claims-to-evidence links with focus transfer, conflict-first ledger, Night Wire book and sanitized receipts", () => {

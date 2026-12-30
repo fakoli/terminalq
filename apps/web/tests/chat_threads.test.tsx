@@ -1418,7 +1418,8 @@ describe("Chronological chat stream & Slack-style collapsed specialist threads (
     expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
     const panel = screen.getByTestId("thread-panel-trn_desk_aapl");
     expect(toggleBtn.getAttribute("aria-controls")).toBe(panel.id);
-    expect(panel.getAttribute("aria-label")).toContain("trn_desk_aapl");
+    const request = "request from YOU at 22:41:08 UTC";
+    expect(panel.getAttribute("aria-label")).toBe(`Specialist replies to ${request}`);
 
     // Manual collapse must remove dangling aria-controls and persist across updates
     fireEvent.click(toggleBtn);
@@ -1443,12 +1444,19 @@ describe("Chronological chat stream & Slack-style collapsed specialist threads (
         contributions={[DESK_PROMPT]}
         turns={[runningTurn]}
         participantsById={PARTICIPANTS_BY_ID}
+        onCancelTurn={vi.fn()}
       />,
     );
     const runningBtn = screen.getByTestId("thread-toggle-trn_desk_aapl");
     expect(runningBtn.querySelector("[aria-live]")).toBeNull();
     const liveRegion = document.querySelector('[data-thread-live-region="trn_desk_aapl"]');
     expect(liveRegion?.getAttribute("aria-live")).toBe("polite");
+    expect(liveRegion?.textContent).toContain(`Specialist thread for ${request}`);
+    expect(liveRegion?.textContent).not.toContain(runningTurn.turn_id);
+    expect(screen.getByRole("region", { name: `Specialist thread for ${request} (Running)` })).toBeTruthy();
+    expect(screen.getByRole("button", { name: `Cancel ${request}` })).toBeTruthy();
+    fireEvent.click(runningBtn);
+    expect(screen.getByRole("region", { name: `Specialist replies to ${request}` })).toBeTruthy();
   });
 
   it("respects historyVisibleFromSeq for inline Brief suppression and header PINNED fallback (F05)", () => {

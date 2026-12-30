@@ -87,6 +87,7 @@ export interface BadgeBotSummary {
 
 export interface BadgeRuntimeBotRun {
   readonly run_id: string;
+  readonly turn_id: string;
   readonly bot_id: string;
   readonly status: BadgeRuntimeBotRunStatus;
   readonly revision: number;
@@ -120,10 +121,10 @@ const CAPABILITY_LABELS: Readonly<Record<BadgeBotCapability, string>> = {
   publish_contribution: "Publish contribution",
 };
 
-const CANCELLABLE_RUN_STATUSES: ReadonlySet<BadgeRuntimeBotRunStatus> = new Set([
-  "queued",
-  "running",
-  "awaiting_approval",
+const CANCELLABLE_TASK_LABELS: ReadonlyMap<BadgeRuntimeBotRunStatus, string> = new Map([
+  ["queued", "Queued"],
+  ["running", "Running"],
+  ["awaiting_approval", "Awaiting approval"],
 ]);
 
 function formatDestination(destination: BadgeProcessingDestination): string {
@@ -225,7 +226,7 @@ function BotCapabilityBadgeView({
     : null;
 
   const botRuns = activeRuns.filter((run) => run.bot_id === bot.bot_id);
-  const cancellableRuns = botRuns.filter((run) => CANCELLABLE_RUN_STATUSES.has(run.status));
+  const cancellableRuns = botRuns.filter((run) => CANCELLABLE_TASK_LABELS.has(run.status));
 
   const room = bot.roomAvailability;
   const status = bot.status === "disabled" ? "Disabled" : room?.label ?? "Active";
@@ -345,27 +346,26 @@ function BotCapabilityBadgeView({
       {cancellableRuns.length > 0 ? (
         <div
           role="region"
-          aria-label="Active runs"
+          aria-label={`Active tasks for ${bot.definition.display_name}`}
           style={{ display: "flex", flexDirection: "column", gap: "var(--nw-space-xs)" }}
         >
-          <div style={SECTION_LABEL_STYLE}>Active runs</div>
-          {cancellableRuns.map((run) => {
+          <div style={SECTION_LABEL_STYLE}>Active tasks</div>
+          {cancellableRuns.map((run, index) => {
+            const task = cancellableRuns.length > 1 ? `task ${index + 1}` : "task";
+            const taskStatus = CANCELLABLE_TASK_LABELS.get(run.status);
             const isBusy = busyRunIds?.has(run.run_id) ?? false;
             const conflict = cancelConflictByRunId?.[run.run_id] ?? null;
             const cancelDisabled = isBusy || Boolean(conflict?.requiresRefresh);
             return (
               <div key={run.run_id} data-run-id={run.run_id} style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
                 <div style={RUN_ROW_STYLE}>
-                  <span style={{ fontSize: "var(--nw-size-compact)" }}>
-                    <code>{run.run_id}</code> · status: <strong>{run.status}</strong> · gen{" "}
-                    {run.execution_generation}
-                  </span>
+                  <strong>{cancellableRuns.length > 1 && `Task ${index + 1} · `}{taskStatus}</strong>
                   {onCancelRun ? (
                     <button
                       type="button"
                       disabled={cancelDisabled}
                       aria-busy={isBusy || undefined}
-                      aria-label={`Cancel run ${run.run_id} for ${bot.definition.display_name}`}
+                      aria-label={`${isBusy ? "Cancelling" : "Cancel"} ${task} for ${bot.definition.display_name}`}
                       onClick={() => void onCancelRun(run.run_id, run.revision)}
                       style={{
                         ...CANCEL_BUTTON_STYLE,
@@ -373,10 +373,18 @@ function BotCapabilityBadgeView({
                         cursor: cancelDisabled ? "not-allowed" : "pointer",
                       }}
                     >
-                      {isBusy ? "Cancelling…" : "Cancel run"}
+                      {isBusy ? "Cancelling…" : "Cancel task"}
                     </button>
                   ) : null}
                 </div>
+                <details>
+                  <summary>Technical details for {task}</summary>
+                  <dl>
+                    <dt>Run</dt><dd><code>{run.run_id}</code></dd>
+                    <dt>Turn</dt><dd><code>{run.turn_id}</code></dd>
+                    <dt>Generation</dt><dd>{run.execution_generation}</dd>
+                  </dl>
+                </details>
                 {conflict ? (
                   <div
                     role="alert"
@@ -450,7 +458,7 @@ export function BotCapabilityBadge({
   const hasCancelConflict = activeRuns.some(
     (run) =>
       run.bot_id === bot.bot_id &&
-      CANCELLABLE_RUN_STATUSES.has(run.status) &&
+      CANCELLABLE_TASK_LABELS.has(run.status) &&
       Boolean(cancelConflictByRunId?.[run.run_id]?.requiresRefresh),
   );
 

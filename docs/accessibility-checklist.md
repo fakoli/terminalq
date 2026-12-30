@@ -17,6 +17,8 @@ TERMINALQ_ENFORCE_RELEASE_SIGNOFF=1 npm --prefix apps/web test
 
 Confirm every automated check passes:
 
+- [ ] `apps/web/tests/action-labels.test.ts` scans JSX for internal run and turn IDs in accessible names. Check visible labels and spoken updates for the same issue when reviewing the screen.
+- [ ] `apps/web/e2e/native-accounts.spec.ts` exercises room filters, draft and audience preservation, keyboard and touch replies, formatted preview, read-only access and thread order after reload.
 - [ ] `apps/web/tests/accessibility.test.tsx` — skip link, roster keyboard navigation, `Escape` / `/` shortcuts, `DispatchCard` provenance `aria-controls` and `Escape` collapse, focus preservation across live snapshot updates and item removals, reduced-motion CSS, and reflow rules.
 - [ ] `apps/web/e2e/accessibility.spec.ts` — `@axe-core/playwright` zero WCAG 2.2 AA violations at `1440×900` (unfiltered and filtered) and `390×844`, keyboard focus visibility (`>= 2px` cobalt outline), `prefers-reduced-motion: reduce` (`animationName: none`, `transitionDuration: 0s`), and computed WCAG 2.2 AA color contrast ratios (`>= 4.5:1` normal text, `>= 3.0:1` large text).
 - [ ] `apps/web/e2e/responsive-visual.spec.ts` — visual baselines within `0.5%` perceptual diff at `1440×900`, `960×800`, and `390×844`, plus `320px` CSS width reflow (`WCAG 1.4.10`) with zero horizontal overflow.
@@ -48,9 +50,11 @@ Test without a mouse or trackpad in the target browser:
   title. Create another room in an owner window and verify that the original
   selection, focus and draft survive. Use the keyboard to reply to a person
   and a bot, read each reply in context and close Markdown preview.
-- [ ] In the inspector, read the availability and role of each bot, the
-  reason the desk chief stays on, the saved Internet setting and any
-  pending tool changes. Confirm a dialog returns focus on close.
+- [ ] Read each bot’s availability before expanding it. Check that only
+  the owner can pause eligible bots. Check the explanation for the desk
+  chief, coordinator and last responder. Distinguish an immediate Internet
+  change from pending site, tool or plugin edits. Confirm a dialog returns
+  focus on close.
 - [ ] With separate permission for a live chart, check the provider
   disclosure, keyboard date selection, OHLC values, volume, omissions and
   **Candles** / **Line** controls at 320px and desktop. Keep private market

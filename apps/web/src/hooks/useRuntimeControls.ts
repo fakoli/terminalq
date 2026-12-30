@@ -1679,9 +1679,8 @@ export function useRuntimeControls(
           return next;
         });
         setLastCancelResult(result);
-        setAnnouncement(
-          `Cancelled run ${runId} (${result.cancelled_run_ids.length} run${result.cancelled_run_ids.length === 1 ? "" : "s"} stopped).`,
-        );
+        const stopped = result.cancelled_run_ids.length;
+        setAnnouncement(`${stopped} ${stopped === 1 ? "task" : "tasks"} stopped.`);
         return result;
       } catch (err) {
         if (

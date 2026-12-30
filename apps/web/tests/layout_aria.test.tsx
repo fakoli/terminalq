@@ -522,6 +522,7 @@ describe("T1002: Structural ARIA integrity across masthead, rails, inspector, an
           activeRuns={[
             {
               run_id: "run_1",
+              turn_id: "turn_1",
               bot_id: "bot_vigil",
               status: "awaiting_approval",
               revision: 1,
@@ -537,7 +538,7 @@ describe("T1002: Structural ARIA integrity across masthead, rails, inspector, an
     // Verify upgraded landmark/group roles and long tool ID wrapping
     expect(screen.getByRole("group", { name: "Status dot legend" })).toBeTruthy();
     expect(screen.getByRole("region", { name: "Server-authored verdict" })).toBeTruthy();
-    expect(screen.getByRole("region", { name: "Active runs" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Active tasks for VIGIL" })).toBeTruthy();
     expect(screen.getByRole("group", { name: "Inspected message evidence" })).toBeTruthy();
     expect(screen.getByRole("group", { name: "Synthesis evidence links" })).toBeTruthy();
 
