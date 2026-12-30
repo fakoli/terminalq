@@ -69,7 +69,7 @@ export function RequestReview({ selection, busy, approve, decline, beginDecline,
       <p>We’ll email a setup code to the address above. Invite this person to rooms separately.</p>
     </fieldset>}
     {declining ? <p id={titleId + "-confirm"} tabIndex={-1}>This deletes the request without sending an email.</p> :
-      !enabled && <p>Invitations are paused. You can still decline this request.</p>}
+      !enabled && <p>Approvals are paused. You can still decline this request.</p>}
     <div className="account-actions">
       {!declining && enabled && <button className="account-primary" disabled={busy}>Approve and invite</button>}
       {declining ? <button key="confirm" type="button" className="account-primary"

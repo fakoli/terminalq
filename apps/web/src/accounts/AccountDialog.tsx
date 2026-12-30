@@ -259,7 +259,7 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
           onFocusCapture={(event) => trackFocus(event.target)}>
           {notice && <p className="account-success" role="status">{notice}</p>}
           {(error || admin.error) && <p className="account-error" role="alert"
-            tabIndex={selection ? -1 : undefined} ref={selection ? focusReviewError : undefined}>{error || admin.error}</p>}
+            tabIndex={selection ? -1 : undefined} ref={selection ? focusReviewError : undefined}>{[error, admin.error].filter(Boolean).join(" ")}</p>}
           {!action && !owner && inbox}
           {action === "Review request" && selection ? (
             <RequestReview titleId={titleId} selection={selection} busy={busy} cancel={cancel}

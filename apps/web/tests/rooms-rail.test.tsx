@@ -3,8 +3,9 @@ import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AccountDialog } from "../src/accounts/AccountDialog";
-import { createAccountApi } from "../src/api/accounts";
-import { ApiPayloadError } from "../src/api/client";
+import { createAccountApi, type Account } from "../src/api/accounts";
+import { ApiPayloadError, ApiResponseError } from "../src/api/client";
+import { useAccountAdmin } from "../src/hooks/useAccountAdmin";
 import {
   createRoomsApiClient,
   inviteWithCurrentRoster,
@@ -609,6 +610,163 @@ it.each(["accepted", "limited", "failed"] as const)("explains %s setup delivery 
     expect(declineRequest).not.toHaveBeenCalled();
   } finally {
     session.mockRestore();
+  }
+});
+
+it.each(["approve", "decline"])("recovers People after one missed directory read on %s without replaying a decision", async (decision) => {
+  const member = { principal_id: "prn_reader", display_name: "Taylor Morgan", username: "taylor-morgan",
+    role: "member" as const, enabled: true, must_change: true, revision: 1 };
+  const remaining = { ...pendingRequest, request_id: "req_" + "b".repeat(32), display_name: "Lee", email: "lee@example.test" };
+  const approveRequest = vi.fn(async () => "failed" as const);
+  const declineRequest = vi.fn(async () => {});
+  const resendSetup = vi.fn(async () => "accepted" as const);
+  const accounts = vi.fn(async () => approveRequest.mock.calls.length ? [member] : []);
+  const mailDirectory = vi.fn(async () => ({ email_enabled: true, verified: [],
+    setup: approveRequest.mock.calls.length ? [member.principal_id] : [] }));
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), approveRequest, declineRequest, resendSetup, accounts, mailDirectory,
+    accessRequests: async () => ({ enabled: true, requests: approveRequest.mock.calls.length ? []
+      : declineRequest.mock.calls.length ? [remaining] : [pendingRequest, ...(decision === "decline" ? [remaining] : [])] }),
+  });
+  const button = (name: string) => screen.getByRole("button", { name });
+  const advance = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      render(<AccountDialog principal={{ display_name: "Owner", role: "owner" }}
+        inbox={null} close={vi.fn()} signOut={vi.fn()} changePassword={vi.fn()} />);
+    });
+    fireEvent.click(screen.getByText(/^Access requests \(/));
+    fireEvent.click(button("Review request from Taylor Morgan"));
+    if (decision === "approve") mailDirectory.mockRejectedValueOnce(new TypeError("Offline"));
+    else {
+      accounts.mockRejectedValueOnce(new ApiResponseError(503));
+      fireEvent.click(button("Decline"));
+    }
+    await act(async () => { fireEvent.click(button(decision === "approve" ? "Approve and invite" : "Decline request")); });
+    expect(document.activeElement).toBe(button("People"));
+    expect(screen.queryByRole("button", { name: "Add member" })).toBeNull();
+    expect(screen.queryByText(/^Access requests \(/)).toBeNull();
+    expect(screen.getByText(/Couldn’t refresh People/)).toBeTruthy();
+    if (decision === "approve") expect(screen.getByText(/couldn’t confirm delivery/)).toBeTruthy();
+    await advance(3999);
+    expect(accounts).toHaveBeenCalledTimes(2);
+    await advance(1);
+    expect(accounts).toHaveBeenCalledTimes(3);
+    expect(mailDirectory).toHaveBeenCalledTimes(3);
+    expect(screen.queryByText(/Couldn’t refresh People/)).toBeNull();
+    if (decision === "approve") {
+      expect(document.activeElement).toBe(button("People"));
+      expect(screen.getByText(/couldn’t confirm delivery/)).toBeTruthy();
+      expect(button("Resend setup email")).toBeTruthy();
+    } else {
+      const summary = screen.getByText("Access requests (1)");
+      expect(document.activeElement).toBe(summary);
+      expect(summary.closest("details")?.open).toBe(true);
+      expect(button("Review request from Lee")).toBeTruthy();
+    }
+    await advance(30000);
+    expect(approveRequest).toHaveBeenCalledTimes(decision === "approve" ? 1 : 0);
+    expect(declineRequest).toHaveBeenCalledTimes(decision === "decline" ? 1 : 0);
+    expect(resendSetup).not.toHaveBeenCalled();
+    if (decision === "decline") expect(accounts).toHaveBeenCalledTimes(3);
+  } finally {
+    cleanup();
+    session.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it("lets the owner decline a request while approvals are paused", async () => {
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), accounts: async () => [],
+    mailDirectory: async () => ({ email_enabled: false, setup: [], verified: [] }),
+    accessRequests: async () => ({ enabled: false, requests: [pendingRequest] }),
+  });
+  try {
+    render(<AccountDialog principal={{ display_name: "Owner", role: "owner" }}
+      inbox={null} close={vi.fn()} signOut={vi.fn()} changePassword={vi.fn()} />);
+    fireEvent.click(await screen.findByText("Access requests (1)"));
+    fireEvent.click(screen.getByRole("button", { name: "Review request from Taylor Morgan" }));
+    expect(screen.getByText("Approvals are paused. You can still decline this request.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Approve and invite" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Decline" }));
+    expect(screen.getByRole("button", { name: "Decline request" })).toBeTruthy();
+  } finally {
+    session.mockRestore();
+  }
+});
+
+it.each([
+  ["accounts", 401], ["mail", 403], ["queue", 403],
+] as const)("stops all People reads when %s returns HTTP %s", async (source, status) => {
+  const denied = new ApiResponseError(status);
+  const accounts = vi.fn(async () => {
+    if (source === "accounts") throw denied;
+    if (source === "mail") throw new TypeError("Offline");
+    return [];
+  });
+  const mailDirectory = vi.fn(async () => {
+    if (source === "mail") throw denied;
+    if (source === "accounts") throw new TypeError("Offline");
+    return { email_enabled: true, verified: [], setup: [] };
+  });
+  const accessRequests = vi.fn(async () => {
+    if (source === "queue") throw denied;
+    return { enabled: true, requests: [pendingRequest] };
+  });
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), accounts, mailDirectory, accessRequests,
+  });
+  vi.useFakeTimers();
+  try {
+    const { result } = renderHook(() => useAccountAdmin(true, undefined, false));
+    await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
+    expect(result.current.queue).toBeUndefined();
+    expect(result.current.accounts).toBeUndefined();
+    expect(result.current.error).toBe(nativeSession.accountError(new ApiResponseError(status)));
+    for (const read of [accounts, mailDirectory, accessRequests]) expect(read).toHaveBeenCalledTimes(1);
+  } finally {
+    cleanup();
+    session.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it("cancels People retries and ignores an outstanding retry after leaving the view", async () => {
+  const accounts = vi.fn(async (): Promise<Account[]> => []);
+  const mailDirectory = vi.fn(async () => ({ email_enabled: true, verified: [], setup: [] }));
+  const accessRequests = vi.fn(async () => ({ enabled: true, requests: [pendingRequest] }));
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), accounts, mailDirectory, accessRequests,
+  });
+  vi.useFakeTimers();
+  try {
+    accounts.mockRejectedValueOnce(new TypeError("Offline"));
+    const { result, rerender } = renderHook((visible: boolean) => useAccountAdmin(visible, undefined, false), { initialProps: true });
+    const advance = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    await advance(0);
+    rerender(false);
+    await advance(30000);
+    expect(accounts).toHaveBeenCalledTimes(1);
+    let finish!: (directory: Account[]) => void;
+    accounts.mockRejectedValueOnce(new TypeError("Offline")).mockImplementationOnce(
+      () => new Promise((resolve) => { finish = resolve; }));
+    rerender(true);
+    await advance(4000);
+    expect(accounts).toHaveBeenCalledTimes(3);
+    rerender(false);
+    await act(async () => finish([]));
+    await advance(30000);
+    expect(result.current.accounts).toBeUndefined();
+    expect(result.current.queue).toBeUndefined();
+    expect(accounts).toHaveBeenCalledTimes(3);
+    expect(mailDirectory).toHaveBeenCalledTimes(3);
+    expect(accessRequests).toHaveBeenCalledTimes(2);
+  } finally {
+    cleanup();
+    session.mockRestore();
+    vi.useRealTimers();
   }
 });
 

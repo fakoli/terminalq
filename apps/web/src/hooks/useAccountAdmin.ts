@@ -1,13 +1,18 @@
 import { useEffect, useState } from "react";
 import type { Account } from "../api/accounts";
 import type { AccessRequestList, AccountMail, Delivery } from "../api/accountAccess";
-import type { RoomSummary } from "../api/client";
+import { ApiPayloadError, ApiResponseError, type RoomSummary } from "../api/client";
 import {
   inviteWithCurrentRoster, type RoomInvitation, type RoomInvitationCreateRequest, type RoomMemberList,
 } from "../api/rooms";
 import { accountError, useRequiredAccountApi } from "./useNativeSession";
 
 type Access = { roomId: string; roster: RoomMemberList; pending: RoomInvitation[] };
+
+function isTransientReadError(error: unknown) {
+  if (error instanceof ApiResponseError) return error.status === 408 || error.status === 429 || error.status >= 500;
+  return error instanceof Error && !(error instanceof ApiPayloadError) && error.name !== "AbortError";
+}
 
 export function mailNotice(result: Delivery, label: string) {
   if (result === "accepted") return label + " requested.";
@@ -30,13 +35,29 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
   const room = rooms?.find((item) => item.room_id === selected) ?? rooms?.[0];
   const roomId = room?.room_id;
 
-  // Only the owner’s visible People list needs private inquiries. Never
-  // replace the person under review when another window changes the queue.
+  // Only refresh visible People reads. Never replay an owner decision or a send.
   useEffect(() => {
     if (!enabled || showingAccess) return;
     const controller = new AbortController();
     const { signal } = controller;
-    let timer: number;
+    let queueTimer: number;
+    let peopleTimer: number;
+    setError("");
+    function stop() {
+      controller.abort();
+      window.clearTimeout(queueTimer);
+      window.clearTimeout(peopleTimer);
+      setQueue(undefined);
+      setQueueError("");
+    }
+    function stopIfAccessDenied(error: unknown) {
+      if (!(error instanceof ApiResponseError) || (error.status !== 401 && error.status !== 403)) return false;
+      stop();
+      setAccounts(undefined);
+      setMail(undefined);
+      setError(accountError(error));
+      return true;
+    }
     async function loadRequests() {
       try {
         const result = await api.accessRequests(signal);
@@ -44,54 +65,57 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
         setQueue(result);
         setQueueError("");
         if (!result.enabled) return;
-      } catch {
-        if (signal.aborted) return;
+      } catch (error) {
+        if (signal.aborted || stopIfAccessDenied(error)) return;
         setQueue(undefined);
+        if (!isTransientReadError(error)) {
+          setQueueError(accountError(error));
+          return;
+        }
         setQueueError("Couldn’t load access requests. Trying again shortly.");
       }
-      timer = window.setTimeout(loadRequests, 10000);
+      queueTimer = window.setTimeout(loadRequests, 10000);
+    }
+
+    async function loadPeople() {
+      // A missed read must not hide a simultaneous loss of permission.
+      const [directory, delivery] = await Promise.allSettled([api.accounts(signal), api.mailDirectory(signal)]);
+      if (signal.aborted) return;
+      if (directory.status === "rejected" || delivery.status === "rejected") {
+        const failures: unknown[] = [directory, delivery].flatMap(result =>
+          result.status === "rejected" ? [result.reason] : []);
+        if (failures.some(stopIfAccessDenied)) return;
+        if (!failures.every(isTransientReadError)) {
+          setError(accountError(failures[0]));
+          return;
+        }
+        setError("Couldn’t refresh People. Trying again shortly.");
+      } else {
+        setAccounts(directory.value);
+        setMail(delivery.value);
+        setError("");
+        const pendingSetup = delivery.value.email_enabled && directory.value.some(account =>
+          account.enabled && delivery.value.setup.includes(account.principal_id));
+        if (!pendingSetup) return;
+      }
+      peopleTimer = window.setTimeout(loadPeople, 4000);
     }
     void loadRequests();
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-      setQueue(undefined);
-      setQueueError("");
-    };
+    void loadPeople();
+    return stop;
   }, [api, enabled, showingAccess, version]);
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || !showingAccess) return;
     const controller = new AbortController();
     const { signal } = controller;
     setError("");
-    let timer: number;
-    // Stop polling as soon as the last member finishes email setup.
-    async function loadPeople() {
-      try {
-        const [directory, delivery] = await Promise.all([api.accounts(signal), api.mailDirectory(signal)]);
-        if (signal.aborted) return;
-        setAccounts(directory);
-        setMail(delivery);
-        setError("");
-        if (delivery.email_enabled && directory.some((account) => account.enabled && delivery.setup.includes(account.principal_id))) {
-          timer = window.setTimeout(loadPeople, 4000);
-        }
-      } catch (error) {
-        if (!signal.aborted) setError(accountError(error));
-      }
-    }
-    if (showingAccess) {
-      void api.rooms.listRooms(signal).then((list) => {
-        if (signal.aborted) return;
-        setRooms(list.rooms.filter((item) => item.room_role === "owner" &&
-          item.room_status === "active" && item.profile === "general"));
-      }).catch((error) => { if (!signal.aborted) setError(accountError(error)); });
-    } else void loadPeople();
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-    };
+    void api.rooms.listRooms(signal).then((list) => {
+      if (signal.aborted) return;
+      setRooms(list.rooms.filter((item) => item.room_role === "owner" &&
+        item.room_status === "active" && item.profile === "general"));
+    }).catch((error) => { if (!signal.aborted) setError(accountError(error)); });
+    return () => controller.abort();
   }, [api, enabled, showingAccess, version]);
 
   useEffect(() => {
