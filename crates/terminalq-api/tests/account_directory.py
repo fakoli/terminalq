@@ -113,6 +113,7 @@ class AccountDirectoryTests(unittest.TestCase):
         }
         self.assertTrue(
             {
+                "accounts_insert_conflict_guard",
                 "accounts_owner_insert_guard",
                 "accounts_identity_immutable",
                 "accounts_revision_advance_once",
@@ -301,6 +302,74 @@ class AccountDirectoryTests(unittest.TestCase):
                         "VALUES (?, ?, ?, ?, ?, ?, ?)",
                         tuple(arguments[name] for name in COLUMNS),
                     )
+
+    def test_rejects_embedded_nul_in_text_columns(self) -> None:
+        invalid_rows = (
+            {"principal_id": member_id(50) + "\x00"},
+            {"username": "ali\x00ce"},
+            {"display_name": "Ali\x00ce"},
+            {"password_phc": PHC_A + "\x00"},
+        )
+        for index, overrides in enumerate(invalid_rows, start=1):
+            arguments = {
+                "principal_id": member_id(index),
+                "username": f"nul{index}",
+                "display_name": "Test User",
+                "password_phc": PHC_A,
+                "enabled": 1,
+                "must_change": 0,
+                "revision": 1,
+            }
+            arguments.update(overrides)
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.conn.execute(
+                        "INSERT INTO accounts "
+                        "(principal_id, username, display_name, password_phc, "
+                        "enabled, must_change, revision) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        tuple(arguments[name] for name in COLUMNS),
+                    )
+
+    def test_rejects_replacement_inserts_sharing_identity_or_username(self) -> None:
+        self.insert_account(principal_id=OWNER_ID, username="owner")
+        self.insert_account(principal_id=MEMBER_ID, username="alice")
+        original_rows = {
+            OWNER_ID: self.fetch_account(OWNER_ID),
+            MEMBER_ID: self.fetch_account(MEMBER_ID),
+        }
+
+        conflicting_inserts = (
+            (MEMBER_ID, "mallory", PHC_B),
+            (OWNER_ID, "owner2", PHC_B),
+            (member_id(60), "alice", PHC_B),
+            (member_id(61), "owner", PHC_B),
+        )
+        for principal_id, username, password_phc in conflicting_inserts:
+            with self.subTest(principal_id=principal_id, username=username):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.conn.execute(
+                        "INSERT OR REPLACE INTO accounts "
+                        "(principal_id, username, display_name, password_phc, "
+                        "enabled, must_change, revision) "
+                        "VALUES (?, ?, 'Replacement', ?, 1, 0, 1)",
+                        (principal_id, username, password_phc),
+                    )
+
+        for principal_id, row in original_rows.items():
+            self.assertEqual(self.fetch_account(principal_id), row)
+
+        # Normal inserts and updates still work after rejected replacements.
+        self.insert_account(principal_id=member_id(62), username="bob")
+        self.conn.execute(
+            "UPDATE accounts SET display_name = 'Alice B', "
+            "revision = revision + 1 WHERE principal_id = ?",
+            (MEMBER_ID,),
+        )
+        self.assertEqual(
+            self.fetch_account(MEMBER_ID),
+            (MEMBER_ID, "alice", "Alice B", PHC_A, 1, 0, 2),
+        )
 
     def test_rejects_invalid_owner_initial_state(self) -> None:
         with self.assertRaises(sqlite3.IntegrityError):

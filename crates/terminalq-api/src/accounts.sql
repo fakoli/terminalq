@@ -33,10 +33,28 @@ CREATE TABLE accounts (
         length(password_phc) > 0
         AND trim(password_phc, char(9) || char(10) || char(13) || ' ') <> ''
     ),
+    CONSTRAINT accounts_text_no_nul CHECK (
+        instr(principal_id, char(0)) = 0
+        AND instr(username, char(0)) = 0
+        AND instr(display_name, char(0)) = 0
+        AND instr(password_phc, char(0)) = 0
+    ),
     CONSTRAINT accounts_enabled_boolean CHECK (enabled IN (0, 1)),
     CONSTRAINT accounts_must_change_boolean CHECK (must_change IN (0, 1)),
     CONSTRAINT accounts_revision_positive CHECK (revision >= 1)
 ) STRICT;
+
+-- Replacement inserts must not alias an existing principal id or username.
+CREATE TRIGGER accounts_insert_conflict_guard
+BEFORE INSERT ON accounts
+FOR EACH ROW
+WHEN EXISTS (
+    SELECT 1 FROM accounts
+    WHERE principal_id = NEW.principal_id OR username = NEW.username
+)
+BEGIN
+    SELECT RAISE(ABORT, 'account principal or username already exists');
+END;
 
 -- The owner is always born enabled and without a temporary-password flag.
 CREATE TRIGGER accounts_owner_insert_guard
