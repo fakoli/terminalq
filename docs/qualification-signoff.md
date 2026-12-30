@@ -1,52 +1,40 @@
-# Qualification Manual Sign-Off and Visual Baseline Policy
+# Browser qualification and visual baseline approval
 
-This record tracks the manual accessibility sign-off and visual baseline
-approval gates for TerminalQ release candidates (`PRD-terminalq-05-qualification`,
-decisions `D005` and `D007`, requirement `R015`, task `T514`).
+**Current promotion gate status:** `approved` for the eight visual baselines
+listed below. This record covers the visual review only. The candidate
+must also pass the automated checks and the applicable
+[release evidence requirements](live-verification.md).
 
-**Current promotion gate status:** `pending manual sign-off` — promotion is
-blocked until all required manual screen-reader checks and visual baseline
-approvals below are recorded by human reviewers.
+On 2026-12-30 the owner (`fakoli`) approved making manual screen-reader
+walkthroughs optional. The decision changes the release policy. It supplies
+no manual test results.
 
-## Release Gate Policy (Fail-Closed)
+## Release checks
 
-1. **Formal accessibility standard:** Release candidates must meet **WCAG 2.2 AA**
-   (`D007`). Automated axe-core, keyboard, focus, reduced-motion, contrast, and
-   `320` CSS px reflow checks run in `apps/web/e2e/accessibility.spec.ts` and
-   `apps/web/e2e/responsive-visual.spec.ts` (`T513`).
-2. **Manual screen-reader matrix:** Every release candidate requires explicit
-   human sign-off across all four assistive-technology combinations:
-   - **macOS VoiceOver** with **Chromium**
-   - **macOS VoiceOver** with **Firefox**
-   - **Linux Orca** with **Chromium**
-   - **Linux Orca** with **Firefox**
-3. **Visual baseline change approval (`D005`):** Automated responsive visual
-   qualification pins `maxDiffPixelRatio: 0.005` (at most `0.5%` perceptual
-   pixel diff) and `updateSnapshots: "none"` in `apps/web/playwright.config.ts`,
-   enforced by `apps/web/tests/screenshot-policy.test.ts` (`T513`) across `1440`,
-   `960`, and `390` CSS px viewports plus `320` CSS px reflow. Before updating either
-   `apps/web/e2e/responsive-visual.spec.ts-snapshots/` or
-   `apps/web/e2e/night-wire-baselines/`, have an independent reviewer inspect
-   the actual unmasked PNGs and resolve any visual holds. Matching pixels
-   establish repeatability only. Each entry below must record
-   - the baseline filename,
-   - a concrete reason for the change,
-   - the approving reviewer's identifier,
-   - the approval date (`YYYY-MM-DD`), and
-   - the `T513` automated check reference.
-4. **Fail-closed promotion rule:** If any required screen-reader matrix cell or
-   visual baseline approval is missing, marked `pending` / `pending manual sign-off`,
-   or uses placeholder reviewer/date values, the policy check fails and release
-   promotion remains blocked.
+- **WCAG 2.2 AA** remains the accessibility standard under D007 and R015.
+  Run the [browser checklist](accessibility-checklist.md) for keyboard
+  operation, focus, reduced motion, contrast, axe and 320px reflow.
+- **Visual review** under D005 requires independent inspection of each
+  changed, unmasked PNG before replacement. Record the file, reason,
+  approving reviewer, date and T513 check. Keep `maxDiffPixelRatio: 0.005`
+  and `updateSnapshots: "none"`. A screenshot comparison measures
+  repeatability. Reviewers judge the appearance.
+- **Fail-closed policy.** Release promotion remains blocked if a required
+  automated check is missing, skipped or failed, if visual approval is
+  incomplete, or if the images differ from the approved set.
 
-## Manual Screen-Reader Sign-Off Matrix
+## Optional screen-reader coverage
 
-| Screen Reader | Browser | Status | Reviewer | Date | Notes |
-| --- | --- | --- | --- | --- | --- |
-| macOS VoiceOver | Chromium | pending manual sign-off | pending | pending | Awaiting manual WCAG 2.2 AA release-candidate walkthrough |
-| macOS VoiceOver | Firefox | pending manual sign-off | pending | pending | Awaiting manual WCAG 2.2 AA release-candidate walkthrough |
-| Linux Orca | Chromium | pending manual sign-off | pending | pending | Awaiting manual WCAG 2.2 AA release-candidate walkthrough |
-| Linux Orca | Firefox | pending manual sign-off | pending | pending | Awaiting manual WCAG 2.2 AA release-candidate walkthrough |
+The four manual combinations are unverified for this release. There is
+no human screen-reader prerequisite. When someone performs a walkthrough,
+record the candidate, reviewer, date, result and any issues in the
+[accessibility checklist](accessibility-checklist.md). Automated checks
+and audio recordings cannot establish a manual pass.
+
+| Screen reader | Chromium | Firefox |
+| --- | --- | --- |
+| macOS VoiceOver | Unverified | Unverified |
+| Linux Orca | Unverified | Unverified |
 
 ## Visual Baseline Approval Log
 
@@ -61,6 +49,14 @@ approvals below are recorded by human reviewers.
 | `night-wire-1120x800-chromium.png` | Compact desktop with the thread control and full disclaimer in view | approved | fakoli | 2026-12-29 | T612 / T513 (`apps/web/e2e/night-wire-parity.spec.ts`, `maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`) |
 | `night-wire-390x844-chromium.png` | Phone decision, dissent, sources and replies above the dock with Read full analysis closed | approved | fakoli | 2026-12-29 | T612 / T513 (`apps/web/e2e/night-wire-parity.spec.ts`, `maxDiffPixelRatio: 0.005`, `updateSnapshots: "none"`) |
 
+**Approved image set** `27bb73eed489b7f541e281508b8edd89e87a16e90a20bc025c84eff4bbed31d2`
+
+The digest is the SHA-256 of the `sha256sum` lines for the PNGs in
+`apps/web/e2e/responsive-visual.spec.ts-snapshots/` and
+`apps/web/e2e/night-wire-baselines/`, sorted by basename with LF endings.
+After independent approval, record the new digest alongside the reviewed
+files. A matching digest identifies the reviewed bytes.
+
 ## Quiet professional workspace review
 
 The owner selected direction B and the phone disclosure on 2026-12-28.
@@ -73,26 +69,18 @@ records the owner-selected design and phone behavior.
 
 On 2026-12-29 UTC the reviewer returned `ship` for those four corrections.
 Only the expanded thread PNG changed in the second set. The owner approved
-all eight exact images as `fakoli` before installation. The SHA-256 of the
-eight filename-sorted `sha256sum` lines (basenames only, LF endings) is
-`27bb73eed489b7f541e281508b8edd89e87a16e90a20bc025c84eff4bbed31d2`.
-This approval covers the visual baselines. All four manual assistive
-technology walkthroughs remain pending.
+all eight exact images as `fakoli` before installation.
 
 ## Verification
 
-Run the policy verification test suite during development:
-
-```bash
-npm --prefix apps/web test
-```
-
-Enforce the fail-closed release-promotion gate (fails whenever manual sign-off
-or any visual baseline approval is missing or pending):
+Run the release checks with the candidate browser bundle and executable.
 
 ```bash
 TERMINALQ_ENFORCE_RELEASE_SIGNOFF=1 npm --prefix apps/web test
+./scripts/test-e2e
 ```
 
-`apps/web/tests/a11y-signoff-policy.test.ts` parses this document directly and
-enforces the fail-closed promotion gate against `apps/web/playwright.config.ts`.
+CI sets the same flag for the browser package tests.
+`apps/web/tests/a11y-signoff-policy.test.ts` verifies this record against
+the committed PNGs and Playwright settings. The release operator also runs
+the authenticated browser journeys and retains the candidate evidence.

@@ -63,7 +63,7 @@ Record test duration, intermittent failures, command acknowledgement latency, ev
 - R012: Every supported database upgrade and backup restoration path shall preserve committed application state, ownership, authorization and sufficient execution history to prevent unsafe retries.
 - R013: UI components shall render from typed fixture-backed props. Hooks shall own transport and subscriptions. Optional development mocks shall not participate in end-to-end qualification.
 - R014: Playwright shall exercise the built browser application against the real synthetic backend, including successful, empty, loading, degraded, failed and recovery journeys.
-- R015: Browser qualification shall include keyboard operation, visible focus, reduced motion, contrast, axe checks, manual screen-reader review, responsive visual review at 1440, 960 and 390 CSS pixels, and reflow at 320 CSS pixels.
+- R015: Browser qualification shall include keyboard operation, visible focus, reduced motion, contrast, axe checks, responsive visual review at 1440, 960 and 390 CSS pixels, and reflow at 320 CSS pixels.
 - R016: Live verification shall require explicit authorization for the selected capability, destination, data scope and any cost. Default development and CI execution shall neither contact live providers nor incur charges.
 - R017: Each release candidate shall produce a reviewable evidence manifest identifying the build, configuration, contract and fixture revisions, environments, executed checks, results, artifacts and unverified capabilities.
 - R018: Promotion shall be blocked by any failed, missing or skipped required acceptance check. A limitation note, retry without diagnosis or successful unrelated test shall not substitute for passing evidence.
@@ -366,7 +366,7 @@ Automate keyboard, focus, reduced-motion, contrast, axe, responsive-width and pe
 - `./scripts/test-e2e` (covers 1, 2)
 - `npm --prefix apps/web test` (covers 2)
 
-### T514: Record manual screen-reader and visual baseline review gates
+### T514: Verify visual approvals and document optional screen-reader coverage
 
 **Feature:** F005
 **Priority:** medium
@@ -374,16 +374,16 @@ Automate keyboard, focus, reduced-motion, contrast, axe, responsive-width and pe
 **Likely files:** apps/web/tests/a11y-signoff-policy.test.ts, docs/qualification-signoff.md
 **Dependencies:** T513
 
-Make manual accessibility review and baseline approval auditable release gates.
+Keep a reviewable record of approved visual baselines and distinguish optional screen-reader observations from required automated results.
 
 **Acceptance criteria:**
 
-- When a release candidate is reviewed manually, then recorded sign-off covers macOS VoiceOver and Linux Orca against the Chromium-based browser and Firefox, and visual baseline changes name their approving reviewer.
-- When required manual sign-off or baseline approval is missing, then the policy check fails and promotion remains blocked.
+- When a visual baseline changes, then an independent reviewer inspects the unmasked image before replacement and the approval record identifies the image, reviewer, reason, date and automated check.
+- When visual approval is incomplete or a required automated check is missing, skipped or failed, promotion remains blocked. Absent screen-reader walkthroughs do not block promotion.
 
 **Verification:**
 
-- `npm --prefix apps/web test` (covers 1, 2)
+- `TERMINALQ_ENFORCE_RELEASE_SIGNOFF=1 npm --prefix apps/web test` (covers 1, 2)
 
 ### T515: Add explicit live-verification authorization and opt-in local smoke policy
 
@@ -502,7 +502,7 @@ Run the contract, generated-type, fixture and traceability gates in continuous i
 - When identical submissions race or a client retries after losing acknowledgement, then only the intended work executes and conflicting input is rejected.
 - When SSE delivery is interrupted or its replay window expires, then the browser converges on authorized server state without duplicate visible messages or actions.
 - When the application restarts or a verified backup is restored through a supported migration, then committed history remains inspectable and uncertain effects are not blindly repeated.
-- When reviewers complete the browser journeys across required widths and accessibility modes, then controls remain reachable, updates preserve focus, dissent and provenance remain identifiable, and required automated and manual checks pass.
+- When reviewers complete the browser journeys across required widths and accessibility modes, then controls remain reachable, updates preserve focus, dissent and provenance remain identifiable, and required automated checks and visual baseline reviews pass.
 - When live verification has not been authorized or completed, then no live call occurs and the release evidence makes no claim that the capability was verified.
 - When any required acceptance check fails, then the candidate cannot be promoted.
 
@@ -529,5 +529,5 @@ Enable live capabilities individually after authorized verification. Disable an 
 - D004: CI runs contract/unit/integration tests plus Chromium on every change; Firefox and the macOS/Linux matrix plus visual and accessibility checks run nightly.
 - D005: Screenshot baselines allow perceptual diff ≤0.5% of pixels; any baseline change requires explicit reviewer approval.
 - D006: MSW is allowed for isolated component tests and development only; interactive acceptance and end-to-end tests always use the real synthetic backend.
-- D007: WCAG 2.2 AA is the formal release standard; manual sign-off records macOS VoiceOver and Linux Orca against the Chromium-based browser and Firefox per release.
+- D007: WCAG 2.2 AA remains the formal release standard. On 2026-12-30 the owner made manual VoiceOver and Orca walkthroughs on Chromium and Firefox optional. Record untested combinations as unverified. Automated accessibility and independent visual review remain required.
 - D008: Per release, an opt-in live smoke verifies the local Anvil adapter against a local test book; no paid spending is permitted.
