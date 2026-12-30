@@ -14,7 +14,9 @@ use terminalq_api::server::{
     ServerError, bind, initialize_services, router_with_auth_and_services,
     router_with_auth_and_sse, serve_on_with_auth_and_services,
 };
-use terminalq_api::sse::{PublishDisposition, SseLimits, SseService, SubscribeError, UtcClock};
+use terminalq_api::sse::{
+    PublishDisposition, RoomEventStream, SseFrame, SseLimits, SseService, SubscribeError, UtcClock,
+};
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::{EventId, IdempotencyKey};
 use terminalq_domain::room::{ResourceId, RoomId};
@@ -208,6 +210,32 @@ fn public_sse_request(cookie: &str) -> Request<Body> {
         .expect("public SSE request")
 }
 
+const FRAME_TIMEOUT: Duration = Duration::from_millis(500);
+
+// A due heartbeat can precede a queued event. Validate it without advancing
+// the expected sequence or restarting the delivery deadline. Never skip resets.
+async fn next_non_heartbeat(
+    stream: &mut RoomEventStream,
+    room_id: &str,
+    within: Duration,
+) -> SseFrame {
+    tokio::time::timeout(within, async {
+        loop {
+            let frame = stream.next_frame().await.expect("room stream remains open");
+            if frame.event() != "heartbeat" {
+                return frame;
+            }
+            assert_eq!(frame.id(), None);
+            assert_eq!(
+                frame.data(),
+                &serde_json::json!({"room_id": room_id, "at": "2026-01-01T00:15:00Z"})
+            );
+        }
+    })
+    .await
+    .expect("room event or reset arrives before the delivery deadline")
+}
+
 async fn next_public_event_frame(response: &mut axum::response::Response) -> String {
     loop {
         let frame = tokio::time::timeout(Duration::from_millis(500), response.body_mut().frame())
@@ -343,8 +371,8 @@ async fn replay_is_ordered_and_frames_sequences_timestamps_and_heartbeats() {
         .await
         .expect("authorized subscription");
 
-    let first = stream.next_frame().await.expect("first event frame");
-    let second = stream.next_frame().await.expect("second event frame");
+    let first = next_non_heartbeat(&mut stream, "room_night_wire", FRAME_TIMEOUT).await;
+    let second = next_non_heartbeat(&mut stream, "room_night_wire", FRAME_TIMEOUT).await;
     assert_eq!(first.id(), Some(1));
     assert_eq!(second.id(), Some(2));
     assert_eq!(first.event(), "submission.filing");
@@ -451,7 +479,7 @@ async fn replay_watermark_filters_duplicate_live_publications_before_queue_capac
     }
 
     for expected in 1..=65 {
-        let frame = stream.next_frame().await.expect("replayed event");
+        let frame = next_non_heartbeat(&mut stream, "room_night_wire", FRAME_TIMEOUT).await;
         assert_eq!(frame.id(), Some(expected));
         assert_ne!(frame.event(), "reset");
     }
@@ -485,8 +513,8 @@ async fn replay_resumes_after_last_event_id_and_authorization_is_room_scoped() {
         )
         .await
         .expect("authorized replay");
-    let second = resumed.next_frame().await.expect("sequence two");
-    let third = resumed.next_frame().await.expect("sequence three");
+    let second = next_non_heartbeat(&mut resumed, "room_night_wire", FRAME_TIMEOUT).await;
+    let third = next_non_heartbeat(&mut resumed, "room_night_wire", FRAME_TIMEOUT).await;
     assert_eq!((second.id(), third.id()), (Some(2), Some(3)));
     assert_eq!(second.data()["room_id"], "room_night_wire");
     assert_eq!(third.data()["room_id"], "room_night_wire");
@@ -498,7 +526,7 @@ async fn replay_resumes_after_last_event_id_and_authorization_is_room_scoped() {
         .subscribe(&principal("prn_other_human"), &room("room_other"), None)
         .await
         .expect("other room subscription");
-    let other_event = other.next_frame().await.expect("other room event");
+    let other_event = next_non_heartbeat(&mut other, "room_other", FRAME_TIMEOUT).await;
     assert_eq!(other_event.id(), Some(1));
     assert_eq!(other_event.data()["room_id"], "room_other");
 }
@@ -542,18 +570,12 @@ async fn live_publication_is_ordered_and_never_crosses_room_boundaries() {
         );
     }
 
-    let first = night_wire
-        .next_frame()
-        .await
-        .expect("Night Wire sequence one");
-    let second = night_wire
-        .next_frame()
-        .await
-        .expect("Night Wire sequence two");
+    let first = next_non_heartbeat(&mut night_wire, "room_night_wire", FRAME_TIMEOUT).await;
+    let second = next_non_heartbeat(&mut night_wire, "room_night_wire", FRAME_TIMEOUT).await;
     assert_eq!((first.id(), second.id()), (Some(1), Some(2)));
     assert_eq!(first.data()["room_id"], "room_night_wire");
     assert_eq!(second.data()["room_id"], "room_night_wire");
-    let isolated = other.next_frame().await.expect("other room sequence one");
+    let isolated = next_non_heartbeat(&mut other, "room_other", FRAME_TIMEOUT).await;
     assert_eq!(isolated.id(), Some(1));
     assert_eq!(isolated.data()["room_id"], "room_other");
 }
@@ -764,10 +786,7 @@ async fn overflow_snapshot_watermark_clears_floor_and_replays_later_events() {
         )
         .await
         .expect("snapshot watermark covers the overflow floor");
-    let event = recovered
-        .next_frame()
-        .await
-        .expect("event committed after snapshot");
+    let event = next_non_heartbeat(&mut recovered, "room_night_wire", FRAME_TIMEOUT).await;
     assert_eq!(event.id(), Some(66));
     assert_eq!(event.event(), "submission.filing");
 }
@@ -1011,10 +1030,7 @@ async fn authorization_change_clears_stale_pending_overflow_recovery() {
         )
         .await
         .expect("regranted member reconnects without stale recovery state");
-    let frame = reconnected
-        .next_frame()
-        .await
-        .expect("retained replay event");
+    let frame = next_non_heartbeat(&mut reconnected, "room_night_wire", FRAME_TIMEOUT).await;
     assert_eq!(frame.event(), "submission.filing");
     assert_eq!(frame.id(), Some(1));
 }
@@ -1089,14 +1105,8 @@ async fn completed_older_reset_stream_cannot_clear_newer_subscriber_overflow() {
         .expect("first overflow batch");
     for event in first_batch {
         context.service.publish_committed(event);
-        loop {
-            let delivered = newer.next_frame().await.expect("newer subscriber drains");
-            if delivered.event() == "heartbeat" {
-                continue;
-            }
-            assert_eq!(delivered.event(), "submission.filing");
-            break;
-        }
+        let delivered = next_non_heartbeat(&mut newer, "room_night_wire", FRAME_TIMEOUT).await;
+        assert_eq!(delivered.event(), "submission.filing");
     }
     let old_reset = older.next_frame().await.expect("older overflow reset");
     assert_eq!(old_reset.data()["reason"], "queue_overflow");
@@ -1308,10 +1318,7 @@ async fn retention_gap_resets_stream_and_dispatch_resumes_after_pruned_history()
         Duration::from_millis(5),
     );
     let mutations = AtomicMutationStore::with_dispatcher(context.pool.clone(), dispatcher.handle());
-    let reset = tokio::time::timeout(Duration::from_millis(500), stream.next_frame())
-        .await
-        .expect("retention reset is dispatched")
-        .expect("reset frame");
+    let reset = next_non_heartbeat(&mut stream, "room_night_wire", FRAME_TIMEOUT).await;
     assert_eq!(reset.event(), "reset");
     assert_eq!(reset.data()["reason"], "replay_expired");
 
@@ -1351,10 +1358,7 @@ async fn retention_gap_resets_stream_and_dispatch_resumes_after_pruned_history()
         1,
     )
     .await;
-    let event = tokio::time::timeout(Duration::from_millis(500), reconnected.next_frame())
-        .await
-        .expect("dispatch resumes after retained gap")
-        .expect("event frame");
+    let event = next_non_heartbeat(&mut reconnected, "room_night_wire", FRAME_TIMEOUT).await;
     assert_eq!(event.id(), Some(4));
 }
 
@@ -1674,10 +1678,8 @@ async fn committed_mutation_publishes_without_a_manual_hub_call() {
     )
     .await;
 
-    let event = tokio::time::timeout(Duration::from_millis(250), stream.next_frame())
-        .await
-        .expect("committed event is published promptly")
-        .expect("committed event frame");
+    let event =
+        next_non_heartbeat(&mut stream, "room_night_wire", Duration::from_millis(250)).await;
     assert_eq!(event.id(), Some(1));
     assert_eq!(event.event(), "submission.filing");
 }
@@ -1748,13 +1750,7 @@ async fn atomic_create_batch_wakes_live_dispatch_immediately_after_commit() {
     let mut delivered = Vec::new();
     while delivered.len() < 2 {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let frame = tokio::time::timeout(remaining, stream.next_frame())
-            .await
-            .expect("atomic commit wakes dispatcher")
-            .expect("event frame");
-        if frame.event() != "heartbeat" {
-            delivered.push(frame);
-        }
+        delivered.push(next_non_heartbeat(&mut stream, "room_night_wire", remaining).await);
     }
     assert_eq!((delivered[0].id(), delivered[1].id()), (Some(1), Some(2)));
 }
@@ -1842,13 +1838,7 @@ async fn finalize_staged_atomic_batch_wakes_live_dispatch_immediately_after_comm
     let mut delivered = Vec::new();
     while delivered.len() < 2 {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let frame = tokio::time::timeout(remaining, stream.next_frame())
-            .await
-            .expect("staged finalization wake must beat the long retry interval")
-            .expect("event frame");
-        if frame.event() != "heartbeat" {
-            delivered.push(frame);
-        }
+        delivered.push(next_non_heartbeat(&mut stream, "room_night_wire", remaining).await);
     }
     assert_eq!(
         (delivered[0].id(), delivered[1].id()),
@@ -1894,14 +1884,8 @@ async fn concurrent_commits_are_dispatched_in_durable_room_sequence_order() {
     first.await.expect("first task").expect("first commit");
     second.await.expect("second task").expect("second commit");
 
-    let first = tokio::time::timeout(Duration::from_millis(500), stream.next_frame())
-        .await
-        .expect("first ordered delivery")
-        .expect("first event");
-    let second = tokio::time::timeout(Duration::from_millis(500), stream.next_frame())
-        .await
-        .expect("second ordered delivery")
-        .expect("second event");
+    let first = next_non_heartbeat(&mut stream, "room_night_wire", FRAME_TIMEOUT).await;
+    let second = next_non_heartbeat(&mut stream, "room_night_wire", FRAME_TIMEOUT).await;
     assert_eq!((first.id(), second.id()), (Some(1), Some(2)));
     assert_ne!(first.event(), "reset");
     assert_ne!(second.event(), "reset");
@@ -1948,30 +1932,16 @@ async fn corrupt_event_in_one_room_does_not_starve_other_room_dispatch() {
         Duration::from_millis(5),
     );
 
-    let reset_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-    let reset = loop {
-        let remaining = reset_deadline.saturating_duration_since(tokio::time::Instant::now());
-        let frame = tokio::time::timeout(remaining, corrupt_room.next_frame())
-            .await
-            .expect("corrupt room is quarantined with reset")
-            .expect("corrupt room reset frame");
-        if frame.event() != "heartbeat" {
-            break frame;
-        }
-    };
+    let reset = next_non_heartbeat(
+        &mut corrupt_room,
+        "room_night_wire",
+        Duration::from_millis(250),
+    )
+    .await;
     assert_eq!(reset.event(), "reset");
     assert_eq!(reset.data()["reason"], "sequence_gap");
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-    let healthy = loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let frame = tokio::time::timeout(remaining, healthy_room.next_frame())
-            .await
-            .expect("later room is not starved by corrupt earlier room")
-            .expect("healthy room event frame");
-        if frame.event() != "heartbeat" {
-            break frame;
-        }
-    };
+    let healthy =
+        next_non_heartbeat(&mut healthy_room, "room_other", Duration::from_millis(250)).await;
     assert_eq!(healthy.id(), Some(1));
     assert_eq!(healthy.data()["room_id"], "room_other");
 
@@ -2028,10 +1998,8 @@ async fn dispatcher_labels_internal_missing_sequence_as_sequence_gap() {
         Arc::new(context.service.clone()),
         Duration::from_millis(5),
     );
-    let reset = tokio::time::timeout(Duration::from_millis(250), stream.next_frame())
-        .await
-        .expect("internal gap reset is dispatched")
-        .expect("internal gap reset frame");
+    let reset =
+        next_non_heartbeat(&mut stream, "room_night_wire", Duration::from_millis(250)).await;
     assert_eq!(reset.event(), "reset");
     assert_eq!(reset.data()["reason"], "sequence_gap");
 
@@ -2083,10 +2051,7 @@ async fn post_commit_read_failure_retries_from_the_durable_dispatch_cursor() {
         .create_resource(unguarded_create("submission_retry_dispatch", 1))
         .await
         .expect("commit is independent of publication read");
-    let frame = tokio::time::timeout(Duration::from_millis(500), stream.next_frame())
-        .await
-        .expect("dispatcher retries durable read")
-        .expect("event frame");
+    let frame = next_non_heartbeat(&mut stream, "room_night_wire", FRAME_TIMEOUT).await;
     assert_eq!(frame.id(), Some(1));
     assert_eq!(faults.remaining_reads(), 0);
     let cursor: i64 = sqlx::query_scalar(
@@ -2123,7 +2088,7 @@ async fn large_retained_replay_is_incremental_and_never_mislabeled_expired() {
         .expect("retained replay opens");
 
     for expected in 1..=7 {
-        let frame = stream.next_frame().await.expect("retained event frame");
+        let frame = next_non_heartbeat(&mut stream, "room_night_wire", FRAME_TIMEOUT).await;
         assert_eq!(frame.id(), Some(expected));
         assert_eq!(frame.event(), "submission.filing");
     }
@@ -2233,17 +2198,10 @@ async fn heartbeat_deadline_is_not_postponed_by_ready_durable_events() {
 
     let heartbeat = stream.next_frame().await.expect("due heartbeat");
     assert_eq!(heartbeat.event(), "heartbeat");
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
-    let event = loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let frame = tokio::time::timeout(remaining, stream.next_frame())
-            .await
-            .expect("queued event is not starved by fixed cadence")
-            .expect("queued durable event");
-        if frame.event() != "heartbeat" {
-            break frame;
-        }
-    };
+    // Make another heartbeat due while the same event is still queued.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let event =
+        next_non_heartbeat(&mut stream, "room_night_wire", Duration::from_millis(100)).await;
     assert_eq!(event.id(), Some(1));
 }
 
