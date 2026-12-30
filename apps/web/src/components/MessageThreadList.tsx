@@ -1441,9 +1441,11 @@ export function MessageThreadListView({
       Boolean(entry.dissent || entry.stance === "challenges"),
     ).length;
 
-    const isExpanded = Object.hasOwn(turnExpansionOverrides, turn.turn_id)
-      ? Boolean(turnExpansionOverrides[turn.turn_id])
-      : turn.thread_summary?.default_collapsed === false;
+    // A participant's history should reveal their own replies without changing
+    // the room's default or the user's expansion choices in the full feed.
+    const key = expansionKey(turn.turn_id, filterPrincipalIds);
+    const isExpanded = turnExpansionOverrides[key] ??
+      (visibleTuckedItems.length > 0 && displayFilterActive || turn.thread_summary?.default_collapsed === false);
 
     const threadContent =
       timeline.length > 0 ? (
@@ -1498,23 +1500,14 @@ export function MessageThreadListView({
   return (
     <section aria-label="Room message threads" style={LIST_CONTAINER_STYLE}>
       {filterSet.size > 0 ? (
-        <div
-          role="status"
-          style={{
-            fontFamily: "var(--nw-font-ui)",
-            fontSize: "var(--nw-size-label)",
-            color: "var(--nw-accent)",
-            border: "1px solid var(--nw-hairline-accent)",
-            padding: "4px 8px",
-          }}
-        >
+        <div role="status" className="nw-sr-only">
           Filtered messages · Recipients stay the same
         </div>
       ) : null}
 
       {filteredGroups.length === 0 ? (
         <p style={{ margin: 0, color: "var(--nw-dim)", fontSize: "var(--nw-size-note)" }}>
-          No visible messages in this room yet.
+          {filterSet.size > 0 ? "No messages involving this participant yet." : "No visible messages in this room yet."}
         </p>
       ) : (
         filteredGroups.map(({ group, visibleReplies }) => {
@@ -1566,6 +1559,10 @@ export function MessageThreadListView({
   );
 }
 
+function expansionKey(turnId: string, filter: readonly string[] = []) {
+  return [turnId, ...filter].join(":");
+}
+
 export function MessageThreadList(props: MessageThreadListProps) {
   const itemRefs = useRef<Map<string, HTMLElement>>(new Map());
   const handledFocusRequestIdRef = useRef<number>(0);
@@ -1581,7 +1578,7 @@ export function MessageThreadList(props: MessageThreadListProps) {
   const handleToggleTurnExpand = (turnId: string, currentlyExpanded: boolean) => {
     setTurnExpansionOverrides((prev) => ({
       ...prev,
-      [turnId]: !currentlyExpanded,
+      [expansionKey(turnId, props.filterPrincipalIds)]: !currentlyExpanded,
     }));
   };
 
@@ -1625,8 +1622,9 @@ export function MessageThreadList(props: MessageThreadListProps) {
     const owningTurnId = tuckedTurnIdByContributionId.get(contributionId);
     if (owningTurnId) {
       pendingFocusContributionIdRef.current = contributionId;
+      const key = expansionKey(owningTurnId, props.filterPrincipalIds);
       setTurnExpansionOverrides((prev) =>
-        prev[owningTurnId] === true ? prev : { ...prev, [owningTurnId]: true },
+        prev[key] === true ? prev : { ...prev, [key]: true },
       );
     }
   };

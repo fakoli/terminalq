@@ -357,3 +357,12 @@ export function LockIcon({ size = 15, className, style }: IconProps) {
 export function ReplyIcon({ size = 18, className, style }: IconProps) {
   return <svg {...baseProps(size, className, style)}><path d="M6 3 1 7l5 4V8.5c4 0 6 1.5 9 4.5-.5-5.5-3.5-8-9-8Z" /></svg>;
 }
+
+export function MessageIcon({ size = 16, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <path d="M3.5 2h9a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-6l-4 2.5V12a2 2 0 0 1-1-2V4a2 2 0 0 1 2-2Z" />
+      <path d="M5 5.5h6M5 8.5h4" />
+    </svg>
+  );
+}

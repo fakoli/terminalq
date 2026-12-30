@@ -829,6 +829,7 @@ export function RoomsWorkspaceLayoutView({
 }: RoomsWorkspaceLayoutViewProps) {
   const effectiveViewport = viewportMode ?? detectedViewport;
   const isMobileDrawerOpen = effectiveViewport === "mobile" && openMobileDrawer !== null;
+  const filteredMember = members.find(member => member.principal_id === selectedPrincipalId && member.status !== "removed");
   const participantCount = members.filter((member) => member.status !== "removed").length;
   const mainLandmarkId = `${baseId}-main`;
   const railLandmarkId = `${baseId}-rail`;
@@ -1096,8 +1097,16 @@ export function RoomsWorkspaceLayoutView({
         </div>
           <div className="tq-rooms-main-header">
             <div className="tq-rooms-main-title-block">
-              <h2 className="tq-rooms-main-title">{activeRoomTitle}</h2>
-              <div className="tq-rooms-main-meta">
+              <h2 className="tq-rooms-main-title">
+                {filteredMember ? (
+                  <button type="button" className="tq-room-filter-clear"
+                    onClick={() => onSelectPrincipal(null)}>
+                    {activeRoomTitle}
+                    <span>{filteredMember.display_name} · Show all messages</span>
+                  </button>
+                ) : activeRoomTitle}
+              </h2>
+              <div className="tq-rooms-main-meta" hidden={Boolean(filteredMember)}>
                 <span>
                   {sharedRole ? (sharedRole === "viewer" ? "Read only" : "Member") :
                     <>{activeRoomKind === "temporary" ? "Temporary room" : "Persistent room"} · {activeRoomStatus}</>}
@@ -1464,7 +1473,7 @@ export function RoomsWorkspaceLayoutView({
               <button
                 type="button"
                 data-testid="new-reply-jump-pill"
-                aria-label="Jump to latest reply"
+                aria-label="New reply, jump to latest"
                 style={NEW_REPLY_PILL_BUTTON_STYLE}
                 onClick={onJumpToLatestReply}
               >
@@ -2014,7 +2023,18 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     wrapDialogTab(event, drawerContainerRef.current);
   };
 
+  useEffect(() => {
+    setSelectedPrincipalId(current => current && props.members?.some(member =>
+      member.principal_id === current && member.status !== "removed") ? current : null);
+  }, [props.members]);
+
+  const handleSelectPrincipal = (id: string | null) => {
+    setSelectedPrincipalId(id);
+    if (openMobileDrawer === "rooms") handleCloseDrawer();
+  };
+
   const handleSelectRoomFromWorkspace = (nextRoomId: string) => {
+    setSelectedPrincipalId(null);
     if (props.activeRoomId && props.activeRoomId !== nextRoomId) {
       const scrollTop = wireScrollRef.current?.scrollTop ?? 0;
       const snapshot = {
@@ -2313,7 +2333,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       onCloseDrawer={handleCloseDrawer}
       onDrawerKeyDown={handleDrawerKeyDown}
       onSelectRoomFromWorkspace={handleSelectRoomFromWorkspace}
-      onSelectPrincipal={setSelectedPrincipalId}
+      onSelectPrincipal={handleSelectPrincipal}
       onInspectBotSpec={handleInspectBotSpec}
       onSelectInspectorTab={setInspectorTab}
       onOpenInspectorToTab={openInspectorToTab}

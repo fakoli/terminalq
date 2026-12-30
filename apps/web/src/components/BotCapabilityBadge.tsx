@@ -245,12 +245,12 @@ function BotCapabilityBadgeView({
     >
       <h3 aria-label={bot.definition.display_name}>
         <button type="button" className="tq-bot-summary" aria-expanded={expanded} aria-controls={detailsId}
-          onClick={onToggleExpanded} aria-labelledby={headingId} aria-describedby={detailsId + "-status"}>
+          onClick={onToggleExpanded}>
           <BotAvatar principalId={bot.principal_id} characterId={characterId}
             displayName={bot.definition.display_name} size={36} />
           <span>
-            <strong id={headingId}>{bot.definition.display_name}</strong>
-            <span id={detailsId + "-status"}>{status}</span>
+            <strong id={headingId}>{bot.definition.display_name}</strong>{" "}
+            <span>{status}</span>
           </span>
           <ChevronIcon direction={expanded ? "up" : "down"} />
         </button>

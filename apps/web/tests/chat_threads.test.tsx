@@ -888,7 +888,7 @@ describe("Chronological chat stream & Slack-style collapsed specialist threads (
 
     // Scroll position preserved untouched and accessible "↓ New reply" button rendered
     expect(wireScroll.scrollTop).toBe(400);
-    const pill = screen.getByRole("button", { name: "Jump to latest reply" }) as HTMLButtonElement;
+    const pill = screen.getByRole("button", { name: "New reply, jump to latest" }) as HTMLButtonElement;
     expect(pill.type).toBe("button");
     expect(pill.textContent).toBe("↓ New reply");
 
@@ -1300,8 +1300,7 @@ describe("Chronological chat stream & Slack-style collapsed specialist threads (
     const toggleBtn = screen.getByTestId("thread-toggle-trn_desk_aapl");
     expect(toggleBtn.textContent).toContain("1 specialist reply + 1 handoff");
     expect(toggleBtn.textContent).not.toContain("4 specialist replies");
-
-    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
     const panel = screen.getByTestId("thread-panel-trn_desk_aapl");
     expect(within(panel).getByText(/Concentration is the real trade/i)).toBeTruthy();
     expect(panel.querySelector('[data-handoff-id="hof_quill_vigil"]')).not.toBeNull();

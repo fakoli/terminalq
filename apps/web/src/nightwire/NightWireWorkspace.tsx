@@ -1048,6 +1048,7 @@ export function NightWireWorkspacePresentation({
           rooms={rooms}
           activeRoomId={roomId}
           onSelectRoom={onSelectRoom && ((selectedRoomId) => {
+            if (effectiveSelectedAgentId) onClearFilter();
             if (mobilePanel === "desk") onChangePanel("wire");
             onSelectRoom(selectedRoomId);
           })}

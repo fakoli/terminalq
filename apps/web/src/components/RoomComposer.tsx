@@ -668,6 +668,13 @@ export function RoomComposerView({
         </div>
       ) : null}
 
+      {!effectiveControlsOpen && preview?.audience.map(recipient =>
+        recipient.kind === "bot" && recipient.reason !== "room_member" &&
+        !recipient.eligible_to_respond && recipient.excluded_reason ? (
+          <p key={recipient.principal_id} role="status" className="tq-composer-exclusion">
+            {recipient.display_name} won’t reply — {recipient.excluded_reason}
+          </p>
+        ) : null)}
       {confirmationRequired && invalidationReason ? (
         <div
           role="alert"
