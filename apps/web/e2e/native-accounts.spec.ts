@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
@@ -8,15 +8,20 @@ test.use({ screenshot: "off", trace: "off", video: "off" });
 const password = () => crypto.randomUUID();
 const binary = process.env.TERMINALQ_TQ_BIN!;
 const capture = process.env.TERMINALQ_ACCOUNT_CAPTURES;
+const syntheticHome = (home: string) => ["--home", home, "--mode", "synthetic"];
 
 // Exercise the actual hidden prompts. No password in argv, environment, saved state or logs.
 function enroll(home: string, passphrase: string) {
+  const setup = ["setup", "--accounts", ...syntheticHome(home)];
+  const unattended = spawnSync(binary, setup, { encoding: "utf8", timeout: 12_000 });
+  expect(unattended.status).toBe(1);
+  expect(unattended.stderr).toContain("Run owner setup in a local terminal.");
   const result = spawnSync("python3", ["-c", String.raw`
 import os, pty, sys
 password = sys.stdin.buffer.read()
 pid, terminal = pty.fork()
 if pid == 0:
-    os.execv(sys.argv[1], [sys.argv[1], "setup", "--accounts", "--home", sys.argv[2]])
+    os.execv(sys.argv[1], sys.argv[1:])
 for prompt, value in [(b"Owner username", b"alex"), (b"Display name", b"Alex Rivera"),
                       (b"Password (", password), (b"Confirm password", password)]:
     output = b""
@@ -24,15 +29,19 @@ for prompt, value in [(b"Owner username", b"alex"), (b"Display name", b"Alex Riv
         output += os.read(terminal, 1024)
     os.write(terminal, value + b"\n")
 sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
-`, binary, home], { input: passphrase, timeout: 20_000 });
+`, binary, ...setup], { input: passphrase, timeout: 20_000 });
   expect(result.status, "local owner enrollment").toBe(0);
+  const duplicate = spawnSync(binary, setup, { encoding: "utf8", timeout: 12_000 });
+  expect(duplicate.status).toBe(1);
+  expect(duplicate.stderr).toContain("An owner already exists.");
   for (const file of ["accounts.sqlite3", "accounts.enabled"]) {
+    expect(existsSync(join(home, "live", file))).toBe(false);
     expect(statSync(join(home, "synthetic", file)).mode & 0o077).toBe(0);
   }
 }
 
 async function start(home: string) {
-  const child = spawn(binary, ["start", "--home", home, "--port", "0"], { stdio: ["ignore", "pipe", "ignore"] });
+  const child = spawn(binary, ["start", ...syntheticHome(home), "--port", "0"], { stdio: ["ignore", "pipe", "ignore"] });
   const ready = await new Promise<string>((resolve) => {
     let output = "";
     const timeout = setTimeout(() => resolve(""), 12_000);
@@ -403,7 +412,7 @@ test("native accounts keep the owner, member and read-only participant separate"
     await server.stop();
     server = undefined;
     renameSync(join(home, "synthetic", "accounts.sqlite3"), join(home, "missing.sqlite3"));
-    const incomplete = spawnSync(binary, ["start", "--home", home, "--port", "0"], {
+    const incomplete = spawnSync(binary, ["start", ...syntheticHome(home), "--port", "0"], {
       encoding: "utf8", timeout: 8_000,
     });
     expect(incomplete.status).toBe(1);
