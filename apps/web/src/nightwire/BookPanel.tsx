@@ -4,6 +4,8 @@ import type { MouseEvent } from "react";
 import type { components } from "../api/schema";
 import type { WireProblem } from "./mentions";
 
+const PANEL_TITLE = "Portfolio";
+
 export type BookProblemView = WireProblem;
 
 export interface BookPositionView {
@@ -232,12 +234,12 @@ export function BookPanel({
     return (
       <section
         className="nightwire-panel nightwire-panel-book"
-        aria-labelledby={headingId}
+        aria-label={PANEL_TITLE}
         aria-busy={isLoading || undefined}
       >
         <div className="nightwire-panel-head">
           <h2 id={headingId} className="nightwire-micro nightwire-panel-title">
-            Portfolio
+            {PANEL_TITLE}
           </h2>
         </div>
         {isLoading ? (
@@ -275,13 +277,13 @@ export function BookPanel({
   return (
     <section
       className="nightwire-panel nightwire-panel-book"
-      aria-labelledby={headingId}
+      aria-label={PANEL_TITLE}
       data-book-id={book.artifact_id}
       data-book-revision={book.revision}
     >
       <div className="nightwire-panel-head">
         <h2 id={headingId} className="nightwire-micro nightwire-panel-title">
-          Portfolio
+          {PANEL_TITLE}
         </h2>
         <span className="nightwire-micro nightwire-panel-meta">
           {formattedAsOf ? (
