@@ -380,13 +380,16 @@ export function mandateSummaryText(
   return mandate.summary?.trim() ? mandate.summary : mandate.mandate_text;
 }
 
+export function wireUtcTimestampParts(iso: string | null | undefined) {
+  const parsed = parseStrictUtc(iso);
+  if (!parsed) return { date: "", time: "—" };
+  const utc = parsed.toISOString();
+  return { date: utc.slice(0, 10), time: `${utc.slice(11, 19)} UTC` };
+}
+
 /** Format an RFC 3339 timestamp strictly in UTC as `HH:MM:SS UTC`. */
 export function formatWireUtcTimestamp(iso: string | null | undefined): string {
-  const parsed = parseStrictUtc(iso);
-  if (!parsed) {
-    return "—";
-  }
-  return `${pad2(parsed.getUTCHours())}:${pad2(parsed.getUTCMinutes())}:${pad2(parsed.getUTCSeconds())} UTC`;
+  return wireUtcTimestampParts(iso).time;
 }
 
 /**

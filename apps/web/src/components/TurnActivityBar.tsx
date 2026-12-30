@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 
+import { formatWireUtcTimestamp } from "../nightwire/mentions";
 import { BotAvatar, type BotCharacterId } from "./BotAvatar";
 import {
   HandoffCard,
@@ -131,8 +132,15 @@ export interface TurnActivityData {
   readonly thread_summary?: CollapsedThreadSummary;
 }
 
+export interface TurnRequestContext {
+  readonly time: string;
+  readonly position?: number;
+  readonly responsePosition?: number;
+}
+
 export interface TurnActivityBarProps {
   readonly turn: TurnActivityData;
+  readonly requestContext?: TurnRequestContext;
   readonly canCancel?: boolean;
   readonly cancellingTurnId?: string | null;
   readonly cancellingRunIds?: ReadonlySet<string>;
@@ -569,6 +577,7 @@ export interface TurnActivityBarViewProps extends TurnActivityBarProps {
 
 export function TurnActivityBarView({
   turn,
+  requestContext,
   canCancel = true,
   cancellingTurnId = null,
   cancellingRunIds,
@@ -601,6 +610,27 @@ export function TurnActivityBarView({
   const statusColor = turnStatusColor(turn.status);
   const turnActive = isTurnActive(turn.status);
   const isCancellingTurn = cancellingTurnId === turn.turn_id;
+  const requester = participantsById && Object.hasOwn(participantsById, turn.initiator_principal_id)
+    ? participantsById[turn.initiator_principal_id].display_name
+    : undefined;
+  const requestTime = requestContext?.time ?? formatWireUtcTimestamp(turn.created_at);
+  const position = requestContext?.position;
+  const responsePosition = requestContext?.responsePosition;
+  const response = responsePosition ? `, response ${responsePosition}` : "";
+  const request = `request${position ? ` ${position}` : ""}${requester ? ` from ${requester}` : ""} at ${requestTime}${response}`;
+  const cancelAction = isCancellingTurn ? "Cancelling" : compactChat ? "Stop" : "Cancel";
+  const renderCancelRequest = (target = request) => canCancel && turnActive && onCancelTurn ? (
+    <button
+      type="button"
+      style={CANCEL_TURN_BUTTON_STYLE}
+      disabled={isCancellingTurn}
+      aria-busy={isCancellingTurn || undefined}
+      aria-label={`${cancelAction} ${target}`}
+      onClick={() => onCancelTurn(turn.turn_id)}
+    >
+      {isCancellingTurn ? "Cancelling…" : compactChat ? "Stop" : "Cancel request"}
+    </button>
+  ) : null;
 
   const renderRunList = () =>
     turn.runs.length > 0 ? (
@@ -748,7 +778,7 @@ export function TurnActivityBarView({
     return (
       <section
         role="region"
-        aria-label={`Specialist thread ${turn.turn_id} (${statusLabel})`}
+        aria-label={`Specialist thread for ${request} (${statusLabel})`}
         data-turn-id={turn.turn_id}
         data-turn-status={turn.status}
         data-collapsed-thread="true"
@@ -885,18 +915,7 @@ export function TurnActivityBarView({
             </span>
           </button>
 
-          {canCancel && turnActive && onCancelTurn ? (
-            <button
-              type="button"
-              style={CANCEL_TURN_BUTTON_STYLE}
-              disabled={isCancellingTurn}
-              aria-busy={isCancellingTurn || undefined}
-              aria-label={`Cancel turn ${turn.turn_id}`}
-              onClick={() => onCancelTurn(turn.turn_id)}
-            >
-              {isCancellingTurn ? "Cancelling…" : "Cancel Turn"}
-            </button>
-          ) : null}
+          {renderCancelRequest()}
         </div>
 
         {turnActive && liveProgress ? (
@@ -906,7 +925,7 @@ export function TurnActivityBarView({
             aria-live="polite"
             data-thread-live-region={turn.turn_id}
           >
-            Specialist thread {turn.turn_id}: {liveProgress}
+            Specialist thread for {request}. {liveProgress}
           </span>
         ) : null}
 
@@ -914,7 +933,7 @@ export function TurnActivityBarView({
           <div
             id={panelId}
             role="region"
-            aria-label={`Specialist thread replies for ${turn.turn_id}`}
+            aria-label={`Specialist replies to ${request}`}
             data-testid={`thread-panel-${turn.turn_id}`}
             style={THREAD_PANEL_STYLE}
           >
@@ -937,6 +956,9 @@ export function TurnActivityBarView({
         ? participantsById[botId]?.display_name
         : undefined) ??
       "Bot";
+    const reply = position || responsePosition
+      ? `${botName}’s reply to ${request}`
+      : `${botName}’s reply${requester ? ` to ${requester}` : ""} at ${requestTime}`;
     const missing = turn.missing_contributions[0];
     const failureText = missing?.detail ?? primaryRun?.failure_reason ?? null;
     const needsLocalRuntime = failureText ===
@@ -949,7 +971,7 @@ export function TurnActivityBarView({
     return (
       <section
         role="region"
-        aria-label={`Turn activity ${turn.turn_id} (${statusLabel})`}
+        aria-label={`${reply} (${statusLabel})`}
         data-turn-id={turn.turn_id}
         data-turn-status={turn.status}
         data-compact-chat-turn="true"
@@ -986,18 +1008,7 @@ export function TurnActivityBarView({
           </div>
         </div>
 
-        {canCancel && turnActive && onCancelTurn ? (
-          <button
-            type="button"
-            style={CANCEL_TURN_BUTTON_STYLE}
-            disabled={isCancellingTurn}
-            aria-busy={isCancellingTurn || undefined}
-            aria-label={`Cancel turn ${turn.turn_id}`}
-            onClick={() => onCancelTurn(turn.turn_id)}
-          >
-            {isCancellingTurn ? "Cancelling…" : "Stop"}
-          </button>
-        ) : null}
+        {renderCancelRequest(reply)}
       </section>
     );
   }
@@ -1005,7 +1016,7 @@ export function TurnActivityBarView({
   return (
     <section
       role="region"
-      aria-label={`Turn activity ${turn.turn_id} (${statusLabel})`}
+      aria-label={`Activity for ${request} (${statusLabel})`}
       data-turn-id={turn.turn_id}
       data-turn-status={turn.status}
       style={CONTAINER_STYLE}
@@ -1038,18 +1049,7 @@ export function TurnActivityBarView({
           </span>
         </div>
 
-        {canCancel && turnActive && onCancelTurn ? (
-          <button
-            type="button"
-            style={CANCEL_TURN_BUTTON_STYLE}
-            disabled={isCancellingTurn}
-            aria-busy={isCancellingTurn || undefined}
-            aria-label={`Cancel turn ${turn.turn_id}`}
-            onClick={() => onCancelTurn(turn.turn_id)}
-          >
-            {isCancellingTurn ? "Cancelling turn…" : "Cancel Turn"}
-          </button>
-        ) : null}
+        {renderCancelRequest()}
       </div>
 
       {renderRunList()}

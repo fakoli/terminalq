@@ -826,6 +826,51 @@ interface RoomsWorkspaceRoomViewProps extends SharedRoomsBridgeProps, SharedRunt
   readonly onActiveRoomChange?: (context: ActiveRoomContext) => void;
 }
 
+export function buildRoomInspectorBots({
+  bots, activeMembers: members, activeRoomDetail: roomDetail, principalId,
+  botLoadoutBadgesByPrincipalId, onSetBotPaused,
+}: Pick<RoomsWorkspaceRoomViewProps,
+  "bots" | "activeMembers" | "activeRoomDetail" | "principalId" |
+  "botLoadoutBadgesByPrincipalId" | "onSetBotPaused"
+>): BadgeBotSummary[] {
+  const canManage = roomDetail?.room.profile === "general" && roomDetail.policy.room_status === "active" &&
+    principalId === roomDetail.room.owner_principal_id;
+  const activeBotMembers = new Map(members
+    .filter(member => member.kind === "bot" && member.status === "active")
+    .map(member => [member.principal_id, member]));
+  const roomBots = bots.flatMap(bot => {
+    const member = activeBotMembers.get(bot.principal_id);
+    return member ? [{ bot, member }] : [];
+  });
+  const responders = roomBots.filter(({ bot, member }) =>
+    bot.status === "active" && member.room_role === "member" &&
+    member.availability_status !== "paused" && member.availability_status !== "unavailable"
+  );
+  return roomBots.map(({ bot, member }) => {
+    const paused = member.availability_status === "paused";
+    const lead = bot.bot_id === "bot_atlas" ||
+      roomDetail?.policy.reply_policy.coordinator_principal_id === bot.principal_id;
+    const locked = bot.status !== "active" ? "Disabled in this workspace"
+      : member.room_role !== "member" ? "Read-only access"
+      : lead ? "Always available"
+      : !paused && member.availability_status && member.availability_status !== "available"
+        ? "Wait for this bot to finish"
+      : !paused && responders.length <= 1 ? "Keep one bot available" : undefined;
+    return {
+      ...bot,
+      roomAvailability: {
+        paused,
+        internet: botLoadoutBadgesByPrincipalId?.[bot.principal_id]?.internet,
+        label: member.availability_label ?? (paused ? "Paused" : bot.status === "active" ? "Active" : "Disabled"),
+        locked: canManage ? locked : undefined,
+        setPaused: canManage && !locked
+          ? (value) => onSetBotPaused(roomDetail.room.room_id, bot.principal_id, value, roomDetail.policy.roster_revision)
+          : undefined,
+      },
+    };
+  });
+}
+
 function RoomsWorkspaceRoomView({
   productName,
   activeRoomId,
@@ -954,40 +999,9 @@ function RoomsWorkspaceRoomView({
   const evidence = mapSnapshotEvidence(deskSnapshot);
   // A provisional revision can look like a roster change when the real policy arrives.
   const composerPolicy = activeDetail?.policy ?? null;
-  const activeBotMembers = new Map(members
-    .filter(member => member.kind === "bot" && member.status === "active")
-    .map(member => [member.principal_id, member]));
-  const roomBots = bots.filter(bot => activeBotMembers.has(bot.principal_id));
-  const responders = roomBots.filter(bot => {
-    const member = activeBotMembers.get(bot.principal_id)!;
-    return bot.status === "active" && member.room_role === "member" &&
-      member.availability_status !== "paused" && member.availability_status !== "unavailable";
-  });
-  const inspectorBots: BadgeBotSummary[] = roomBots.map(bot => {
-    const member = activeBotMembers.get(bot.principal_id)!;
-    const paused = member.availability_status === "paused";
-    const lead = bot.bot_id === "bot_atlas" ||
-      composerPolicy?.reply_policy.coordinator_principal_id === bot.principal_id;
-    const locked = bot.status !== "active" ? "Disabled in this workspace"
-      : member.room_role !== "member" ? "Read-only access"
-      : lead ? "Always available"
-      : !paused && member.availability_status && member.availability_status !== "available"
-        ? "Wait for this bot to finish"
-      : !paused && responders.length <= 1 ? "Keep one bot available" : undefined;
-    const canManage = activeDetail && activeRoomProfile === "general" && activeRoomStatus === "active" &&
-      activePrincipalId === activeDetail.room.owner_principal_id;
-    return {
-      ...bot,
-      roomAvailability: {
-        paused,
-        internet: botLoadoutBadgesByPrincipalId?.[bot.principal_id]?.internet,
-        label: member.availability_label ?? (paused ? "Paused" : bot.status === "active" ? "Active" : "Disabled"),
-        locked: canManage ? locked : undefined,
-        setPaused: canManage && composerPolicy && !locked
-          ? (value) => onSetBotPaused(activeRoomId, bot.principal_id, value, composerPolicy.roster_revision)
-          : undefined,
-      },
-    };
+  const inspectorBots = buildRoomInspectorBots({
+    bots, activeMembers: members, activeRoomDetail: activeDetail, principalId: activePrincipalId,
+    botLoadoutBadgesByPrincipalId, onSetBotPaused,
   });
 
   const briefingsById: Record<string, InspectorBriefingData> = {};

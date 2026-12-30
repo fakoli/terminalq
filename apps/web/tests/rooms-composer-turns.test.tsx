@@ -533,6 +533,36 @@ describe("useAddressingPreview hook", () => {
 });
 
 describe("RoomComposer", () => {
+  it.each([
+    ["Paragraph", "", "p"],
+    ["Heading 1", "# ", "h3"],
+    ["Heading 2", "## ", "h4"],
+    ["Heading 3", "### ", "h5"],
+  ])("uses the same %s style in the draft, preview and posted message", async (style, prefix, tag) => {
+    const transport = createMockTransport();
+    render(<RoomComposer roomId={ROOM_ID} roomTitle="Research" policy={BASE_POLICY}
+      members={MEMBERS} transport={transport} />);
+    const draft = screen.getByLabelText("Draft message") as HTMLTextAreaElement;
+    const initial = prefix ? "Outlook" : "### Outlook";
+    fireEvent.change(draft, { target: { value: initial } });
+    draft.setSelectionRange(0, initial.length);
+    fireEvent.click(screen.getByRole("button", { name: "Format message" }));
+    const option = screen.getByRole("option", { name: style }) as HTMLOptionElement;
+    fireEvent.change(screen.getByLabelText("Heading style"), { target: { value: option.value } });
+    expect(draft.value).toBe(prefix + "Outlook");
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    const preview = screen.getByRole("region", { name: "Message preview" });
+    expect(preview.querySelector(tag)?.textContent).toBe("Outlook");
+    const send = screen.getByRole("button", { name: "Send" });
+    await waitFor(() => expect(send).not.toHaveProperty("disabled", true));
+    fireEvent.click(send);
+    await waitFor(() => expect(transport.createMessage).toHaveBeenCalledOnce());
+    const { body } = vi.mocked(transport.createMessage).mock.calls[0]![1];
+    expect(body).toBe(prefix + "Outlook");
+    const posted = render(<MessageBody body={body} />);
+    expect(posted.container.querySelector(tag)?.textContent).toBe("Outlook");
+  });
+
   it("previews headings and exact values without executing markup or addressing code examples", async () => {
     const transport = createMockTransport();
     render(<RoomComposer roomId={ROOM_ID} roomTitle="Research" policy={BASE_POLICY}
@@ -1073,7 +1103,24 @@ describe("HandoffCard", () => {
 });
 
 describe("TurnActivityBar", () => {
-  it("invokes Stop Branch vs Cancel Turn controls independently", () => {
+  it("names a direct reply and stops only the chosen request", () => {
+    const onCancelTurn = vi.fn();
+    const turn = buildTurn("running");
+    const turns = turn.runs.map(run => ({
+      ...turn, turn_id: `trn_${run.bot_principal_id}`, runs: [{ ...run, status: "running" as const }],
+      planned_bot_principal_ids: [run.bot_principal_id],
+    }));
+    render(<>{turns.map(request => (
+      <TurnActivityBar key={request.turn_id} compactChat turn={request}
+        participantsById={PARTICIPANTS_BY_ID} onCancelTurn={onCancelTurn} />
+    ))}</>);
+    const reply = "Vigil Risk’s reply to Desk Owner at 14:30:00 UTC";
+    expect(screen.getByRole("region", { name: `${reply} (Running)` })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: `Stop ${reply}` }));
+    expect(onCancelTurn).toHaveBeenCalledExactlyOnceWith("trn_prn_vigil_bot");
+  });
+
+  it("invokes Stop branch and Cancel request independently", () => {
     const onStopBranch = vi.fn();
     const onCancelTurn = vi.fn();
 
@@ -1089,7 +1136,8 @@ describe("TurnActivityBar", () => {
     expect(onStopBranch).toHaveBeenCalledWith("run_vigil_2", "trn_q4_check");
     expect(onCancelTurn).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("button", { name: "Cancel turn trn_q4_check" }));
+    const activity = screen.getByRole("region", { name: "Activity for request at 14:30:00 UTC (Running)" });
+    fireEvent.click(within(activity).getByRole("button", { name: "Cancel request at 14:30:00 UTC" }));
     expect(onCancelTurn).toHaveBeenCalledWith("trn_q4_check");
   });
 

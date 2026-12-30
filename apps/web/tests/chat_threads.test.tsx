@@ -1397,6 +1397,70 @@ describe("Chronological chat stream & Slack-style collapsed specialist threads (
     expect(within(currentEl).getByTestId(`inline-brief-verdict-${BRIEFING_FIXTURE.artifact_id}`)).toBeTruthy();
   });
 
+  it.each(["direct", "specialist"])("distinguishes two %s requests to the same bot in one second", (kind) => {
+    const turn = buildRunningDeskTurn();
+    const messages = [1, 2].map(order => ({
+      ...DESK_PROMPT,
+      contribution_id: `ctb_question_${order}`,
+      root_contribution_id: `ctb_question_${order}`,
+      order,
+      body: kind === "direct" ? "@mara Check the source." : DESK_PROMPT.body,
+    }));
+    const turns = messages.map(message => ({
+      ...turn,
+      turn_id: `trn_question_${message.order}`,
+      created_at: "2026-12-22T22:41:15Z",
+      trigger_contribution_id: message.contribution_id,
+      root_contribution_id: message.contribution_id,
+      planned_bot_principal_ids: ["prn_mara"],
+      runs: [{ ...turn.runs[0]!, run_id: `run_question_${message.order}`, turn_id: `trn_question_${message.order}` }],
+      thread_summary: undefined,
+    }));
+    const onCancelTurn = vi.fn();
+    const { rerender } = render(<MessageThreadList contributions={messages} turns={[...turns].reverse()}
+      onCancelTurn={onCancelTurn} participantsById={PARTICIPANTS_BY_ID} />);
+    const actions = screen.getAllByRole("button", { name: /^(Stop MARA|Cancel request)/ });
+    expect(actions).toHaveLength(2);
+    expect(actions[0]?.getAttribute("aria-label")).toContain("request 1");
+    expect(actions[1]?.getAttribute("aria-label")).toContain("request 2 from YOU at 22:41:08 UTC");
+    fireEvent.click(actions[1]!);
+    expect(onCancelTurn).toHaveBeenCalledExactlyOnceWith("trn_question_2");
+
+    // A request before this participant's history boundary must not affect numbering.
+    rerender(<MessageThreadList contributions={messages} turns={turns} historyVisibleFromSeq={2}
+      onCancelTurn={onCancelTurn} participantsById={PARTICIPANTS_BY_ID} />);
+    expect(screen.getByRole("button", { name: /^(Stop MARA|Cancel request)/ }).getAttribute("aria-label"))
+      .not.toMatch(/request [0-9]/);
+  });
+
+  it("distinguishes matching UTC clock times on different days without numbering unrelated requests", () => {
+    const tomorrow = {
+      ...DESK_PROMPT, order: DESK_PROMPT.order + 1, contribution_id: "ctb_tomorrow",
+      root_contribution_id: "ctb_tomorrow", created_at: "2026-12-24T00:41:08+02:00",
+    };
+    const turn = buildRunningDeskTurn();
+    const nextTurn = {
+      ...turn, turn_id: "trn_tomorrow", trigger_contribution_id: tomorrow.contribution_id,
+      root_contribution_id: tomorrow.contribution_id,
+    };
+    render(<MessageThreadList contributions={[DESK_PROMPT, tomorrow]} turns={[turn, nextTurn]}
+      onCancelTurn={vi.fn()} participantsById={PARTICIPANTS_BY_ID} />);
+    for (const day of ["2026-12-22", "2026-12-23"]) {
+      expect(screen.getByRole("button", { name: `Cancel request from YOU at 22:41:08 UTC on ${day}` })).toBeTruthy();
+    }
+  });
+
+  it("numbers responses to one prompt separately from the request and stops the selected response", () => {
+    const turn = buildRunningDeskTurn();
+    const onCancelTurn = vi.fn();
+    render(<MessageThreadList contributions={[DESK_PROMPT]} turns={[turn, { ...turn, turn_id: "trn_other" }]}
+      onCancelTurn={onCancelTurn} participantsById={PARTICIPANTS_BY_ID} />);
+    const request = "Cancel request from YOU at 22:41:08 UTC";
+    expect(screen.getByRole("button", { name: `${request}, response 1` })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: `${request}, response 2` }));
+    expect(onCancelTurn).toHaveBeenCalledExactlyOnceWith("trn_other");
+  });
+
   it("honors server default_collapsed=false while preserving manual collapse and clean ARIA attributes (F09, F13)", () => {
     const expandedByDefaultTurn: TurnActivityData = {
       ...buildCompletedDeskTurn(),
@@ -1418,7 +1482,8 @@ describe("Chronological chat stream & Slack-style collapsed specialist threads (
     expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
     const panel = screen.getByTestId("thread-panel-trn_desk_aapl");
     expect(toggleBtn.getAttribute("aria-controls")).toBe(panel.id);
-    expect(panel.getAttribute("aria-label")).toContain("trn_desk_aapl");
+    const request = "request from YOU at 22:41:08 UTC";
+    expect(panel.getAttribute("aria-label")).toBe(`Specialist replies to ${request}`);
 
     // Manual collapse must remove dangling aria-controls and persist across updates
     fireEvent.click(toggleBtn);
@@ -1443,12 +1508,19 @@ describe("Chronological chat stream & Slack-style collapsed specialist threads (
         contributions={[DESK_PROMPT]}
         turns={[runningTurn]}
         participantsById={PARTICIPANTS_BY_ID}
+        onCancelTurn={vi.fn()}
       />,
     );
     const runningBtn = screen.getByTestId("thread-toggle-trn_desk_aapl");
     expect(runningBtn.querySelector("[aria-live]")).toBeNull();
     const liveRegion = document.querySelector('[data-thread-live-region="trn_desk_aapl"]');
     expect(liveRegion?.getAttribute("aria-live")).toBe("polite");
+    expect(liveRegion?.textContent).toContain(`Specialist thread for ${request}`);
+    expect(liveRegion?.textContent).not.toContain(runningTurn.turn_id);
+    expect(screen.getByRole("region", { name: `Specialist thread for ${request} (Running)` })).toBeTruthy();
+    expect(screen.getByRole("button", { name: `Cancel ${request}` })).toBeTruthy();
+    fireEvent.click(runningBtn);
+    expect(screen.getByRole("region", { name: `Specialist replies to ${request}` })).toBeTruthy();
   });
 
   it("respects historyVisibleFromSeq for inline Brief suppression and header PINNED fallback (F05)", () => {

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { BotCharacterSheetModal } from "../src/components/BotCharacterSheetModal";
@@ -152,6 +152,58 @@ describe("BotCharacterSheetModal", () => {
     fireEvent.click(screen.getByTestId("sheet-save-button"));
     expect(save).toHaveBeenCalledWith("bot_mara", expect.objectContaining({
       display_name: "Draft name", internet_enabled: false, egress_mode: "allowlist",
+    }));
+  });
+
+  it("announces a pending internet change and keeps the saved state on an unconfirmed change", async () => {
+    let rejectChange!: (error: Error) => void;
+    const pending = new Promise<BotLoadoutFullResponse>((_, reject) => { rejectChange = reject; });
+    const apply = vi.fn().mockReturnValueOnce(pending).mockResolvedValueOnce({
+      ...MARA_DETAIL, loadout: { ...MARA_DETAIL.loadout, internet_enabled: false },
+    });
+    render(<BotCharacterSheetModal open mode="edit" roomTitle="Research" activeRoomId="rm_private"
+      defaultModelId="local-model" initialBot={MARA_DETAIL} catalog={SAMPLE_CATALOG}
+      onClose={vi.fn()} onCreateBot={vi.fn()} onSaveBot={vi.fn()} onApplyInternet={apply} />);
+    fireEvent.click(screen.getByTestId("sheet-tab-internet"));
+    expect(screen.getByText(/saves immediately for new messages in every room/)).toBeTruthy();
+    const internet = screen.getByTestId("sheet-internet-toggle") as HTMLInputElement;
+    fireEvent.click(internet);
+    expect(screen.getByRole("status").textContent).toContain("Saving internet access");
+    expect(internet.disabled).toBe(true);
+    expect(screen.getByTestId("sheet-save-button")).toHaveProperty("disabled", true);
+    expect(apply).toHaveBeenCalledExactlyOnceWith("bot_mara", { internet_enabled: false });
+    rejectChange(new Error("Private error details"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn’t confirm internet access");
+    expect(alert.textContent).not.toContain("Private error details");
+    expect(screen.queryByText(/Internet access (saved|is off)/)).toBeNull();
+    expect(internet.checked).toBe(true);
+    expect(internet.disabled).toBe(false);
+    fireEvent.click(internet);
+    await screen.findByText("Internet access is off for new requests in every room.");
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(internet.checked).toBe(false);
+  });
+
+  it.each([
+    ["loadout", "tool-card-deterministic_calculate", { tool_ids: ["web_search", "fred_macro"] }],
+    ["plugins", "plugin-card-plugin_macro_live_web", { plugin_ids: [] }],
+  ] as const)("keeps pending %s changes together with internet access until Save", (tab, card, changes) => {
+    const apply = vi.fn();
+    const save = vi.fn();
+    render(<BotCharacterSheetModal open mode="edit" roomTitle="Research" activeRoomId="rm_private"
+      defaultModelId="local-model" initialBot={MARA_DETAIL} catalog={SAMPLE_CATALOG}
+      onClose={vi.fn()} onCreateBot={vi.fn()} onSaveBot={save} onApplyInternet={apply} />);
+    fireEvent.click(screen.getByTestId(`sheet-tab-${tab}`));
+    fireEvent.click(within(screen.getByTestId(card)).getByRole("checkbox"));
+    fireEvent.click(screen.getByTestId("sheet-tab-internet"));
+    expect(screen.getByText(/Save changes to apply your website and tool choices together/)).toBeTruthy();
+    fireEvent.click(screen.getByTestId("sheet-internet-toggle"));
+    expect(apply).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("sheet-save-button"));
+    expect(save).toHaveBeenCalledExactlyOnceWith("bot_mara", expect.objectContaining({
+      internet_enabled: false, ...changes,
     }));
   });
 

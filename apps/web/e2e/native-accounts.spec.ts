@@ -113,6 +113,36 @@ async function inspect(page: Page, label: string, width = 1280) {
   await page.setViewportSize(previous);
 }
 
+async function createAccountAndSignIn(owner: Page, page: Page, username: string) {
+  const initial = password();
+  const origin = new URL(owner.url()).origin;
+  const created = await owner.request.post(origin + "/api/v1/accounts", {
+    headers: { Origin: origin }, data: { username, display_name: username, password: initial },
+  });
+  expect(created.status()).toBe(201);
+  await signIn(page, username, initial, password());
+}
+
+async function prepareInvite(owner: Page, username: string, role: "member" | "viewer") {
+  await panel(owner).getByRole("button", { name: "Invite", exact: true }).click();
+  await panel(owner).getByLabel("Person", { exact: true }).selectOption({ label: username + " (@" + username + ")" });
+  await panel(owner).getByLabel("Room role").selectOption(role);
+}
+
+async function acceptInvitation(page: Page) {
+  await button(page, "Review invitation").click();
+  await panel(page).getByRole("checkbox").check();
+  await button(page, "Accept and join room").click();
+  await expect(thread(page)).toBeVisible();
+}
+
+async function createRoom(owner: Page, title: string) {
+  await owner.getByTestId("rail-new-room-button").or(owner.getByTestId("open-create-room-button")).first().click();
+  await panel(owner).getByLabel(/Room title/i).fill(title);
+  await panel(owner).getByRole("button", { name: /Create room/i }).click();
+  await expect(owner.getByRole("heading", { name: title, exact: true })).toBeVisible();
+}
+
 async function send(page: Page, body: string) {
   await composer(page).fill(body);
   await page.locator('.tq-rooms-composer-dock button[type="submit"]').click();
@@ -206,10 +236,7 @@ test("native accounts keep the owner, member and read-only participant separate"
     await inspect(owner, "03-people", 320);
     await owner.keyboard.press("Escape");
     await expect(account(owner)).toBeFocused();
-    await owner.getByTestId("rail-new-room-button").click();
-    await panel(owner).getByLabel(/Room title/i).fill("Earnings research");
-    await panel(owner).getByRole("button", { name: /Create room/i }).click();
-    await expect(owner.getByRole("heading", { name: "Earnings research" })).toBeVisible();
+    await createRoom(owner, "Earnings research");
     await expect(composer(owner)).toBeVisible();
     // An independent creation must be visible without a page reload or changing the active draft.
     const firstPost = "Earlier research, before invitations.";
@@ -305,6 +332,7 @@ test("native accounts keep the owner, member and read-only participant separate"
     await expect(thread(viewer)).toContainText("What changed");
     await expect(thread(owner)).toContainText("What changed");
     await expect(composer(viewer)).toHaveCount(0);
+    await expect(thread(viewer).getByRole("button", { name: /^Reply to / })).toHaveCount(0);
     await inspect(member, "06-member");
     await inspect(member, "06-member", 320);
     await inspect(viewer, "07-read-only");
@@ -536,35 +564,18 @@ test("open invitations use the current roster after someone joins, for people an
     await Promise.all(pages.map((page) => page.goto(origin)));
     await signIn(owner, "alex", ownerKey);
 
-    async function createRoom(title: string) {
-      await owner.getByTestId("rail-new-room-button").or(owner.getByTestId("open-create-room-button")).first().click();
-      await panel(owner).getByLabel(/Room title/i).fill(title);
-      await panel(owner).getByRole("button", { name: /Create room/i }).click();
-      await expect(owner.getByRole("heading", { name: title, exact: true })).toBeVisible();
-    }
     // Put one bot in the library before opening the shared room.
-    await createRoom("Private research");
+    await createRoom(owner, "Private research");
     await owner.getByTestId("open-add-bot-button").first().click();
     await owner.getByTestId("open-character-creator-tab").click();
     await owner.getByTestId("archetype-risk_sentinel").click();
     await owner.getByTestId("sheet-bot-name").fill("Sentinel");
     await owner.getByTestId("sheet-save-button").click();
     await expect(owner.getByTestId("bot-character-sheet-modal")).toBeHidden();
-    await createRoom("Reading group");
+    await createRoom(owner, "Reading group");
     const { rooms } = await (await owner.request.get(origin + "/api/v1/rooms")).json();
     const roomId = rooms.find((room: { title: string }) => room.title === "Reading group").room_id;
     const roomUrl = origin + "/api/v1/rooms/" + roomId;
-    async function prepareInvite(username: string, role: "member" | "viewer") {
-      await button(owner, "Invite").click();
-      await panel(owner).getByLabel("Person", { exact: true }).selectOption({ label: username + " (@" + username + ")" });
-      await panel(owner).getByLabel("Room role").selectOption(role);
-    }
-    async function accept(page: Page) {
-      await button(page, "Review invitation").click();
-      await panel(page).getByRole("checkbox").check();
-      await button(page, "Accept and join room").click();
-      await expect(thread(page)).toBeVisible();
-    }
     async function inviteWithCurrentRoster(action: string, kind: "human" | "bot", role: "member" | "viewer") {
       const roster = await (await owner.request.get(roomUrl + "/members")).json();
       const response = owner.waitForResponse((r) => r.url() === roomUrl + "/invitations" && r.request().method() === "POST");
@@ -583,25 +594,20 @@ test("open invitations use the current roster after someone joins, for people an
     // Accounts created elsewhere must become eligible in this already-open list.
     const accountsUrl = origin + "/api/v1/accounts";
     for (const [username, page] of [["sam", member], ["jules", reader]] as const) {
-      const initial = password();
-      const created = await owner.request.post(accountsUrl, {
-        headers: { Origin: origin }, data: { username, display_name: username, password: initial },
-      });
-      expect(created.status()).toBe(201);
-      await signIn(page, username, initial, password());
+      await createAccountAndSignIn(owner, page, username);
     }
-    await prepareInvite("sam", "member");
+    await prepareInvite(owner, "sam", "member");
     await button(owner, "Send invitation").click();
     await expect(panel(owner)).toContainText("Invitation sent.");
-    await prepareInvite("jules", "viewer");
-    await accept(member);
+    await prepareInvite(owner, "jules", "viewer");
+    await acceptInvitation(member);
     await inviteWithCurrentRoster("Send invitation", "human", "viewer");
     await expect(panel(owner).getByLabel("Access for sam")).toHaveValue("member");
     await button(owner, "Close dialog").click();
 
     await owner.getByTestId("open-add-bot-button").first().click();
     await expect(panel(owner)).toContainText("Sentinel");
-    await accept(reader);
+    await acceptInvitation(reader);
     await inviteWithCurrentRoster("Add", "bot", "member");
     await expect(thread(member)).toContainText("4 participants");
     await expect(composer(owner)).toHaveValue(draft);
@@ -622,6 +628,201 @@ test("open invitations use the current roster after someone joins, for people an
     await expect(access).toBeFocused();
   } finally {
     await Promise.all(pages.map((page) => page.context().close()));
+    await server?.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("room filters preserve the audience and replies stay under their original message", async ({ browser }) => {
+  test.setTimeout(90_000);
+  const home = mkdtempSync(join(process.env.TMPDIR || "/tmp", "tq-replies-"));
+  const ownerKey = password();
+  const ownerContext = await browser.newContext();
+  const memberContext = await browser.newContext({ hasTouch: true, viewport: { width: 390, height: 844 } });
+  const owner = await ownerContext.newPage();
+  const phone = await memberContext.newPage();
+  let server: Awaited<ReturnType<typeof start>> | undefined;
+  try {
+    enroll(home, ownerKey);
+    server = await start(home);
+    const { origin } = server;
+    await owner.goto(origin);
+    await signIn(owner, "alex", ownerKey);
+
+    // Use the actual scripted adapter in this isolated home, independently of installed local models.
+    const registered = await owner.request.post(origin + "/api/v1/bots", {
+      headers: { Origin: origin }, data: {
+        display_name: "Scout", role: "Research analyst",
+        instructions: "Review the room discussion.", instructions_summary: "Review the room discussion.",
+        harness_id: "synthetic", model_selection: { provider_alias: "synthetic", model_id: "synthetic-v1" },
+        declared_capabilities: ["read_room_context", "publish_contribution"],
+        required_tools: [], supported_output_types: ["contribution"],
+        processing_policy: {
+          default_destination: { kind: "local", endpoint_id: "synthetic" },
+          allowed_local_endpoints: ["synthetic"], selected_external_destinations: [],
+          paid_api_opt_in: false, paid_api_disabled_in_v1: true,
+        },
+        idempotency_key: crypto.randomUUID(),
+      },
+    });
+    expect(registered.status()).toBe(201);
+    await createRoom(owner, "Morning research");
+    await owner.getByTestId("open-add-bot-button").first().click();
+    await panel(owner).getByRole("button", { name: "Add", exact: true }).click();
+    await button(owner, "Close bots dialog").click();
+    await expect(thread(owner)).toContainText("2 participants");
+    await phone.goto(origin);
+    await createAccountAndSignIn(owner, phone, "sam");
+    await button(owner, "Invite participant").click();
+    await prepareInvite(owner, "sam", "member");
+    await button(owner, "Send invitation").click();
+    await expect(panel(owner)).toContainText("Invitation sent.");
+    await button(owner, "Close dialog").click();
+    await acceptInvitation(phone);
+    await expect(thread(owner)).toContainText("3 participants");
+
+    const ownerName = button(owner, /Alex Rivera.*1 bot/);
+    const managedBots = owner.getByRole("list", { name: "Bots managed by Alex Rivera" });
+    const scout = managedBots.locator('button[data-principal-kind="bot"]');
+    await expect(ownerName).toHaveAttribute("aria-expanded", "false");
+    await ownerName.press("Enter");
+    await expect(scout).toContainText("Scout");
+    const rootText = "Review this morning’s research.";
+    const separateText = "Separate question for tomorrow.";
+    const controls = button(owner, "Room controls");
+    await controls.click();
+    await button(owner, "Select responders").click();
+    const responder = owner.getByRole("checkbox", { name: /Scout/ });
+    await responder.check();
+    await controls.click();
+    await send(owner, rootText);
+    const root = thread(owner).locator("[data-thread-root]").filter({ hasText: rootText });
+    const bot = root.locator('[data-row-kind="bot-dispatch"]').first();
+    await expect(bot).toBeVisible();
+    await controls.click();
+    await button(owner, "Room policy").click();
+    await controls.click();
+    await send(owner, separateText);
+
+    await test.step("the owner disclosure and both filters preserve the draft and its audience", async () => {
+      const draft = "This draft stays with the room.";
+      await composer(owner).fill(draft);
+      await controls.click();
+      await button(owner, "Select responders").click();
+      await responder.check();
+      const audience = owner.locator('[data-preview-stale="false"] [data-preview-section="audience"]');
+      const responders = owner.locator('[data-preview-stale="false"] [data-preview-section="responders"]');
+      await expect(responders).toContainText("Scout");
+      const originalAudience = await audience.innerText();
+      const originalResponders = await responders.innerText();
+      await controls.click();
+
+      const room = owner.locator('button[data-room-id][aria-current="page"]').filter({ hasText: "Morning research" });
+      const ownerFilter = button(owner, "Messages from Alex Rivera");
+      await ownerName.click();
+      await expect(managedBots).toBeHidden();
+      await expect(ownerFilter).toHaveAttribute("aria-pressed", "false");
+      await ownerName.click();
+      for (const filter of [scout, ownerFilter]) {
+        await filter.click();
+        await expect(filter).toHaveAttribute("aria-pressed", "true");
+        if (filter === scout) {
+          await expect(bot).toBeVisible();
+          await expect(thread(owner)).not.toContainText(separateText);
+        } else {
+          await expect(bot).toHaveCount(0);
+          await expect(thread(owner)).toContainText(separateText);
+        }
+        await room.click();
+        await expect(filter).toHaveAttribute("aria-pressed", "false");
+        await expect(bot).toBeVisible();
+        await expect(thread(owner)).toContainText(separateText);
+        await expect(composer(owner)).toHaveValue(draft);
+        await controls.click();
+        await expect(responder).toBeChecked();
+        await expect(audience).toHaveText(originalAudience, { useInnerText: true });
+        await expect(responders).toHaveText(originalResponders, { useInnerText: true });
+        await controls.click();
+      }
+      await composer(owner).clear();
+    });
+
+    const person = root.locator('[data-row-kind="human-message"][data-reply-level="0"]');
+    const replyToPerson = person.getByRole("button", { name: "Reply to Alex Rivera" });
+    const replyToBot = bot.getByRole("button", { name: "Reply to Scout" });
+    await test.step("mouse and keyboard reveal Reply on both kinds of message", async () => {
+      for (const [row, reply] of [[person, replyToPerson], [bot, replyToBot]] as const) {
+        await composer(owner).focus();
+        await owner.mouse.move(0, 0);
+        await expect(reply).toHaveCSS("opacity", "0");
+        await row.hover();
+        await expect(reply).toHaveCSS("opacity", "1");
+        await owner.mouse.move(0, 0);
+        await row.focus();
+        await expect(reply).toHaveCSS("opacity", "1");
+        await owner.keyboard.press("Tab");
+        await expect(reply).toBeFocused();
+      }
+    });
+
+    const firstReply = "Check the sources for that conclusion.";
+    const nextReply = "Please include the filing date.";
+    const replyText = root.locator('[data-reply-level="1"][data-row-kind="human-message"] .tq-message-body');
+    await test.step("a reply to the bot stays below the original question", async () => {
+      await replyToBot.press("Enter");
+      await expect(composer(owner)).toBeFocused();
+      await expect(owner.locator(".tq-reply-context")).toContainText("Replying to Scout");
+      await send(owner, firstReply);
+      await expect(replyText).toHaveText([firstReply]);
+      const botId = await bot.getAttribute("data-contribution-id");
+      await expect(root.locator('article[data-reply-level="1"][data-row-kind="human-message"] [data-parent-contribution-id]'))
+        .toHaveAttribute("data-parent-contribution-id", botId!);
+    });
+
+    await test.step("touch keeps Reply visible without hovering, including on a reply", async () => {
+      const conversation = thread(phone);
+      await expect(conversation).toContainText(firstReply);
+      const actions = conversation.getByRole("button", { name: /^Reply to / });
+      await expect(conversation.getByRole("button", { name: "Reply to Scout" }).first()).toBeVisible();
+      for (const action of await actions.all()) await expect(action).toHaveCSS("opacity", "1");
+      await phone.setViewportSize({ width: 320, height: 780 });
+      const reply = conversation.locator("article").filter({ has: phone.getByText(firstReply, { exact: true }) });
+      await reply.getByRole("button", { name: "Reply to Alex Rivera" }).tap();
+      await expect(phone.locator(".tq-reply-context")).toContainText("Replying to Alex Rivera");
+      await composer(phone).fill(nextReply);
+      await button(phone, "Format message").tap();
+      await phone.getByLabel("Heading style").selectOption({ label: "Heading 2" });
+      await button(phone, "Preview").tap();
+      await expect(phone.getByRole("region", { name: "Message preview" })
+        .getByRole("heading", { name: nextReply })).toBeVisible();
+      await button(phone, "Send").tap();
+      await expect(composer(phone)).toHaveValue("");
+      await expect(replyText).toHaveText([firstReply, nextReply]);
+      await expect(replyText.last().getByRole("heading", { name: nextReply })).toBeVisible();
+      const posted = conversation.getByRole("heading", { name: nextReply });
+      await expect(posted).toBeInViewport({ ratio: 1 });
+      await inspect(phone, "08-threaded-reply", 320);
+      await expect(posted).toBeInViewport({ ratio: 1 });
+    });
+
+    await owner.setViewportSize({ width: 1280, height: 820 });
+    await owner.reload();
+    await owner.getByRole("tab", { name: /^Rooms/ }).click();
+    await button(owner, /Morning research/).click();
+    await expect(replyText).toHaveText([firstReply, nextReply]);
+    await expect(thread(owner).locator("[data-thread-root]")).toHaveCount(2);
+    await expect(thread(owner).locator("[data-thread-root]").last()).toContainText(separateText);
+    const replies = root.locator('[data-row-kind="human-message"][data-reply-level="1"]');
+    await expect(replies.last().getByRole("button", { name: "Reply to sam" })).toHaveCount(1);
+    const firstId = await replies.first().getAttribute("data-contribution-id");
+    await expect(replies.last().locator("[data-parent-contribution-id]"))
+      .toHaveAttribute("data-parent-contribution-id", firstId!);
+    await expect(root.locator('[data-reply-level="2"]')).toHaveCount(0);
+    await replies.last().scrollIntoViewIfNeeded();
+    await expect(replyText.last()).toBeInViewport({ ratio: 1 });
+    await inspect(owner, "09-thread-after-reload");
+  } finally {
+    await Promise.all([ownerContext.close(), memberContext.close()]);
     await server?.stop();
     rmSync(home, { recursive: true, force: true });
   }
