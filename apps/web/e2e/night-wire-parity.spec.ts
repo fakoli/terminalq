@@ -844,6 +844,9 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
         await menu.press("Enter");
         await expect(page.getByRole("button", { name: /^Rooms \d/ })).toBeFocused();
         await page.keyboard.press("Enter");
+        await expect(botGroup).toHaveAttribute("aria-expanded", "false");
+        await botGroup.press("Enter");
+        await expect(botGroup).toHaveAttribute("aria-expanded", "true");
         await configure.press("Enter");
         await expect(settings).toBeVisible();
         await page.getByTestId("sheet-tab-identity").focus();
