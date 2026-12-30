@@ -1680,7 +1680,10 @@ export function useRuntimeControls(
         });
         setLastCancelResult(result);
         const stopped = result.cancelled_run_ids.length;
-        setAnnouncement(`${stopped} ${stopped === 1 ? "task" : "tasks"} stopped.`);
+        const target = runs.find(run => run.run_id === runId && run.room_id === targetRoomId);
+        const botName = bots.find(bot => bot.bot_id === target?.bot_id)?.definition.display_name;
+        const resultText = `${stopped} ${stopped === 1 ? "task" : "tasks"} stopped.`;
+        setAnnouncement(botName ? `${botName}. ${resultText}` : resultText);
         return result;
       } catch (err) {
         if (
@@ -1719,7 +1722,7 @@ export function useRuntimeControls(
         }
       }
     },
-    [requestJson, handleRequestError],
+    [requestJson, handleRequestError, runs, bots],
   );
 
   const applyRuntimeEvent = useCallback(

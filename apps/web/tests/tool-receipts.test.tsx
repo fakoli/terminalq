@@ -415,7 +415,7 @@ describe("BotCapabilityBadge & run cancellation", () => {
     fireEvent.click(cancelButton);
 
     await waitFor(() => {
-      expect(screen.getByText("1 task stopped.")).toBeTruthy();
+      expect(screen.getByText("Risk Desk Analyst. 1 task stopped.")).toBeTruthy();
     });
     expect(
       screen.queryByRole("button", { name: "Cancel task for Risk Desk Analyst" }),

@@ -1,5 +1,5 @@
 import { ChevronIcon, EvidenceIcon, ReplyIcon } from "./Icons";
-import { messageProse } from "../nightwire/mentions";
+import { formatWireUtcTimestamp, messageProse } from "../nightwire/mentions";
 import { MessageBody } from "./MessageBody";
 import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, KeyboardEventHandler } from "react";
@@ -30,7 +30,7 @@ import {
   type CardApprovalDecisionInput,
   type CardApprovalRequestSummary,
 } from "./ToolApprovalCard";
-import { TurnActivityBar, type TurnActivityData } from "./TurnActivityBar";
+import { TurnActivityBar, type TurnActivityData, type TurnRequestContext } from "./TurnActivityBar";
 
 export interface ThreadParentSummary {
   readonly contribution_id: string;
@@ -424,6 +424,23 @@ export function MessageThreadListView({
   } = partitionCollapsedThreadContributions(contributions, turns, historyVisibleFromSeq);
 
   const filterSet = new Set(filterPrincipalIds);
+
+  // Snapshot times can change on refresh. Number simultaneous requests by
+  // visible prompt order before applying the reader’s temporary filter.
+  const requestsByTime = new Map<string, TurnActivityData[]>();
+  for (const message of mainContributions) {
+    const linked = turnsByTriggerId.get(message.contribution_id);
+    if (!linked?.length) continue;
+    const time = formatWireUtcTimestamp(message.created_at);
+    const group = requestsByTime.get(time) ?? [];
+    group.push(...linked);
+    requestsByTime.set(time, group);
+  }
+  const requestContext = new Map<TurnActivityData, TurnRequestContext>();
+  for (const [time, group] of requestsByTime) {
+    group.forEach((turn, index) => requestContext.set(turn,
+      group.length > 1 ? { time, position: index + 1 } : { time }));
+  }
 
   // Group main-stream contributions into one-level threads:
   // Level 0 = root human messages, inline synthesis/Brief cards, and top-level messages.
@@ -1334,6 +1351,7 @@ export function MessageThreadListView({
         <TurnActivityBar
           key={turn.turn_id}
           turn={turn}
+          requestContext={requestContext.get(turn)}
           compactChat={isSingleBotDirectTurn}
           botAvatarByPrincipalId={botAvatarByPrincipalId}
           canCancel={canCancelTurns}
@@ -1435,6 +1453,7 @@ export function MessageThreadListView({
       <TurnActivityBar
         key={turn.turn_id}
         turn={turn}
+        requestContext={requestContext.get(turn)}
         canCancel={canCancelTurns}
         cancellingTurnId={cancellingTurnId}
         cancellingRunIds={cancellingRunIds}

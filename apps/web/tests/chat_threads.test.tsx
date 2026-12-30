@@ -1397,6 +1397,42 @@ describe("Chronological chat stream & Slack-style collapsed specialist threads (
     expect(within(currentEl).getByTestId(`inline-brief-verdict-${BRIEFING_FIXTURE.artifact_id}`)).toBeTruthy();
   });
 
+  it.each(["direct", "specialist"])("distinguishes two %s requests to the same bot in one second", (kind) => {
+    const turn = buildRunningDeskTurn();
+    const messages = [1, 2].map(order => ({
+      ...DESK_PROMPT,
+      contribution_id: `ctb_question_${order}`,
+      root_contribution_id: `ctb_question_${order}`,
+      order,
+      body: kind === "direct" ? "@mara Check the source." : DESK_PROMPT.body,
+    }));
+    const turns = messages.map(message => ({
+      ...turn,
+      turn_id: `trn_question_${message.order}`,
+      created_at: "2026-12-22T22:41:15Z",
+      trigger_contribution_id: message.contribution_id,
+      root_contribution_id: message.contribution_id,
+      planned_bot_principal_ids: ["prn_mara"],
+      runs: [{ ...turn.runs[0]!, run_id: `run_question_${message.order}`, turn_id: `trn_question_${message.order}` }],
+      thread_summary: undefined,
+    }));
+    const onCancelTurn = vi.fn();
+    const { rerender } = render(<MessageThreadList contributions={messages} turns={[...turns].reverse()}
+      onCancelTurn={onCancelTurn} participantsById={PARTICIPANTS_BY_ID} />);
+    const actions = screen.getAllByRole("button", { name: /^(Stop MARA|Cancel request)/ });
+    expect(actions).toHaveLength(2);
+    expect(actions[0]?.getAttribute("aria-label")).toContain("request 1");
+    expect(actions[1]?.getAttribute("aria-label")).toContain("request 2 from YOU at 22:41:08 UTC");
+    fireEvent.click(actions[1]!);
+    expect(onCancelTurn).toHaveBeenCalledExactlyOnceWith("trn_question_2");
+
+    // A request before this participant's history boundary must not affect numbering.
+    rerender(<MessageThreadList contributions={messages} turns={turns} historyVisibleFromSeq={2}
+      onCancelTurn={onCancelTurn} participantsById={PARTICIPANTS_BY_ID} />);
+    expect(screen.getByRole("button", { name: /^(Stop MARA|Cancel request)/ }).getAttribute("aria-label"))
+      .not.toMatch(/request [0-9]/);
+  });
+
   it("honors server default_collapsed=false while preserving manual collapse and clean ARIA attributes (F09, F13)", () => {
     const expandedByDefaultTurn: TurnActivityData = {
       ...buildCompletedDeskTurn(),

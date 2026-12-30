@@ -124,7 +124,7 @@ async function createAccountAndSignIn(owner: Page, page: Page, username: string)
 }
 
 async function prepareInvite(owner: Page, username: string, role: "member" | "viewer") {
-  await button(owner, "Invite").click();
+  await panel(owner).getByRole("button", { name: "Invite", exact: true }).click();
   await panel(owner).getByLabel("Person", { exact: true }).selectOption({ label: username + " (@" + username + ")" });
   await panel(owner).getByLabel("Room role").selectOption(role);
 }

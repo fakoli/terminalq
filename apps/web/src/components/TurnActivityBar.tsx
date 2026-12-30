@@ -132,8 +132,14 @@ export interface TurnActivityData {
   readonly thread_summary?: CollapsedThreadSummary;
 }
 
+export interface TurnRequestContext {
+  readonly time: string;
+  readonly position?: number;
+}
+
 export interface TurnActivityBarProps {
   readonly turn: TurnActivityData;
+  readonly requestContext?: TurnRequestContext;
   readonly canCancel?: boolean;
   readonly cancellingTurnId?: string | null;
   readonly cancellingRunIds?: ReadonlySet<string>;
@@ -570,6 +576,7 @@ export interface TurnActivityBarViewProps extends TurnActivityBarProps {
 
 export function TurnActivityBarView({
   turn,
+  requestContext,
   canCancel = true,
   cancellingTurnId = null,
   cancellingRunIds,
@@ -605,8 +612,9 @@ export function TurnActivityBarView({
   const requester = participantsById && Object.hasOwn(participantsById, turn.initiator_principal_id)
     ? participantsById[turn.initiator_principal_id].display_name
     : undefined;
-  const requestTime = formatWireUtcTimestamp(turn.created_at);
-  const request = `request${requester ? ` from ${requester}` : ""} at ${requestTime}`;
+  const requestTime = requestContext?.time ?? formatWireUtcTimestamp(turn.created_at);
+  const position = requestContext?.position;
+  const request = `request${position ? ` ${position}` : ""}${requester ? ` from ${requester}` : ""} at ${requestTime}`;
   const cancelAction = isCancellingTurn ? "Cancelling" : compactChat ? "Stop" : "Cancel";
   const renderCancelRequest = (target = request) => canCancel && turnActive && onCancelTurn ? (
     <button
@@ -945,7 +953,9 @@ export function TurnActivityBarView({
         ? participantsById[botId]?.display_name
         : undefined) ??
       "Bot";
-    const reply = `${botName}’s reply${requester ? ` to ${requester}` : ""} at ${requestTime}`;
+    const reply = position
+      ? `${botName}’s reply to ${request}`
+      : `${botName}’s reply${requester ? ` to ${requester}` : ""} at ${requestTime}`;
     const missing = turn.missing_contributions[0];
     const failureText = missing?.detail ?? primaryRun?.failure_reason ?? null;
     const needsLocalRuntime = failureText ===

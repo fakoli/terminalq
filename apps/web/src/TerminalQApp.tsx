@@ -838,14 +838,15 @@ export function buildRoomInspectorBots({
   const activeBotMembers = new Map(members
     .filter(member => member.kind === "bot" && member.status === "active")
     .map(member => [member.principal_id, member]));
-  const roomBots = bots.filter(bot => activeBotMembers.has(bot.principal_id));
-  const responders = roomBots.filter(bot => {
-    const member = activeBotMembers.get(bot.principal_id)!;
-    return bot.status === "active" && member.room_role === "member" &&
-      member.availability_status !== "paused" && member.availability_status !== "unavailable";
+  const roomBots = bots.flatMap(bot => {
+    const member = activeBotMembers.get(bot.principal_id);
+    return member ? [{ bot, member }] : [];
   });
-  return roomBots.map(bot => {
-    const member = activeBotMembers.get(bot.principal_id)!;
+  const responders = roomBots.filter(({ bot, member }) =>
+    bot.status === "active" && member.room_role === "member" &&
+    member.availability_status !== "paused" && member.availability_status !== "unavailable"
+  );
+  return roomBots.map(({ bot, member }) => {
     const paused = member.availability_status === "paused";
     const lead = bot.bot_id === "bot_atlas" ||
       roomDetail?.policy.reply_policy.coordinator_principal_id === bot.principal_id;
