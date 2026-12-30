@@ -37,7 +37,11 @@ fn submission(address: &str, reason: &str) -> Value {
 }
 
 fn inquiry(address: &str, reason: &str) -> Inquiry {
-    serde_json::from_value(submission(address, reason)).unwrap()
+    named_inquiry("Reader", address, reason)
+}
+
+fn named_inquiry(name: &str, address: &str, reason: &str) -> Inquiry {
+    serde_json::from_value(json!({"display_name":name, "email":address, "reason":reason})).unwrap()
 }
 
 async fn expect_intake_status(
@@ -224,7 +228,7 @@ async fn anonymous_form_has_one_opt_in_cross_origin_destination() {
 }
 
 #[tokio::test]
-async fn request_text_matches_browser_trimming_and_keeps_legacy_rows_reviewable() {
+async fn request_and_approval_check_raw_unicode_lengths_before_trimming() {
     let Workspace {
         _temporary,
         mut accounts,
@@ -235,20 +239,106 @@ async fn request_text_matches_browser_trimming_and_keeps_legacy_rows_reviewable(
     enable(&mut accounts);
     let name = "李".repeat(80);
     let reason = format!("界\n{}", "é".repeat(358));
-    let submit = |name: &str, reason: &str| {
-        accounts.request_access(
-            serde_json::from_value(json!({"display_name":name, "email":ADDRESS, "reason":reason}))
-                .unwrap(),
+    let address = format!(
+        "{}@{}.{}.{}.test",
+        "r".repeat(64),
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(56)
+    );
+    assert_eq!(address.len(), 254);
+    for over_limit in [
+        named_inquiry(&format!("\u{feff}{name}"), ADDRESS, "Compare."),
+        inquiry(&format!("{address} "), "Compare."),
+        inquiry(ADDRESS, &format!("{reason}\n")),
+    ] {
+        let error = accounts.request_access(over_limit).await.unwrap_err();
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    }
+    assert!(accounts.pending_requests().await.unwrap().is_empty());
+    accounts
+        .request_access(named_inquiry(&name, &address, &reason))
+        .await
+        .unwrap();
+    let pending = accounts.pending_requests().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let exact = serde_json::to_value(&pending[0]).unwrap();
+    assert!(
+        exact["display_name"] == name && exact["email"] == address && exact["reason"] == reason
+    );
+
+    let auth = AuthState::disabled(Mode::Synthetic);
+    let owner = accounts
+        .login(&auth, "alex", password, None)
+        .await
+        .unwrap()
+        .unwrap()
+        .session;
+    let id = &pending[0].request_id;
+    let result = accounts
+        .approve_request(&auth, &owner, id, "reader", &format!("{name} "))
+        .await;
+    assert!(matches!(result, Err(problem) if problem.status() == StatusCode::BAD_REQUEST));
+    assert!(accounts.pending_requests().await.unwrap()[0].request_id == *id);
+    assert!(inbox.try_recv().is_err());
+    accounts
+        .approve_request(&auth, &owner, id, "reader", &name)
+        .await
+        .unwrap();
+    accounts
+        .request_access(named_inquiry(
+            " Renée ",
+            ADDRESS,
+            "\u{feff}One\nTwo\u{feff}",
+        ))
+        .await
+        .unwrap();
+    let pending = accounts.pending_requests().await.unwrap();
+    accounts
+        .approve_request(
+            &auth,
+            &owner,
+            &pending[0].request_id,
+            "renee",
+            "\u{feff} Renée ",
         )
-    };
+        .await
+        .unwrap();
+    let members = accounts.list().await.unwrap();
+    assert!(
+        members
+            .iter()
+            .any(|m| m.username == "reader" && m.display_name == name)
+    );
+    assert!(
+        members
+            .iter()
+            .any(|m| m.username == "renee" && m.display_name == "Renée")
+    );
+}
+
+#[tokio::test]
+async fn request_text_matches_browser_trimming_and_keeps_legacy_rows_reviewable() {
+    let Workspace {
+        _temporary,
+        mut accounts,
+        mut inbox,
+        password,
+        ..
+    } = workspace(7317).await;
+    enable(&mut accounts);
+    let name = "李 Renée";
+    let reason = "One\nTwo";
+    let submit =
+        |name: &str, reason: &str| accounts.request_access(named_inquiry(name, ADDRESS, reason));
     for (invalid_name, invalid_reason) in [
         ("\u{feff} \u{feff}", "Compare."),
         ("Reader", "\n\u{feff}\u{2002}"),
         ("\u{85}Reader", "Compare."),
         ("Reader", "Compare.\u{85}"),
         ("Reader", "\u{feff}First\rSecond"),
-        (&format!("{name}a"), "Compare."),
-        ("Reader", &format!("{reason}b")),
+        (&"李".repeat(81), "Compare."),
+        ("Reader", &"é".repeat(361)),
     ] {
         assert_eq!(
             submit(invalid_name, invalid_reason)

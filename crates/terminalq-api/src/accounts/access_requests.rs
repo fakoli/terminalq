@@ -148,23 +148,32 @@ impl Accounts {
         if !self.email_enabled() || !site.allow(Instant::now()) {
             return Err(unavailable(INTAKE));
         }
+        let invalid_request = || {
+            invalid(
+                INTAKE,
+                "Check your name, email address and reason for requesting access.",
+            )
+        };
+        // OpenAPI maxLength counts the original JSON string in Unicode code points.
+        if input.display_name.chars().count() > 80
+            || input.email.chars().count() > 254
+            || input.reason.chars().count() > 360
+        {
+            return Err(invalid_request());
+        }
         let name = trim_request_text(&input.display_name);
         let reason = trim_request_text(&input.reason);
         let email = input.email.trim();
         if !valid_email(email)
             || !valid_display_name(name)
             || reason.is_empty()
-            || reason.chars().count() > 360
             || reason.chars().any(|c| c.is_control() && c != '\n')
             || name
                 .chars()
                 .chain(reason.chars())
                 .any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         {
-            return Err(invalid(
-                INTAKE,
-                "Check your name, email address and reason for requesting access.",
-            ));
+            return Err(invalid_request());
         }
         let mut directory = self.directory.lock().await;
         directory.prune_requests(INTAKE).await?;
@@ -232,6 +241,9 @@ impl Accounts {
         }
         if invalid_id(id) {
             return Err(stale(APPROVE));
+        }
+        if name.chars().count() > 80 {
+            return Err(invalid(APPROVE, "Enter a name of up to 80 characters."));
         }
         let name = trim_request_text(name);
         let username = valid_fields(username, name).map_err(|message| invalid(APPROVE, message))?;

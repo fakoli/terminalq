@@ -95,43 +95,62 @@ try {
     if (url.origin === origin && (url.pathname !== "/api/v1/access-requests" || url.search ||
         request.headers().authorization || request.headers().cookie)) errors++;
   });
-  const ask = async (name, email, reason, linkIndex) => {
+  const openForm = async (linkIndex) => {
     await visitor.goto(website);
     await visitor.getByRole("link", { name: "Request access", exact: true }).nth(linkIndex).click();
     await visitor.waitForURL(website + "/request-access/");
-    if (name === "Sam Lee") {
-      await check(visitor, "request-form");
-      await click(visitor, "Send request");
-      await expect(visitor.getByLabel("Name", { exact: true })).toBeFocused();
-    }
+  };
+  const fillForm = async (name, email, reason) => {
     await fill(visitor, "display_name", name);
     await fill(visitor, "email", email);
     await visitor.locator("textarea").fill(reason);
-    if (name === "Taylor") {
-      const send = button(visitor, "Send request");
-      // Start offline before this visitor has a connection to the sandbox.
-      await visitor.context().setOffline(true);
-      await send.press("Enter");
-      await expect(visitor.getByRole("alert")).toContainText("Try again");
-      await expect(send).toBeFocused();
-      await expect(visitor.locator("textarea")).toHaveValue(reason);
-      await visitor.context().setOffline(false);
-      await visitor.locator("textarea").fill("First\tSecond");
-      await send.press("Enter");
-      await expect(visitor.getByRole("alert")).toContainText("Check your name");
-      await expect(send).toBeFocused();
-      await expect(visitor.locator("textarea")).toHaveValue("First\tSecond");
-      await visitor.locator("textarea").fill(reason);
-    }
-    await visitor.getByRole("button", { name: "Send request" }).press("Enter");
+  };
+  const send = button(visitor, "Send request");
+  const submitRequest = async () => {
+    await send.press("Enter");
     await expect(visitor.getByRole("heading", { name: "Request received" })).toBeFocused();
     if (visitor.url() !== website + "/request-access/") throw new Error("Visitor left the request form");
   };
-  await ask("Taylor", "taylor@example.test", "I want to try research briefs.", 0);
+
+  stage = "Check the blank form and required name";
+  await openForm(0);
+  await check(visitor, "request-form");
+  await send.click();
+  await expect(visitor.getByLabel("Name", { exact: true })).toBeFocused();
+
+  stage = "Keep the visitor’s request on network and validation failures";
+  const firstReason = "I want to try research briefs.";
+  await fillForm("Taylor", "taylor@example.test", firstReason);
+  // Start offline before this visitor has a connection to the sandbox.
+  await visitor.context().setOffline(true);
+  await send.press("Enter");
+  await expect(visitor.getByRole("alert")).toContainText("Try again");
+  await expect(send).toBeFocused();
+  await expect(visitor.locator("textarea")).toHaveValue(firstReason);
+  await visitor.context().setOffline(false);
+  await visitor.locator("textarea").fill("First\tSecond");
+  const [invalid] = await Promise.all([
+    visitor.waitForResponse((response) => response.url() === origin + "/api/v1/access-requests" &&
+      response.request().method() === "POST"),
+    send.press("Enter"),
+  ]);
+  if (invalid.status() !== 400) throw new Error("Expected a validation response");
+  await expect(visitor.getByRole("alert")).toContainText("Check your name");
+  await expect(send).toBeFocused();
+  await expect(visitor.locator("textarea")).toHaveValue("First\tSecond");
+  await visitor.locator("textarea").fill(firstReason);
+  await submitRequest();
+  console.log("Blank form, required name, offline retry and HTTP 400 recovery passed.");
+
+  stage = "Preserve multiline text, trim boundary marks and ignore repeat submissions";
   const reason = "Compare earnings forecasts with the filing.\nCheck last quarter’s assumptions.";
-  await ask("\ufeff Sam Lee\ufeff", "sam@example.test", "\ufeff " + reason + "\ufeff", 1);
+  await openForm(1);
+  await fillForm("\ufeff Sam Lee\ufeff", "sam@example.test", "\ufeff " + reason + "\ufeff");
+  await submitRequest();
   await check(visitor, "request-confirmed");
-  await ask("Different person", "SAM@example.test", "A repeated request.", 0);
+  await openForm(0);
+  await fillForm("Different person", "SAM@example.test", "A repeated request.");
+  await submitRequest();
   await visitor.context().close();
   stage = "Owner declines a request without sending mail";
   // Keep People open across submissions. No page reload or manual refresh.
