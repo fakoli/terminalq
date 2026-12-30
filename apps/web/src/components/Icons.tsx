@@ -31,6 +31,17 @@ function baseProps(
   };
 }
 
+export function ListIcon({ numbered = false }: { numbered?: boolean }) {
+  return (
+    <svg {...baseProps(17)}>
+      <path d="M6 4h8M6 12h8" />
+      {numbered
+        ? <path strokeWidth="1.25" d="M1 3l1.5-1v4M1 11c0-2.4 4-1.5 2.2.6L1 14h3" />
+        : <path strokeWidth="2.5" d="M2 4h.01M2 12h.01" />}
+    </svg>
+  );
+}
+
 /** Crisp send / submit icon replacing redundant text+symbol buttons. */
 export function SendIcon({ size = 15, className, style }: IconProps) {
   return (
@@ -365,4 +376,8 @@ export function MessageIcon({ size = 16, className, style }: IconProps) {
       <path d="M5 5.5h6M5 8.5h4" />
     </svg>
   );
+}
+
+export function FormatIcon({ size = 18 }: IconProps) {
+  return <svg {...baseProps(size)}><path d="M3.5 11 8 2l4.5 9M5 8h6M2 14h12" /></svg>;
 }

@@ -30,10 +30,10 @@ that can be absent from a particular binary.
 | Workspace accounts | The new locked packages `argon2`, `blake2`, `password-hash`, `rpassword`, `rtoolbox` and `windows-sys` 0.101.0 all offer Apache 2.0. | Include the applicable notices for the target build. |
 | AWS-LC, matchit and ICU | Some packages combine multiple licenses. | Carry the AWS-LC notices, both matchit and HTTPRouter notices and the [Unicode license](https://www.unicode.org/license.txt) for ICU code and data. |
 | SQLite and platform roots | [SQLite itself is public domain](https://www.sqlite.org/copyright.html). Its Rust bindings have separate terms. Some targets include `webpki-root-certs`. | Keep the binding notices. Include [CDLA-Permissive-2.0](https://cdla.dev/permissive-2-0/) with that certificate data when distributed. |
-| Browser code | React and React DOM 19.3.1, Scheduler 0.28.0 and emitted Vite and Rollup helpers carry MIT terms. | Supply [the browser notices](../apps/web/public/THIRD_PARTY_NOTICES.txt) with copies of the bundle. |
+| Browser code | React and React DOM 19.3.1, Scheduler 0.28.0, Marked 18.4.4 and emitted Vite and Rollup helpers carry MIT terms. [Marked](https://github.com/markedjs/marked/blob/master/LICENSE) also includes the original Markdown copyright and BSD conditions. | Supply [the browser notices](../apps/web/public/THIRD_PARTY_NOTICES.txt) with copies of the bundle. |
 | Fonts | Ten webfonts across Archivo, Azeret Mono, Lato and Spectral use SIL OFL 1.1. | Keep the [copyrights and OFL](../apps/web/public/fonts/OFL.txt) with the [font files](../apps/web/public/fonts/LICENSES.md). Bundling in a paid product is allowed. Do not sell the fonts alone. Observe reserved names when modifying fonts, including Lato. See the [OFL FAQ](https://openfontlicense.org/ofl-faq/). |
 
-Of 250 npm package entries, three are production dependencies. The other 247
+Of 251 npm package entries, four are production dependencies. The other 247
 are development entries. Build tools can emit code, as Vite and Rollup do.
 Axe and its Playwright integration use [MPL 2.0](https://www.mozilla.org/en-US/MPL/2.0/FAQ/).
 They run in testing. If you distribute them, check the covered source and

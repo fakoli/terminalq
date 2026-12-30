@@ -526,6 +526,33 @@ describe("useAddressingPreview hook", () => {
 });
 
 describe("RoomComposer", () => {
+  it("previews headings and exact values without executing markup or addressing code examples", async () => {
+    const transport = createMockTransport();
+    render(<RoomComposer roomId={ROOM_ID} roomTitle="Research" policy={BASE_POLICY}
+      members={MEMBERS} transport={transport} />);
+    const area = screen.getByLabelText("Draft message") as HTMLTextAreaElement;
+    const body = "Daily close\n\n**100.000012** and `example @desk`\n\n![note](https://example.invalid/a)\n\n<img src=x>\n\n[bad](javascript:void(0))";
+    fireEvent.change(area, { target: { value: body } });
+    area.setSelectionRange(0, 5);
+    fireEvent.click(screen.getByRole("button", { name: "Format message" }));
+    fireEvent.change(screen.getByLabelText("Heading style"), { target: { value: "## " } });
+    expect(area.value).toBe("## " + body);
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    const preview = screen.getByRole("region", { name: "Message preview" });
+    expect(within(preview).getByRole("heading", { name: "Daily close" })).toBeTruthy();
+    expect(preview.querySelector("strong")?.textContent).toBe("100.000012");
+    expect(preview.querySelector("code")?.textContent).toBe("example @desk");
+    expect(preview.querySelector("img, a, script")).toBeNull();
+    expect(transport.createMessage).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).not.toHaveProperty("disabled", true));
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(transport.createMessage).toHaveBeenCalledTimes(1));
+    const request = vi.mocked(transport.createMessage).mock.calls[0]![1];
+    expect(request.body).toBe("## " + body);
+    expect(request.addressing.mention_handles).toBeUndefined();
+    expect(request.addressing.desk_convened).toBeUndefined();
+  });
+
   it("focuses the draft and asks the author of a bot reply without changing the text", async () => {
     const transport = createMockTransport();
     render(<RoomComposer

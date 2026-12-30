@@ -782,7 +782,21 @@ impl OutputValidator {
         let mut issues = Vec::new();
 
         // 1. Validate summary text safety and non-blankness.
-        validate_safe_claim_text("summary", &draft.summary, &mut issues);
+        // Only conversational message bodies support Markdown line breaks.
+        // Check both word boundaries and markers split across lines. Preserve
+        // the original for grounding and rendering. Audit text stays single-line.
+        if output_type == BotOutputType::Contribution
+            && self.policy.allow_conversational_without_tool_evidence
+            && draft.summary.contains('\n')
+        {
+            let prose = draft.summary.replace("\r\n", "\n");
+            validate_safe_claim_text("summary", &prose.replace('\n', " "), &mut issues);
+            if issues.is_empty() {
+                validate_safe_claim_text("summary", &prose.replace('\n', ""), &mut issues);
+            }
+        } else {
+            validate_safe_claim_text("summary", &draft.summary, &mut issues);
+        }
 
         let conversational_no_tool_evidence =
             self.policy.allow_conversational_without_tool_evidence
@@ -2582,6 +2596,37 @@ mod conversational_live_tests {
         assert!(validated.observations.is_empty());
         assert!(validated.cited_evidence_ids.is_empty());
         assert_eq!(validated.interpretations.len(), 2);
+    }
+
+    #[test]
+    fn conversational_markdown_preserves_lines_and_checks_forbidden_text_across_them() {
+        let validator = OutputValidator::new(ValidationPolicy {
+            require_observation_interpretation_separation: false,
+            allow_conversational_without_tool_evidence: true,
+            ..ValidationPolicy::default()
+        });
+        let validate = |summary: &str| {
+            validator.validate_value(
+                BotOutputType::Contribution,
+                &json!({"summary": summary, "observations": [], "interpretations": [], "citations": []}),
+                &empty_grounding_context(),
+                None,
+            )
+        };
+        let body = "## Session\r\n\n- **Open**\n- Close";
+        assert_eq!(validate(body).unwrap().summary, body);
+        for text in [
+            "Header\n/home/operator/file",
+            "Header\n/ho\nme/operator/file",
+            "Header\n<th\nink>private",
+            "Header\ninvalid\u{0007}control",
+        ] {
+            assert!(
+                validate(text)
+                    .unwrap_err()
+                    .has_code(ValidationIssueCode::ForbiddenContent)
+            );
+        }
     }
 
     #[test]

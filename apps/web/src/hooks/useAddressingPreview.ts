@@ -21,6 +21,7 @@ import {
   type WireParticipant,
   type WireResolvedRecipient,
   type WireStarterPrompt,
+  messageProse,
 } from "../nightwire/mentions";
 
 import {
@@ -1708,7 +1709,7 @@ export function useRoomComposerController({
     if (parentContributionId) textareaRef.current?.focus();
   }, [parentContributionId, replyBotId]);
 
-  const mentionHandles = extractComposerMentionHandles(draft);
+  const mentionHandles = extractComposerMentionHandles(messageProse(draft));
   const deskConvened = mentionHandles.some((handle) => handle.toLowerCase() === "@desk");
   const addressing: AddressingSelection = {
     mode,
@@ -2707,7 +2708,7 @@ export function useRoomComposerMentions({
   );
   const effectiveCursor = Math.min(cursorPosition, draft.length);
   const activeMentionQuery = useMemo(
-    () => findActiveMentionQuery(draft, effectiveCursor),
+    () => findActiveMentionQuery(messageProse(draft), effectiveCursor),
     [draft, effectiveCursor],
   );
   const mentionOptions = useMemo(

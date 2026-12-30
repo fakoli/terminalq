@@ -1,5 +1,7 @@
 import { ChevronIcon, EvidenceIcon, ReplyIcon } from "./Icons";
-import { Fragment, useEffect, useRef, useState } from "react";
+import { messageProse } from "../nightwire/mentions";
+import { MessageBody } from "./MessageBody";
+import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, KeyboardEventHandler } from "react";
 
 import { BotAvatar, type BotCharacterId } from "./BotAvatar";
@@ -121,7 +123,6 @@ interface ThreadGroup {
 }
 
 const DESK_MENTION_RE = /\B@desk\b/i;
-const MENTION_SPLIT_RE = /(@[A-Za-z0-9_-]+)/g;
 
 const LIST_CONTAINER_STYLE: CSSProperties = {
   display: "flex",
@@ -298,7 +299,7 @@ function isDeskPrompt(contribution: ThreadContribution | undefined): boolean {
   if (!contribution || !isHumanMessageRow(contribution)) {
     return false;
   }
-  return DESK_MENTION_RE.test(contribution.body);
+  return DESK_MENTION_RE.test(messageProse(contribution.body));
 }
 
 function truncateExcerpt(text: string, maxLength = 96): string {
@@ -336,23 +337,6 @@ function formatReceiptCost(receipt: InspectorToolReceipt): string {
   const currency = receipt.cost.currency.trim();
   const numeric = `${sign}${whole}.${frac}`;
   return currency.length > 0 ? `${numeric} ${currency}` : numeric;
-}
-
-function renderFormattedText(text: string) {
-  const parts = text.split(MENTION_SPLIT_RE);
-  if (parts.length <= 1) {
-    return text;
-  }
-  return parts.map((part, index) => {
-    if (!part.startsWith("@")) {
-      return <Fragment key={index}>{part}</Fragment>;
-    }
-    return (
-      <span key={index} data-mention-token={part}>
-        {part}
-      </span>
-    );
-  });
 }
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -1082,18 +1066,7 @@ export function MessageThreadListView({
                 </button>
               ) : null}
             </div>
-            <p
-              style={{
-                margin: 0,
-                fontSize: "var(--nw-size-body)",
-                lineHeight: 1.5,
-                color: "var(--nw-copy)",
-                whiteSpace: "pre-wrap",
-                overflowWrap: "anywhere",
-              }}
-            >
-              {renderFormattedText(item.body)}
-            </p>
+            <MessageBody body={item.body} />
           </div>
         </article>
       );
@@ -1267,19 +1240,7 @@ export function MessageThreadListView({
             </p>
           ) : null}
 
-          <p
-            style={{
-              margin: 0,
-              fontFamily: "var(--nw-font-ui)",
-              fontSize: "var(--nw-size-body)",
-              lineHeight: 1.5,
-              color: "var(--nw-copy)",
-              whiteSpace: "pre-wrap",
-              overflowWrap: "anywhere",
-            }}
-          >
-            {renderFormattedText(item.body)}
-          </p>
+          <MessageBody body={item.body} />
 
           {renderInlineApprovalsAndDisclosures(item)}
           {renderInlineReceipts(item)}
