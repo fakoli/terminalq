@@ -107,4 +107,4 @@ Implement a small standard-library Rust policy module with inline tests. Expose 
 
 ## Integration acceptance
 
-Use separate browser contexts with a fresh private workspace. Verify local-only enrollment, invalid sign-in, sign-out, password rotation, account disable and re-enable, invitation scope and revocation, member posting, viewer denial, no owner data for a new member, restart and the unchanged launcher. Verify contracts, Rust, browser type checks, accessibility, keyboard, reflow and approved baselines. Keep human release sign-off pending.
+Use separate browser contexts with a fresh private workspace. Verify local-only enrollment, invalid sign-in, sign-out, password rotation, account disable and re-enable, invitation scope and revocation, member posting, viewer denial, no owner data for a new member, restart and the unchanged launcher. Verify contracts, Rust, browser type checks, accessibility, keyboard, reflow and approved baselines. Account acceptance is separate from [release qualification](../docs/qualification-signoff.md).

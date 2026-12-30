@@ -383,7 +383,7 @@ Keep a reviewable record of approved visual baselines and distinguish optional s
 
 **Verification:**
 
-- `npm --prefix apps/web test` (covers 1, 2)
+- `TERMINALQ_ENFORCE_RELEASE_SIGNOFF=1 npm --prefix apps/web test` (covers 1, 2)
 
 ### T515: Add explicit live-verification authorization and opt-in local smoke policy
 
