@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Check the standalone marketing site offline using only Python's standard library."""
+
+import re
+from html.parser import HTMLParser
+from pathlib import Path
+from xml.etree import ElementTree
+
+ROOT = Path(__file__).resolve().parents[1]
+SITE = ROOT / "website/public"
+WEB = ROOT / "apps/web"
+ORIGIN = "https://terminalq.ai/"
+SANDBOX = "https://test.terminalq.dev/"
+CONTACT = "https://sekoudoumbouya.com/contact/"
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(f"Website check failed: {message}")
+
+
+def local_path(url):
+    require(url.startswith("/") and not url.startswith("//"), f"unexpected resource {url}")
+    path = SITE / url.removeprefix("/")
+    if path == SITE:
+        path /= "index.html"
+    require(path.resolve().is_relative_to(SITE) and path.is_file(), f"missing resource {url}")
+    return path
+
+
+class Page(HTMLParser):
+    def __init__(self, path):
+        super().__init__()
+        self.ids = set()
+        self.links = []
+        self.canonical = None
+        self.headings = 0
+        self.feed(path.read_text(encoding="utf-8"))
+        self.close()
+        require(self.headings == 1, f"{path.name} needs one main heading")
+        for url in self.links:
+            if url.startswith("#"):
+                require(url[1:] in self.ids, f"broken link {url}")
+            elif url not in (SANDBOX, CONTACT):
+                local_path(url)
+
+    def handle_starttag(self, tag, attributes):
+        attrs = dict(attributes)
+        require(tag not in {"script", "iframe", "form", "input", "object", "embed"}, tag)
+        require(not any(key.startswith("on") for key in attrs), "unexpected script handler")
+        if "id" in attrs:
+            require(attrs["id"] not in self.ids, f"duplicate {attrs['id']}")
+            self.ids.add(attrs["id"])
+        if tag == "h1":
+            self.headings += 1
+        if tag == "a":
+            self.links.append(attrs["href"])
+        if tag == "img":
+            require({"width", "height", "alt"} <= attrs.keys(), "incomplete image description")
+        for key in ("src", "srcset"):
+            if key in attrs:
+                local_path(attrs[key])
+        if tag == "link":
+            if attrs["rel"] == "canonical":
+                self.canonical = attrs["href"]
+            else:
+                local_path(attrs["href"])
+
+
+for entry in SITE.rglob("*"):
+    require(not entry.is_symlink() and not entry.name.startswith("."), "unexpected hidden file or link")
+
+home = Page(SITE / "index.html")
+Page(SITE / "404.html")
+require(home.canonical == ORIGIN, "canonical homepage")
+require({SANDBOX, CONTACT, "#client-login", "#private-installation", "#example", "#how-it-works"}
+        <= set(home.links), "missing visitor destination")
+require(ElementTree.parse(SITE / "sitemap.xml").findtext(".//{*}loc") == ORIGIN, "sitemap")
+require(f"Sitemap: {ORIGIN}sitemap.xml" in (SITE / "robots.txt").read_text(), "sitemap discovery")
+for resource in re.findall(r'url\("([^"]+)"\)', (SITE / "paper.css").read_text()):
+    local_path(resource)
+
+# Keep evidence and type licenses identical to the sources approved with the app.
+for image, size in [("brief", "1440x900"), ("brief-mobile", "390x844")]:
+    source = WEB / f"e2e/night-wire-baselines/night-wire-{size}-chromium.png"
+    require((SITE / f"images/{image}.png").read_bytes() == source.read_bytes(), f"stale {image}")
+for portrait in (SITE / "images").glob("*.webp"):
+    require(portrait.read_bytes() == (WEB / "src/assets/avatars" / portrait.name).read_bytes(),
+            f"changed {portrait.name}")
+for font in [SITE / "fonts/OFL.txt", *(SITE / "fonts").glob("*.woff2")]:
+    require(font.read_bytes() == (WEB / "public/fonts" / font.name).read_bytes(), f"changed {font.name}")
+
+print("TerminalQ website passed offline page, link, screenshot and font checks.")

@@ -1,0 +1,255 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-30T14:49:58.469865Z",
+  "title": "TerminalQ website design system",
+  "extensions": {
+    "colorMeta": {
+      "ink": {
+        "role": "primary",
+        "displayName": "Ink",
+        "canonical": "#232620",
+        "tonalRamp": [
+          "oklch(15% 0.0044 129.0)",
+          "oklch(26% 0.0076 129.0)",
+          "oklch(38% 0.0112 129.0)",
+          "oklch(49% 0.0118 129.0)",
+          "oklch(61% 0.0102 129.0)",
+          "oklch(72% 0.0073 129.0)",
+          "oklch(84% 0.0042 129.0)",
+          "oklch(95% 0.0013 129.0)"
+        ]
+      },
+      "paper": {
+        "role": "neutral",
+        "displayName": "Paper",
+        "canonical": "#F8F5EC",
+        "tonalRamp": [
+          "oklch(15% 0.0046 91.5)",
+          "oklch(26% 0.0080 91.5)",
+          "oklch(38% 0.0117 91.5)",
+          "oklch(49% 0.0123 91.5)",
+          "oklch(61% 0.0107 91.5)",
+          "oklch(72% 0.0077 91.5)",
+          "oklch(84% 0.0044 91.5)",
+          "oklch(95% 0.0014 91.5)"
+        ]
+      },
+      "copy": {
+        "role": "neutral",
+        "displayName": "Copy",
+        "canonical": "#363D33",
+        "tonalRamp": [
+          "oklch(15% 0.0073 136.2)",
+          "oklch(26% 0.0126 136.2)",
+          "oklch(38% 0.0184 136.2)",
+          "oklch(49% 0.0194 136.2)",
+          "oklch(61% 0.0168 136.2)",
+          "oklch(72% 0.0121 136.2)",
+          "oklch(84% 0.0069 136.2)",
+          "oklch(95% 0.0022 136.2)"
+        ]
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "Muted",
+        "canonical": "#55584E",
+        "tonalRamp": [
+          "oklch(15% 0.0061 120.6)",
+          "oklch(26% 0.0106 120.6)",
+          "oklch(38% 0.0155 120.6)",
+          "oklch(49% 0.0163 120.6)",
+          "oklch(61% 0.0141 120.6)",
+          "oklch(72% 0.0101 120.6)",
+          "oklch(84% 0.0058 120.6)",
+          "oklch(95% 0.0018 120.6)"
+        ]
+      },
+      "accent": {
+        "role": "secondary",
+        "displayName": "Accent",
+        "canonical": "#98291E",
+        "tonalRamp": [
+          "oklch(15% 0.0558 29.6)",
+          "oklch(26% 0.0967 29.6)",
+          "oklch(38% 0.1413 29.6)",
+          "oklch(49% 0.1487 29.6)",
+          "oklch(61% 0.1289 29.6)",
+          "oklch(72% 0.0925 29.6)",
+          "oklch(84% 0.0529 29.6)",
+          "oklch(95% 0.0165 29.6)"
+        ]
+      },
+      "rule": {
+        "role": "neutral",
+        "displayName": "Rule",
+        "canonical": "#918D82",
+        "tonalRamp": [
+          "oklch(15% 0.0063 90.3)",
+          "oklch(26% 0.0109 90.3)",
+          "oklch(38% 0.0159 90.3)",
+          "oklch(49% 0.0167 90.3)",
+          "oklch(61% 0.0145 90.3)",
+          "oklch(72% 0.0104 90.3)",
+          "oklch(84% 0.0059 90.3)",
+          "oklch(95% 0.0019 90.3)"
+        ]
+      },
+      "selection": {
+        "role": "neutral",
+        "displayName": "Selection",
+        "canonical": "#F3D3BE",
+        "tonalRamp": [
+          "oklch(15% 0.0172 55.3)",
+          "oklch(26% 0.0297 55.3)",
+          "oklch(38% 0.0435 55.3)",
+          "oklch(49% 0.0458 55.3)",
+          "oklch(61% 0.0397 55.3)",
+          "oklch(72% 0.0285 55.3)",
+          "oklch(84% 0.0163 55.3)",
+          "oklch(95% 0.0051 55.3)"
+        ]
+      },
+      "reverse": {
+        "role": "neutral",
+        "displayName": "Reverse",
+        "canonical": "#FFFFFF",
+        "tonalRamp": [
+          "oklch(15% 0.0000 0.0)",
+          "oklch(26% 0.0000 0.0)",
+          "oklch(38% 0.0000 0.0)",
+          "oklch(49% 0.0000 0.0)",
+          "oklch(61% 0.0000 0.0)",
+          "oklch(72% 0.0000 0.0)",
+          "oklch(84% 0.0000 0.0)",
+          "oklch(95% 0.0000 0.0)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "masthead": {
+        "displayName": "Masthead",
+        "purpose": "Publication name"
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Front page lead"
+      },
+      "opinion": {
+        "displayName": "Opinion",
+        "purpose": "Specialist summaries"
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Section titles"
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Evidence and guide"
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Bylines and captions"
+      }
+    },
+    "shadows": [],
+    "motion": [
+      {
+        "name": "draw-rule",
+        "value": "600ms cubic-bezier(.77, 0, .175, 1)",
+        "purpose": "Reveal the rule and hatched excess once on entry"
+      },
+      {
+        "name": "arrow",
+        "value": "200ms cubic-bezier(.23, 1, .32, 1)",
+        "purpose": "Link hover and disclosure state"
+      },
+      {
+        "name": "press",
+        "value": "160ms cubic-bezier(.23, 1, .32, 1)",
+        "purpose": "Sandbox link press with motion enabled"
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "two-columns",
+        "value": "68rem"
+      },
+      {
+        "name": "single-column",
+        "value": "45rem"
+      },
+      {
+        "name": "mobile-capture",
+        "value": "42rem"
+      },
+      {
+        "name": "compact-nav",
+        "value": "25rem"
+      },
+      {
+        "name": "stacked-actions",
+        "value": "22.5rem"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Masthead",
+      "kind": "custom",
+      "refersTo": "masthead",
+      "description": "Name the publication.",
+      "html": "<h1>TerminalQ</h1>",
+      "css": "h1 { text-align:center; font:500 clamp(3rem,10vw,8.9375rem)/1.18 Spectral, Georgia, serif; letter-spacing:-.065em; margin:0; color:#232620; }"
+    },
+    {
+      "name": "Headline",
+      "kind": "custom",
+      "refersTo": "headline",
+      "description": "Introduce the split decision.",
+      "html": "<h2>One stock.<br>Five specialists.<br><em>A split decision.</em></h2>",
+      "css": "h2 { font:500 clamp(3rem,4.74vw,4.1875rem)/1.03 Spectral, Georgia, serif; letter-spacing:-.045em; color:#232620; margin:0; } em { color:#98291e; }"
+    },
+    {
+      "name": "Opinion",
+      "kind": "custom",
+      "refersTo": "opinion",
+      "description": "Summarize a specialist’s view.",
+      "html": "<p>Atlas would trim the position if Apple rallies before earnings.</p>",
+      "css": "p { max-width:23rem; color:#232620; font:500 clamp(1.375rem,1.92vw,1.6875rem)/1.3 Spectral, Georgia, serif; letter-spacing:-.025em; }"
+    },
+    {
+      "name": "Byline",
+      "kind": "custom",
+      "refersTo": "byline",
+      "description": "Attribute an objection.",
+      "html": "<p><strong>Vigil dissents</strong><br>Risk officer</p>",
+      "css": "p { color:#55584e; font:400 1rem/1.5 Lato, sans-serif; } strong { font-size:1.0625rem; color:#98291e; }"
+    },
+    {
+      "name": "Sandbox link",
+      "kind": "button",
+      "refersTo": "sandbox",
+      "description": "Open the invitation-only test service.",
+      "html": "<a href=\"https://test.terminalq.dev/\">Open sandbox <svg aria-hidden=\"true\" width=\"18\" height=\"18\" viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\"><path d=\"M3 10h14m-6-6 6 6-6 6\"/></svg></a>",
+      "css": "a { display:inline-flex; align-items:center; gap:1rem; background:#232620; color:#fff; padding:.7rem 1.35rem; text-decoration:none; font:700 1.0625rem/1.5 Lato,sans-serif; } a:hover,a:active { background:#98291e; } a:focus-visible { outline:3px solid #98291e; outline-offset:5px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Financial newspaper",
+    "overview": "An investor should be able to read a conclusion, see who disagrees and check a figure before following any link. One sample question ties the front page to the real Night Wire desk.\n\nThis system covers the public website. The [workspace design](../DESIGN.md) governs the app shown in the screen captures.",
+    "keyCharacteristics": [
+      "A centered masthead above a ruled edition line",
+      "Named AI specialists with a visible dissent",
+      "Sample figures accompanied by their context"
+    ],
+    "rules": [],
+    "dos": [
+      "Do keep the sample label beside the figures.",
+      "Do show the invitation requirement next to the sandbox link."
+    ],
+    "donts": [
+      "Don’t imply that a client account can sign in before that service is available.",
+      "Don’t put setup instructions or account forms on this page."
+    ]
+  }
+}
