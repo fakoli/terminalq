@@ -1625,6 +1625,7 @@ export interface RoomComposerControllerInput {
   readonly value?: string;
   readonly onValueChange?: (nextBody: string) => void;
   readonly activeBots?: readonly RoomComposerMentionMember[];
+  readonly replyBotId?: string;
   readonly parentContributionId?: string | null;
   readonly activeDisplayFilterPrincipalIds?: readonly string[];
   readonly disabled?: boolean;
@@ -1664,6 +1665,7 @@ export function useRoomComposerController({
   value,
   onValueChange,
   activeBots = [],
+  replyBotId,
   parentContributionId = null,
   activeDisplayFilterPrincipalIds = [],
   disabled = false,
@@ -1693,6 +1695,18 @@ export function useRoomComposerController({
       setSelectedBotIds([]);
     }
   }, [roomId, isControlled]);
+
+  // Reply is an explicit, editable choice of responder. The parent link alone
+  // only threads the message and the server still resolves who may respond.
+  const previousParent = useRef<string | null>(null);
+  useEffect(() => {
+    if (previousParent.current === parentContributionId) return;
+    previousParent.current = parentContributionId;
+    const target = parentContributionId && replyBotId;
+    setMode(target ? "explicit_selection" : "default_policy");
+    setSelectedBotIds(target ? [target] : []);
+    if (parentContributionId) textareaRef.current?.focus();
+  }, [parentContributionId, replyBotId]);
 
   const mentionHandles = extractComposerMentionHandles(draft);
   const deskConvened = mentionHandles.some((handle) => handle.toLowerCase() === "@desk");

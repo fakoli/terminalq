@@ -114,7 +114,7 @@ export function partitionCollapsedThreadContributions<
     const summaryTurn = summaryTurnId ? turnById.get(summaryTurnId) : undefined;
     const associatedTurn = summaryTurn ?? directTurn;
 
-    if (isSynthesisOrBriefItem(item, associatedTurn)) {
+    if (item.kind === "message" || isSynthesisOrBriefItem(item, associatedTurn)) {
       mainContributions.push(item);
       continue;
     }

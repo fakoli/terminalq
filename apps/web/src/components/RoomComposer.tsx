@@ -379,7 +379,9 @@ export function RoomComposerView({
     mode === "broadcast"
       ? `Broadcast (${broadcastResponders.length})`
       : mode === "explicit_selection"
-        ? `Selected (${selectedBotIds.length})`
+        ? parentContributionId && responderCount === 1
+          ? `Asking ${broadcastResponders[0]!.display_name}`
+          : `Selected (${selectedBotIds.length})`
         : responderCount > 0
           ? `Auto · ${responderCount} ${responderCount === 1 ? "bot" : "bots"}`
           : "Room policy";
@@ -433,16 +435,11 @@ export function RoomComposerView({
 
       {parentContributionId ? (
         <div
-          style={{
-            ...ROW_STYLE,
-            backgroundColor: "var(--nw-panel-bg)",
-            border: "1px solid var(--nw-hairline)",
-            padding: "6px 10px",
-            fontSize: "var(--nw-size-note)",
-          }}
+          className="tq-reply-context"
+          role="status"
           data-reply-context={parentContributionId}
         >
-          <span>
+          <span className="tq-reply-excerpt">
             {effectiveParentSummary?.restricted_by_history_boundary
               ? "Replying to earlier message (restricted by history boundary)"
               : effectiveParentSummary?.author
@@ -867,7 +864,12 @@ export function RoomComposer({
     (member) => member.kind === "bot" && member.status === "active",
   );
 
+  const replyBotId = parentSummary?.author?.kind === "bot" &&
+    !parentSummary.restricted_by_history_boundary
+    ? activeBots.find((bot) => bot.principal_id === parentSummary.author?.principal_id)?.principal_id
+    : undefined;
   const controller = useRoomComposerController({
+    replyBotId,
     roomId,
     policy,
     value,

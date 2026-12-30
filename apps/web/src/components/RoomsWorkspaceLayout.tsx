@@ -1594,6 +1594,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const [inspectedBotPrincipalId, setInspectedBotPrincipalId] = useState<string | null>(null);
   const [selectedMessage, setSelectedMessage] = useState<InspectorSelectedMessage | null>(null);
   const [replyParent, setReplyParent] = useState<ThreadContribution | null>(null);
+  const sentReplyId = useRef<string | null>(null);
   const [batchedLiveText, setBatchedLiveText] = useState<string>("");
   const [markingRead, setMarkingRead] = useState(false);
   const [readStateError, setReadStateError] = useState<string | null>(null);
@@ -1793,6 +1794,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     setInspectedBotPrincipalId(null);
     setSelectedMessage(null);
     setReplyParent(null);
+    sentReplyId.current = null;
     setHighlightedEvidenceId(null);
     setHighlightedContributionId(null);
     setHighlightedArtifactId(null);
@@ -1846,6 +1848,20 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     const currentIds = currentMain.map((entry) => entry.contribution_id);
 
     const el = wireScrollRef.current;
+
+    // A local reply can land far above the newest thread. Reveal that exact
+    // contribution once without moving keyboard focus out of the composer.
+    if (sentReplyId.current && el) {
+      const row = findElementByDataAttr(el, "data-contribution-id", sentReplyId.current);
+      if (row) {
+        knownVisibleIdsRef.current = new Set(currentIds);
+        programmaticScrollTargetRef.current = null;
+        row.scrollIntoView?.({ block: "nearest" });
+        sentReplyId.current = null;
+        setShowNewReplyPill(false);
+        return;
+      }
+    }
 
     if (knownVisibleIdsRef.current === null || knownIdsRoomIdRef.current !== props.activeRoomId) {
       knownVisibleIdsRef.current = new Set(currentIds);
@@ -2199,6 +2215,17 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     requestAnimationFrame(() => inspectorTriggerRef.current?.focus());
   };
 
+  const handleMessageSent = (result: ComposerMessageCreated) => {
+    const reply = result.contribution;
+    if (reply.parent_contribution_id) {
+      setReplyParent((current) =>
+        current?.contribution_id === reply.parent_contribution_id ? null : current);
+      sentReplyId.current = reply.contribution_id;
+      setSelectedPrincipalId(null);
+    }
+    props.onMessageSent?.(result);
+  };
+
   const handleClearReplyParent = () => {
     setReplyParent(null);
   };
@@ -2297,6 +2324,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       onJumpToLatestReply={handleJumpToLatestReply}
       onWireScroll={handleWireScroll}
       onReply={setReplyParent}
+      onMessageSent={handleMessageSent}
       onClearReplyParent={handleClearReplyParent}
       onMarkAllRead={handleMarkAllRead}
       onConsumeFocusedArtifactRequest={handleConsumeFocusedArtifactRequest}

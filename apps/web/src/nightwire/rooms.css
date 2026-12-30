@@ -1475,7 +1475,36 @@
 .tq-chat-row [data-mention-token] { color: var(--nw-accent); font-weight: 700; }
 .tq-chat-row--dissent { background: var(--nw-dissent-card-tint); padding-inline: 8px; }
 .tq-chat-row[data-highlighted="true"] { background: var(--nw-agent-selected-bg); }
-.tq-chat-reply-btn { margin-block: -5px; }
+.tq-chat-reply-btn {
+  width: auto;
+  margin-block: -5px;
+  gap: 5px;
+  padding-inline: 6px;
+  font: 600 var(--nw-size-label) var(--nw-font-ui);
+  color: var(--nw-accent);
+}
+@media (hover: hover) and (pointer: fine) {
+  .tq-chat-row:not(:hover, :focus-within) .tq-chat-reply-btn { opacity: 0; }
+}
+@media (max-width: 540px) {
+  .tq-chat-reply-btn span { display: none; }
+}
+.tq-reply-context {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-inline-start: 3px solid var(--nw-accent);
+  padding-inline-start: 10px;
+  color: var(--nw-ink);
+  font-size: var(--nw-size-note);
+}
+.tq-reply-excerpt {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.tq-reply-context button { flex-shrink: 0; }
 .tq-message-source {
   display: inline-flex;
   align-items: center;

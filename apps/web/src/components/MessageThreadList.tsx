@@ -436,7 +436,6 @@ export function MessageThreadListView({
     turnById,
     turnsByTriggerId,
     tuckedByTurnId,
-    tuckedContributionIds,
     mainContributions,
   } = partitionCollapsedThreadContributions(contributions, turns, historyVisibleFromSeq);
 
@@ -447,10 +446,12 @@ export function MessageThreadListView({
   // Level 1 = direct non-tucked replies sharing root/trigger in strict filing order.
   const roots: ThreadContribution[] = [];
   const repliesByRoot = new Map<string, ThreadContribution[]>();
+  const displayedRoot = new Map<string, string>();
 
   for (const item of mainContributions) {
     const linkedTurn = item.turn_id ? turnById.get(item.turn_id) : undefined;
     if (isSynthesisOrBriefItem(item, linkedTurn)) {
+      displayedRoot.set(item.contribution_id, item.contribution_id);
       roots.push(item);
       continue;
     }
@@ -463,16 +464,15 @@ export function MessageThreadListView({
       item.parent_contribution_id ??
       null;
 
-    const isReplyUnderVisibleRoot =
-      candidateRootId !== null &&
-      candidateRootId !== item.contribution_id &&
-      visibleById.has(candidateRootId) &&
-      !tuckedContributionIds.has(candidateRootId);
-
-    if (isReplyUnderVisibleRoot) {
-      const list = repliesByRoot.get(candidateRootId) ?? [];
+    // Replies can target a reply or a brief. Only attach to a rendered group,
+    // even when a history boundary hides the original root.
+    const rootId = (item.parent_contribution_id && displayedRoot.get(item.parent_contribution_id)) ||
+      (candidateRootId && displayedRoot.get(candidateRootId));
+    displayedRoot.set(item.contribution_id, rootId || item.contribution_id);
+    if (rootId) {
+      const list = repliesByRoot.get(rootId) ?? [];
       list.push(item);
-      repliesByRoot.set(candidateRootId, list);
+      repliesByRoot.set(rootId, list);
     } else {
       roots.push(item);
     }
@@ -593,7 +593,8 @@ export function MessageThreadListView({
 
     const parentAuthor = visibleParent.author.display_name;
     const excerpt = truncateExcerpt(
-      summary?.excerpt ?? (visibleParent.title || visibleParent.body),
+      summary?.excerpt ?? (isGenericAutoTitle(visibleParent.title, parentAuthor)
+        ? visibleParent.body : visibleParent.title || visibleParent.body),
     );
 
     return (
@@ -1075,10 +1076,9 @@ export function MessageThreadListView({
                   type="button"
                   className="tq-icon-btn tq-chat-reply-btn"
                   aria-label={`Reply to ${item.author.display_name}`}
-                  title="Reply"
                   onClick={() => onReply(item)}
                 >
-                  <ReplyIcon />
+                  <ReplyIcon /><span aria-hidden="true">Reply</span>
                 </button>
               ) : null}
             </div>
@@ -1234,10 +1234,9 @@ export function MessageThreadListView({
                 type="button"
                 className="tq-icon-btn tq-chat-reply-btn"
                   aria-label={`Reply to ${item.author.display_name}`}
-                  title="Reply"
                   onClick={() => onReply(item)}
                 >
-                  <ReplyIcon />
+                  <ReplyIcon /><span aria-hidden="true">Reply</span>
                 </button>
             ) : null}
           </div>

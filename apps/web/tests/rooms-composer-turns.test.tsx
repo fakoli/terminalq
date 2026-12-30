@@ -526,6 +526,41 @@ describe("useAddressingPreview hook", () => {
 });
 
 describe("RoomComposer", () => {
+  it("focuses the draft and asks the author of a bot reply without changing the text", async () => {
+    const transport = createMockTransport();
+    render(<RoomComposer
+      roomId={ROOM_ID}
+      roomTitle="Research"
+      policy={BASE_POLICY}
+      members={MEMBERS}
+      parentContributionId="ctb_quill_1"
+      parentSummary={{
+        contribution_id: "ctb_quill_1",
+        root_contribution_id: "ctb_root",
+        restricted_by_history_boundary: false,
+        author: PARTICIPANTS_BY_ID.prn_quill_bot!,
+      }}
+      transport={transport}
+    />);
+    const textarea = screen.getByLabelText("Draft message");
+    expect(document.activeElement).toBe(textarea);
+    const body = "What changed?";
+    fireEvent.change(textarea, { target: { value: body } });
+    const send = screen.getByRole("button", { name: "Send" });
+    await waitFor(() => expect(send).not.toHaveProperty("disabled", true));
+    fireEvent.click(send);
+    const target = expect.objectContaining({
+      body,
+      parent_contribution_id: "ctb_quill_1",
+      addressing: expect.objectContaining({
+        mode: "explicit_selection",
+        selected_principal_ids: ["prn_quill_bot"],
+      }),
+    });
+    await waitFor(() => expect(vi.mocked(transport.createMessage).mock.calls[0]?.[1]).toEqual(target));
+    expect(vi.mocked(transport.previewMessage).mock.calls[0]?.[1]).toEqual(target);
+  });
+
   it("shows room visibility beside Send, previews audience and responders separately, and populates scenario starters without sending", async () => {
     const transport = createMockTransport();
     const onMessageSent = vi.fn();
