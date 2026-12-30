@@ -167,6 +167,11 @@ setting requires live opt-in and the exact configured loopback endpoint.
 It is ignored in synthetic mode. Restart the live process after rotating
 the key. No paid provider or external fallback is enabled.
 
+When the router grants a specific model alias, set `model_id` under `[live]`
+in the workspace’s `live/config.toml` before the first live start. For example,
+use `model_id = "llm.primary"` for a grant restricted to that alias. A healthy
+router can reject chat requests for the default `local-configured` model.
+
 ### Workspace accounts
 
 For a separate preview with real sign-in and synthetic research data, run
@@ -201,7 +206,9 @@ omits `accounts.sqlite3` and `accounts.enabled`. Startup stops if one is missing
 
 ### Rooms and charts
 
-Select a room title to see every message available to you. Expand the owner
+New rooms appear in other open owner windows without changing the current
+room or draft. Other people see only rooms they have joined. Select a room
+title to see every message available to you. Expand the owner
 to find the room’s bots. A name filter only changes what you see. To answer
 someone, hover over a post or focus it with the keyboard and choose **Reply**.
 On touch screens the action stays visible. Use **Format message** to apply
@@ -220,6 +227,15 @@ It does not publish a chart to the room, send holdings or create evidence.
 The data may be delayed. Check [provider rights](https://help.yahoo.com/kb/SLN2352.html)
 before commercial use or redistribution. The Apache license covers original
 code, and separate terms apply to market data.
+
+For a room discussion, open a bot’s **Tools & skills** and select **Price
+history**, then **Save changes**. The bot also needs internet access and
+permission to reach `query1.finance.yahoo.com`. **Market quotes** is a
+separate choice. Ask the bot for a ticker and time period, for example
+`@atlas Compare the last three months of MSFT daily closes.` The bot makes
+its own request. Everyone with access to the reply can read the result.
+The history tool compares available closing prices, excludes dividends and
+reports gaps. The latest session can still be in progress.
 
 ## Design review provenance
 

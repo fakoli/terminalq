@@ -213,6 +213,8 @@ Use the standard radius for controls, selected rows and desktop dissent. Give th
 
 **Market chart.** In live mode offer the owner a private chart from the header. Explain the external request before it runs. Candles and the closing price line share the same sessions. Differentiate rising and falling prices by fill and color, show the selected session’s values as text and make the selection keyboard accessible. Display source, retrieval time and gaps. Use server-supplied prices and scales.
 
+**Price history.** Give bots separate choices for Market quotes and Price history. Show which site receives the ticker and period and who can see the answer. Keep personal chart selections private. Changing a chart must never invoke a bot or publish to a room.
+
 **Portfolio and versions.** Right-align tabular figures and keep the date, total, mandate, cap warning, target, counts and disclaimer. Activating a holding fills a draft. Highlight conflicts first. Keep all grouped source entries and the server count. Compare both versions side by side or per field on narrow screens. No strikethrough or client-side arithmetic.
 
 **Inspector.** Expand each bot to see its role and availability. Let the owner pause a responder in this room. Explain why the desk chief, coordinator or last available responder must stay on. Show a single close control when open, one reopen action when closed and icon-only tabs with accessible names and hints on hover and keyboard focus. Separate declared capability, effective permission, denial, processing destination and access limits. If the selected bot has no matching permission record, say so and keep the inspector focused on that bot. Preserve evidence, query, time, provenance, receipts, history boundaries and pins.

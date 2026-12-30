@@ -1,4 +1,4 @@
-//! Private, read-only chart preview. Never creates a room contribution or evidence.
+//! Daily prices for the private chart and separately authorized bot lookups.
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::extract::rejection::BytesRejection;
@@ -8,7 +8,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::bot_egress::BotEgressPolicy;
+use crate::bot_egress::{BotEgressPolicy, EgressDenial};
 use crate::bot_extensions_routes::{BotExtensionsRoutesState, require_session};
 use crate::bot_tools_live::{fetch_market_chart, market_chart_url};
 use crate::config::Mode;
@@ -96,9 +96,16 @@ struct SessionBar {
     volume: Option<u64>,
 }
 
+struct DailyPrices {
+    currency: String,
+    precision: usize,
+    sessions: Vec<SessionBar>,
+    note: String,
+}
+
 // The feed contains other instruments and metadata. Select just the daily
 // quote series, match its identity and never zip or shift unequal columns.
-fn parse_chart(request: &ChartRequest, body: &str, fetched: DateTime<Utc>) -> Option<Value> {
+fn daily_prices(request: &ChartRequest, body: &str, fetched: DateTime<Utc>) -> Option<DailyPrices> {
     serde_json::from_str::<StrictNoDuplicateKeys>(body).ok()?;
     let data: Value = serde_json::from_str(body).ok()?;
     let chart = &data["chart"];
@@ -183,6 +190,102 @@ fn parse_chart(request: &ChartRequest, body: &str, fetched: DateTime<Utc>) -> Op
             volume,
         });
     }
+    if sessions.is_empty() {
+        return None;
+    }
+    let mut note =
+        "Daily prices may be delayed. The latest session may still be trading.".to_owned();
+    match times.len() - sessions.len() {
+        0 => (),
+        1 => note.push_str(" One session with incomplete prices was omitted."),
+        count => note.push_str(&format!(
+            " {count} sessions with incomplete prices were omitted."
+        )),
+    }
+    Some(DailyPrices {
+        currency: currency.to_owned(),
+        precision,
+        sessions,
+        note,
+    })
+}
+
+// Do a new lookup under the bot's own website rules. This path never reads
+// the owner's chart, portfolio, browser state or private history endpoint.
+pub(crate) async fn bot_price_history(
+    arguments: &Value,
+    policy: &BotEgressPolicy,
+) -> Result<(String, String), EgressDenial> {
+    let invalid = || {
+        EgressDenial::new(
+            "invalid_chart_request",
+            "Choose a stock or ETF symbol and a period of 1mo, 3mo, 6mo or 1y.",
+        )
+    };
+    let mut request: ChartRequest =
+        serde_json::from_value(arguments.clone()).map_err(|_| invalid())?;
+    request.symbol.make_ascii_uppercase();
+    if !request.valid() {
+        return Err(invalid());
+    }
+    let url = market_chart_url(&request.symbol, &request.range);
+    let (source, response) = fetch_market_chart(&url, policy).await?;
+    let fetched = std::time::SystemTime::now().into();
+    let content = price_evidence(&request, &response, fetched).ok_or_else(|| {
+        EgressDenial::new(
+            "history_unavailable",
+            "Could not verify two or more daily prices for this ticker and period.",
+        )
+    })?;
+    Ok((source, content))
+}
+
+fn price_evidence(request: &ChartRequest, body: &str, fetched: DateTime<Utc>) -> Option<String> {
+    let DailyPrices {
+        currency,
+        precision,
+        sessions,
+        note,
+    } = daily_prices(request, body, fetched)?;
+    let [first, .., latest] = sessions.as_slice() else {
+        return None;
+    };
+    let dated = |bar: &SessionBar| format!("{} {:.precision$}", bar.date, bar.close);
+    let comparison = |base: &SessionBar| {
+        let change = (latest.close - base.close) / base.close * 100.0;
+        format!("{} to {} ({change:+.2}%)", dated(base), dated(latest))
+    };
+    let mut lines = vec![
+        format!(
+            "{} daily closes in {currency}, {} requested, {} observations. First to last available: {}.",
+            request.symbol,
+            request.range,
+            sessions.len(),
+            comparison(first)
+        ),
+        format!(
+            "Retrieved {}. Price changes exclude dividends. {note}",
+            fetched.to_rfc3339_opts(SecondsFormat::Secs, true)
+        ),
+    ];
+    // Use original slots so an omitted session never shifts the comparison.
+    for count in [5, 21] {
+        if let Some(base) = sessions.iter().find(|bar| bar.slot + count == latest.slot) {
+            lines.push(format!("{count} trading sessions: {}.", comparison(base)));
+        }
+    }
+    lines.extend(sessions.iter().map(dated));
+    Some(lines.join("\n"))
+}
+
+fn parse_chart(request: &ChartRequest, body: &str, fetched: DateTime<Utc>) -> Option<Value> {
+    let DailyPrices {
+        currency,
+        precision,
+        sessions,
+        note,
+    } = daily_prices(request, body, fetched)?;
+    let price = |value: f64| format!("{value:.precision$}");
     let first = sessions.first()?;
     let top = sessions.iter().fold(first.high, |a, s| a.max(s.high));
     let bottom = sessions.iter().fold(first.low, |a, s| a.min(s.low));
@@ -216,15 +319,6 @@ fn parse_chart(request: &ChartRequest, body: &str, fetched: DateTime<Utc>) -> Op
             "volume_height": (bar.volume.unwrap_or(0) as f64 / peak as f64 * 10000.0).round() as u32,
         })
     }).collect();
-    let mut note =
-        "Daily prices may be delayed. The latest session may still be trading.".to_owned();
-    match times.len() - bars.len() {
-        0 => (),
-        1 => note.push_str(" One session with incomplete prices was omitted."),
-        count => note.push_str(&format!(
-            " {count} sessions with incomplete prices were omitted."
-        )),
-    }
     Some(json!({
         "symbol": request.symbol, "range": request.range, "currency": currency,
         "source": "Yahoo Finance", "fetched_at": fetched.to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -258,15 +352,15 @@ mod tests {
             "indicators":{"quote":[{"open":[21,23.5],"close":[23.0000002,22],"high":[24,23.5],
                 "low":[20,21],"volume":[400,200]}], "adjclose":[{"adjclose":[19,18]}]}
         });
-        let project = |series: &Value| {
-            parse_chart(
-                &request,
-                &json!({"chart":{"result":[series],"error":null}}).to_string(),
-                now,
-            )
-        };
+        let body = |series: &Value| json!({"chart":{"result":[series],"error":null}}).to_string();
+        let project = |series: &Value| parse_chart(&request, &body(series), now);
         assert_eq!(project(&result).unwrap(), expected);
+        let summary = price_evidence(&request, &body(&result), now).unwrap();
+        assert!(summary.contains("2026-01-14 23.00 to 2026-01-15 22.00 (-4.35%)"));
+        assert!(summary.contains("Price changes exclude dividends."));
+        assert!(!summary.contains("19.00"));
         result["indicators"]["quote"][0]["close"][0] = Value::Null;
+        assert!(price_evidence(&request, &body(&result), now).is_none());
         let partial = project(&result).unwrap();
         assert_eq!(partial["bars"][0]["slot"], 1);
         assert!(partial["note"].as_str().unwrap().contains("omitted"));
@@ -280,5 +374,35 @@ mod tests {
         assert!(project(&result).is_none());
         result["timestamp"] = json!([1768487400]);
         assert!(project(&result).is_none());
+    }
+
+    #[test]
+    fn incomplete_daily_prices_never_shift_the_five_session_comparison() {
+        let request = ChartRequest {
+            symbol: "EXMP".into(),
+            range: "3mo".into(),
+        };
+        let mut series = json!({
+            "meta": {"symbol":"EXMP","currency":"USD","instrumentType":"ETF",
+                     "gmtoffset":0,"priceHint":2,"range":"3mo","dataGranularity":"1d"},
+            "timestamp":[86400,172800,259200,345600,432000,518400,604800],
+            "indicators":{"quote":[{"open":vec![4; 7],"high":vec![8; 7],"low":vec![1; 7],
+                "close":[1,4,5,null,5,5,6],"volume":vec![Value::Null; 7]}]}
+        });
+        let evidence = |series: &Value| {
+            price_evidence(
+                &request,
+                &json!({"chart":{"result":[series],"error":null}}).to_string(),
+                DateTime::from_timestamp(700000, 0).unwrap(),
+            )
+            .unwrap()
+        };
+        let prices = evidence(&series);
+        assert!(prices.contains("One session with incomplete prices was omitted"));
+        assert!(
+            prices.contains("5 trading sessions: 1970-01-03 4.00 to 1970-01-08 6.00 (+50.00%)")
+        );
+        series["indicators"]["quote"][0]["close"][1] = Value::Null;
+        assert!(!evidence(&series).contains("5 trading sessions"));
     }
 }

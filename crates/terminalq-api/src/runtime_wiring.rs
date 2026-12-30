@@ -1392,6 +1392,7 @@ impl ServerRuntimeExecutor {
                                 "web_search"
                                     | "web_fetch"
                                     | "market_quotes"
+                                    | "market_history"
                                     | "fred_macro"
                                     | "sec_edgar"
                             )

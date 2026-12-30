@@ -1,4 +1,4 @@
-//! Live read-only bot tools (`web_search`, `web_fetch`, `market_quotes`,
+//! Live read-only bot tools (`web_search`, `web_fetch`, `market_quotes`, `market_history`,
 //! `fred_macro`, `sec_edgar`, `deterministic_calculate`, plus equipped MCPs)
 //! and bounded local LLM tool-call planning for `Mode::Live`.
 //!
@@ -27,6 +27,7 @@ use crate::mcp_bridge::{McpServerConfig, call_mcp_tool, discover_mcp_tools};
 pub const LIVE_TOOL_WEB_SEARCH: &str = "web_search";
 pub const LIVE_TOOL_WEB_FETCH: &str = "web_fetch";
 pub const LIVE_TOOL_MARKET_QUOTES: &str = "market_quotes";
+pub const LIVE_TOOL_MARKET_HISTORY: &str = "market_history";
 pub const LIVE_TOOL_FRED_MACRO: &str = "fred_macro";
 pub const LIVE_TOOL_SEC_EDGAR: &str = "sec_edgar";
 pub const LIVE_TOOL_CALC: &str = "deterministic_calculate";
@@ -157,6 +158,11 @@ pub async fn plan_live_tool_calls(
     if has_internet && enabled_tools.contains(LIVE_TOOL_MARKET_QUOTES) {
         descriptors.push(
             r#"- market_quotes: Fetch live stock/ETF/index price quote from Yahoo Finance. Args: {"symbol": "AAPL"}"#.to_owned(),
+        );
+    }
+    if has_internet && enabled_tools.contains(LIVE_TOOL_MARKET_HISTORY) {
+        descriptors.push(
+            r#"- market_history: Use for stock or ETF trends, historical prices and performance over time. Fetch dated daily closes and price changes from Yahoo Finance. Use range 1mo, 3mo, 6mo or 1y. For a trend with no period specified use 3mo. Args: {"symbol":"AAPL","range":"3mo"}"#.to_owned(),
         );
     }
     if has_internet && enabled_tools.contains(LIVE_TOOL_FRED_MACRO) {
@@ -399,6 +405,28 @@ pub async fn execute_live_tool(
         LIVE_TOOL_WEB_FETCH => execute_web_fetch(&call.arguments, egress_policy, started).await,
         LIVE_TOOL_MARKET_QUOTES => {
             execute_market_quotes(&call.arguments, egress_policy, started).await
+        }
+        LIVE_TOOL_MARKET_HISTORY => {
+            match crate::market_history::bot_price_history(&call.arguments, egress_policy).await {
+                Ok((source_locator, content)) => LiveToolExecutionOutcome {
+                    tool_id: tool.to_owned(),
+                    ok: true,
+                    status_code: "ok".to_owned(),
+                    source_name: "Yahoo Finance".to_owned(),
+                    source_locator,
+                    summary: content.lines().next().unwrap_or_default().to_owned(),
+                    content,
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                },
+                Err(denial) => failed_outcome(
+                    tool,
+                    denial.code,
+                    "Yahoo Finance",
+                    "https://query1.finance.yahoo.com",
+                    denial.message,
+                    started,
+                ),
+            }
         }
         LIVE_TOOL_FRED_MACRO => execute_fred_macro(&call.arguments, egress_policy, started).await,
         LIVE_TOOL_SEC_EDGAR => execute_sec_edgar(&call.arguments, egress_policy, started).await,
@@ -1434,6 +1462,37 @@ fn floor_char_boundary(s: &str, idx: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn price_history_requires_a_separate_grant_internet_and_a_permitted_site() {
+        let mut call = PlannedLiveToolCall {
+            tool: LIVE_TOOL_MARKET_HISTORY.to_owned(),
+            arguments: json!({"symbol": "exmp", "range": "3mo"}),
+        };
+        let mut tools = BTreeSet::from([LIVE_TOOL_MARKET_QUOTES.to_owned()]);
+        let offline = BotEgressPolicy::local_only();
+        let restricted = BotEgressPolicy::allowlist(["example.org"]);
+        let result = execute_live_tool(&call, &tools, &offline, &[]).await;
+        assert_eq!(result.status_code, "tool_not_equipped");
+        tools.insert(call.tool.clone());
+        for (policy, reason) in [
+            (&offline, "internet_disabled"),
+            (&restricted, "domain_not_allowlisted"),
+        ] {
+            let result = execute_live_tool(&call, &tools, policy, &[]).await;
+            assert!(!result.ok);
+            assert_eq!(result.status_code, reason);
+        }
+        for args in [
+            json!({"symbol":"EXMP", "range":"5y"}),
+            json!({"symbol":"BAD TICKER", "range":"1mo"}),
+            json!({"symbol":"EXMP", "range":"1mo", "room":"desk"}),
+        ] {
+            call.arguments = args;
+            let result = execute_live_tool(&call, &tools, &offline, &[]).await;
+            assert_eq!(result.status_code, "invalid_chart_request");
+        }
+    }
 
     #[test]
     fn daily_change_uses_the_previous_trading_session_not_the_start_of_the_chart() {

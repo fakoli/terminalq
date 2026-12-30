@@ -20,8 +20,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePo
 
 use crate::bot_egress::{BotEgressPolicy, EgressMode, normalize_domain_list};
 use crate::bot_tools_live::{
-    LIVE_TOOL_CALC, LIVE_TOOL_FRED_MACRO, LIVE_TOOL_MARKET_QUOTES, LIVE_TOOL_SEC_EDGAR,
-    LIVE_TOOL_WEB_FETCH, LIVE_TOOL_WEB_SEARCH,
+    LIVE_TOOL_CALC, LIVE_TOOL_FRED_MACRO, LIVE_TOOL_MARKET_HISTORY, LIVE_TOOL_MARKET_QUOTES,
+    LIVE_TOOL_SEC_EDGAR, LIVE_TOOL_WEB_FETCH, LIVE_TOOL_WEB_SEARCH,
 };
 use crate::mcp_bridge::{MAX_MCP_TIMEOUT_MS, MIN_MCP_TIMEOUT_MS, McpServerConfig, McpTransport};
 
@@ -352,6 +352,14 @@ pub fn builtin_tool_descriptors() -> Vec<CatalogToolDescriptor> {
             name: "Market quotes".to_owned(),
             category: "finance".to_owned(),
             summary: "Look up stock, ETF and index prices on Yahoo Finance. Quotes may be delayed.".to_owned(),
+            requires_internet: true,
+            builtin: true,
+        },
+        CatalogToolDescriptor {
+            id: LIVE_TOOL_MARKET_HISTORY.to_owned(),
+            name: "Price history".to_owned(),
+            category: "finance".to_owned(),
+            summary: "Compare daily stock or ETF closes over one month to one year. Yahoo Finance receives the ticker and period. Anyone in the room can see the answer.".to_owned(),
             requires_internet: true,
             builtin: true,
         },
