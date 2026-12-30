@@ -67,9 +67,19 @@ runs use just the last command. Workspaces without accounts keep the launcher.
 
 Accounts are local to the chosen home and mode. No public signup, external
 identity provider or live data service is required. Keep the owner password
-safe. There is no owner reset flow. With the app stopped, protect and back up
-the private mode directory as a unit. The application store backup alone
-omits `accounts.sqlite3` and `accounts.enabled`. Startup stops if one is missing.
+safe. There is no owner reset flow.
+
+With the app stopped, back up the private mode directory and the matching
+enrollment record in the workspace home, either `synthetic.accounts-required`
+or `live.accounts-required`. A store backup alone omits the enrollment
+record, `accounts.sqlite3` and `accounts.enabled`. Keep them private.
+
+Setup records enrollment outside the mode directory. For an older installation,
+the first setup or start with both account files present adds this record.
+Setup and startup prepare both mode directories, so they check both for
+missing account files first. Portfolio import checks only live mode. If a
+check fails, restore the directory for the named mode and its enrollment
+record together. An empty home has no record of prior enrollment.
 
 ### Rooms and charts
 

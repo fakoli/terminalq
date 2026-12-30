@@ -24,14 +24,20 @@ CREATE TABLE accounts (
         AND username GLOB '[a-z]*'
         AND username NOT GLOB '*[^a-z0-9_-]*'
     ),
+    -- SQLite trim() defaults to ASCII space. Match the Unicode White_Space
+    -- set used by Rust str::trim on both inserts and updates.
     CONSTRAINT accounts_display_name_format CHECK (
         length(display_name) BETWEEN 1 AND 80
-        AND display_name = trim(display_name)
-        AND trim(display_name, char(9) || char(10) || char(13) || ' ') = display_name
+        AND display_name = trim(display_name, char(
+            9, 10, 11, 12, 13, 32, 133, 160, 5760, 8192, 8193, 8194, 8195,
+            8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288
+        ))
     ),
     CONSTRAINT accounts_password_phc_nonempty CHECK (
-        length(password_phc) > 0
-        AND trim(password_phc, char(9) || char(10) || char(13) || ' ') <> ''
+        trim(password_phc, char(
+            9, 10, 11, 12, 13, 32, 133, 160, 5760, 8192, 8193, 8194, 8195,
+            8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288
+        )) <> ''
     ),
     CONSTRAINT accounts_text_no_nul CHECK (
         instr(principal_id, char(0)) = 0

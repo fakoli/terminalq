@@ -855,8 +855,8 @@ fn prepare_live_root_only(config: &AppConfig) -> io::Result<()> {
     // Fail closed BEFORE any filesystem mutation if home, live_root, or
     // synthetic_root is a symlink (including a dangling symlink) or non-dir.
     setup::reject_unsafe_dir(&config.home)?;
-    setup::reject_unsafe_dir(&config.live_root)?;
     setup::reject_unsafe_dir(&config.synthetic_root)?;
+    setup::account_path(config)?;
 
     setup::create_private_dir(&config.home)?;
     setup::tighten_dir_permissions(&config.home)?;
