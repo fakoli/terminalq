@@ -1,20 +1,21 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef } from "react";
 import type { AccessRequestList, PendingRequest } from "../api/accountAccess";
 
-export type Review = { request: PendingRequest; enabled: boolean };
+export type Review = { request: PendingRequest; enabled: boolean; declining: boolean };
 
-export function AccessRequests({ queue, review, busy }: {
+export function AccessRequests({ titleId, queue, review, busy }: {
+  titleId: string;
   queue: AccessRequestList;
   review: (selection: Review) => void;
   busy: boolean;
 }) {
   if (!queue.requests.length) return queue.enabled ? <p className="request-empty">No pending access requests.</p> : null;
-  return <details className="request-queue">
+  return <details className="request-queue" id={titleId + "-requests"}>
     <summary>Access requests ({queue.requests.length})</summary>
     {queue.requests.map((request) => <div key={request.request_id} className="account-row">
       <div><strong><bdi>{request.display_name}</bdi></strong><small>{request.email}</small></div>
       <button className="account-action" type="button" disabled={busy} aria-label={"Review request from " + request.display_name}
-        onClick={() => review({ request, enabled: queue.enabled })}>Review</button>
+        id={titleId + "-" + request.request_id} onClick={() => review({ request, enabled: queue.enabled, declining: false })}>Review</button>
     </div>)}
   </details>;
 }
@@ -35,48 +36,36 @@ export function MemberFields({ request, hint }: { request?: PendingRequest; hint
   </>;
 }
 
-interface RequestReviewProps {
+export function RequestReview({ selection, busy, approve, decline, beginDecline, cancel, titleId }: {
   selection: Review;
-  hint: string;
+  titleId: string;
   busy: boolean;
   approve: (username: string, displayName: string) => void;
+  beginDecline: () => void;
   decline: () => void;
   cancel: () => void;
-}
-
-function useRequestReview() {
-  const [declining, setDeclining] = useState(false);
-  const summary = useRef<HTMLElement>(null);
-  useLayoutEffect(() => { summary.current?.focus(); }, [declining]);
-  const summaryRef = (node: HTMLElement | null) => { summary.current = node; };
-  return { summaryRef, declining, setDeclining };
-}
-
-export function RequestReview(props: RequestReviewProps) {
-  const { summaryRef, declining, setDeclining } = useRequestReview();
-  return <ReviewForm {...props} declining={declining} setDeclining={setDeclining} summary={summaryRef} />;
-}
-
-function ReviewForm({ selection, busy, approve, decline, cancel, hint, summary, declining, setDeclining }: RequestReviewProps & {
-  summary: (node: HTMLElement | null) => void;
-  declining: boolean;
-  setDeclining: (value: boolean) => void;
 }) {
-  const { request, enabled } = selection;
+  const { request, enabled, declining } = selection;
+  const confirming = useRef(false);
+  useLayoutEffect(() => {
+    const backToReview = confirming.current && !declining;
+    document.getElementById(titleId + (backToReview ? "-decline" : "-request"))?.focus();
+    confirming.current = declining;
+  }, [declining, titleId]);
   return <form className="account-form request-review" method="post" onSubmit={(event) => {
     event.preventDefault();
     if (declining || !enabled || busy) return;
     const fields = new FormData(event.currentTarget);
     approve(String(fields.get("username")), String(fields.get("display_name")));
   }}>
-    <div tabIndex={-1} ref={summary}>
+    <div tabIndex={-1} id={titleId + "-request"}>
       <strong><bdi>{request.display_name}</bdi></strong>
       <div>{request.email}</div>
       <small>Requested {new Date(request.created_at).toLocaleDateString(undefined, { dateStyle: "medium" })}</small>
       <blockquote dir="auto">{request.reason}</blockquote>
     </div>
     {enabled && <fieldset className="request-fields" hidden={declining} disabled={declining || busy}>
-      <MemberFields request={request} hint={hint} />
+      <MemberFields request={request} hint={titleId + "-username"} />
       <p>We’ll email a setup code to the address above. Invite this person to rooms separately.</p>
     </fieldset>}
     {declining ? <p>This deletes the request without sending an email.</p> :
@@ -85,10 +74,9 @@ function ReviewForm({ selection, busy, approve, decline, cancel, hint, summary, 
       {!declining && enabled && <button className="account-primary" disabled={busy}>Approve and invite</button>}
       {declining ? <button key="confirm" type="button" className="account-primary"
         disabled={busy} onClick={decline}>Decline request</button> :
-        <button key="decline" className="account-action" type="button" disabled={busy}
-          onClick={() => setDeclining(true)}>Decline</button>}
-      <button className="account-action" type="button" disabled={busy}
-        onClick={() => declining ? setDeclining(false) : cancel()}>Cancel</button>
+        <button key="decline" id={titleId + "-decline"} className="account-action" type="button"
+          disabled={busy} onClick={beginDecline}>Decline</button>}
+      <button className="account-action" type="button" disabled={busy} onClick={cancel}>Cancel</button>
     </div>
   </form>;
 }

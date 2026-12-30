@@ -119,7 +119,8 @@ try {
     if (visitor.url() !== website + "/request-access/") throw new Error("Visitor left the request form");
   };
   await ask("Taylor", "taylor@example.test", "I want to try research briefs.", 0);
-  await ask("Sam Lee", "sam@example.test", "Compare earnings forecasts with the filing.", 1);
+  const reason = "Compare earnings forecasts with the filing.\nCheck last quarter’s assumptions.";
+  await ask("Sam Lee", "sam@example.test", reason, 1);
   await check(visitor, "request-confirmed");
   await ask("Different person", "SAM@example.test", "A repeated request.", 0);
   await visitor.context().close();
@@ -127,13 +128,35 @@ try {
   // Keep People open across submissions. No page reload or manual refresh.
   await dialog(owner).getByText("Access requests (2)", { exact: true }).click({ timeout: 20000 });
   await check(owner, "request-queue");
+  let decisions = 0;
+  owner.on("request", request => {
+    if (request.method() === "POST" && request.url().startsWith(origin + "/api/v1/accounts/requests/")) decisions++;
+  });
+  stage = "Exit review and return to its open request";
+  const queue = dialog(owner).locator(".request-queue");
+  for (const dismiss of ["Escape", "Back", "Cancel"]) {
+    await click(owner, "Review request from Taylor");
+    await expect(inputField(owner, "username")).toBeVisible();
+    if (dismiss === "Escape") await owner.keyboard.press("Escape");
+    else await click(owner, dismiss);
+    await expect(button(owner, "Review request from Taylor")).toBeFocused();
+    await expect(queue).toHaveJSProperty("open", true);
+    if (decisions !== 0) throw new Error("Leaving review changed the queue");
+  }
   await click(owner, "Review request from Taylor");
   stage = "Cancel decline without losing account edits";
   await fill(owner, "username", "taylor-sample");
-  await click(owner, "Decline");
-  await expect(button(owner, "Decline request")).toBeVisible();
-  await click(owner, "Cancel");
-  await expect(inputField(owner, "username")).toHaveValue("taylor-sample");
+  await fill(owner, "display_name", "Taylor Morgan");
+  for (const dismiss of ["Escape", "Back", "Cancel"]) {
+    await click(owner, "Decline");
+    await expect(button(owner, "Decline request")).toBeVisible();
+    if (dismiss === "Escape") await owner.keyboard.press("Escape");
+    else await click(owner, dismiss);
+    await expect(button(owner, "Decline")).toBeFocused();
+    await expect(inputField(owner, "username")).toHaveValue("taylor-sample");
+    await expect(inputField(owner, "display_name")).toHaveValue("Taylor Morgan");
+    if (decisions !== 0) throw new Error("Canceling changed the queue");
+  }
   stage = "Open decline confirmation";
   await click(owner, "Decline");
   await expect(dialog(owner)).toContainText("without sending an email");
@@ -143,10 +166,15 @@ try {
   await click(owner, "Decline request");
   stage = "Only one request remains";
   await expect(dialog(owner)).toContainText("Request declined.");
-  await dialog(owner).getByText("Access requests (1)", { exact: true }).click();
+  if (decisions !== 1) throw new Error("Expected one explicit decline");
+  await queue.getByText("Access requests (1)", { exact: true }).waitFor();
+  await expect(queue.locator("summary")).toBeFocused();
+  await expect(queue).toHaveJSProperty("open", true);
   stage = "Review the unchanged request";
   await click(owner, "Review request from Sam Lee");
-  await expect(dialog(owner)).toContainText("Compare earnings forecasts with the filing.");
+  const submittedReason = dialog(owner).locator("blockquote");
+  await expect(submittedReason).toHaveJSProperty("textContent", reason);
+  await expect(submittedReason).toHaveCSS("white-space", "pre-wrap");
   await expect(dialog(owner)).not.toContainText("A repeated request.");
   await check(owner, "request-review");
   stage = "Approve once and invite without room access";
@@ -154,10 +182,14 @@ try {
   await fill(owner, "username", "alex");
   await click(owner, "Approve and invite");
   await expect(dialog(owner).getByRole("alert")).toContainText("different username");
+  await expect(dialog(owner).getByRole("alert")).toBeFocused();
+  await expect(submittedReason).toHaveJSProperty("textContent", reason);
+  await expect(inputField(owner, "username")).toHaveValue("alex");
   await fill(owner, "username", "sam");
   await click(owner, "Approve and invite");
   await expect(dialog(owner)).toContainText("Account created. Setup email requested.");
   await expect(dialog(owner)).toContainText("No pending access requests.");
+  await expect(button(owner, "People")).toBeFocused();
   const memberSetup = await code("sam", "Set up");
   console.log("Public form, duplicate suppression, owner review, decline and account-only approval passed.");
   stage = "Owner invites another account manually";

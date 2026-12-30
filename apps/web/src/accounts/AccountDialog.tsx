@@ -41,6 +41,9 @@ function useAccountPanel(owner: boolean, { initialRoom, access }: AccountDialogP
   const [action, setAction] = useState<Action>();
   const admin = useAccountAdmin(owner && !action && view !== "My account", initialRoom, view === "Room access");
   const titleId = useId();
+  const [selection, selectRequest] = useState<Review>();
+  useReviewReturn(titleId, selection, !action && view === "People",
+    !!((admin.accounts && admin.queue) || admin.error || admin.queueError));
   const focusedControl = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     const previous = focusedControl.current;
@@ -56,14 +59,40 @@ function useAccountPanel(owner: boolean, { initialRoom, access }: AccountDialogP
   function trackFocus(control: HTMLElement) {
     focusedControl.current = !action && view === "Room access" ? control : null;
   }
-  return { view, setView, action, setAction, admin, titleId, trackFocus };
+  return { view, setView, action, setAction, admin, titleId, trackFocus, selection, selectRequest };
+}
+
+function useReviewReturn(titleId: string, selection: Review | undefined, people: boolean, ready: boolean) {
+  const pending = useRef<{ id: string; waiting: boolean } | null>(null);
+  useLayoutEffect(() => {
+    if (selection) {
+      pending.current = { id: selection.request.request_id, waiting: false };
+      return;
+    }
+    const target = pending.current;
+    if (!target) return;
+    pending.current = null;
+    if (!people) return;
+    // Keep focus in the dialog as the private list reloads. Once the owner
+    // moves on, a late response or a later poll must not take it back.
+    const tab = document.getElementById(titleId + "-people");
+    if (!target.waiting) tab?.focus();
+    if (!tab || document.activeElement !== tab) return;
+    if (!ready) {
+      pending.current = { ...target, waiting: true };
+      return;
+    }
+    const queue = document.getElementById(titleId + "-requests");
+    if (!(queue instanceof HTMLDetailsElement)) return;
+    queue.open = true;
+    (document.getElementById(titleId + "-" + target.id) ?? queue.querySelector("summary"))?.focus();
+  }, [titleId, selection, people, ready]);
 }
 
 export function AccountDialog(props: AccountDialogProps) {
   const { principal, changePassword } = props;
   const owner = principal.role === "owner";
-  const { view, setView, action, setAction, admin, titleId, trackFocus } = useAccountPanel(owner, props);
-  const [selection, selectRequest] = useState<Review>();
+  const { view, setView, action, setAction, admin, titleId, trackFocus, selection, selectRequest } = useAccountPanel(owner, props);
   const [person, setPerson] = useState<Person>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -88,7 +117,7 @@ export function AccountDialog(props: AccountDialogProps) {
         show();
         const setup = action === "Review request" || action === "Add member";
         const result = setup && delivery === "failed"
-          ? "Couldn’t send the email. Choose Resend setup email beside the member."
+          ? "We couldn’t confirm delivery. Ask the member to check their inbox before you use Resend setup email."
           : admin.mailNotice(delivery, setup ? "Setup email" : "Email");
         const status = [message, result].filter(Boolean).join(" ");
         if (delivery === "accepted") setNotice(status);
@@ -142,6 +171,11 @@ export function AccountDialog(props: AccountDialogProps) {
     trackFocus={trackFocus} error={error} busy={busy} notice={notice} run={run} />;
 }
 
+function focusReviewError(alert: HTMLParagraphElement | null) {
+  // Submitting temporarily disables the form and can leave focus on the page.
+  if (document.activeElement === document.body) alert?.focus();
+}
+
 function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, admin, view, setView, person, action,
   show, submit, trackFocus, error, busy, notice, run, selection, review }: AccountDialogProps & {
     owner: boolean;
@@ -192,7 +226,12 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
 
   const people = new Map(admin.accounts?.map((item) => [item.principal_id, item]));
   const tabs: View[] = ["People", "Room access", "My account"];
-  const cancel = () => { if (!busy) action ? show() : close(); };
+  function cancel() {
+    if (busy) return;
+    if (selection?.declining) return review({ ...selection, declining: false });
+    if (action) show();
+    else close();
+  }
   return (
     <ModalFrame titleId={titleId} onDismiss={cancel}>
       <div className="tq-modal account-dialog">
@@ -203,16 +242,19 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
           </button>
         </header>
         {owner && !action && <nav aria-label="Workspace settings">
-          {tabs.map((tab) => <button key={tab} disabled={busy} aria-current={tab === view ? "page" : undefined}
+          {tabs.map((tab) => <button key={tab} id={tab === "People" ? titleId + "-people" : undefined}
+            disabled={busy} aria-current={tab === view ? "page" : undefined}
             onClick={() => { show(); setView(tab); }}>{tab}</button>)}
         </nav>}
         <div className="account-body" key={action ?? view}
           onFocusCapture={(event) => trackFocus(event.target)}>
           {notice && <p className="account-success" role="status">{notice}</p>}
-          {(error || admin.error) && <p className="account-error" role="alert">{error || admin.error}</p>}
+          {(error || admin.error) && <p className="account-error" role="alert"
+            tabIndex={selection ? -1 : undefined} ref={selection ? focusReviewError : undefined}>{error || admin.error}</p>}
           {!action && !owner && inbox}
           {action === "Review request" && selection ? (
-            <RequestReview hint={titleId + "-username"} selection={selection} busy={busy} cancel={cancel}
+            <RequestReview titleId={titleId} selection={selection} busy={busy} cancel={cancel}
+              beginDecline={() => review({ ...selection, declining: true })}
               approve={(username, displayName) => run(() =>
                 admin.approveRequest(selection.request.request_id, username, displayName), "Account created.")}
               decline={() => run(() => admin.declineRequest(selection.request.request_id), "Request declined. No email sent.")} />
@@ -243,7 +285,7 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
             !admin.error && !notice && <p role="status">Loading {view.toLowerCase()}…</p>
           ) : view === "People" ? <>
             {admin.queueError && <p role="alert" className="account-error">{admin.queueError}</p>}
-            {admin.queue && <AccessRequests queue={admin.queue} review={review} busy={busy} />}
+            {admin.queue && <AccessRequests titleId={titleId} queue={admin.queue} review={review} busy={busy} />}
             <div className="account-row">
               <p>New members start without room access.</p>
               <button className="account-primary" disabled={busy} onClick={() => show("Add member")}>Add member</button>

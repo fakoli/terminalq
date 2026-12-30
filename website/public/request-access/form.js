@@ -12,7 +12,7 @@ form.addEventListener("submit", async (event) => {
   const inquiry = {
     display_name: fields.get("display_name").trim(),
     email: fields.get("email").trim(),
-    reason: fields.get("reason").trim(),
+    reason: fields.get("reason").replace(/\r\n?/g, "\n").trim(),
   };
   for (const [name, value] of Object.entries(inquiry)) {
     if (!value) {

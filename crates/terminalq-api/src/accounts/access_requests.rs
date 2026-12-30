@@ -244,7 +244,7 @@ impl Accounts {
             return Err(ProblemDetails::unauthorized(APPROVE));
         }
         let account = self
-            .insert_member(&mut tx, &username, name, hash, Some(&email))
+            .insert_member(&mut tx, &username, name, hash, Some(&email), APPROVE)
             .await?;
         tx.commit().await.map_err(|_| unavailable(APPROVE))?;
         drop(directory);

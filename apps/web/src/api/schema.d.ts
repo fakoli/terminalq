@@ -358,7 +358,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Accept a request for owner review from an explicitly configured website. No session, account, email or invitation is issued. Existing and duplicate addresses receive the same response. */
+        /** Request owner review from a configured website without creating an account, session or invitation. */
         post: operations["accessRequest"];
         delete?: never;
         options?: never;
@@ -6620,7 +6620,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Accept a request for owner review from an explicitly configured website. No session, account, email or invitation is issued. Existing and duplicate addresses receive the same response. */
+            /** @description Below both limits, new, pending and existing addresses receive the same receipt. Only a new address adds a request. No email is sent. */
             200: {
                 headers: {
                     "Cache-Control": components["headers"]["CacheControlNoStore"];
@@ -6634,6 +6634,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             500: components["responses"]["InternalError"];
+            /** @description Intake is unavailable. A full queue (100 pending requests) or a server-wide limit of 12 submissions per minute takes precedence over the receipt for every address, including pending and existing addresses. */
             503: components["responses"]["Unavailable"];
         };
     };

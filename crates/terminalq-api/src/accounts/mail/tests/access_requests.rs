@@ -117,6 +117,8 @@ async fn anonymous_form_has_one_opt_in_cross_origin_destination() {
         body.replace("Reader", "R\\u202eeader"),
         body.replace("Reader", "Reader\",\"room_id\":\"room"),
         body.replace("Reader", "Reader\",\"display_name\":\"Second"),
+        body.replace("Compare notes.", "First.\\r\\nSecond."),
+        body.replace("Compare notes.", "First.\\rSecond."),
         body.replace("Compare notes.", &"x".repeat(361)),
         body.replace("Reader", &"x".repeat(4096)),
         body.replace(ADDRESS, "not-an-email"),
@@ -176,6 +178,16 @@ async fn repeated_decisions_cannot_change_a_recipient_or_send_twice() {
     let pending = accounts.pending_requests().await.unwrap();
     assert_eq!(pending.len(), 1);
     let id = &pending[0].request_id;
+    let Err(conflict) = accounts
+        .approve_request(&auth, &owner, id, "alex", "Reader")
+        .await
+    else {
+        panic!("A duplicate username must keep the request pending");
+    };
+    assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(conflict.instance(), APPROVE);
+    assert!(accounts.pending_requests().await.unwrap()[0].request_id == *id);
+    assert!(inbox.try_recv().is_err());
     let approve = || accounts.approve_request(&auth, &owner, id, "reader", "Reader");
     let (first, second) = tokio::join!(approve(), approve());
     assert!(matches!(
@@ -253,6 +265,28 @@ async fn pending_survives_restart_and_failed_delivery_recovers_by_resending() {
     assert!(inbox.try_recv().unwrap().to[0] == ADDRESS);
 }
 
+async fn expect_same_receipt(router: &axum::Router, addresses: &[&str], status: StatusCode) {
+    let mut first = None;
+    for address in addresses {
+        let body = submission(address, "Compare notes.").to_string();
+        let reply = router
+            .clone()
+            .oneshot(
+                request("POST", INTAKE, SITE)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), status);
+        assert_eq!(reply.headers()["cache-control"], "no-store");
+        assert_eq!(reply.headers()["access-control-allow-origin"], SITE);
+        let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+        assert!(&bytes == first.get_or_insert_with(|| bytes.clone()));
+    }
+}
+
 #[tokio::test]
 async fn queue_limit_and_expiry_apply_before_an_owner_decision() {
     let Workspace {
@@ -270,16 +304,24 @@ async fn queue_limit_and_expiry_apply_before_an_owner_decision() {
         .unwrap()
         .unwrap()
         .session;
+    let existing = "member@example.test";
+    accounts
+        .invite_account("member", "Member", existing.into())
+        .await
+        .unwrap();
+    assert!(inbox.try_recv().is_ok());
+    let accounts = std::sync::Arc::new(accounts);
+    let router = crate::account_routes::public_router(accounts.clone()).unwrap();
     // Populate the queue independently of the in-process admission budget.
     sqlx::query("WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n < 100)
         INSERT INTO access_requests SELECT printf('req_%032x', n),'Reader',printf('%d@example.test',n),'Try the sandbox.',datetime('now') FROM numbers")
         .execute(&mut accounts.directory.lock().await.db).await.unwrap();
-    assert!(
-        accounts
-            .request_access(inquiry(ADDRESS, "Try the sandbox."))
-            .await
-            .is_err()
-    );
+    expect_same_receipt(
+        &router,
+        &[ADDRESS, "1@example.test", existing],
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
     let pending = accounts.pending_requests().await.unwrap();
     assert_eq!(pending.len(), 100);
     sqlx::query("UPDATE access_requests SET created_at = datetime('now', '-30 days')")
@@ -292,10 +334,16 @@ async fn queue_limit_and_expiry_apply_before_an_owner_decision() {
             .await
             .is_err()
     );
-    accounts
-        .request_access(inquiry(ADDRESS, "Fresh request."))
-        .await
-        .unwrap();
+    // New, pending and existing addresses get the same receipt when space
+    // returns. Finish the 12-attempt budget without adding another request.
+    expect_same_receipt(&router, &[ADDRESS, ADDRESS, existing], StatusCode::OK).await;
+    expect_same_receipt(&router, &[ADDRESS; 6], StatusCode::OK).await;
+    expect_same_receipt(
+        &router,
+        &["fresh@example.test", ADDRESS, existing],
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
     assert_eq!(accounts.pending_requests().await.unwrap().len(), 1);
     assert!(inbox.try_recv().is_err());
 }

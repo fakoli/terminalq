@@ -430,6 +430,68 @@ function createStubRoomsClient(): RoomsApiClient {
   };
 }
 
+const pendingRequest = { request_id: "req_" + "a".repeat(32), display_name: "Taylor Morgan", email: "reader@example.test",
+  reason: "Compare filings.", created_at: "2026-01-10T12:00:00Z" };
+
+it("keeps focus in People while reloading requests and respects the owner’s next choice", async () => {
+  const queue = { enabled: true, requests: [pendingRequest] };
+  let finish!: (value: typeof queue) => void;
+  const delayed = new Promise<typeof queue>((resolve) => { finish = resolve; });
+  const accessRequests = vi.fn(() => delayed).mockResolvedValueOnce(queue);
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), accounts: async () => [], accessRequests,
+    mailDirectory: async () => ({ email_enabled: true, setup: [], verified: [] }),
+  });
+  try {
+    render(<AccountDialog principal={{ display_name: "Owner", role: "owner" }}
+      inbox={null} close={vi.fn()} signOut={vi.fn()} changePassword={vi.fn()} />);
+    fireEvent.click(await screen.findByText("Access requests (1)"));
+    fireEvent.click(screen.getByRole("button", { name: "Review request from Taylor Morgan" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "People" }));
+    const add = screen.getByRole("button", { name: "Add member" });
+    add.focus();
+    await act(async () => finish(queue));
+    expect(screen.getByText("Access requests (1)")).toBeTruthy();
+    expect(document.activeElement).toBe(add);
+  } finally {
+    session.mockRestore();
+  }
+});
+
+it.each(["accepted", "limited", "failed"] as const)("explains %s setup delivery after the owner approves a request", async (delivery) => {
+  const request = pendingRequest;
+  const approveRequest = vi.fn(async () => delivery);
+  const declineRequest = vi.fn(async () => {});
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), approveRequest, declineRequest, accounts: async () => [],
+    mailDirectory: async () => ({ email_enabled: true, setup: [], verified: [] }),
+    accessRequests: async () => ({ enabled: true, requests: approveRequest.mock.calls.length ? [] : [request] }),
+  });
+  try {
+    render(<AccountDialog principal={{ display_name: "Owner", role: "owner" }}
+      inbox={null} close={vi.fn()} signOut={vi.fn()} changePassword={vi.fn()} />);
+    fireEvent.click(await screen.findByText("Access requests (1)"));
+    fireEvent.click(screen.getByRole("button", { name: "Review request from Taylor Morgan" }));
+    fireEvent.click(screen.getByRole("button", { name: "Approve and invite" }));
+    const notice = (await screen.findByText(/Account created\./)).textContent;
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "People" }));
+    if (delivery === "accepted") expect(notice).toContain("Setup email requested.");
+    if (delivery === "limited") expect(notice).toContain("Email limit reached.");
+    if (delivery === "failed") {
+      expect(notice).toContain("confirm delivery");
+      expect(notice).toContain("check their inbox before");
+      expect(notice).toContain("Resend setup email");
+    }
+    expect(approveRequest).toHaveBeenCalledExactlyOnceWith({
+      request_id: request.request_id, display_name: "Taylor Morgan", username: "taylor-morgan",
+    });
+    expect(declineRequest).not.toHaveBeenCalled();
+  } finally {
+    session.mockRestore();
+  }
+});
+
 it("waits for setup email delivery before opening another member form", async () => {
   const principal = "prn_reviewer_human";
   let finish!: (value: "accepted") => void;

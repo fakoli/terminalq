@@ -35,10 +35,12 @@ means the form reached TerminalQ. It gives no access and sends no email.
    reason come from the visitor. The email address is still unverified.
 2. Check the address, display name and suggested username. Edit the name
    or username if needed. **Approve and invite** creates one member and
-   asks Resend to send the setup code to the original address. If sending
-   fails, use **Resend setup email** beside that member.
+   asks Resend to send the setup code to the original address. If TerminalQ
+   can’t confirm delivery, ask the member to check their inbox before using
+   **Resend setup email** beside that member. Only the newest code works.
 3. To remove a request instead, choose **Decline**, then **Decline request**.
-   This sends no message. **Cancel** returns to the review.
+   This sends no message. Escape, **Back** and **Cancel** return to the
+   review with both edits intact.
 4. Members set a password and sign in before they can use their accounts.
    Give them access to a shared room separately under **Room access**.
    The owner’s private desk stays private.
@@ -115,7 +117,8 @@ Only the anonymous JSON submission accepts the configured website origins.
 It rejects cookies and authentication headers. The owner reviews requests
 on the signed-in workspace origin. The queue holds up to 100 requests.
 The server admits up to 12 submissions per minute across all visitors.
-If either limit is reached, the form asks the visitor to try again.
+At either limit the form asks every visitor to try again, including
+people with a pending request or an existing account.
 
 Omit the request origins and both mail settings to turn delivery off. An incomplete pair, an
 invalid sender, a missing origin or an unreadable key stops startup in an
