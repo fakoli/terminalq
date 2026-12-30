@@ -54,7 +54,7 @@ An operator enables local accounts for one workspace. People sign in directly, w
 **Feature:** F001
 **Priority:** critical
 **Type:** feature
-**Likely files:** crates/terminalq-api/src/account_policy.rs
+**Likely files:** crates/terminalq-api/src/account_policy.rs, scripts/check-account-policy
 
 Implement a small standard-library Rust module with focused inline tests. Expose pub(crate) functions normalize_username(&str) -> Option<String>, valid_display_name(&str) -> bool and valid_password(&str) -> bool. Provide LoginThrottle::default() and allow(&mut self, username: &str, now: std::time::Instant) -> bool. Use no ambient time in tests and do not implement hashing or HTTP.
 
@@ -66,7 +66,7 @@ Implement a small standard-library Rust module with focused inline tests. Expose
 
 **Verification:**
 
-- `./scripts/check-account-policy` (covers 1, 2, 3)
+- `sh scripts/check-account-policy` (covers 1, 2, 3)
 
 ### T002: Constrain the private SQLite account directory
 
@@ -91,7 +91,7 @@ Author the initial private SQLite schema and exercise the actual DDL with Python
 **Feature:** F003
 **Priority:** critical
 **Type:** feature
-**Likely files:** crates/terminalq-api/src/member_access.rs
+**Likely files:** crates/terminalq-api/src/member_access.rs, scripts/check-member-access
 
 Implement a small standard-library Rust policy module with inline tests. Expose pub(crate) fn member_route_allowed(method: &str, path: &str) -> bool for a method and canonical URI path without query. This only narrows an authenticated workspace member's API surface. Observing this allowlist never replaces actual membership, history or room role checks in handlers.
 
@@ -103,7 +103,7 @@ Implement a small standard-library Rust policy module with inline tests. Expose 
 
 **Verification:**
 
-- `./scripts/check-member-access` (covers 1, 2, 3)
+- `sh scripts/check-member-access` (covers 1, 2, 3)
 
 ## Integration acceptance
 
