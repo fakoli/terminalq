@@ -544,9 +544,12 @@ export interface paths {
         options?: never;
         head?: never;
         /**
-         * Update a room member's role or history visibility boundary.
+         * Update a room role, history boundary or bot availability.
          * @description Owner-only update of a participant's room role (bots may only be
-         *     `member` or `viewer`, never `owner`) or `history_visible_from_seq`.
+         *     `member` or `viewer`, never `owner`), `history_visible_from_seq` or
+         *     `bot_paused`. Send a pause or resume by itself. It leaves membership,
+         *     grants, history and other rooms intact. The desk chief, room coordinator
+         *     and last active responder cannot be paused.
          *     Guarded by `expected_roster_revision`.
          */
         patch: operations["roomMemberUpdate"];
@@ -3034,11 +3037,13 @@ export interface components {
             members: components["schemas"]["RoomMember"][];
         };
         RoomMemberUpdateRequest: {
+            /** @description Pause new replies, handoffs and scheduled checks for this bot in this room. Finish active turns first. */
+            bot_paused?: boolean;
             room_role?: components["schemas"]["RoomMembershipRole"];
             history_visible_from_seq?: number;
             expected_roster_revision: number;
             idempotency_key?: components["schemas"]["IdempotencyKey"];
-        } & (unknown | unknown);
+        } & ((unknown | unknown | unknown) & unknown);
         RoomMemberRemovalResult: {
             room_id: components["schemas"]["Identifier"];
             principal_id: components["schemas"]["Identifier"];

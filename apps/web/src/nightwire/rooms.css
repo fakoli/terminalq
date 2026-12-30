@@ -1682,7 +1682,75 @@
 .tq-grant svg { vertical-align: -2px; }
 .tq-denial { color: var(--nw-dissent-red); }
 .tq-bot-permissions details { margin: 10px 0 4px; }
-.tq-bot-permissions > button, .tq-bot-permissions summary {
+.tq-bot-permissions:has(.tq-bot-summary) {
+  border: 1px solid var(--nw-hairline);
+  border-radius: var(--nw-radius);
+  background: var(--nw-panel-bg);
+}
+.tq-bot-summary {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  width: 100%;
+  padding: 12px;
+  gap: 12px;
+  border-radius: var(--nw-radius);
+  background: transparent;
+  border: none;
+  text-align: left;
+  cursor: pointer;
+  color: var(--nw-dim);
+  font: 400 var(--nw-size-note)/1.45 var(--nw-font-ui);
+  align-items: center;
+}
+.tq-bot-summary strong {
+  display: block;
+  font-size: var(--nw-size-ui-base);
+  color: var(--nw-ink);
+}
+.tq-bot-summary:is(:hover, :focus-visible) { background: var(--nw-agent-hover-bg); }
+.tq-bot-expanded { padding: 0 12px 14px; }
+.tq-bot-expanded > strong { color: var(--nw-copy); }
+.tq-bot-availability {
+  display: grid;
+  margin-top: 10px;
+  gap: 6px;
+}
+.tq-bot-availability b { color: var(--nw-accent); }
+.tq-bot-availability button {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border: none;
+  min-height: 36px;
+  padding: 0;
+  cursor: pointer;
+  font: inherit;
+  color: var(--nw-ink);
+  background: transparent;
+}
+.tq-bot-availability button > span {
+  display: flex;
+  flex: 0 0 36px;
+  padding: 3px;
+  border-radius: 20px;
+  background: var(--nw-dim);
+}
+.tq-bot-availability button > span::after {
+  content: "";
+  background: var(--nw-panel-bg);
+  border-radius: 50%;
+  width: 16px;
+  height: 16px;
+}
+.tq-bot-availability button[aria-checked="true"] > span {
+  background: var(--nw-accent);
+  justify-content: flex-end;
+}
+@media (forced-colors: active) {
+  .tq-bot-availability button > span { outline: 1px solid ButtonText; }
+  .tq-bot-availability button > span::after { background: ButtonText; forced-color-adjust: none; }
+}
+.tq-bot-permissions summary {
   color: var(--nw-accent);
   background: transparent;
   border: 0;
@@ -1690,4 +1758,4 @@
   cursor: pointer;
   font: inherit;
 }
-.tq-bot-permissions > button:hover, .tq-bot-permissions summary:hover { text-decoration: underline; }
+.tq-bot-permissions summary:hover { text-decoration: underline; }

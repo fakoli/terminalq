@@ -3149,7 +3149,7 @@ async fn ensure_active_bot_member(
         "SELECT p.kind, rmd.status, rmd.room_role \
          FROM room_member_details rmd \
          JOIN principals p ON p.id = rmd.principal_id \
-         WHERE rmd.room_id = ? AND rmd.principal_id = ?",
+         WHERE rmd.room_id = ? AND rmd.principal_id = ? AND rmd.availability_status IS NOT 'paused'",
     )
     .bind(room_id.as_str())
     .bind(bot_id.as_str())

@@ -1,0 +1,5 @@
+{
+  "bot_paused": true,
+  "expected_roster_revision": 4,
+  "idempotency_key": "room_pause_vigil_04"
+}

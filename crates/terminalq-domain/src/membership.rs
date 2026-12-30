@@ -685,6 +685,7 @@ pub struct RemovalEffects {
 /// A room participant with role, status, history boundary and optional bot disclosure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomMember {
+    bot_paused: bool,
     principal_id: PrincipalId,
     kind: PrincipalKind,
     display_name: String,
@@ -728,6 +729,7 @@ impl RoomMember {
             }
         }
         Ok(Self {
+            bot_paused: false,
             principal_id: principal.id().clone(),
             kind: principal.kind(),
             display_name: principal.display_name().to_owned(),
@@ -775,16 +777,27 @@ impl RoomMember {
         matches!(self.status, RoomMemberStatus::Active)
     }
 
-    /// True when this member is an active bot allowed to post replies (`Member` role).
+    #[must_use]
+    pub fn with_bot_paused(mut self, paused: bool) -> Self {
+        self.bot_paused = self.kind == PrincipalKind::Bot && paused;
+        self
+    }
+
+    pub const fn bot_paused(&self) -> bool {
+        self.bot_paused
+    }
+
+    /// Pausing suppresses replies without revoking membership or changing grants.
     pub const fn is_eligible_bot_responder(&self) -> bool {
-        matches!(
-            (self.status, self.kind, self.role),
-            (
-                RoomMemberStatus::Active,
-                PrincipalKind::Bot,
-                RoomMembershipRole::Member
+        !self.bot_paused
+            && matches!(
+                (self.status, self.kind, self.role),
+                (
+                    RoomMemberStatus::Active,
+                    PrincipalKind::Bot,
+                    RoomMembershipRole::Member
+                )
             )
-        )
     }
 
     /// Evaluates whether this member may perform `action` given `room_status` (R003, R006).
@@ -836,6 +849,11 @@ impl RoomMember {
                     }),
                 }
             }
+            RoomAction::PostMessage if self.bot_paused => Err(MembershipError::RoleDenied {
+                principal_id: self.principal_id.clone(),
+                role: self.role,
+                action,
+            }),
             RoomAction::PostMessage => match self.role {
                 RoomMembershipRole::Owner | RoomMembershipRole::Member => Ok(()),
                 RoomMembershipRole::Viewer => Err(MembershipError::RoleDenied {

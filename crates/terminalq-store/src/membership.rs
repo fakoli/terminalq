@@ -297,6 +297,8 @@ pub struct HistoryBoundedEventRecord {
 /// Command for `PATCH /api/v1/rooms/{room_id}/members/{principal_id}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateMemberCommand {
+    /// Stop or resume new responses without changing the bot's grants.
+    pub bot_paused: Option<bool>,
     pub room_id: RoomId,
     pub actor_principal_id: PrincipalId,
     pub target_principal_id: PrincipalId,
@@ -409,18 +411,30 @@ impl MembershipStore {
         })
     }
 
-    /// Owner-only update of a participant's room role or history boundary
+    /// Owner-only update of a participant's room role, bot availability or history boundary
     /// (`PATCH /api/v1/rooms/{room_id}/members/{principal_id}`).
     pub async fn update_member(
         &self,
         command: UpdateMemberCommand,
     ) -> Result<RoomMemberRecord, MembershipStoreError> {
         let now_epoch = parse_utc_epoch_secs(&command.now)?;
-        if command.room_role.is_none() && command.history_visible_from_seq.is_none() {
+        if command.bot_paused.is_some()
+            && (command.room_role.is_some() || command.history_visible_from_seq.is_some())
+        {
+            return Err(validation_error(
+                "bot_paused",
+                "separate_change",
+                "Change bot availability separately from room permissions.",
+            ));
+        }
+        if command.room_role.is_none()
+            && command.history_visible_from_seq.is_none()
+            && command.bot_paused.is_none()
+        {
             return Err(validation_error(
                 "$body",
                 "at_least_one_field_required",
-                "At least one of room_role or history_visible_from_seq must be provided.",
+                "Provide room_role, history_visible_from_seq or bot_paused.",
             ));
         }
         if let Some(seq) = command.history_visible_from_seq {
@@ -544,7 +558,79 @@ impl MembershipStore {
             .map(|seq| seq as i64)
             .unwrap_or(target.history_visible_from_seq);
 
-        if target_is_bot {
+        if let Some(pause) = command.bot_paused {
+            if !target_is_bot || next_role != "member" {
+                return Err(validation_error(
+                    "bot_paused",
+                    "bot_required",
+                    "Only a bot with member access can be paused.",
+                ));
+            }
+            let principal = command.target_principal_id.as_str();
+            if pause {
+                if principal == crate::room_lifecycle::DEFAULT_NIGHT_WIRE_COORDINATOR_PRINCIPAL_ID
+                    || state.coordinator_principal_id.as_deref() == Some(principal)
+                {
+                    return Err(validation_error(
+                        "bot_paused",
+                        "lead_required",
+                        "The desk chief and room coordinator stay available.",
+                    ));
+                }
+                let another_responder: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM room_member_details m \
+                     JOIN room_members rm USING (room_id, principal_id) \
+                     JOIN principals p ON p.id = m.principal_id \
+                     LEFT JOIN bots b ON b.principal_id = m.principal_id \
+                     WHERE m.room_id = ? AND m.principal_id != ? AND p.kind = 'bot' \
+                     AND m.status = 'active' AND m.room_role = 'member' \
+                     AND COALESCE(b.status, 'active') = 'active' \
+                     AND COALESCE(m.availability_status, 'available') NOT IN ('paused','unavailable'))"
+                ).bind(command.room_id.as_str()).bind(principal).fetch_one(&mut *tx).await?;
+                if !another_responder {
+                    return Err(validation_error(
+                        "bot_paused",
+                        "last_responder",
+                        "Keep one bot available in this room.",
+                    ));
+                }
+            }
+            let busy: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM room_bot_runs WHERE room_id = ? \
+                 AND bot_principal_id = ? AND status IN ('queued','running','awaiting_approval'))",
+            )
+            .bind(command.room_id.as_str())
+            .bind(principal)
+            .fetch_one(&mut *tx)
+            .await?;
+            if busy
+                || !matches!(
+                    target.availability_status.as_deref(),
+                    None | Some("available" | "paused")
+                )
+            {
+                return Err(validation_error(
+                    "bot_paused",
+                    "bot_busy",
+                    "Wait for this bot to finish before changing its availability.",
+                ));
+            }
+            let availability = if pause {
+                crate::user_room_state::BotAvailabilityStatus::Paused
+            } else {
+                crate::user_room_state::BotAvailabilityStatus::Available
+            };
+            sqlx::query(
+                "UPDATE room_member_details SET availability_status = ?, availability_label = ? \
+                         WHERE room_id = ? AND principal_id = ?",
+            )
+            .bind(availability.as_str())
+            .bind(availability.default_status_text())
+            .bind(command.room_id.as_str())
+            .bind(principal)
+            .execute(&mut *tx)
+            .await?;
+        } else if target_is_bot {
             let next_role_enum = parse_room_role(&next_role)?;
             // Fail closed: NULL or empty effective_permissions_json never expands to requested capabilities.
             let current_effective: Vec<String> = match target.effective_permissions_json.as_deref()
@@ -4560,7 +4646,7 @@ fn is_effectively_expired(
 }
 
 fn fingerprint_update_member(command: &UpdateMemberCommand) -> RequestFingerprint {
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "op": OP_ROOM_MEMBER_UPDATE,
         "room_id": command.room_id.as_str(),
         "target_principal_id": command.target_principal_id.as_str(),
@@ -4568,6 +4654,10 @@ fn fingerprint_update_member(command: &UpdateMemberCommand) -> RequestFingerprin
         "history_visible_from_seq": command.history_visible_from_seq,
         "expected_roster_revision": command.expected_roster_revision,
     });
+    // Preserve fingerprints for requests made before room pause was added.
+    if let Some(paused) = command.bot_paused {
+        payload["bot_paused"] = serde_json::Value::Bool(paused);
+    }
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
     RequestFingerprint::from_bytes(&bytes)
 }

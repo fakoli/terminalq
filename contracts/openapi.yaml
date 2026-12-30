@@ -1118,10 +1118,13 @@ paths:
     patch:
       operationId: roomMemberUpdate
       tags: [membership]
-      summary: Update a room member's role or history visibility boundary.
+      summary: Update a room role, history boundary or bot availability.
       description: |
         Owner-only update of a participant's room role (bots may only be
-        `member` or `viewer`, never `owner`) or `history_visible_from_seq`.
+        `member` or `viewer`, never `owner`), `history_visible_from_seq` or
+        `bot_paused`. Send a pause or resume by itself. It leaves membership,
+        grants, history and other rooms intact. The desk chief, room coordinator
+        and last active responder cannot be paused.
         Guarded by `expected_roster_revision`.
       security:
       - cookieAuth: []
@@ -7142,6 +7145,9 @@ components:
       additionalProperties: false
       required: [expected_roster_revision]
       properties:
+        bot_paused:
+          type: boolean
+          description: Pause new replies, handoffs and scheduled checks for this bot in this room. Finish active turns first.
         room_role:
           $ref: '#/components/schemas/RoomMembershipRole'
         history_visible_from_seq:
@@ -7156,6 +7162,12 @@ components:
       - anyOf:
         - required: [room_role]
         - required: [history_visible_from_seq]
+        - required: [bot_paused]
+      - not:
+          required: [bot_paused]
+          anyOf:
+          - required: [room_role]
+          - required: [history_visible_from_seq]
     RoomMemberRemovalResult:
       type: object
       additionalProperties: false

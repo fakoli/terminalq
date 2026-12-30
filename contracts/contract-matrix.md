@@ -88,7 +88,7 @@ route/parser consumer tasks land:
 | OpenAPI operation | `roomSubmissionCreate` (`POST /api/v1/rooms/{room_id}/submissions`) | `contracts/examples/submission.json` |
 | OpenAPI operation | `roomEventsStream` (`GET /api/v1/rooms/{room_id}/events`) | `contracts/examples/events.stream.txt` |
 | OpenAPI operation | `roomMembersList` (`GET /api/v1/rooms/{room_id}/members`) | Schema-validated in `contracts/openapi.yaml` (`RoomMemberList`; no dedicated golden fixture yet) |
-| OpenAPI operation | `roomMemberUpdate` (`PATCH /api/v1/rooms/{room_id}/members/{principal_id}`) | Schema-validated in `contracts/openapi.yaml` (`RoomMember`; no dedicated golden fixture yet) |
+| OpenAPI operation | `roomMemberUpdate` (`PATCH /api/v1/rooms/{room_id}/members/{principal_id}`) | `contracts/examples/bot-pause.json` exercises the room-only availability request. `RoomMember` returns the saved status. |
 | OpenAPI operation | `roomMemberRemove` (`DELETE /api/v1/rooms/{room_id}/members/{principal_id}`) | Schema-validated in `contracts/openapi.yaml` (`RoomMemberRemovalResult`; no dedicated golden fixture yet) |
 | OpenAPI operation | `roomInvitationsList` (`GET /api/v1/rooms/{room_id}/invitations`) | Schema-validated in `contracts/openapi.yaml` (`RoomInvitationList`; no dedicated golden fixture yet) |
 | OpenAPI operation | `roomInvitationCreate` (`POST /api/v1/rooms/{room_id}/invitations`) | Schema-validated in `contracts/openapi.yaml` (`RoomInvitation`; no dedicated golden fixture yet) |

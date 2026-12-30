@@ -721,6 +721,7 @@ async fn pre_execution_and_pre_publication_rechecks_block_removed_viewer_archive
     fixture
         .membership
         .update_member(UpdateMemberCommand {
+            bot_paused: None,
             room_id: room_id.clone(),
             actor_principal_id: pid("prn_owner_human"),
             target_principal_id: pid("prn_vigil_bot"),

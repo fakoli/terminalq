@@ -202,6 +202,7 @@ interface SharedRoomsBridgeProps {
   readonly onCreateRoom: (request: RoomCreatePayload) => Promise<{ readonly room: { readonly room_id: string } }>;
   readonly onPromoteRoom: (roomId: string, request: RoomPromotePayload) => Promise<unknown>;
   readonly onCreateInvitation: (roomId: string, request: InviteCreatePayload) => Promise<unknown>;
+  readonly onSetBotPaused: (roomId: string, principalId: string, paused: boolean, revision: number) => Promise<void>;
   readonly onAttachBotToRoom: (
     roomId: string,
     botPrincipalId: string,
@@ -873,6 +874,7 @@ function RoomsWorkspaceRoomView({
   onClearDraft,
   onSaveReadingPosition,
   onAdvanceReadState,
+  onSetBotPaused,
   bots,
   botAvatarByPrincipalId,
   activeRuns,
@@ -982,6 +984,39 @@ function RoomsWorkspaceRoomView({
   const starters = mapSnapshotStarters(deskSnapshot);
   const evidence = mapSnapshotEvidence(deskSnapshot);
   const composerPolicy = resolveComposerPolicy(activeDetail, activeRoomProfile);
+  const roomBots = bots.filter(bot => members.some(member =>
+    member.principal_id === bot.principal_id && member.status === "active"));
+  const hasOtherResponder = (id: string) => members.some(member =>
+    member.principal_id !== id && member.kind === "bot" && member.status === "active" &&
+    member.room_role === "member" && member.availability_status !== "paused" &&
+    member.availability_status !== "unavailable" &&
+    roomBots.some(bot => bot.principal_id === member.principal_id && bot.status === "active"));
+  const inspectorBots: BadgeBotSummary[] = roomBots.map(bot => {
+    const member = members.find(item => item.principal_id === bot.principal_id)!;
+    const paused = member.availability_status === "paused";
+    const lead = bot.bot_id === "bot_atlas" ||
+      composerPolicy.reply_policy.coordinator_principal_id === bot.principal_id;
+    const locked = bot.status !== "active" ? "Disabled in this workspace"
+      : member.room_role !== "member" ? "Read-only access"
+      : lead ? "Always available"
+      : !paused && !hasOtherResponder(bot.principal_id) ? "Keep one bot available"
+      : !paused && member.availability_status && member.availability_status !== "available"
+        ? "Wait for this bot to finish" : undefined;
+    const canManage = activeDetail && activeRoomProfile === "general" && activeRoomStatus === "active" &&
+      activePrincipalId === activeDetail.room.owner_principal_id;
+    return {
+      ...bot,
+      roomAvailability: {
+        paused,
+        internet: botLoadoutBadgesByPrincipalId?.[bot.principal_id]?.internet,
+        label: member.availability_label ?? (paused ? "Paused" : bot.status === "active" ? "Active" : "Disabled"),
+        locked: canManage ? locked : undefined,
+        setPaused: canManage && !locked
+          ? (value) => onSetBotPaused(activeRoomId, bot.principal_id, value, composerPolicy.roster_revision)
+          : undefined,
+      },
+    };
+  });
 
   const briefingsById: Record<string, InspectorBriefingData> = {};
   for (const item of briefingVersions) {
@@ -1022,7 +1057,7 @@ function RoomsWorkspaceRoomView({
       ledger={ledger}
       book={book}
       toolReceipts={receipts}
-      bots={bots}
+      bots={inspectorBots}
       botAvatarByPrincipalId={botAvatarByPrincipalId}
       activeRuns={activeRuns}
       busyRunIds={busyRunIds}
@@ -1248,6 +1283,7 @@ function MultiRoomWorkspaceView({
   onPromoteRoom,
   onCreateInvitation,
   onAttachBotToRoom,
+  onSetBotPaused,
   bots,
   runtimeStreamStatus,
   workspaceMode,
@@ -1678,6 +1714,7 @@ function MultiRoomWorkspaceView({
           onPromoteRoom={onPromoteRoom}
           onCreateInvitation={onCreateInvitation}
           onAttachBotToRoom={onAttachBotToRoom}
+          onSetBotPaused={onSetBotPaused}
           bots={bots}
           runtimeStreamStatus={runtimeStreamStatus}
           workspaceMode={workspaceMode}
@@ -1956,6 +1993,7 @@ function MultiRoomWorkspaceHost({
       onPromoteRoom={roomsState.promoteRoom}
       onCreateInvitation={roomsState.createInvitation}
       onAttachBotToRoom={roomsState.attachBotToRoom}
+      onSetBotPaused={roomsState.setBotPaused}
       assetState={assetState}
       nightWireOptions={nightWireOptions}
       privacyTrigger={privacyTrigger}

@@ -402,6 +402,7 @@ EXAMPLE_SCHEMA_MAP = {
     "health": "Health",
     "session": "Session",
     "accounts": "AccountList",
+    "bot-pause": "RoomMemberUpdateRequest",
     "invitation-inbox": "InvitationInbox",
     "change-required": "LoginResult",
     "signed-out": "SignedOut",

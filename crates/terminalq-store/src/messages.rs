@@ -2812,6 +2812,7 @@ struct LoadedRoomState {
 
 #[derive(sqlx::FromRow)]
 struct RosterMemberRow {
+    bot_paused: bool,
     principal_id: String,
     kind: String,
     display_name: String,
@@ -3217,6 +3218,8 @@ fn build_broadcast_bound_exceeded_preview(
 fn excluded_reason_for_member(member: &RoomMember) -> Option<String> {
     if member.kind() == PrincipalKind::Human {
         Some("human principals do not execute bot runs".to_owned())
+    } else if member.bot_paused() {
+        Some("bot is paused in this room".to_owned())
     } else if member.role() == RoomMembershipRole::Viewer {
         Some("viewer role cannot respond".to_owned())
     } else {
@@ -3492,6 +3495,7 @@ async fn load_domain_roster_tx(
                 rmd.handle AS handle, \
                 rmd.room_role AS room_role, \
                 rmd.status AS status, \
+                COALESCE(rmd.availability_status = 'paused', 0) AS bot_paused, \
                 CASE WHEN rm.principal_id IS NOT NULL THEN 1 ELSE 0 END AS in_room_members, \
                 rmd.history_visible_from_seq AS history_visible_from_seq, \
                 rmd.operator_name AS operator_name, \
@@ -3589,7 +3593,7 @@ async fn load_domain_roster_tx(
             bot_disclosure,
         )
         .map_err(|_| MessageStoreError::CorruptData("invalid stored room member"))?;
-        members.push(member);
+        members.push(member.with_bot_paused(row.bot_paused));
     }
 
     Ok(members)

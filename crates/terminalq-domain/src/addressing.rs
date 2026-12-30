@@ -386,6 +386,8 @@ fn normalize_mention_token(raw: &str) -> Option<String> {
 fn excluded_reason_for(member: &RoomMember) -> Option<String> {
     if member.kind() == PrincipalKind::Human {
         Some("human principals do not execute bot runs".to_owned())
+    } else if member.bot_paused() {
+        Some("bot is paused in this room".to_owned())
     } else if member.role() == RoomMembershipRole::Viewer {
         Some("viewer role cannot respond".to_owned())
     } else {

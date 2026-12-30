@@ -135,6 +135,7 @@ export interface RoomsWorkspaceState {
     invitationId: Identifier,
     request: RoomInvitationAcceptRequest,
   ) => Promise<RoomInvitationAcceptResult>;
+  readonly setBotPaused: (roomId: string, principalId: string, paused: boolean, revision: number) => Promise<void>;
   readonly attachBotToRoom: (
     roomId: Identifier,
     botPrincipalId: Identifier,
@@ -1189,6 +1190,21 @@ export function useRoomsWorkspace({
     return map;
   }, [isCurrentPrincipal, scopedRooms, unreadByRoomId]);
 
+  const setBotPaused = useCallback<RoomsWorkspaceState["setBotPaused"]>(async (roomId, principalId, paused, revision) => {
+    try {
+      const member = await resolvedClient.updateMember(roomId, principalId, {
+        bot_paused: paused,
+        expected_roster_revision: revision,
+        idempotency_key: crypto.randomUUID(),
+      });
+      if (member.availability_status !== (paused ? "paused" : "available")) {
+        throw new Error("Unexpected bot availability.");
+      }
+    } finally {
+      if (activeRoomIdRef.current === roomId) await refreshActiveRoom();
+    }
+  }, [refreshActiveRoom, resolvedClient]);
+
   const attachBotToRoom = useCallback(
     async (
       roomId: Identifier,
@@ -1252,6 +1268,7 @@ export function useRoomsWorkspace({
     revokeInvitation,
     loadInvitationPreview,
     acceptInvitation,
+    setBotPaused,
     attachBotToRoom,
   };
 }

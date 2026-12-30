@@ -56,6 +56,7 @@ const OPENAPI_TS_CLI = resolve(WEB_ROOT, "node_modules/openapi-typescript/bin/cl
 const EXPECTED_GOLDEN_FIXTURES = [
   "accounts.json",
   "approval-decision.json",
+  "bot-pause.json",
   "change-required.json",
   "events.stream.txt",
   "health.json",

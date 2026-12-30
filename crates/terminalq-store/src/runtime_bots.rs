@@ -1285,6 +1285,27 @@ impl RuntimeBotStore {
             .revision
             .checked_next()
             .map_err(|_| RuntimeBotStoreError::CorruptData("bot revision counter overflow"))?;
+        if cmd.status == BotLifecycleStatus::Disabled {
+            let coordinates_room: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM room_settings WHERE room_status = 'active'
+                    AND coordinator_principal_id = ?)",
+            )
+            .bind(bot.principal_id.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+            if bot.principal_id.as_str()
+                == crate::room_lifecycle::DEFAULT_NIGHT_WIRE_COORDINATOR_PRINCIPAL_ID
+                || coordinates_room
+            {
+                return Err(RuntimeBotStoreError::Validation(vec![
+                    RuntimeValidationError::new(
+                        "status",
+                        "lead_required",
+                        "The desk chief and active room coordinators stay available.",
+                    ),
+                ]));
+            }
+        }
         let disabled_at = match cmd.status {
             BotLifecycleStatus::Disabled => Some(cmd.occurred_at.as_str()),
             BotLifecycleStatus::Active => None,
