@@ -111,11 +111,11 @@ Owner decisions recorded under `## Decisions` in the PRDs:
 - **Delivery:** local-first browser application served on `127.0.0.1` first
   (`tq setup`, `tq start`, `tq diagnose`); hosted deployment out of scope.
   Native packaging deferred; later native client is GPUI, not Tauri.
-- **Auth:** `tq start` opens the browser session with a one-time bootstrap
-  secret exchanged for an HttpOnly, SameSite=Strict cookie.
-- **Identity:** single local owner at launch; object ownership and
-  multi-principal isolation modeled and tested from day one; shared human rooms
-  not enabled at launch.
+- **Sign-in.** Local workspaces keep their original launcher. Enrolled
+  workspaces use [native accounts](#workspace-accounts). Both issue an
+  HttpOnly, SameSite=Strict cookie.
+- **Identity.** One local owner manages accounts. People join individual
+  general rooms by invitation and can post or read according to their room role.
 - **Routing:** selected recipients and resolved @mentions by default;
   coordinator-led replies opt-in by the owner.
 - **Room layout.** The owner refreshed the visual system after PRDs 06 and 10.
@@ -198,6 +198,28 @@ identity provider or live data service is required. Keep the owner password
 safe. There is no owner reset flow. With the app stopped, protect and back up
 the private mode directory as a unit. The application store backup alone
 omits `accounts.sqlite3` and `accounts.enabled`. Startup stops if one is missing.
+
+### Rooms and charts
+
+Select a room title to see every message available to you. Expand the owner
+to find the room’s bots. A name filter only changes what you see. To answer
+someone, hover over a post or focus it with the keyboard and choose **Reply**.
+On touch screens the action stays visible. Use **Format message** to apply
+headings or lists, then **Preview** to check the result. Bot handles in inline
+code or fenced examples are literal.
+
+In a live workspace the owner can open **Chart** in the room header, enter a
+stock or ETF ticker and choose **View chart**. Choose a period from one month
+to one year, then use **Candles** or **Line**. Point at a session or move
+the slider with the arrow keys. The displayed day, open, high, low, close and
+volume follow the selection. The line uses daily closes. Incomplete price
+rows leave gaps and the chart reports omissions.
+
+This personal research preview sends a ticker and period to Yahoo Finance.
+It does not publish a chart to the room, send holdings or create evidence.
+The data may be delayed. Check [provider rights](https://help.yahoo.com/kb/SLN2352.html)
+before commercial use or redistribution. The Apache license covers original
+code, and separate terms apply to market data.
 
 ## Design review provenance
 
