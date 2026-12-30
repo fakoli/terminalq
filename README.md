@@ -76,9 +76,10 @@ record, `accounts.sqlite3` and `accounts.enabled`. Keep them private.
 
 Setup records enrollment outside the mode directory. For an older installation,
 the first setup or start with both account files present adds this record.
-If account data later goes missing, the app stops before creating a replacement
-workspace or offering launcher access. Restore the matching directory and
-enrollment record together. An empty home has no record of prior enrollment.
+Setup and startup prepare both mode directories, so they check both for
+missing account files first. Portfolio import checks only live mode. If a
+check fails, restore the directory for the named mode and its enrollment
+record together. An empty home has no record of prior enrollment.
 
 ### Rooms and charts
 

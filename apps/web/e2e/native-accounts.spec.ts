@@ -466,8 +466,8 @@ test("enrolled synthetic homes require restored accounts after local data loss",
   const home = mkdtempSync(join(process.env.TMPDIR || "/tmp", "tq-account-restore-"));
   const root = join(home, "synthetic");
   const requirement = join(home, "synthetic.accounts-required");
-  const blocked = (args: string[]) => {
-    const attempt = spawnSync(binary, [...args, ...syntheticHome(home)], {
+  const blocked = (args: string[], mode = "synthetic") => {
+    const attempt = spawnSync(binary, [...args, "--home", home, "--mode", mode], {
       encoding: "utf8", timeout: 8_000, env: { ...process.env, TERMINALQ_BROWSER: "false" },
     });
     expect(attempt.status).toBe(1);
@@ -494,6 +494,8 @@ test("enrolled synthetic homes require restored accounts after local data loss",
     }
     renameSync(root, join(home, "saved-mode"));
     blocked(["start", "--port", "0"]);
+    // Setup prepares both modes. Neither may overwrite the missing directory.
+    blocked(["setup"], "live");
     expect(existsSync(root)).toBe(false);
 
     renameSync(join(home, "saved-mode"), root);

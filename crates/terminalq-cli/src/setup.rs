@@ -258,10 +258,11 @@ pub fn prepare(config: &AppConfig) -> io::Result<SetupReport> {
     let preexisting = config.home.exists();
     create_private_dir(&config.home)?;
     tighten_dir_permissions(&config.home)?;
-    // Check before recreating a missing mode directory. Startup rechecks under
-    // the store lock before choosing the sign-in method.
-    reject_unsafe_dir(config.active_root())?;
-    account_path(config)?;
+    // Setup provisions both roots. Preflight both before creating either one.
+    // Startup rechecks the selected mode under the store lock.
+    for mode in [Mode::Synthetic, Mode::Live] {
+        account_path(&AppConfig::new(&config.home, mode))?;
+    }
     for root in [&config.synthetic_root, &config.live_root] {
         create_private_dir(root)?;
         tighten_dir_permissions(root)?;
@@ -351,6 +352,7 @@ fn account_requirement(config: &AppConfig) -> std::path::PathBuf {
 /// Only an unenrolled workspace may use launcher sign-in.
 pub(crate) fn account_path(config: &AppConfig) -> io::Result<Option<std::path::PathBuf>> {
     let root = config.active_root();
+    reject_unsafe_dir(root)?;
     let db = root.join("accounts.sqlite3");
     let marker = root.join("accounts.enabled");
     let required = account_requirement(config);
@@ -368,9 +370,10 @@ pub(crate) fn account_path(config: &AppConfig) -> io::Result<Option<std::path::P
             create_if_absent(&required, "1\n")?;
             Ok(Some(db))
         }
-        _ => Err(io::Error::other(
-            "Account files are incomplete. Restore the private directory before starting.",
-        )),
+        _ => Err(io::Error::other(format!(
+            "Account files are incomplete for {} mode. Restore the private directory before starting.",
+            config.mode.as_str()
+        ))),
     }
 }
 

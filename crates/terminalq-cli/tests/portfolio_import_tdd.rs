@@ -87,6 +87,26 @@ const VALID_HOLDINGS_JSON: &str = r#"{
 }"#;
 
 #[test]
+fn setup_and_import_preserve_missing_enrolled_live_root() {
+    let home = scratch_dir("restore-live");
+    let holdings = home.join("holdings.csv");
+    write_file(&holdings, VALID_HOLDINGS_CSV);
+    write_file(&home.join("live.accounts-required"), "1\n");
+
+    for mut command in [
+        vec!["setup"],
+        vec!["portfolio", "import", "--file", holdings.to_str().unwrap()],
+    ] {
+        command.extend(["--home", home.to_str().unwrap()]);
+        let result = run_tq(&command, &[]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("Account files are incomplete"));
+        assert!(!home.join("live").exists());
+    }
+    fs::remove_dir_all(home).expect("remove scratch home");
+}
+
+#[test]
 fn csv_import_persists_to_live_store_registers_readonly_binding_and_redacts_summary() {
     let root = scratch_dir("csv-happy");
     let home = root.join("home");
