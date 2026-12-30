@@ -1,39 +1,10 @@
-import { useId, useRef, useState, type FormEvent, type FormEventHandler } from "react";
-import { TerminalMark } from "../components/Icons";
+import { useRef, useState, type FormEvent, type FormEventHandler } from "react";
+import { PasskeyIcon, TerminalMark } from "../components/Icons";
+import { useSignInOptions } from "../hooks/useNativeSession";
+import { CodeField, PasswordField } from "./Fields";
 
 export function Brand({ productName }: { productName: string }) {
   return <div className="account-brand"><TerminalMark size={27} />{productName}</div>;
-}
-
-interface PasswordFieldProps {
-  label: string;
-  name?: string;
-  current?: boolean;
-  inputRef?: (element: HTMLInputElement | null) => void;
-}
-
-export function PasswordField(props: PasswordFieldProps) {
-  const [show, setShow] = useState(false);
-  const id = useId();
-  return <PasswordInput {...props} id={id} show={show} toggle={() => setShow(!show)} />;
-}
-
-function PasswordInput({ label, name = "password", current, inputRef, id, show, toggle }:
-  PasswordFieldProps & { id: string; show: boolean; toggle: () => void }) {
-  const hint = current ? undefined : "Use 15 to 128 characters. Spaces are welcome.";
-  return (
-    <div className="account-field">
-      <label htmlFor={id}>{label}</label>
-      <div className="password-entry">
-        <input id={id} ref={inputRef} type={show ? "text" : "password"} name={name} required
-          autoComplete={current ? "current-password" : "new-password"}
-          autoCapitalize="none" spellCheck={false} aria-describedby={hint ? id + "-hint" : undefined} />
-        <button type="button" aria-controls={id} aria-label={`${show ? "Hide" : "Show"} ${label.toLowerCase()}`}
-          onClick={toggle}>{show ? "Hide" : "Show"}</button>
-      </div>
-      {hint && <small id={id + "-hint"}>{hint}</small>}
-    </div>
-  );
 }
 
 interface SignInProps {
@@ -41,71 +12,175 @@ interface SignInProps {
   productName: string;
   notice: string;
   signIn: (username: string, password: string, replacement?: string) => Promise<boolean>;
+  signInWithPasskey: () => Promise<void>;
+  cancelPasskey: () => void;
 }
 
-export function SignIn({ productName, notice, signIn, accountError }: SignInProps) {
-  const [changeRequired, setChangeRequired] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+type Page = "login" | "replace" | "setup" | "request" | "recover";
+const titles: Record<Page, string> = {
+  login: "Sign in", replace: "Choose your password", setup: "Set up account",
+  request: "Forgot password?", recover: "Reset your password",
+};
+
+const help: Record<Page, string> = {
+  login: "Use your workspace account.",
+  replace: "Replace your temporary password to enter the workspace.",
+  setup: "Enter the username and code from your setup email. Choose a password for your first sign-in.",
+  request: "Enter your workspace username to request a code by email.",
+  recover: "If your account has a verified email, look for a code in your inbox. Resetting signs you out everywhere. Your passkeys stay active.",
+};
+
+type Busy = "passkey" | "submit" | "resend";
+
+export function SignIn({ productName, notice, signIn, signInWithPasskey, cancelPasskey, accountError }: SignInProps) {
+  const mail = useSignInOptions();
+  const [page, setPage] = useState<Page>("login");
+  const [busy, setBusy] = useState<Busy>();
   const [error, setError] = useState("");
-  const replacement = useRef<HTMLInputElement>(null);
+  const [message, setMessage] = useState(notice);
+  const form = useRef<HTMLFormElement>(null);
+
+  function go(next: Page, status = "") {
+    setPage(next);
+    setError("");
+    setMessage(status);
+    requestAnimationFrame(() => form.current?.querySelector<HTMLInputElement>(
+      next === "replace" ? 'input[name="new_password"]' : "input:not([readonly])",
+    )?.focus());
+  }
+
+  async function signInOnDevice() {
+    if (busy) return;
+    setBusy("passkey");
+    setError("");
+    try { await signInWithPasskey(); }
+    catch (err) { setError(mail.passkeyError(err)); }
+    finally { setBusy(undefined); }
+  }
+
+  function enterExistingCode() {
+    const username = form.current?.querySelector<HTMLInputElement>('[name="username"]');
+    if (username?.reportValidity()) go("recover");
+  }
+
+  async function resend() {
+    if (busy || !form.current) return;
+    const username = form.current.querySelector<HTMLInputElement>('[name="username"]')!;
+    if (!username.reportValidity()) return;
+    setError("");
+    setMessage("");
+    setBusy("resend");
+    try {
+      await mail.request(username.value);
+      setMessage("Check your email for the latest code. Allow a minute between requests.");
+      const input = form.current?.querySelector<HTMLInputElement>('[name="verification_code"]');
+      if (input) { input.value = ""; input.focus(); }
+    } catch (err) { setError(accountError(err)); }
+    finally { setBusy(undefined); }
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (submitting) return;
+    if (busy) return;
     const data = new FormData(event.currentTarget);
-    setSubmitting(true);
+    const username = String(data.get("username"));
+    setBusy("submit");
     setError("");
     try {
-      const complete = await signIn(String(data.get("username")), String(data.get("password")),
-        changeRequired ? String(data.get("new_password")) : undefined);
-      if (!complete) {
-        setChangeRequired(true);
-        requestAnimationFrame(() => replacement.current?.focus());
+      if (page === "request") {
+        await mail.request(username);
+        go("recover");
+      } else if (page === "setup" || page === "recover") {
+        await mail.complete({
+          username, verification_code: String(data.get("verification_code")),
+          new_password: String(data.get("new_password")),
+        });
+        go("login", page === "setup" ? "Account ready. Sign in with your password." : "Password reset. Sign in again.");
+      } else if (!await signIn(username, String(data.get("password")),
+        page === "replace" ? String(data.get("new_password")) : undefined)) {
+        go("replace");
       }
-    } catch (error) {
-      setError(accountError(error));
-    } finally {
-      setSubmitting(false);
-    }
+    } catch (err) { setError(accountError(err)); }
+    finally { setBusy(undefined); }
   }
 
-  return <SignInView productName={productName} notice={notice} error={error} changeRequired={changeRequired}
-    submitting={submitting} onSubmit={submit} onReplacement={(input) => { replacement.current = input; }}
-    reset={() => { setError(""); setChangeRequired(false); }} />;
+  return <SignInView productName={productName} page={page} busy={busy} message={message} error={error}
+    canUsePasskeys={mail.canUsePasskeys} emailEnabled={mail.email} local={mail.local} passkeyNotice={mail.passkeyNotice}
+    signInOnDevice={signInOnDevice} cancelPasskey={cancelPasskey} submit={submit} resend={resend}
+    enterExistingCode={enterExistingCode}
+    formRef={(element) => { form.current = element instanceof HTMLFormElement ? element : null; }} go={go}
+    reset={() => { form.current?.reset(); go("login"); }} />;
 }
 
-function SignInView({ productName, notice, error, changeRequired, submitting, onSubmit, onReplacement, reset }: {
-  productName: string;
-  notice: string;
-  error: string;
-  changeRequired: boolean;
-  submitting: boolean;
-  onSubmit: FormEventHandler;
-  onReplacement: (element: HTMLInputElement | null) => void;
-  reset: () => void;
-}) {
+function SignInView({ productName, page, busy, message, error, canUsePasskeys, emailEnabled, local, passkeyNotice,
+  signInOnDevice, cancelPasskey, submit, resend, enterExistingCode, formRef, go, reset }: {
+    productName: string;
+    page: Page;
+    busy?: Busy;
+    message: string;
+    error: string;
+    canUsePasskeys: boolean;
+    emailEnabled: boolean;
+    local: string | null;
+    passkeyNotice: string | null;
+    signInOnDevice: () => void;
+    cancelPasskey: () => void;
+    submit: FormEventHandler;
+    resend: () => void;
+    enterExistingCode: () => void;
+    formRef: (element: HTMLElement | null) => void;
+    go: (page: Page) => void;
+    reset: () => void;
+  }) {
+  const login = page === "login";
+  const replacing = page === "replace";
+  const code = page === "setup" || page === "recover";
+  const showPasskey = login && canUsePasskeys;
   return (
     <main className="account-entry">
       <div className="account-entry-inner">
         <Brand productName={productName} />
-        <h1>{changeRequired ? "Choose your password" : "Sign in"}</h1>
-        <p role="status">{changeRequired ? "Replace your temporary password to enter the workspace." :
-          notice || "Use your workspace account."}</p>
-        <form method="post" onSubmit={onSubmit} className="account-form">
+        <h1>{titles[page]}</h1>
+        <p role="status">{message || help[page]}</p>
+        {showPasskey && <div className="account-passkey-login">
+          <button className="account-primary" type="button" disabled={!!busy} onClick={signInOnDevice}>
+            <PasskeyIcon />{busy === "passkey" ? "Check your device…" : "Sign in with a passkey"}
+          </button>
+          {busy === "passkey" ?
+            <button className="account-action" type="button" onClick={cancelPasskey}>Cancel passkey sign-in</button> :
+            <span>or use your password</span>}
+        </div>}
+        <form className="account-form" method="post" ref={formRef} onSubmit={submit}>
           <label className="account-field">Username
             <input name="username" autoComplete="username" autoCapitalize="none" required spellCheck={false}
-              readOnly={changeRequired} />
+              maxLength={128} readOnly={replacing || page === "recover"} />
           </label>
-          <PasswordField label={changeRequired ? "Temporary password" : "Password"} current />
-          {changeRequired && <PasswordField label="New password" name="new_password" inputRef={onReplacement} />}
+          {(login || replacing) && <PasswordField label={replacing ? "Temporary password" : "Password"} current />}
+          {code && <CodeField label="Verification code" />}
+          {(replacing || code) && <PasswordField name="new_password" label="New password" />}
           {error && <div role="alert" className="account-error">{error}</div>}
-          <button className="account-primary" disabled={submitting}>
-            {submitting ? "Signing in…" : changeRequired ? "Save and sign in" : "Sign in"}
+          <button className={showPasskey ? "account-action account-alternative" : "account-primary"} disabled={!!busy}>
+            {busy === "submit" ? login || replacing ? "Signing in…" : "Please wait…" :
+              login ? "Sign in" : replacing ? "Save and sign in" : page === "request" ? "Send code" : "Save password"}
           </button>
-          {changeRequired && <button type="reset" disabled={submitting} className="account-action"
-            onClick={reset}>Use another account</button>}
+          {!login && <div className="account-links">
+            <button type="button" className="account-action" disabled={!!busy}
+              onClick={reset}>{replacing ? "Use another account" : "Back to sign in"}</button>
+            {page === "request" && <button type="button" className="account-action" disabled={!!busy}
+              onClick={enterExistingCode}>I have a code</button>}
+            {code && <button type="button" className="account-action" disabled={!!busy} onClick={resend}>
+              {busy === "resend" ? "Requesting…" : "Resend code"}
+            </button>}
+          </div>}
         </form>
-        {!changeRequired && <p className="account-help">Need access or a password reset? Contact your workspace owner.</p>}
+        {login && <div className="account-help">
+          {emailEnabled ? <div className="account-links">
+            <button className="account-action" disabled={!!busy} onClick={() => go("setup")}>Set up account</button>
+            <button className="account-action" disabled={!!busy} onClick={() => go("request")}>Forgot password?</button>
+          </div> : <p>Need access or a password reset? Contact your workspace owner.</p>}
+          {passkeyNotice && <p>{passkeyNotice}</p>}
+          {local && <a className="account-local-link" href={local}>Open localhost to use passkeys</a>}
+        </div>}
       </div>
     </main>
   );

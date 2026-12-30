@@ -14,7 +14,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "apps/web"
 NOTICE_NAMES = ("LICENSE", "LICENCE", "NOTICE", "UNLICENSE", "COPYING", "COPYRIGHT",
-                "PATENTS", "THIRD_PARTY", "THIRD-PARTY")
+                "PATENTS", "THIRD_PARTY", "THIRD-PARTY", "APACHE-LICENSE")
 
 
 def output(*command):

@@ -1,5 +1,7 @@
 import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createAccountApi, type NativeSession } from "../api/accounts";
+import type { SignInOptions } from "../api/accountAccess";
+import { passkeyAccess } from "../api/passkeys";
 import { ApiResponseError, isApiProblemError } from "../api/client";
 
 import { AccountContext } from "../accounts/context";
@@ -9,7 +11,39 @@ export function useAccountApi() {
   return useMemo(() => id ? createAccountApi(id) : null, [id]);
 }
 
+export function useRequiredAccountApi() {
+  const api = useAccountApi();
+  if (!api) throw new Error("Account settings need a signed-in workspace.");
+  return api;
+}
+
 const publicApi = createAccountApi();
+
+export function useSignInOptions() {
+  const [options, setOptions] = useState<SignInOptions>();
+  useEffect(() => {
+    const controller = new AbortController();
+    void publicApi.signInOptions(controller.signal).then((result) => {
+      if (!controller.signal.aborted) setOptions(result);
+    }).catch(() => { /* Password sign-in remains available during a delivery outage. */ });
+    return () => controller.abort();
+  }, []);
+  return {
+    email: options?.email_enabled ?? false, request: publicApi.requestRecovery, complete: publicApi.completeRecovery, passkeyError,
+    ...passkeyAccess(options?.passkey_site),
+  };
+}
+
+export function passkeyError(error: unknown) {
+  if (error instanceof DOMException && ["AbortError", "NotAllowedError"].includes(error.name)) {
+    return "Passkey request canceled or timed out. Try again when you’re ready.";
+  }
+  if (error instanceof DOMException && error.name === "InvalidStateError") {
+    return "This device already has a passkey for this account.";
+  }
+  if (error instanceof ApiResponseError && error.status !== 401) return accountError(error);
+  return "Couldn’t verify this passkey. Try another device or use your password.";
+}
 
 export function accountError(error: unknown): string {
   if (error instanceof ApiResponseError) {
@@ -96,10 +130,26 @@ export function useNativeSession() {
     changed(null, "You’re signed out.");
   }
 
+  const activePasskey = useRef<AbortController | null>(null);
+  const cancelPasskey = useCallback(() => activePasskey.current?.abort(), []);
+  useEffect(() => cancelPasskey, [session, cancelPasskey]);
+
+  async function signInWithPasskey() {
+    cancelPasskey();
+    const controller = new AbortController();
+    activePasskey.current = controller;
+    try {
+      const next = await publicApi.signInWithPasskey(controller.signal);
+      if (!controller.signal.aborted) changed(next);
+    } finally {
+      if (activePasskey.current === controller) activePasskey.current = null;
+    }
+  }
+
   async function changePassword(current: string, next: string) {
     await api.changePassword({ password: current, new_password: next });
     changed(null, "Password changed. Sign in again on each device.");
   }
 
-  return { session, notice, failed, refresh, signIn, signOut, changePassword, accountError };
+  return { session, notice, failed, refresh, signIn, signInWithPasskey, cancelPasskey, signOut, changePassword, accountError };
 }

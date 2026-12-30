@@ -289,6 +289,24 @@ impl AuthState {
         self.mint(&mut inner, principal)
     }
 
+    pub(crate) fn session_active(&self, session: &Session) -> bool {
+        self.inner.lock().is_ok_and(|inner| {
+            inner
+                .sessions
+                .values()
+                .any(|record| record.session == *session && record.expires_at > utc_now())
+        })
+    }
+
+    pub(crate) fn revoke_other_sessions(&self, keep: &Session) -> Result<(), AuthError> {
+        let mut inner = self.inner.lock().map_err(|_| AuthError::StateUnavailable)?;
+        inner.sessions.retain(|_, record| {
+            record.session.principal.principal_id != keep.principal.principal_id
+                || record.session.session_id == keep.session_id
+        });
+        Ok(())
+    }
+
     pub(crate) fn revoke_sessions(
         &self,
         principal_id: &str,
@@ -378,7 +396,7 @@ fn digest(value: &[u8]) -> [u8; TOKEN_BYTES] {
     Sha256::digest(value).into()
 }
 
-fn constant_time_eq(left: &[u8; TOKEN_BYTES], right: &[u8; TOKEN_BYTES]) -> bool {
+pub(crate) fn constant_time_eq(left: &[u8; TOKEN_BYTES], right: &[u8; TOKEN_BYTES]) -> bool {
     left.iter()
         .zip(right)
         .fold(0_u8, |difference, (left, right)| {

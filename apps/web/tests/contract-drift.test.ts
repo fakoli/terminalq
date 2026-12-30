@@ -55,6 +55,9 @@ const ROOMS_EXAMPLE_PATH = resolve(EXAMPLES_DIR, "rooms.json");
 const OPENAPI_TS_CLI = resolve(WEB_ROOT, "node_modules/openapi-typescript/bin/cli.js");
 
 const EXPECTED_GOLDEN_FIXTURES = [
+  "account-action.json",
+  "account-mail.json",
+  "account-security.json",
   "accounts.json",
   "approval-decision.json",
   "bot-access-update.json",
@@ -67,6 +70,7 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "health.json",
   "heartbeat-pulse.json",
   "invitation-inbox.json",
+  "mail-delivery.json",
   "mandate-update.json",
   "market-history.json",
   "mcp-discovery.json",
@@ -88,6 +92,7 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "runtime-bots.json",
   "services.json",
   "session.json",
+  "sign-in-options.json",
   "signed-out.json",
   "submission.json",
 ] as const;
@@ -123,6 +128,24 @@ type ExpectedOperationIds =
   | "modeGet"
   | "sessionBootstrap"
   | "sessionLogin"
+  | "sessionOptions"
+  | "sessionPasskeyStart"
+  | "sessionPasskeyFinish"
+  | "sessionRecoveryRequest"
+  | "sessionRecoveryComplete"
+  | "sessionSecurity"
+  | "passkeyRegister"
+  | "passkeyConfirm"
+  | "passkeyRemove"
+  | "elevationStart"
+  | "elevationConfirm"
+  | "emailStart"
+  | "emailConfirm"
+  | "emailRemove"
+  | "accountMail"
+  | "accountInvite"
+  | "accountResend"
+  | "invitationEmail"
   | "sessionLogout"
   | "sessionChangePassword"
   | "accountsList"
@@ -233,6 +256,24 @@ type ExpectedApiPaths =
   | "/api/v1/mode"
   | "/api/v1/session/bootstrap"
   | "/api/v1/session/login"
+  | "/api/v1/session/options"
+  | "/api/v1/session/passkey/start"
+  | "/api/v1/session/passkey/finish"
+  | "/api/v1/session/recovery/request"
+  | "/api/v1/session/recovery/complete"
+  | "/api/v1/session/security"
+  | "/api/v1/session/passkeys/register"
+  | "/api/v1/session/passkeys/confirm"
+  | "/api/v1/session/passkeys/remove"
+  | "/api/v1/session/elevation/start"
+  | "/api/v1/session/elevation/confirm"
+  | "/api/v1/session/email/start"
+  | "/api/v1/session/email/confirm"
+  | "/api/v1/session/email/remove"
+  | "/api/v1/accounts/mail"
+  | "/api/v1/accounts/invite"
+  | "/api/v1/accounts/resend"
+  | "/api/v1/invitations/email"
   | "/api/v1/session/logout"
   | "/api/v1/session/password"
   | "/api/v1/accounts"

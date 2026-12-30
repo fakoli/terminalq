@@ -222,6 +222,9 @@ class ContractValidatorTests(unittest.TestCase):
         doc = yaml.safe_load((self.root / "contracts" / "openapi.yaml").read_text(encoding="utf-8"))
         schemas = doc["components"]["schemas"]
         schemas["LoginRequest"]["properties"]["password"]["writeOnly"] = False
+        schemas["EmailConfirm"]["properties"]["verification_code"]["writeOnly"] = False
+        schemas["PasskeyAssertion"]["properties"]["signature"]["maxLength"] += 1
+        schemas["AccountSecurity"]["properties"]["verification_code"] = {"type": "string"}
         schemas["ChangePasswordRequest"]["properties"]["new_password"].pop("maxLength")
         schemas["AccountCreateRequest"]["example"] = {}
         schemas["AccountUpdateRequest"]["properties"]["password"]["minLength"] = 0
@@ -230,6 +233,9 @@ class ContractValidatorTests(unittest.TestCase):
         errors: list[str] = []
         validate.validate_openapi_structure(doc, errors)
         for message in ("LoginRequest.password must be a bounded write-only input",
+                        "EmailConfirm.verification_code must be a bounded write-only input",
+                        "PasskeyAssertion.signature must be a bounded write-only input",
+                        "exposes credential-like fields ['verification_code']",
                         "ChangePasswordRequest.new_password must be a bounded write-only input",
                         "AccountUpdateRequest.password must be a bounded write-only input",
                         "AccountCreateRequest must not contain sample credentials",

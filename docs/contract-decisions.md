@@ -170,6 +170,14 @@ exist in the predecessor matrix:
    consent. The owner manages accounts. The member API allows sessions, invitations,
    joined rooms, rosters and authorized messages. A read-only participant
    cannot post. Member clients refresh this view without an owner event stream.
+   Password and passkey sign-in establish the same native session. Accept a
+   passkey only for the configured HTTPS site or, without one, the current
+   localhost listener. Bind registration to the person and session. Keep
+   passkey records and addresses in the private account directory.
+   [Account email](account-access.md) uses codes entered in the app.
+   Recovery ends sessions without issuing a cookie. A room email is a
+   notification for a pending human invitation. Resending it cannot grant
+   membership, refresh expiry or change history.
 8. **Discovery and bot controls.** The list stream signals a change to the
    authorized room list. Refetch it without selecting a new room. A bot's
    room availability, saved configuration and effective tools are separate

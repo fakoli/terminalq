@@ -21,15 +21,18 @@ interface WorkspaceProps {
 export function NativeWorkspace({ productName }: { productName: string }) {
   const auth = useNativeSession();
   return <Entry productName={productName} session={auth.session} notice={auth.notice} failed={auth.failed}
+    signInWithPasskey={auth.signInWithPasskey} cancelPasskey={auth.cancelPasskey}
     accountError={auth.accountError} signIn={auth.signIn} refresh={auth.refresh} signOut={auth.signOut} changePassword={auth.changePassword} />;
 }
 
-function Entry({ session, failed, notice, signIn, accountError, ...workspace }: WorkspaceProps & {
+function Entry({ session, failed, notice, signIn, signInWithPasskey, cancelPasskey, accountError, ...workspace }: WorkspaceProps & {
   session?: NightWireWorkspaceSession | null;
   failed: boolean;
   notice: string;
   accountError: (error: unknown) => string;
   signIn: (name: string, password: string, replacement?: string) => Promise<boolean>;
+  signInWithPasskey: () => Promise<void>;
+  cancelPasskey: () => void;
 }) {
   if (failed || session === undefined) {
     return <main className="account-entry"><div className="account-entry-inner">
@@ -40,7 +43,8 @@ function Entry({ session, failed, notice, signIn, accountError, ...workspace }: 
       </> : <p role="status">Checking sign-in…</p>}
     </div></main>;
   }
-  if (!session) return <SignIn accountError={accountError} productName={workspace.productName} notice={notice} signIn={signIn} />;
+  if (!session) return <SignIn accountError={accountError} productName={workspace.productName} notice={notice}
+    signIn={signIn} signInWithPasskey={signInWithPasskey} cancelPasskey={cancelPasskey} />;
   return <SignedIn key={session.session_id} session={session} {...workspace} />;
 }
 

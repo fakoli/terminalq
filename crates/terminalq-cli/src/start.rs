@@ -316,7 +316,14 @@ pub fn run_blocking_with_allowed_origin(
                 prepared = prepared.with_local_anvil_model_id(model_id);
             }
             if let Some(path) = account_path {
-                let accounts = terminalq_api::accounts::Accounts::open(&path, preferences).await?;
+                let accounts = terminalq_api::accounts::Accounts::open(&path, preferences)
+                    .await?
+                    .with_browser_access(
+                        config.mode,
+                        live.opt_in,
+                        local.port(),
+                        allowed_origin.as_ref(),
+                    )?;
                 let auth = AuthState::for_accounts(config.mode, accounts)
                     .with_allowed_origin(allowed_origin);
                 let services = prepared.start_dispatcher();

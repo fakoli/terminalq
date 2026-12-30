@@ -1,4 +1,6 @@
 //! Local human identities. Only public names and principal IDs enter the room store.
+pub(crate) mod mail;
+pub(crate) mod passkeys;
 use crate::account_policy::{
     LoginThrottle, normalize_username, valid_display_name, valid_password,
 };
@@ -38,6 +40,17 @@ pub(crate) struct Account {
 }
 
 impl Account {
+    fn sign_in(self, auth: &AuthState) -> Result<crate::auth::EstablishedSession, ProblemDetails> {
+        auth.sign_in(SessionPrincipal {
+            principal_id: self.principal_id,
+            display_name: self.display_name,
+            role: self.role,
+            kind: "human",
+            owner_principal_id: None,
+        })
+        .map_err(unavailable)
+    }
+
     fn read(row: &SqliteRow) -> Result<Self, sqlx::Error> {
         let mut account = Self::from_row(row)?;
         account.role = if account.principal_id == LOCAL_OWNER_PRINCIPAL_ID {
@@ -52,6 +65,8 @@ impl Account {
 struct Directory {
     db: SqliteConnection,
     throttle: LoginThrottle,
+    passkeys: passkeys::Ceremonies,
+    mail: mail::Challenges,
 }
 
 /// An enrolled workspace has no launcher credentials or remote identity provider.
@@ -60,6 +75,8 @@ pub struct Accounts {
     // directories, use a bounded hash pool and recheck the revision at session issuance.
     directory: Mutex<Directory>,
     missing_account_hash: String,
+    mailer: Option<mail::Mailer>,
+    pub(crate) relying_party: Option<passkeys::RelyingParty>,
     pub(crate) preferences: PreferenceStore,
 }
 
@@ -181,14 +198,40 @@ impl Accounts {
         for account in accounts {
             provision_profile(&preferences, &account).await?;
         }
+        let mut tx = db.begin().await.map_err(|_| UNAVAILABLE)?;
+        sqlx::raw_sql(include_str!("account_security.sql"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        tx.commit().await.map_err(|_| UNAVAILABLE)?;
         Ok(Self {
             directory: Mutex::new(Directory {
                 db,
                 throttle: LoginThrottle::default(),
+                passkeys: passkeys::Ceremonies::default(),
+                mail: mail::Challenges::default(),
             }),
+            mailer: None,
+            relying_party: None,
             missing_account_hash: hash_password(random_token(32).map_err(|_| UNAVAILABLE)?).await?,
             preferences,
         })
+    }
+
+    /// Bind passkeys to the configured site or the actual local listener. Synthetic
+    /// startup never examines delivery configuration or opens a mail key file.
+    pub fn with_browser_access(
+        mut self,
+        mode: crate::config::Mode,
+        live_opt_in: bool,
+        port: u16,
+        origin: Option<&crate::policy_guard::AllowedOrigin>,
+    ) -> Result<Self, &'static str> {
+        self.relying_party = Some(passkeys::RelyingParty::new(origin, port));
+        if mode == crate::config::Mode::Live && live_opt_in {
+            self.mailer = mail::Mailer::from_env(origin)?;
+        }
+        Ok(self)
     }
 
     pub(crate) async fn can_invite(&self, room_id: &str, id: &str) -> Result<bool, ProblemDetails> {
@@ -220,6 +263,16 @@ impl Accounts {
         name: &str,
         password: String,
     ) -> Result<Account, ProblemDetails> {
+        self.create_member(username, name, password, None).await
+    }
+
+    async fn create_member(
+        &self,
+        username: &str,
+        name: &str,
+        password: String,
+        setup_email: Option<&str>,
+    ) -> Result<Account, ProblemDetails> {
         let username =
             valid_fields(username, name).map_err(|message| invalid(DIRECTORY, message))?;
         let mut directory = self.directory.lock().await;
@@ -235,6 +288,16 @@ impl Accounts {
                 _ => unavailable(err),
             })?;
         let account = Account::read(&row).map_err(unavailable)?;
+        if let Some(address) = setup_email {
+            sqlx::query(
+                "INSERT INTO account_email(principal_id, address, verified) VALUES (?, ?, 0)",
+            )
+            .bind(&account.principal_id)
+            .bind(address)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+        }
         provision_profile(&self.preferences, &account)
             .await
             .map_err(unavailable)?;
@@ -272,6 +335,7 @@ impl Accounts {
         let account = Account::read(&row).map_err(unavailable)?;
         auth.revoke_sessions(id, None).map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
+        directory.forget_pending(id);
         Ok(account)
     }
 
@@ -323,15 +387,7 @@ impl Accounts {
                 "Sign in first, then make this change in My account.",
             ));
         }
-        auth.sign_in(SessionPrincipal {
-            principal_id: account.principal_id,
-            display_name: account.display_name,
-            role: account.role,
-            kind: "human",
-            owner_principal_id: None,
-        })
-        .map(Some)
-        .map_err(unavailable)
+        account.sign_in(auth).map(Some)
     }
 
     pub(crate) async fn change_password(
@@ -343,26 +399,15 @@ impl Accounts {
     ) -> Result<(), ProblemDetails> {
         let id = &session.principal.principal_id;
         let mut directory = self.directory.lock().await;
-        let (name, hash): (String, String) = sqlx::query_as(
-            "SELECT username,password_phc FROM accounts WHERE principal_id=? AND enabled AND NOT must_change",
-        )
-            .bind(id).fetch_optional(&mut directory.db).await.map_err(unavailable)?
-            .ok_or_else(|| ProblemDetails::unauthorized(CHANGE))?;
         if password == next {
             return Err(invalid(
                 CHANGE,
                 "Choose a value different from the current one.",
             ));
         }
-        if !directory.throttle.allow(&name, Instant::now())
-            || !valid_password(&password)
-            || !verify(password, hash).await
-        {
-            return Err(invalid(
-                CHANGE,
-                "Check your current entry or try again in a minute.",
-            ));
-        }
+        directory
+            .confirm_password(auth, session, password, CHANGE)
+            .await?;
         directory
             .replace_password(auth, id, new_hash(next, CHANGE).await?)
             .await
@@ -370,6 +415,43 @@ impl Accounts {
 }
 
 impl Directory {
+    fn forget_pending(&mut self, principal: &str) {
+        self.mail.forget(principal);
+        self.passkeys.cancel_registration(principal);
+    }
+
+    async fn confirm_password(
+        &mut self,
+        auth: &AuthState,
+        session: &Session,
+        password: String,
+        instance: &str,
+    ) -> Result<Account, ProblemDetails> {
+        let row = sqlx::query(
+            "SELECT * FROM accounts WHERE principal_id=? AND enabled AND NOT must_change",
+        )
+        .bind(&session.principal.principal_id)
+        .fetch_optional(&mut self.db)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| ProblemDetails::unauthorized(instance))?;
+        let account = Account::read(&row).map_err(unavailable)?;
+        let hash = row.try_get("password_phc").map_err(unavailable)?;
+        if !self.throttle.allow(&account.username, Instant::now())
+            || !valid_password(&password)
+            || !verify(password, hash).await
+        {
+            return Err(invalid(
+                instance,
+                "Check your current entry or try again in a minute.",
+            ));
+        }
+        if !auth.session_active(session) {
+            return Err(ProblemDetails::unauthorized(instance));
+        }
+        Ok(account)
+    }
+
     async fn replace_password(
         &mut self,
         auth: &AuthState,
@@ -379,6 +461,7 @@ impl Directory {
         auth.revoke_sessions(id, None).map_err(unavailable)?;
         sqlx::query("UPDATE accounts SET password_phc=?,must_change=0,revision=revision+1 WHERE principal_id=?")
             .bind(hash).bind(id).execute(&mut self.db).await.map_err(unavailable)?;
+        self.forget_pending(id);
         Ok(())
     }
 }

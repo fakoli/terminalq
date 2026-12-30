@@ -31,6 +31,14 @@ function baseProps(
   };
 }
 
+export function PasskeyIcon({ size = 19, className, style }: IconProps) {
+  return <svg {...baseProps(size, className, style)}>
+    <circle cx="6" cy="4" r="2.5" />
+    <path d="M1 13v-1a4 4 0 0 1 4-4h2c.7 0 1.3.1 1.8.5M12.5 10v5m0-2h1.7" />
+    <circle cx="12.5" cy="8" r="2" />
+  </svg>;
+}
+
 export function ListIcon({ numbered = false }: { numbered?: boolean }) {
   return (
     <svg {...baseProps(17)}>

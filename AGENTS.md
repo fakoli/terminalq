@@ -37,6 +37,10 @@ fixtures, migrations, tests, and configuration are authored here.
   issues sessions. Keep the directory outside the room database and never
   fall back to launcher access on a directory error. Preserve the mode-specific
   enrollment record in the home directory across setup, restart and restore.
+  Passkeys and passwords issue the same session. Keep email codes and
+  device proofs out of URLs, traces, screenshots, examples and event payloads.
+  Exercise email locally using the test-only inbox in `scripts/test-e2e`.
+  Never configure a real sender or recipient for a synthetic test.
   Check credential presence only and never print values.
 - **Truthful evidence.** Never claim a live capability or completed check from a
   skipped, missing, partial, or stale run. Live verification is explicit,
@@ -115,6 +119,9 @@ npm --prefix apps/web run typecheck
 npm --prefix apps/web test                   # pretest verifies dependency manifest digest
 npm --prefix apps/web run build
 npm --prefix apps/web audit --audit-level=low
+./scripts/test-e2e                           # Includes native accounts and the local email journey
+./scripts/test-e2e --account-email           # Focused, private test inbox with no provider call
+./scripts/test-e2e --account-firefox         # Account and email journeys, excludes the Chromium virtual device
 git diff --check
 ```
 

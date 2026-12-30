@@ -18,7 +18,10 @@ pub fn authorization(endpoint: &str) -> Result<Option<String>, &'static str> {
     read_private_key(Path::new(&file)).map(Some)
 }
 
-fn read_private_key(path: &Path) -> Result<String, &'static str> {
+pub(crate) fn read_private_key(path: &Path) -> Result<String, &'static str> {
+    crate::policy_guard::reject_global_env_path(path).map_err(|_| ERROR)?;
+    crate::policy_guard::reject_global_env_path(&path.canonicalize().map_err(|_| ERROR)?)
+        .map_err(|_| ERROR)?;
     let info = path.symlink_metadata().map_err(|_| ERROR)?;
     if !path.is_absolute() || !info.is_file() || info.len() > 4096 {
         return Err(ERROR);

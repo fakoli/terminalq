@@ -92,7 +92,7 @@ button.account-button:hover { background: var(--nw-agent-selected-bg); }
 .account-dialog nav button { border-radius: 0; border-bottom: 2px solid transparent; padding: 8px 0 10px; color: var(--nw-dim); }
 .account-dialog nav button[aria-current] { color: var(--nw-accent); border-color: currentColor; }
 .account-body { overflow: auto; padding: 8px var(--pad) 18px; font-size: 16px; }
-.account-body > :first-child:not(.account-row) { margin-top: 14px; }
+.account-body > :first-child:not(.account-row, .account-security) { margin-top: 14px; }
 .account-row { flex-wrap: wrap; padding: 18px 0; }
 .account-row + .account-row { border-top: 1px solid var(--nw-hairline); }
 .account-row > :first-child { flex: 1 1 180px; min-width: 0; }
@@ -108,4 +108,41 @@ button.account-button:hover { background: var(--nw-agent-selected-bg); }
   .account-actions { gap: 5px; }
   .account-row { padding: 14px 0; }
   .nightwire-masthead-meta:has(.account-button), .tq-rooms-masthead-right:has(.account-button) { gap: 8px; }
+}
+
+.account-passkey-login {
+  display: grid;
+  margin-top: 24px;
+  gap: 20px;
+}
+.account-passkey-login button { display: flex; align-items: center; justify-content: center; gap: 9px; }
+.account-passkey-login span {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 14px;
+  color: var(--nw-dim);
+}
+.account-passkey-login span::before, .account-passkey-login span::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--nw-hairline);
+}
+.account-entry .account-passkey-login + .account-form { margin-top: 16px; }
+.account-entry button.account-alternative {
+  border: 1px solid var(--nw-field-edge);
+  min-height: 46px;
+  font-size: 16px;
+}
+.account-entry .account-links { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px; margin-inline: -8px; }
+.account-local-link { display: inline-block; color: var(--nw-accent); margin-top: 12px; }
+.account-security:not(:first-child) { border-top: 1px solid var(--nw-hairline); }
+.account-security > p, .account-security form { margin-top: 16px; }
+.account-security h3 { margin: 0; font: 700 16px/1.4 var(--nw-font-ui); }
+.account-security h3:focus { outline-offset: 3px; }
+.account-security, .account-security .account-row > div { min-width: 0; overflow-wrap: anywhere; }
+.account-entry input[name="verification_code"], .account-security input[name="verification_code"] {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .1em;
 }

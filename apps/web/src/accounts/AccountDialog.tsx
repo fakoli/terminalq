@@ -5,7 +5,8 @@ import { CloseIcon } from "../components/Icons";
 import { ModalFrame } from "../components/ModalFrame";
 import { RoomInviteDialog, type InviteCreatePayload } from "../components/RoomInviteDialog";
 import { useAccountAdmin } from "../hooks/useAccountAdmin";
-import { PasswordField } from "./SignIn";
+import { EmailField, PasswordField } from "./Fields";
+import { AccountSecurityPanel } from "./AccountSecurityPanel";
 
 type View = "People" | "Room access" | "My account";
 type Action = "Add member" | "Reset password" | "Disable" | "Enable" | "Remove" | "Revoke" | "Invite" | "Change password";
@@ -20,6 +21,7 @@ interface Person {
   must_change: boolean;
   revision: number;
 }
+
 interface Room { room_id: string; title: string }
 
 interface AccountDialogProps {
@@ -77,8 +79,14 @@ export function AccountDialog(props: AccountDialogProps) {
     setError("");
     setNotice("");
     try {
-      await task();
-      if (message) {
+      const delivery = await task();
+      if (delivery === "accepted" || delivery === "failed" || delivery === "limited") {
+        show();
+        const status = [message, admin.mailNotice(delivery, "Email")].filter(Boolean).join(" ");
+        if (delivery === "accepted") setNotice(status);
+        else setError(status);
+        admin.refresh();
+      } else if (message) {
         show();
         setNotice(message);
         admin.refresh();
@@ -96,6 +104,10 @@ export function AccountDialog(props: AccountDialogProps) {
     const password = String(fields.get("password") ?? "");
     switch (action) {
       case "Add member":
+        if (fields.has("email")) {
+          return run(() => admin.inviteAccount({ username: String(fields.get("username")),
+            display_name: String(fields.get("display_name")), email: String(fields.get("email")) }), "Account created.");
+        }
         return run(() => admin.create({ username: String(fields.get("username")),
           display_name: String(fields.get("display_name")), password }),
           "Account created. Invite this person to a room under Room access.");
@@ -127,6 +139,9 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
     titleId: string;
     admin: {
       accounts?: Person[];
+      mail?: { email_enabled: boolean; setup: string[]; verified: string[] };
+      resendSetup: (id: string) => Promise<unknown>;
+      emailInvitation: (id: string) => Promise<unknown>;
       rooms?: Room[];
       room?: Room;
       current?: { roster: { roster_revision: number } };
@@ -153,7 +168,9 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
   if (action === "Invite" && admin.current && admin.room) {
     return <RoomInviteDialog open mode="create" roomTitle={admin.room.title} people={admin.eligible}
       rosterRevision={admin.current.roster.roster_revision}
-      includedContextSummary="People in the room and messages within the history you choose."
+      includedContextSummary={admin.mail?.email_enabled ?
+        "People and messages within the history you choose. Members with a verified email also get a notification without room details." :
+        "People in the room and messages within the history you choose."}
       submitting={busy} error={error} onClose={() => { if (!busy) show(); }}
       onCreateInvitation={(request) => run(() => admin.invite(request), "Invitation sent.")} />;
   }
@@ -192,17 +209,17 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
                   <small id={titleId + "-username"}>Start with a letter. Use 3–32 letters, numbers, dashes or underscores.</small>
                 </label>
               </>}
-              {(action === "Add member" || action === "Reset password") && <>
+              {action === "Add member" && <MemberSetup emailEnabled={!!admin.mail?.email_enabled} />}
+              {action === "Reset password" && <>
                 <PasswordField label="Temporary password" />
-                <p>Share it privately. They’ll choose a new password at first sign-in.
-                  {action === "Reset password" && " Resetting signs them out everywhere."}</p>
+                <p>Share it privately. This signs them out everywhere and removes their passkeys and recovery email.</p>
               </>}
               {action === "Change password" && <>
                 <PasswordField label="Current password" current />
                 <PasswordField label="New password" name="new_password" />
                 <p>You’ll need to sign in again on each device.</p>
               </>}
-              {action === "Disable" && <p>This signs them out everywhere and blocks sign-in. Their room memberships stay in place.</p>}
+              {action === "Disable" && <p>This signs them out everywhere, removes their passkeys and blocks sign-in. Their room memberships stay in place.</p>}
               {action === "Enable" && <p>They’ll be able to sign in and use their existing rooms again.</p>}
               {action === "Remove" && <p>They’ll lose access to {admin.room?.title}. Their contributions will stay in the room.</p>}
               {action === "Revoke" && <p>Revoke the {person?.invitation?.room_role === "viewer" ? "read-only" : "member"} invitation to {admin.room?.title}?</p>}
@@ -216,14 +233,18 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
           ) : view === "People" ? <>
             <div className="account-row">
               <p>New members start without room access.</p>
-              <button className="account-primary" onClick={() => show("Add member")}>Add member</button>
+              <button className="account-primary" disabled={busy} onClick={() => show("Add member")}>Add member</button>
             </div>
             {admin.accounts?.map((item) => (
               <div key={item.principal_id} className="account-row">
                 <div><strong>{item.display_name}</strong>
                   <small>@{item.username} · {item.role === "owner" ? "Owner" : !item.enabled ? "Disabled" :
-                    item.must_change ? "Temporary password" : "Member"}</small></div>
+                    admin.mail?.setup.includes(item.principal_id) ? "Awaiting setup" :
+                      item.must_change ? "Temporary password" : "Member"}</small></div>
                 {item.role === "member" && <div className="account-actions">
+                  {item.enabled && admin.mail?.email_enabled && admin.mail.setup.includes(item.principal_id) &&
+                    <button className="account-action" disabled={busy}
+                      onClick={() => run(() => admin.resendSetup(item.principal_id))}>Resend setup email</button>}
                   {item.enabled && <button className="account-action" disabled={busy}
                     onClick={() => show("Reset password", item)}>Reset password</button>}
                   <button className="account-action" disabled={busy}
@@ -272,16 +293,18 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
                   return item && <div key={invite.invitation_id} className="account-row">
                     <div><strong>{item.display_name}</strong>
                       <small>Invited · {invite.room_role === "viewer" ? "Read only" : "Member"}</small></div>
-                    <button className="account-action" disabled={busy} data-access-id={`${titleId}-access-${item.principal_id}`}
-                      onClick={() => show("Revoke", { ...item, invitation: invite })}>Revoke</button>
+                    <div className="account-actions">
+                      {item.enabled && admin.mail?.email_enabled && admin.mail.verified.includes(item.principal_id) &&
+                        <button className="account-action" disabled={busy} data-access-id={`${titleId}-access-${item.principal_id}`}
+                          onClick={() => run(() => admin.emailInvitation(invite.invitation_id))}>Resend invitation</button>}
+                      <button className="account-action" disabled={busy} data-access-id={`${titleId}-access-${item.principal_id}`}
+                        onClick={() => show("Revoke", { ...item, invitation: invite })}>Revoke</button>
+                    </div>
                   </div>;
                 })}
               </>}
             </>
-          ) : <div className="account-row">
-            <div><strong>{principal.display_name}</strong><small>{owner ? "Workspace owner" : "Member"}</small></div>
-            <button className="account-action" onClick={() => show("Change password")}>Change password</button>
-          </div>}
+          ) : <AccountSecurityPanel principal={principal} changePassword={() => show("Change password")} />}
         </div>
         {!action && <footer>
           <span>{principal.display_name}</span>
@@ -290,4 +313,31 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
       </div>
     </ModalFrame>
   );
+}
+
+function MemberSetup({ emailEnabled }: { emailEnabled: boolean }) {
+  const [sendEmail, chooseEmail] = useState(emailEnabled);
+  return <SetupFields emailEnabled={emailEnabled} sendEmail={sendEmail} chooseEmail={chooseEmail} />;
+}
+
+function SetupFields({ emailEnabled, sendEmail, chooseEmail }: {
+  emailEnabled: boolean;
+  sendEmail: boolean;
+  chooseEmail: (useEmail: boolean) => void;
+}) {
+  return <>
+    {emailEnabled && <label className="account-field">Account setup
+      <select value={sendEmail ? "email" : "manual"} onChange={(event) => chooseEmail(event.target.value === "email")}>
+        <option value="email">Email a setup code</option>
+        <option value="manual">Share a temporary password</option>
+      </select>
+    </label>}
+    {sendEmail ? <>
+      <EmailField />
+      <p>They’ll use a one-time code to choose their password. Invite them to rooms separately.</p>
+    </> : <>
+      <PasswordField label="Temporary password" />
+      <p>Share it privately. They’ll choose a new password at first sign-in.</p>
+    </>}
+  </>;
 }

@@ -261,6 +261,567 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/session/options:
+    get:
+      operationId: sessionOptions
+      tags: [session]
+      summary: Check whether the workspace supports email.
+      security: []
+      responses:
+        '200':
+          description: Check whether the workspace supports email.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SignInOptions'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/session/passkey/start:
+    post:
+      operationId: sessionPasskeyStart
+      tags: [session]
+      summary: Start a discoverable passkey sign-in. No account identifier is needed.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmptyAccountRequest'
+      responses:
+        '200':
+          description: Start a discoverable passkey sign-in. No account identifier is needed.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PasskeyChallenge'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/session/passkey/finish:
+    post:
+      operationId: sessionPasskeyFinish
+      tags: [session]
+      summary: Sign in after successful user verification for this exact origin.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasskeyAssertion'
+      responses:
+        '200':
+          description: Sign in after successful user verification for this exact origin.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Set-Cookie:
+              description: Sets the HttpOnly, SameSite=Strict session cookie with Path=/api/v1 only on completed sign-in.
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/session/recovery/request:
+    post:
+      operationId: sessionRecoveryRequest
+      tags: [session]
+      summary: Request a new setup or recovery code. The response never reveals whether the account exists.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoveryRequest'
+      responses:
+        '200':
+          description: Request a new setup or recovery code. The response never reveals whether the account exists.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountAction'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/session/recovery/complete:
+    post:
+      operationId: sessionRecoveryComplete
+      tags: [session]
+      summary: Set a new password with a single-use setup or recovery code. End prior sessions and retain registered passkeys.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoveryComplete'
+      responses:
+        '200':
+          description: Set a new password with a single-use setup or recovery code. End prior sessions and retain registered passkeys.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountAction'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/session/security:
+    get:
+      operationId: sessionSecurity
+      tags: [session]
+      summary: Read your own verified address and passkey labels.
+      security: [{cookieAuth: []}]
+      responses:
+        '200':
+          description: Read your own verified address and passkey labels.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountSecurity'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/session/passkeys/register:
+    post:
+      operationId: passkeyRegister
+      tags: [session]
+      summary: Confirm your identity and start adding a passkey.
+      security: [{cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasskeyRegister'
+      responses:
+        '200':
+          description: Confirm your identity and start adding a passkey.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PasskeyCreation'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/session/passkeys/confirm:
+    post:
+      operationId: passkeyConfirm
+      tags: [session]
+      summary: Save a verified passkey for this session’s account.
+      security: [{cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasskeyAttestation'
+      responses:
+        '200':
+          description: Save a verified passkey for this session’s account.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountAction'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/session/passkeys/remove:
+    post:
+      operationId: passkeyRemove
+      tags: [session]
+      summary: Remove one of your passkeys and sign out other devices.
+      security: [{cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasskeyRemove'
+      responses:
+        '200':
+          description: Remove one of your passkeys and sign out other devices.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountAction'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/session/elevation/start:
+    post:
+      operationId: elevationStart
+      tags: [session]
+      summary: Request a verification code at your existing verified address.
+      security: [{cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmptyAccountRequest'
+      responses:
+        '200':
+          description: Request a verification code at your existing verified address.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MailDelivery'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/session/elevation/confirm:
+    post:
+      operationId: elevationConfirm
+      tags: [session]
+      summary: Confirm your identity for sensitive changes in this session for ten minutes.
+      security: [{cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmailConfirm'
+      responses:
+        '200':
+          description: Confirm your identity for sensitive changes in this session for ten minutes.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountAction'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/session/email/start:
+    post:
+      operationId: emailStart
+      tags: [session]
+      summary: Confirm your identity and request a verification code at this address.
+      security: [{cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmailStart'
+      responses:
+        '200':
+          description: Confirm your identity and request a verification code at this address.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MailDelivery'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/session/email/confirm:
+    post:
+      operationId: emailConfirm
+      tags: [session]
+      summary: Confirm an address with a single-use code in the same session.
+      security: [{cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmailConfirm'
+      responses:
+        '200':
+          description: Confirm an address with a single-use code in the same session.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountAction'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/session/email/remove:
+    post:
+      operationId: emailRemove
+      tags: [session]
+      summary: Remove your recovery email and invalidate issued codes.
+      security: [{cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmailRemove'
+      responses:
+        '200':
+          description: Remove your recovery email and invalidate issued codes.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountAction'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/accounts/mail:
+    get:
+      operationId: accountMail
+      tags: [session]
+      summary: List setup and email eligibility by principal ID without exposing addresses. Owner only.
+      security: [{cookieAuth: []}]
+      responses:
+        '200':
+          description: List setup and email eligibility by principal ID without exposing addresses. Owner only.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountMail'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/accounts/invite:
+    post:
+      operationId: accountInvite
+      tags: [session]
+      summary: Create a member with no room access and request a setup email. The account persists if delivery fails. Owner only.
+      security: [{cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccountInvite'
+      responses:
+        '201':
+          description: Create a member with no room access and request a setup email. The account persists if delivery fails. Owner only.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MailDelivery'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/accounts/resend:
+    post:
+      operationId: accountResend
+      tags: [session]
+      summary: Send a fresh setup code for a pending member account. Owner only.
+      security: [{cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetupResend'
+      responses:
+        '200':
+          description: Send a fresh setup code for a pending member account. Owner only.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MailDelivery'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/invitations/email:
+    post:
+      operationId: invitationEmail
+      tags: [session]
+      summary: Send a notification for a pending human invitation. Owner only. Leaves expiry and consent unchanged.
+      security: [{cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InvitationEmail'
+      responses:
+        '200':
+          description: Send a notification for a pending human invitation. Owner only. Leaves expiry and consent unchanged.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MailDelivery'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/session/logout:
     post:
       operationId: sessionLogout
@@ -5710,6 +6271,166 @@ components:
           type: boolean
           description: True when synthetic state is strictly isolated from live-mode storage and feeds.
       additionalProperties: false
+    EmptyAccountRequest:
+      type: object
+      additionalProperties: false
+    PasskeyRegister:
+      type: object
+      additionalProperties: false
+      required: [label]
+      properties:
+        password: {type: string, writeOnly: true, minLength: 1, maxLength: 128}
+        label: {type: string, minLength: 1, maxLength: 48}
+    PasskeyAttestation:
+      type: object
+      additionalProperties: false
+      required: [flow_id, id, client_data, attestation_object]
+      properties:
+        flow_id: {type: string, pattern: '^flow_[a-f0-9]{32}$'}
+        id: {type: string, writeOnly: true, minLength: 1, maxLength: 1400, pattern: '^[a-zA-Z0-9_-]+$'}
+        client_data: {type: string, writeOnly: true, minLength: 1, maxLength: 8192, pattern: '^[a-zA-Z0-9_-]+$'}
+        attestation_object: {type: string, writeOnly: true, minLength: 1, maxLength: 48000, pattern: '^[a-zA-Z0-9_-]+$'}
+    PasskeyAssertion:
+      type: object
+      additionalProperties: false
+      required: [flow_id, id, client_data, authenticator_data, signature, user_handle]
+      properties:
+        flow_id: {type: string, pattern: '^flow_[a-f0-9]{32}$'}
+        id: {type: string, writeOnly: true, minLength: 1, maxLength: 1400, pattern: '^[a-zA-Z0-9_-]+$'}
+        client_data: {type: string, writeOnly: true, minLength: 1, maxLength: 8192, pattern: '^[a-zA-Z0-9_-]+$'}
+        authenticator_data: {type: string, writeOnly: true, minLength: 1, maxLength: 8192, pattern: '^[a-zA-Z0-9_-]+$'}
+        signature: {type: string, writeOnly: true, minLength: 1, maxLength: 2048, pattern: '^[a-zA-Z0-9_-]+$'}
+        user_handle: {type: string, writeOnly: true, minLength: 1, maxLength: 86, pattern: '^[a-zA-Z0-9_-]+$'}
+    PasskeyRemove:
+      type: object
+      additionalProperties: false
+      required: [passkey_id]
+      properties:
+        password: {type: string, writeOnly: true, minLength: 1, maxLength: 128}
+        passkey_id: {type: string, pattern: '^psk_[a-f0-9]{32}$'}
+    EmailStart:
+      type: object
+      additionalProperties: false
+      required: [email]
+      properties:
+        password: {type: string, writeOnly: true, minLength: 1, maxLength: 128}
+        email: {type: string, format: email, maxLength: 254}
+    EmailRemove:
+      type: object
+      additionalProperties: false
+      properties:
+        password: {type: string, writeOnly: true, minLength: 1, maxLength: 128}
+    EmailConfirm:
+      type: object
+      additionalProperties: false
+      required: [verification_code]
+      properties:
+        verification_code: {type: string, writeOnly: true, minLength: 10, maxLength: 10, pattern: '^[a-fA-F0-9]{10}$'}
+    RecoveryRequest:
+      type: object
+      additionalProperties: false
+      required: [username]
+      properties:
+        username: {type: string, minLength: 1, maxLength: 128}
+    RecoveryComplete:
+      type: object
+      additionalProperties: false
+      required: [username, verification_code, new_password]
+      properties:
+        username: {type: string, minLength: 1, maxLength: 128}
+        verification_code: {type: string, writeOnly: true, minLength: 10, maxLength: 10, pattern: '^[a-fA-F0-9]{10}$'}
+        new_password: {type: string, writeOnly: true, minLength: 15, maxLength: 128}
+    AccountInvite:
+      type: object
+      additionalProperties: false
+      required: [username, display_name, email]
+      properties:
+        username: {type: string, pattern: '^[a-zA-Z][a-zA-Z0-9_-]{2,31}$'}
+        display_name: {type: string, minLength: 1, maxLength: 80}
+        email: {type: string, format: email, maxLength: 254}
+    SetupResend:
+      type: object
+      additionalProperties: false
+      required: [principal_id]
+      properties:
+        principal_id: {$ref: '#/components/schemas/Identifier'}
+    InvitationEmail:
+      type: object
+      additionalProperties: false
+      required: [invitation_id]
+      properties:
+        invitation_id: {$ref: '#/components/schemas/Identifier'}
+    PasskeySite:
+      type: string
+      enum: [localhost, https, disabled]
+      description: Only the local listener at localhost or the configured HTTPS site may start passkey requests. The server checks the exact origin.
+    SignInOptions:
+      type: object
+      additionalProperties: false
+      required: [email_enabled, passkey_site]
+      properties:
+        passkey_site: {$ref: '#/components/schemas/PasskeySite'}
+        email_enabled: {type: boolean}
+    PasskeyChallenge:
+      type: object
+      additionalProperties: false
+      required: [flow_id, challenge, rp_id]
+      properties:
+        flow_id: {type: string, pattern: '^flow_[a-f0-9]{32}$'}
+        challenge: {type: string, pattern: '^[A-Za-z0-9_-]{43}$'}
+        rp_id: {type: string, minLength: 1, maxLength: 253}
+    PasskeyCreation:
+      type: object
+      additionalProperties: false
+      required: [flow_id, challenge, rp_id, user_handle, username, display_name, algorithms, exclude_ids]
+      properties:
+        flow_id: {type: string, pattern: '^flow_[a-f0-9]{32}$'}
+        challenge: {type: string, pattern: '^[A-Za-z0-9_-]{43}$'}
+        rp_id: {type: string, minLength: 1, maxLength: 253}
+        user_handle: {type: string, pattern: '^[A-Za-z0-9_-]{43}$'}
+        username: {type: string, pattern: '^[a-z][a-z0-9_-]{2,31}$'}
+        display_name: {type: string, minLength: 1, maxLength: 80}
+        algorithms: {type: array, items: {type: integer, enum: [-7, -8]}, minItems: 1, maxItems: 2, uniqueItems: true}
+        exclude_ids: {type: array, items: {type: string, pattern: '^[A-Za-z0-9_-]{1,1400}$'}, maxItems: 8, uniqueItems: true}
+    PasskeySummary:
+      type: object
+      additionalProperties: false
+      required: [passkey_id, label, rp_id, created_at]
+      properties:
+        passkey_id: {type: string, pattern: '^psk_[a-f0-9]{32}$'}
+        label: {type: string, minLength: 1, maxLength: 48}
+        rp_id: {type: string, minLength: 1, maxLength: 253}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+    AccountSecurity:
+      type: object
+      additionalProperties: false
+      required: [email_enabled, email, passkey_site, passkeys, verification]
+      properties:
+        passkey_site: {$ref: '#/components/schemas/PasskeySite'}
+        verification: {type: string, enum: [password, email, confirmed]}
+        email_enabled: {type: boolean}
+        email: {type: [string, 'null'], format: email, maxLength: 254}
+        passkeys: {type: array, items: {$ref: '#/components/schemas/PasskeySummary'}, maxItems: 8}
+    AccountMail:
+      type: object
+      additionalProperties: false
+      required: [email_enabled, setup, verified]
+      properties:
+        email_enabled: {type: boolean}
+        setup: {type: array, uniqueItems: true, items: {$ref: '#/components/schemas/Identifier'}}
+        verified: {type: array, uniqueItems: true, items: {$ref: '#/components/schemas/Identifier'}}
+    MailDelivery:
+      type: object
+      additionalProperties: false
+      required: [delivery]
+      properties:
+        delivery: {type: string, enum: [accepted, failed, limited]}
+    AccountAction:
+      type: object
+      additionalProperties: false
+      required: [ok]
+      properties:
+        ok: {type: boolean, const: true}
     LoginRequest:
       type: object
       additionalProperties: false
