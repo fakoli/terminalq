@@ -4,6 +4,7 @@ import { parseNightWireSessionText, parseStrictJsonPayload } from "../nightwire/
 import type { components } from "./schema";
 
 type Data = components["schemas"];
+export type SignInOptions = Data["SignInOptions"];
 export type AccountSecurity = Data["AccountSecurity"];
 export type AccountMail = Data["AccountMail"];
 export type PasskeySummary = Data["PasskeySummary"];
@@ -26,15 +27,23 @@ function isPasskey(value: unknown): value is PasskeySummary {
     typeof value.created_at === "string" && isUtcTimestamp(value.created_at);
 }
 
+function isPasskeySite(site: unknown): site is SignInOptions["passkey_site"] {
+  return site === "localhost" || site === "https" || site === "disabled";
+}
+
 function security(value: unknown): AccountSecurity {
-  if (!isRecord(value) || !hasExactKeys(value, ["email", "email_enabled", "verification", "passkeys"]) ||
+  if (!isRecord(value) || !hasExactKeys(value, ["email", "email_enabled", "passkey_site", "verification", "passkeys"]) ||
+      !isPasskeySite(value.passkey_site) ||
       typeof value.email_enabled !== "boolean" ||
       !(value.email === null || (typeof value.email === "string" && value.email.length <= 254 && /^[^@\s]+@[^@\s]+$/.test(value.email))) ||
       !(value.verification === "email" || value.verification === "confirmed" || value.verification === "password") ||
       (value.email_enabled && value.email !== null) !== (value.verification !== "password") ||
       !Array.isArray(value.passkeys) || value.passkeys.length > 8 || !value.passkeys.every(isPasskey) ||
       new Set(value.passkeys.map((p) => p.passkey_id)).size !== value.passkeys.length) throw new ApiPayloadError();
-  return { email_enabled: value.email_enabled, email: value.email, passkeys: value.passkeys, verification: value.verification };
+  return {
+    email_enabled: value.email_enabled, passkey_site: value.passkey_site, email: value.email,
+    passkeys: value.passkeys, verification: value.verification,
+  };
 }
 
 const challengeKeys = ["flow_id", "challenge", "rp_id"];
@@ -67,10 +76,11 @@ export function accountAccessApi(send: Send) {
     return result.delivery;
   }
   return {
-    async emailEnabled(signal: AbortSignal) {
+    async signInOptions(signal: AbortSignal): Promise<SignInOptions> {
       const data = parse(await send("session/options", "GET", undefined, signal));
-      if (!isRecord(data) || !hasExactKeys(data, ["email_enabled"]) || typeof data.email_enabled !== "boolean") throw new ApiPayloadError();
-      return data.email_enabled;
+      if (!isRecord(data) || !hasExactKeys(data, ["email_enabled", "passkey_site"]) ||
+          typeof data.email_enabled !== "boolean" || !isPasskeySite(data.passkey_site)) throw new ApiPayloadError();
+      return { email_enabled: data.email_enabled, passkey_site: data.passkey_site };
     },
     async security(signal?: AbortSignal) {
       return security(parse(await send("session/security", "GET", undefined, signal)));

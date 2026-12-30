@@ -105,14 +105,14 @@ export function SignIn({ productName, notice, signIn, signInWithPasskey, cancelP
   }
 
   return <SignInView productName={productName} page={page} busy={busy} message={message} error={error}
-    canUsePasskeys={mail.canUsePasskeys} emailEnabled={mail.email} local={mail.local}
+    canUsePasskeys={mail.canUsePasskeys} emailEnabled={mail.email} local={mail.local} passkeyNotice={mail.passkeyNotice}
     signInOnDevice={signInOnDevice} cancelPasskey={cancelPasskey} submit={submit} resend={resend}
     enterExistingCode={enterExistingCode}
     formRef={(element) => { form.current = element instanceof HTMLFormElement ? element : null; }} go={go}
     reset={() => { form.current?.reset(); go("login"); }} />;
 }
 
-function SignInView({ productName, page, busy, message, error, canUsePasskeys, emailEnabled, local,
+function SignInView({ productName, page, busy, message, error, canUsePasskeys, emailEnabled, local, passkeyNotice,
   signInOnDevice, cancelPasskey, submit, resend, enterExistingCode, formRef, go, reset }: {
     productName: string;
     page: Page;
@@ -122,6 +122,7 @@ function SignInView({ productName, page, busy, message, error, canUsePasskeys, e
     canUsePasskeys: boolean;
     emailEnabled: boolean;
     local: string | null;
+    passkeyNotice: string | null;
     signInOnDevice: () => void;
     cancelPasskey: () => void;
     submit: FormEventHandler;
@@ -177,6 +178,7 @@ function SignInView({ productName, page, busy, message, error, canUsePasskeys, e
             <button className="account-action" disabled={!!busy} onClick={() => go("setup")}>Set up account</button>
             <button className="account-action" disabled={!!busy} onClick={() => go("request")}>Forgot password?</button>
           </div> : <p>Need access or a password reset? Contact your workspace owner.</p>}
+          {passkeyNotice && <p>{passkeyNotice}</p>}
           {local && <a className="account-local-link" href={local}>Open localhost to use passkeys</a>}
         </div>}
       </div>

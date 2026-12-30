@@ -28,6 +28,7 @@ function SecurityView({ principal, changePassword, controls, submit }: SecurityP
   controls: {
     canUsePasskeys: boolean;
     local: string | null;
+    passkeyNotice: string | null;
     formRef: (element: HTMLElement | null) => void;
     summaryRef: (element: HTMLElement | null) => void;
     settings?: {
@@ -49,7 +50,7 @@ function SecurityView({ principal, changePassword, controls, submit }: SecurityP
   };
 }) {
   const { settings, action, selected, address, challenge, notice, error, busy, choose, resend, reset,
-    canUsePasskeys, local } = controls;
+    canUsePasskeys, local, passkeyNotice } = controls;
   const addingEmail = action === "Add email" || action === "Change email";
   const heading = challenge === "identity" ? "Confirm your identity" : challenge === "address" ? "Verify email" : action;
   return <section className="account-security" aria-label="Sign-in methods">
@@ -95,7 +96,7 @@ function SecurityView({ principal, changePassword, controls, submit }: SecurityP
         <div><h3 tabIndex={-1} ref={controls.summaryRef}>Passkeys</h3>
           <small>{canUsePasskeys ? "Sign in with your device instead of typing a password." :
             local ?
-              "Open the workspace at localhost to add a passkey." : "Use a browser that supports passkeys to add one."}</small>
+              "Open the workspace at localhost to add a passkey." : passkeyNotice ?? "Use a browser that supports passkeys to add one."}</small>
         </div>
         {canUsePasskeys && settings.passkeys.length < 8 &&
           <button className="account-action" onClick={() => choose("Add passkey")}>Add passkey</button>}

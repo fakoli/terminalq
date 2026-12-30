@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { AccountSecurity, Delivery, PasskeySummary } from "../api/accountAccess";
-import { supportsPasskeys } from "../api/passkeys";
-import { localSignInLink, accountError, passkeyError, useRequiredAccountApi } from "./useNativeSession";
+import { passkeyAccess } from "../api/passkeys";
+import { accountError, passkeyError, useRequiredAccountApi } from "./useNativeSession";
 import { mailNotice } from "./useAccountAdmin";
 
 export type SecurityAction = "Add passkey" | "Remove passkey" | "Add email" | "Change email" | "Remove email";
@@ -121,7 +121,7 @@ export function useAccountSecurity() {
 
   return {
     settings, action, selected, address, challenge, notice, error, busy, choose, submit, resend, reset,
-    canUsePasskeys: supportsPasskeys(), local: localSignInLink(),
+    ...passkeyAccess(settings?.passkey_site),
     formRef: (element: HTMLElement | null) => { form.current = element; },
     summaryRef: (element: HTMLElement | null) => { summary.current = element; },
   };

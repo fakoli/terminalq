@@ -1,5 +1,6 @@
 {
   "email_enabled": false,
+  "passkey_site": "localhost",
   "verification": "password",
   "email": null,
   "passkeys": [

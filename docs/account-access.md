@@ -10,7 +10,8 @@ one-time launcher keep that sign-in flow.
 
 1. Sign in with your password at the workspace’s HTTPS address. For a local
    workspace without a public origin, use **Open localhost to use passkeys**
-   on the sign-in page. Keep the same hostname when you return.
+   on the sign-in page. If the owner configured an HTTPS address, only that
+   address can register or use passkeys. Keep the same hostname when you return.
 2. Open your initials, then **My account** and **Add passkey**. Confirm
    your identity, name the device and follow the browser prompt.
 3. Sign out and choose **Sign in with a passkey**. Your device or password
@@ -53,7 +54,8 @@ temporary password. There is no administrative reset for the owner.
 - Changing a verified address or managing passkeys with email enabled
   requires confirmation through your current verified address. Address
   verification and identity codes last five minutes. A confirmation applies
-  to that session for ten minutes. Without an active, verified inbox
+  to that session for ten minutes. Each device confirms separately.
+  Without an active, verified inbox
   TerminalQ checks your current password.
 - Enter codes in the app. They do not appear in links. Five incorrect
   attempts, successful use, replacement or server restart invalidate a

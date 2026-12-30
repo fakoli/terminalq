@@ -54,6 +54,14 @@ impl RelyingParty {
         }
     }
 
+    pub(crate) fn site(&self) -> &'static str {
+        if self.id == "localhost" {
+            "localhost"
+        } else {
+            "https"
+        }
+    }
+
     pub(crate) fn accepts(&self, origin: &str) -> bool {
         self.origin == origin
     }

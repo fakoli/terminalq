@@ -12,21 +12,23 @@ describe("native sign-in and delivery contracts", () => {
   it("reads the public options and only the signed-in person's sign-in methods", async () => {
     const signal = new AbortController().signal;
     const options = golden("sign-in-options");
-    expect(await reply(options).emailEnabled(signal)).toBe(JSON.parse(options).email_enabled);
+    expect(await reply(options).signInOptions(signal)).toEqual(JSON.parse(options));
     const security = golden("account-security");
     expect(await reply(security).security()).toEqual(JSON.parse(security));
     for (const invalid of [
-      '{"email_enabled":false,"email_enabled":true}',
-      '{"email_enabled":true,"accounts":[]}',
-      '{"email_enabled":"true"}',
-    ]) await expect(reply(invalid).emailEnabled(signal)).rejects.toThrow(ApiPayloadError);
+      '{"email_enabled":false,"email_enabled":true,"passkey_site":"https"}',
+      '{"email_enabled":true,"passkey_site":"https","accounts":[]}',
+      '{"email_enabled":"true","passkey_site":"https"}',
+      '{"email_enabled":false}',
+      '{"email_enabled":true,"passkey_site":"other"}',
+    ]) await expect(reply(invalid).signInOptions(signal)).rejects.toThrow(ApiPayloadError);
   });
 
   it("rejects extra data, unmatched confirmation state and repeated or malformed passkeys", async () => {
     const data = JSON.parse(golden("account-security"));
     const key = data.passkeys[0];
     for (const changed of [
-      { verification: "confirmed" }, { email: "invalid" }, { passkeys: [key, key] },
+      { passkey_site: "other" }, { verification: "confirmed" }, { email: "invalid" }, { passkeys: [key, key] },
       { passkeys: [{ ...key, label: " " }] }, { passkeys: [{ ...key, label: "Reader\nName" }] },
       { passkeys: [{ ...key, created_at: "today" }] }, { passkeys: [{ ...key, public_record: {} }] },
       { passkeys: [{ ...key, passkey_id: "other" }] }, { private: true },

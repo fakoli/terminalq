@@ -2869,7 +2869,13 @@ export interface components {
         InvitationEmail: {
             invitation_id: components["schemas"]["Identifier"];
         };
+        /**
+         * @description Only the local listener at localhost or the configured HTTPS site may start passkey requests. The server checks the exact origin.
+         * @enum {string}
+         */
+        PasskeySite: "localhost" | "https" | "disabled";
         SignInOptions: {
+            passkey_site: components["schemas"]["PasskeySite"];
             email_enabled: boolean;
         };
         PasskeyChallenge: {
@@ -2894,6 +2900,7 @@ export interface components {
             created_at: components["schemas"]["Timestamp"];
         };
         AccountSecurity: {
+            passkey_site: components["schemas"]["PasskeySite"];
             /** @enum {string} */
             verification: "password" | "email" | "confirmed";
             email_enabled: boolean;

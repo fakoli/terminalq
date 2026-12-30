@@ -21,7 +21,7 @@ An operator enables local accounts for one workspace. People sign in directly, w
 - R002: Store account state privately and separately for each data mode. Prevent identity aliasing, owner lockout and stale updates. A disabled or reset account loses prior sessions.
 - R003: Make members subject to an explicit surface policy as well as the existing membership, role and history checks. Serving a member must never implicitly grant owner access.
 - R004: Integrate local owner setup, sign-in and sign-out, password changes and resets, member management and invitation acceptance with the existing browser and contract. Preserve strict origin checks and opaque HttpOnly SameSite cookies. Keep release sign-off separate.
-- R005: Offer optional discoverable WebAuthn passkeys to every active account after initial setup. Enforce user verification, an exact trusted origin, one-use challenges and the same session and permission checks as passwords. Keep password sign-in available.
+- R005: Offer optional discoverable WebAuthn passkeys to every active account after initial setup. Show passkey actions only at the configured HTTPS site or, for a local-only workspace, at localhost. Enforce user verification, an exact trusted origin, one-use challenges and the same session and permission checks as passwords. Keep password sign-in available.
 - R006: Support optional Resend email for initial setup, password recovery, verification and human room invitations. Bound retries. Preserve invitation identity, history, expiry, role and consent on resend. Keep synthetic testing local.
 
 ## Risks
@@ -111,6 +111,6 @@ Implement a small standard-library Rust policy module with inline tests. Expose 
 
 ## Integration acceptance
 
-Use `./scripts/test-e2e e2e/native-accounts.spec.ts` to verify passkey registration, cancellation, sign-in across restart, removal and password fallback. Use `./scripts/test-e2e --account-email` to verify the local inbox, setup, cross-browser reset, confirmation, resend and human invitation scope. No external email, physical device or live service is implied.
+Use `./scripts/test-e2e e2e/native-accounts.spec.ts` to verify site-specific guidance, passkey registration, cancellation, sign-in across restart, removal and password fallback. Use `./scripts/test-e2e --account-email` to verify the local inbox, setup, cross-browser reset, confirmation, resend and human invitation scope. No external email, physical device or live service is implied.
 
 Use separate browser contexts with a fresh private workspace. Verify local-only enrollment, invalid sign-in, sign-out, password rotation, account disable and re-enable, invitation scope and revocation, member posting, viewer denial, no owner data for a new member, restart and the unchanged launcher. Verify contracts, Rust, browser type checks, accessibility, keyboard, reflow and approved baselines. Account acceptance is separate from [release qualification](../docs/qualification-signoff.md).

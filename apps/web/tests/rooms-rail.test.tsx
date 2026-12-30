@@ -430,6 +430,37 @@ function createStubRoomsClient(): RoomsApiClient {
   };
 }
 
+it("waits for setup email delivery before opening another member form", async () => {
+  const principal = "prn_reviewer_human";
+  let finish!: (value: "accepted") => void;
+  const delivery = new Promise<"accepted">((resolve) => { finish = resolve; });
+  const resendSetup = vi.fn(() => delivery);
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), resendSetup,
+    accounts: async () => [{
+      principal_id: principal, display_name: "Desk Reviewer", username: "reviewer",
+      role: "member", enabled: true, must_change: true, revision: 1,
+    }],
+    mailDirectory: async () => ({ email_enabled: true, setup: [principal], verified: [] }),
+  });
+  try {
+    render(<AccountDialog principal={{ display_name: "Demo Owner", role: "owner" }}
+      inbox={null} close={vi.fn()} signOut={vi.fn()} changePassword={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Resend setup email" }));
+    expect(resendSetup).toHaveBeenCalledWith(principal);
+    const add = () => screen.getByRole<HTMLButtonElement>("button", { name: "Add member" });
+    expect(add().disabled).toBe(true);
+    fireEvent.click(add());
+    expect(screen.queryByLabelText("Display name")).toBeNull();
+    await act(async () => finish("accepted"));
+    expect(add().disabled).toBe(false);
+    fireEvent.click(add());
+    expect(screen.getByLabelText("Display name")).toBeTruthy();
+  } finally {
+    session.mockRestore();
+  }
+});
+
 it("keeps room focus and hides stale access actions through a failed refresh and recovery", async () => {
   const rooms = createStubRoomsClient();
   vi.mocked(rooms.listMembers).mockResolvedValue({

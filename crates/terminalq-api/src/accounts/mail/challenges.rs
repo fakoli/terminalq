@@ -51,7 +51,8 @@ struct Attempt {
 pub(in crate::accounts) struct Challenges {
     pending: HashMap<(String, Purpose), Challenge>,
     sent: VecDeque<Attempt>,
-    elevated: HashMap<String, (String, Instant)>,
+    // Confirming on another device must not shorten a session’s ten-minute window.
+    elevated_by_session: HashMap<String, (String, Instant)>,
 }
 
 impl Challenges {
@@ -153,23 +154,24 @@ impl Challenges {
 
     pub(in crate::accounts) fn forget(&mut self, principal: &str) {
         self.pending.retain(|(id, _), _| id != principal);
-        self.elevated.remove(principal);
+        self.elevated_by_session
+            .retain(|_, (id, _)| id != principal);
     }
 
     pub(super) fn elevate(&mut self, session: &crate::auth::Session) {
-        self.elevated
+        self.elevated_by_session
             .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(600));
-        self.elevated.insert(
-            session.principal.principal_id.clone(),
-            (session.session_id.clone(), Instant::now()),
+        self.elevated_by_session.insert(
+            session.session_id.clone(),
+            (session.principal.principal_id.clone(), Instant::now()),
         );
     }
 
     pub(super) fn elevated(&self, session: &crate::auth::Session) -> bool {
-        self.elevated
-            .get(&session.principal.principal_id)
+        self.elevated_by_session
+            .get(&session.session_id)
             .is_some_and(|(id, at)| {
-                id == &session.session_id && at.elapsed() < Duration::from_secs(600)
+                id == &session.principal.principal_id && at.elapsed() < Duration::from_secs(600)
             })
     }
 

@@ -51,7 +51,7 @@ Only response fixtures are stored. Tests create credential inputs in memory.
 | Directory, identity, uniqueness and owner guards | R002 | `python3 crates/terminalq-api/tests/account_directory.py` |
 | Member route policy | R003 | `sh scripts/check-member-access` |
 | Local setup, sessions, owner actions, member consent, restricted history, posting and revocation | R001–R004 | `./scripts/test-e2e e2e/native-accounts.spec.ts` |
-| User-verified passkeys, cancellation, origin checks, restart and removal | R005 | `cargo test --locked -p terminalq-api --lib accounts::passkeys`, `./scripts/test-e2e e2e/native-accounts.spec.ts` |
+| User-verified passkeys, site-specific sign-in controls, cancellation, origin checks, restart and removal | R005 | `cargo test --locked -p terminalq-api --lib accounts::passkeys`, `./scripts/test-e2e e2e/native-accounts.spec.ts` |
 | Single-use setup and recovery, verification, invitation reminders and the offline Resend request | R006 | `cargo test --locked -p terminalq-api --lib accounts::mail`, `./scripts/test-e2e --account-email` |
 | Existing unenrolled launcher | R004 | `./scripts/test-e2e e2e/synthetic-journeys.spec.ts` |
 

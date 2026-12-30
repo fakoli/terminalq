@@ -65,9 +65,18 @@ fn site<'a>(
         .get("origin")
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    api.accounts.relying_party.as_ref().filter(|site| site.accepts(origin))
-        .ok_or_else(|| ProblemDetails::validation_field(instance, "$body", "invalid_value",
-            "Use the workspace HTTPS address or its local account address at localhost for passkeys."))
+    api.accounts
+        .relying_party
+        .as_ref()
+        .filter(|site| site.accepts(origin))
+        .ok_or_else(|| {
+            let message = match api.accounts.passkey_site() {
+                "localhost" => "Open the workspace at localhost to use passkeys.",
+                "https" => "Open the workspace at its HTTPS address to use passkeys.",
+                _ => "Passkeys are turned off for this workspace.",
+            };
+            ProblemDetails::validation_field(instance, "$body", "invalid_value", message)
+        })
 }
 
 #[derive(Deserialize)]
@@ -95,7 +104,7 @@ type Form<T> = Input<T, ACCOUNT_BODY_LIMIT>;
 async fn options(State(api): State<Api>) -> Response {
     json_response(
         StatusCode::OK,
-        json!({"email_enabled":api.accounts.email_enabled()}),
+        json!({"email_enabled":api.accounts.email_enabled(), "passkey_site":api.accounts.passkey_site()}),
     )
 }
 

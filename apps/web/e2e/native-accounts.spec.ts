@@ -42,8 +42,10 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
   }
 }
 
-async function start(home: string) {
-  const child = spawn(binary, ["start", ...syntheticHome(home), "--port", "0"], { stdio: ["ignore", "pipe", "ignore"] });
+async function start(home: string, allowedOrigin?: string) {
+  const args = ["start", ...syntheticHome(home), "--port", "0"];
+  if (allowedOrigin) args.push("--allowed-origin", allowedOrigin);
+  const child = spawn(binary, args, { stdio: ["ignore", "pipe", "ignore"] });
   const ready = await new Promise<string>((resolve) => {
     let output = "";
     const timeout = setTimeout(() => resolve(""), 12_000);
@@ -150,6 +152,41 @@ async function send(page: Page, body: string) {
   await expect(composer(page)).toHaveValue("");
 }
 
+test("local sign-in respects a configured HTTPS passkey site", async ({ browser }) => {
+  const home = mkdtempSync(join(process.env.TMPDIR || "/tmp", "tq-https-site-"));
+  const ownerKey = password();
+  let server: Awaited<ReturnType<typeof start>> | undefined;
+  try {
+    enroll(home, ownerKey);
+    server = await start(home, "https://workspace.example.test");
+    for (const origin of [server.origin, server.origin.replace("127.0.0.1", "localhost")]) {
+      const page = await browser.newPage();
+      try {
+        await page.goto(origin);
+        const guidance = "Open the workspace at its HTTPS address to use passkeys.";
+        await expect(page.getByText(guidance)).toBeVisible();
+        await expect(page.getByRole("link", { name: /localhost/ })).toHaveCount(0);
+        await expect(button(page, "Sign in with a passkey")).toHaveCount(0);
+        const challenge = await page.request.post(origin + "/api/v1/session/passkey/start", {
+          headers: { Origin: origin }, data: {},
+        });
+        expect(challenge.status()).toBe(400);
+        expect(await challenge.text()).toContain(guidance);
+        await signIn(page, "alex", ownerKey);
+        await account(page).click();
+        await button(page, "My account").click();
+        await expect(panel(page).getByText(guidance)).toBeVisible();
+        await expect(button(page, "Add passkey")).toHaveCount(0);
+      } finally {
+        await page.close();
+      }
+    }
+  } finally {
+    await server?.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("native accounts keep the owner, member and read-only participant separate", async ({ browser, browserName }) => {
   test.setTimeout(120_000);
   const home = mkdtempSync(join(process.env.TMPDIR || "/tmp", "tq-accounts-"));
@@ -175,6 +212,8 @@ test("native accounts keep the owner, member and read-only participant separate"
       });
     }
     await Promise.all(pages.map((page) => page.goto(origin)));
+    await expect(owner.getByRole("link", { name: "Open localhost to use passkeys" }))
+      .toHaveAttribute("href", origin.replace("127.0.0.1", "localhost") + "/");
     const login = origin + "/api/v1/session/login";
     const malformed = await owner.request.post(login, {
       headers: { Origin: origin, "Content-Type": "application/json" },

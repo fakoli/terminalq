@@ -83,6 +83,12 @@ impl Accounts {
         self.mailer.is_some()
     }
 
+    pub(crate) fn passkey_site(&self) -> &'static str {
+        self.relying_party
+            .as_ref()
+            .map_or("disabled", passkeys::RelyingParty::site)
+    }
+
     fn delivery(&self, path: &str) -> Result<&Mailer, ProblemDetails> {
         self.mailer
             .as_ref()
@@ -110,9 +116,10 @@ impl Accounts {
         .fetch_all(&mut directory.db)
         .await
         .map_err(unavailable)?;
-        Ok(
-            json!({"email_enabled":self.email_enabled(), "email":email, "verification":verification, "passkeys":keys}),
-        )
+        Ok(json!({
+            "email_enabled":self.email_enabled(), "passkey_site":self.passkey_site(),
+            "email":email, "verification":verification, "passkeys":keys
+        }))
     }
 
     pub(crate) async fn mail_directory(&self) -> Result<Value, ProblemDetails> {

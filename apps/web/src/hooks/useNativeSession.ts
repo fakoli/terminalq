@@ -1,6 +1,7 @@
 import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createAccountApi, type NativeSession } from "../api/accounts";
-import { supportsPasskeys } from "../api/passkeys";
+import type { SignInOptions } from "../api/accountAccess";
+import { passkeyAccess } from "../api/passkeys";
 import { ApiResponseError, isApiProblemError } from "../api/client";
 
 import { AccountContext } from "../accounts/context";
@@ -18,25 +19,18 @@ export function useRequiredAccountApi() {
 
 const publicApi = createAccountApi();
 
-export function localSignInLink() {
-  if (location.protocol !== "http:" || !["127.0.0.1", "[::1]"].includes(location.hostname)) return null;
-  const local = new URL(location.origin);
-  local.hostname = "localhost";
-  return local.href;
-}
-
 export function useSignInOptions() {
-  const [email, setEmail] = useState(false);
+  const [options, setOptions] = useState<SignInOptions>();
   useEffect(() => {
     const controller = new AbortController();
-    void publicApi.emailEnabled(controller.signal).then((enabled) => {
-      if (!controller.signal.aborted) setEmail(enabled);
+    void publicApi.signInOptions(controller.signal).then((result) => {
+      if (!controller.signal.aborted) setOptions(result);
     }).catch(() => { /* Password sign-in remains available during a delivery outage. */ });
     return () => controller.abort();
   }, []);
   return {
-    email, request: publicApi.requestRecovery, complete: publicApi.completeRecovery, passkeyError,
-    canUsePasskeys: supportsPasskeys(), local: localSignInLink(),
+    email: options?.email_enabled ?? false, request: publicApi.requestRecovery, complete: publicApi.completeRecovery, passkeyError,
+    ...passkeyAccess(options?.passkey_site),
   };
 }
 

@@ -3,9 +3,21 @@ import type { components } from "./schema";
 
 type Data = components["schemas"];
 
-export function supportsPasskeys() {
-  return window.isSecureContext && (location.protocol === "https:" || location.hostname === "localhost") &&
+export function passkeyAccess(site?: Data["PasskeySite"]) {
+  const https = location.protocol === "https:";
+  const localhost = location.protocol === "http:" && location.hostname === "localhost";
+  const correctSite = (site === "https" && https) || (site === "localhost" && localhost);
+  const canUsePasskeys = correctSite && window.isSecureContext &&
     typeof PublicKeyCredential !== "undefined" && !!navigator.credentials?.create && !!navigator.credentials?.get;
+  let local: string | null = null;
+  if (site === "localhost" && location.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(location.hostname)) {
+    const address = new URL(location.origin);
+    address.hostname = "localhost";
+    local = address.href;
+  }
+  const passkeyNotice = site === "https" && !https ? "Open the workspace at its HTTPS address to use passkeys." :
+    site === "disabled" ? "Passkeys are turned off for this workspace." : null;
+  return { canUsePasskeys, local, passkeyNotice };
 }
 
 function bytes(encoded: string) {

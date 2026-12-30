@@ -357,6 +357,12 @@ async fn verification_and_elevation_are_session_specific_and_cannot_reset_passwo
             .await
             .is_err()
     );
+    for confirmed in [&owner, &other] {
+        assert_eq!(
+            accounts.security(confirmed).await.unwrap()["verification"],
+            "confirmed"
+        );
+    }
     accounts
         .start_registration(&auth, &other, site, None, "Phone".into())
         .await
@@ -495,7 +501,10 @@ async fn public_recovery_and_options_do_not_disclose_account_state_or_create_ses
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["cache-control"], "no-store");
     let body = response.into_body().collect().await.unwrap().to_bytes();
-    assert!(serde_json::from_slice::<Value>(&body).unwrap() == json!({"email_enabled":true}));
+    assert!(
+        serde_json::from_slice::<Value>(&body).unwrap()
+            == json!({"email_enabled":true, "passkey_site":"localhost"})
+    );
     for (uri, body) in [
         (path, r#"{"username":"alex","username":"reader"}"#),
         (path, r#"{"username":"alex","extra":true}"#),

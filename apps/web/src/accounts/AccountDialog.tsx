@@ -233,7 +233,7 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
           ) : view === "People" ? <>
             <div className="account-row">
               <p>New members start without room access.</p>
-              <button className="account-primary" onClick={() => show("Add member")}>Add member</button>
+              <button className="account-primary" disabled={busy} onClick={() => show("Add member")}>Add member</button>
             </div>
             {admin.accounts?.map((item) => (
               <div key={item.principal_id} className="account-row">
