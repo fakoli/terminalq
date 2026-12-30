@@ -1,3 +1,4 @@
+import { useAccountApi } from "./useNativeSession";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import {
@@ -1039,6 +1040,8 @@ export function useAddressingPreview({
   fetchImplementation,
   transport,
 }: UseAddressingPreviewOptions): AddressingPreviewState {
+  const nativeApi = useAccountApi();
+  fetchImplementation ??= nativeApi?.request;
   const defaultTransportRef = useRef<{
     readonly baseUrl: string;
     readonly fetchImpl: FetchImplementation | undefined;
@@ -2879,6 +2882,12 @@ async function fetchValidatedFeedJson<T>(
   return parsed;
 }
 
+export function useRoomMessageLoader(request: FetchImplementation, baseUrl = "/api/v1") {
+  return useCallback((roomId: string, signal: AbortSignal) => fetchValidatedFeedJson(
+    request, buildUrl(baseUrl, `rooms/${roomId}/messages?limit=200`), isRoomMessageListShape, signal,
+  ), [baseUrl, request]);
+}
+
 export function useRoomConversationFeed({
   roomId,
   enabled = true,
@@ -2886,6 +2895,10 @@ export function useRoomConversationFeed({
   fetchImplementation,
   activePollMs = 1500,
 }: UseRoomConversationFeedOptions): RoomConversationFeedState {
+  const nativeApi = useAccountApi();
+  const request = useMemo(() => fetchImplementation ?? nativeApi?.request ?? globalThis.fetch.bind(globalThis),
+    [fetchImplementation, nativeApi]);
+  const loadMessages = useRoomMessageLoader(request, baseUrl);
   const [contributions, setContributions] = useState<readonly RoomContribution[]>([]);
   const [turns, setTurns] = useState<readonly RoomTurn[]>([]);
   const [historyVisibleFromSeq, setHistoryVisibleFromSeq] = useState(0);
@@ -2912,17 +2925,9 @@ export function useRoomConversationFeed({
     const controller = new AbortController();
     abortRef.current = controller;
     const capturedEpoch = epochRef.current;
-    const request: FetchImplementation =
-      fetchImplementation ?? globalThis.fetch.bind(globalThis);
-
     try {
       const [messageList, turnList] = await Promise.all([
-        fetchValidatedFeedJson(
-          request,
-          buildUrl(baseUrl, `rooms/${roomId}/messages?limit=200`),
-          isRoomMessageListShape,
-          controller.signal,
-        ).catch(() => null),
+        loadMessages(roomId, controller.signal).catch(() => null),
         fetchValidatedFeedJson(
           request,
           buildUrl(baseUrl, `rooms/${roomId}/turns?limit=100`),
@@ -2946,7 +2951,7 @@ export function useRoomConversationFeed({
     } catch {
       // Preserve current conversation state across transient network failures.
     }
-  }, [baseUrl, enabled, fetchImplementation, roomId]);
+  }, [baseUrl, enabled, loadMessages, request, roomId]);
 
   useEffect(() => {
     epochRef.current += 1;
@@ -2963,14 +2968,14 @@ export function useRoomConversationFeed({
   const hasInFlightTurn = turns.some(isTurnInFlight);
 
   useEffect(() => {
-    if (!enabled || !roomId || !hasInFlightTurn || activePollMs <= 0) {
+    if (!enabled || !roomId || (!hasInFlightTurn && !nativeApi) || activePollMs <= 0) {
       return;
     }
     const timer = setInterval(() => {
       void refresh();
     }, activePollMs);
     return () => clearInterval(timer);
-  }, [activePollMs, enabled, hasInFlightTurn, refresh, roomId]);
+  }, [activePollMs, enabled, hasInFlightTurn, nativeApi, refresh, roomId]);
 
   const recordCreatedMessage = useCallback(
     (result: { readonly contribution: RoomContribution; readonly turn?: unknown }) => {

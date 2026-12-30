@@ -76,6 +76,13 @@ REQUIRED_OPERATIONS = {
     "healthGet": ("/health", "get"),
     "sessionBootstrap": ("/session/bootstrap", "post"),
     "sessionCurrent": ("/session", "get"),
+    "sessionLogin": ("/session/login", "post"),
+    "sessionLogout": ("/session/logout", "post"),
+    "sessionChangePassword": ("/session/password", "post"),
+    "accountsList": ("/accounts", "get"),
+    "accountCreate": ("/accounts", "post"),
+    "accountUpdate": ("/accounts/{principal_id}", "patch"),
+    "invitationInbox": ("/invitations", "get"),
     "roomsList": ("/rooms", "get"),
     "roomSnapshotGet": ("/rooms/{room_id}/snapshot", "get"),
     "roomSubmissionCreate": ("/rooms/{room_id}/submissions", "post"),
@@ -251,6 +258,7 @@ PROBLEM_SAFE_TITLES: dict[str, str] = {
 }
 PROBLEM_SCHEMA_BY_STATUS: dict[str, set[str]] = {}
 OPERATION_CONFLICT_VARIANTS: dict[str, set[str]] = {
+    "accountUpdate": {"StaleRevisionConflictProblem"},
     "roomSubmissionCreate": {"SubmissionConflictProblem"},
     "preferencesUpdate": {"StaleRevisionConflictProblem"},
     "roomMandateUpdate": {"MandateConflictProblem"},
@@ -304,7 +312,14 @@ REQUIRED_PROBLEM_RESPONSES: dict[str, tuple[int, str]] = {
     "InternalError": (500, "InternalProblem"),
     "Unavailable": (503, "UnavailableProblem"),
 }
-PUBLIC_OPERATIONS = {"healthGet", "sessionBootstrap"}
+PUBLIC_OPERATIONS = {"healthGet", "sessionBootstrap", "sessionLogin"}
+# Only the named operation may consume these inputs. Response scans have no exceptions.
+PASSWORD_INPUTS = {
+    "sessionLogin": ("LoginRequest", {"password": 1, "new_password": 15}),
+    "sessionChangePassword": ("ChangePasswordRequest", {"password": 1, "new_password": 15}),
+    "accountCreate": ("AccountCreateRequest", {"password": 15}),
+    "accountUpdate": ("AccountUpdateRequest", {"password": 15}),
+}
 FORBIDDEN_CREDENTIAL_NORMALIZED = {
     "accesstoken",
     "refreshtoken",
@@ -386,6 +401,10 @@ KNOWN_SCHEMA_KEYWORDS = {
 EXAMPLE_SCHEMA_MAP = {
     "health": "Health",
     "session": "Session",
+    "accounts": "AccountList",
+    "invitation-inbox": "InvitationInbox",
+    "change-required": "LoginResult",
+    "signed-out": "SignedOut",
     "rooms": "RoomList",
     "room-snapshot": "RoomSnapshot",
     "submission": "SubmissionResult",
@@ -1256,6 +1275,15 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
     for op_id, (path, method, operation) in operations.items():
         # Scan inline and referenced request/response schemas for credential-like fields.
         request_body = operation.get("requestBody")
+        exempt_inputs = EXEMPT_SECRET_REQUEST_SCHEMAS if op_id == "sessionBootstrap" else set()
+        if op_id in PASSWORD_INPUTS:
+            schema_name = PASSWORD_INPUTS[op_id][0]
+            exempt_inputs = {schema_name}
+            expected_body = {"required": True, "content": {"application/json": {
+                "schema": {"$ref": f"#/components/schemas/{schema_name}"}
+            }}}
+            if request_body != expected_body:
+                _error(errors, f"openapi.yaml: {op_id} requires only {schema_name} with no examples")
         if isinstance(request_body, dict):
             effective_request_body: Any = request_body
             if isinstance(request_body.get("$ref"), str):
@@ -1273,7 +1301,7 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                     f"openapi.yaml: {method.upper()} {path} request body",
                     errors,
                     preview_schemas,
-                    EXEMPT_SECRET_REQUEST_SCHEMAS if op_id == "sessionBootstrap" else set(),
+                    exempt_inputs,
                 )
         op_responses = operation.get("responses")
         if isinstance(op_responses, dict):
@@ -1369,11 +1397,25 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             )
 
     # Output schemas must not carry credential-like fields anywhere in their
-    # reachable graph; request schemas may accept an input secret only in
-    # BootstrapRequest.
+    # reachable graph. Passwords must be bounded, write-only inputs with no examples.
+    password_schemas = dict(PASSWORD_INPUTS.values())
     for schema_name, schema in schemas.items():
         if not isinstance(schema, dict):
             continue
+        if schema_name in password_schemas:
+            if schema.keys() & {"example", "examples", "default", "enum", "const"}:
+                _error(errors, f"openapi.yaml: {schema_name} must not contain sample credentials")
+            properties = optional_mapping(schema, "properties", f"schema {schema_name}", errors)
+            for field, minimum in password_schemas[schema_name].items():
+                expected = {"type": "string", "writeOnly": True, "minLength": minimum, "maxLength": 128}
+                actual = properties.get(field)
+                if actual != expected or actual.get("writeOnly") is not True or not all(
+                    is_integer(actual.get(bound)) for bound in ("minLength", "maxLength")
+                ):
+                    _error(errors, f"openapi.yaml: {schema_name}.{field} must be a bounded write-only input")
+            schema = {**schema, "properties": {
+                key: value for key, value in properties.items() if key not in password_schemas[schema_name]
+            }}
         if schema_name in EXEMPT_SECRET_REQUEST_SCHEMAS:
             _require_closed_objects(schema, f"openapi.yaml: schema {schema_name}", errors)
             bootstrap_props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
@@ -1696,11 +1738,11 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
             set_cookie_headers = [
                 name for name in headers if isinstance(name, str) and name.lower() == "set-cookie"
             ]
-            if op_id == "sessionBootstrap" and str(status) == "200":
+            if op_id in {"sessionBootstrap", "sessionLogin", "sessionChangePassword", "sessionLogout"} and str(status) == "200":
                 if len(set_cookie_headers) != 1 or set_cookie_headers != ["Set-Cookie"]:
                     _error(
                         errors,
-                        "openapi.yaml: sessionBootstrap 200 must declare exactly one canonical Set-Cookie header",
+                        f"openapi.yaml: {op_id} 200 must declare exactly one canonical Set-Cookie header",
                     )
                 header_schema = (
                     headers.get("Set-Cookie", {}).get("schema")
@@ -1710,13 +1752,13 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                 if not isinstance(header_schema, dict) or header_schema.get("type") != "string":
                     _error(
                         errors,
-                        "openapi.yaml: sessionBootstrap Set-Cookie header schema must be a string",
+                        f"openapi.yaml: {op_id} Set-Cookie header schema must be a string",
                     )
             elif set_cookie_headers:
                 _error(
                     errors,
                     f"openapi.yaml: {method.upper()} {path} {status} must not declare Set-Cookie "
-                    "(session cookies are issued only by sessionBootstrap 200)",
+                    "(only session sign-in and sign-out responses may set cookies)",
                 )
 
     header_components_check = components.get("headers") if isinstance(components.get("headers"), dict) else {}
@@ -1742,9 +1784,10 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
                     f"openapi.yaml: component response {response_name!r} must not declare Set-Cookie",
                 )
 
-    bootstrap = operations.get("sessionBootstrap")
-    if bootstrap is not None:
-        _, _, operation = bootstrap
+    for op_id in ("sessionBootstrap", "sessionLogin", "sessionLogout", "sessionChangePassword"):
+        if op_id not in operations:
+            continue
+        _, _, operation = operations[op_id]
         op_responses = optional_mapping(
             operation, "responses", "openapi.yaml sessionBootstrap", errors
         )
@@ -1755,7 +1798,7 @@ def validate_openapi_structure(openapi_doc: dict[str, Any], errors: list[str]) -
         if not _cookie_description_is_safe(description, major):
             _error(
                 errors,
-                "openapi.yaml: sessionBootstrap 200 Set-Cookie header must describe "
+                f"openapi.yaml: {op_id} 200 Set-Cookie header must describe "
                 "HttpOnly, SameSite=Strict with exact Path=/api/v{major} scope and no contradiction",
             )
 

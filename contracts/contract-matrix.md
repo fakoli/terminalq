@@ -40,6 +40,19 @@ outcome.
 | Night Wire shell first paint, state recovery, accessibility & responsive reflow | R012, R014, R015 | `operation:healthGet`; `operation:roomSnapshotGet`; `operation:roomEventsStream`; `operation:preferencesGet` | `contracts/examples/room-snapshot.json`; `contracts/examples/problem.json`; `contracts/examples/events.stream.txt` | `npm --prefix apps/web run typecheck`; `npm --prefix apps/web test`; planned qualification checks: Playwright desktop/mobile & WCAG 2.2 AA verification | Editorial shell paints with accessible placeholders independently of data readiness; empty, populated, interrupted, unavailable, and partial-panel states stay distinct; roster filtering is presentation-only; keyboard navigation, focus preservation, reduced motion, and `320px`–`1440px` reflow pass. |
 | Contract validation, additive v1 compatibility, generated types & traceability gate | R005, R016 | `contracts/openapi.yaml`; `contracts/events.yaml`; `contracts/v1-baseline.json`; `contracts/contract-matrix.md`; `docs/contract-decisions.md` | All `contracts/examples/*.json` and `contracts/examples/events.stream.txt` | `./scripts/validate-contracts`; `./scripts/check-traceability`; `./scripts/test-contract-tools`; `npm --prefix apps/web run typecheck`; planned under `T106`: `.github/workflows/ci.yml` contract & generated-type drift gates | Local gates reject invalid OpenAPI/SSE specs, unvalidated or malformed fixtures, breaking v1 baseline changes, and missing traceability links; `T106` wires contract and generated-type drift checks into CI. |
 
+## Native accounts (`terminalq-11-native-accounts`)
+
+The account scope is additive to the T518 gate. Use an isolated synthetic home.
+Only response fixtures are stored. Tests create credential inputs in memory.
+
+| Scope | Requirements | Executable evidence |
+|---|---|---|
+| Username, passphrase bounds and rolling limits | R001 | `sh scripts/check-account-policy` |
+| Directory, identity, uniqueness and owner guards | R002 | `python3 crates/terminalq-api/tests/account_directory.py` |
+| Member route policy | R003 | `sh scripts/check-member-access` |
+| Local setup, sessions, owner actions, member consent, restricted history, posting and revocation | R001–R004 | `./scripts/test-e2e e2e/native-accounts.spec.ts` |
+| Existing unenrolled launcher | R004 | `./scripts/test-e2e e2e/synthetic-journeys.spec.ts` |
+
 ## Contract Operation and Event Coverage Index
 
 All 84 OpenAPI operations and all 28 SSE frame types declared in
@@ -54,6 +67,13 @@ route/parser consumer tasks land:
 | OpenAPI operation | `diagnosticsGet` (`GET /api/v1/diagnostics`) | `contracts/examples/health.json` (`Health`, authenticated) |
 | OpenAPI operation | `modeGet` (`GET /api/v1/mode`) | `contracts/examples/mode-status.json` (`ModeStatus`, authenticated) |
 | OpenAPI operation | `sessionBootstrap` (`POST /api/v1/session/bootstrap`) | `contracts/examples/session.json` |
+| OpenAPI operation | `sessionLogin` (`POST /api/v1/session/login`) | `contracts/examples/session.json`, `contracts/examples/change-required.json` |
+| OpenAPI operation | `sessionLogout` (`POST /api/v1/session/logout`) | `contracts/examples/signed-out.json` |
+| OpenAPI operation | `sessionChangePassword` (`POST /api/v1/session/password`) | `contracts/examples/signed-out.json` |
+| OpenAPI operation | `accountsList` (`GET /api/v1/accounts`) | `contracts/examples/accounts.json` |
+| OpenAPI operation | `accountCreate` (`POST /api/v1/accounts`) | Schema-validated `Account`, directory entry in `contracts/examples/accounts.json` |
+| OpenAPI operation | `accountUpdate` (`PATCH /api/v1/accounts/{principal_id}`) | Schema-validated `Account`, directory entry in `contracts/examples/accounts.json` |
+| OpenAPI operation | `invitationInbox` (`GET /api/v1/invitations`) | `contracts/examples/invitation-inbox.json` |
 | OpenAPI operation | `sessionCurrent` (`GET /api/v1/session`) | `contracts/examples/session.json` |
 | OpenAPI operation | `roomsList` (`GET /api/v1/rooms`) | `contracts/examples/rooms.json` |
 | OpenAPI operation | `roomsCreate` (`POST /api/v1/rooms`) | `contracts/examples/room-detail.json` (`RoomDetail`) |

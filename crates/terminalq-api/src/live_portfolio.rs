@@ -2112,11 +2112,11 @@ fn session_to_caller_identity(session: &Session) -> Option<CallerIdentity> {
     if session.principal.kind != "human" {
         return None;
     }
-    let principal_id = PrincipalId::parse(session.principal.principal_id).ok()?;
+    let principal_id = PrincipalId::parse(session.principal.principal_id.as_str()).ok()?;
     let principal = Principal::new(
         principal_id,
         PrincipalKind::Human,
-        session.principal.display_name,
+        session.principal.display_name.as_str(),
     )
     .ok()?;
     let role = match session.principal.role {
@@ -2203,7 +2203,7 @@ async fn create_portfolio_import(
     let target_room_id = match request.room_id.as_deref() {
         Some(room_id) => match state
             .service
-            .is_room_member(room_id, session.principal.principal_id)
+            .is_room_member(room_id, session.principal.principal_id.as_str())
             .await
         {
             Some(true) => room_id.to_owned(),
@@ -2226,7 +2226,7 @@ async fn create_portfolio_import(
         None => LIVE_PORTFOLIO_ROOM_ID.to_owned(),
     };
 
-    let owner_principal_id = match PrincipalId::parse(session.principal.principal_id) {
+    let owner_principal_id = match PrincipalId::parse(session.principal.principal_id.as_str()) {
         Ok(id) => id,
         Err(_) => {
             let mut resp = routes::internal_problem(PORTFOLIO_IMPORTS_PATH);
@@ -2252,7 +2252,7 @@ async fn create_portfolio_import(
     let live_store = match LivePortfolioStore::open_owner_scoped(
         state.service.live_store_path(),
         owner_principal_id.clone(),
-        session.principal.display_name,
+        session.principal.display_name.as_str(),
     )
     .await
     {
@@ -2300,7 +2300,7 @@ async fn commit_unified_portfolio_import(
     target_room_id: &str,
     now: DateTime<Utc>,
 ) -> Response {
-    let owner_id = session.principal.principal_id;
+    let owner_id = session.principal.principal_id.as_str();
     let now_rfc3339 = now.to_rfc3339_opts(SecondsFormat::Secs, true);
     let now_ms = u64::try_from(now.timestamp_millis().max(0)).unwrap_or(0);
     let live_pool = live_store.pool();
@@ -2311,7 +2311,7 @@ async fn commit_unified_portfolio_import(
          VALUES (?, 'human', ?, ?)",
     )
     .bind(owner_id)
-    .bind(session.principal.display_name)
+    .bind(session.principal.display_name.as_str())
     .bind(&now_rfc3339)
     .execute(live_pool)
     .await
@@ -2760,7 +2760,10 @@ async fn get_latest_portfolio_import(
 
     match state
         .service
-        .latest_bundle_for_owner(session.principal.principal_id, binding_filter.as_deref())
+        .latest_bundle_for_owner(
+            session.principal.principal_id.as_str(),
+            binding_filter.as_deref(),
+        )
         .await
     {
         Ok(Some(bundle)) => json_no_store(StatusCode::OK, bundle.record),
@@ -2809,7 +2812,7 @@ async fn get_live_providers_status(
     match state
         .service
         .live_providers_status_for_principal(
-            session.principal.principal_id,
+            session.principal.principal_id.as_str(),
             provider_kind,
             status_filter,
         )

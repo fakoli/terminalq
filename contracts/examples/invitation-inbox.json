@@ -1,0 +1,12 @@
+{
+  "invitations": [
+    {
+      "invitation_id": "inv_research",
+      "room_id": "room_research",
+      "room_title": "Research",
+      "room_role": "viewer",
+      "history_boundary_summary": "New messages only.",
+      "expires_at": "2030-01-15T00:00:00Z"
+    }
+  ]
+}

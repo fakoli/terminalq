@@ -1,0 +1,22 @@
+{
+  "accounts": [
+    {
+      "principal_id": "prn_owner_human",
+      "username": "owner",
+      "display_name": "Workspace owner",
+      "role": "owner",
+      "enabled": true,
+      "must_change": false,
+      "revision": 1
+    },
+    {
+      "principal_id": "prn_user_00000000000000000000000000000001",
+      "username": "avery",
+      "display_name": "Avery",
+      "role": "member",
+      "enabled": true,
+      "must_change": true,
+      "revision": 2
+    }
+  ]
+}

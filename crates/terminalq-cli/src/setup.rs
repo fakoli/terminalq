@@ -336,3 +336,70 @@ pub fn prepare(config: &AppConfig) -> io::Result<SetupReport> {
         existing_state_preserved: preexisting,
     })
 }
+
+/// Keep the enrollment marker separate so losing the private database cannot
+/// accidentally restore the launcher sign-in path.
+pub(crate) fn account_path(config: &AppConfig) -> io::Result<Option<std::path::PathBuf>> {
+    let root = config.active_root();
+    let db = root.join("accounts.sqlite3");
+    let marker = root.join("accounts.enabled");
+    for path in [&db, &marker] {
+        reject_unsafe_file(path)?;
+    }
+    for suffix in ["-journal", "-shm", "-wal"] {
+        reject_unsafe_file(&root.join(format!("accounts.sqlite3{suffix}")))?;
+    }
+    match (db.try_exists()?, marker.try_exists()?) {
+        (false, false) => Ok(None),
+        (true, true) => {
+            tighten_file_permissions(&db)?;
+            Ok(Some(db))
+        }
+        _ => Err(io::Error::other(
+            "Account files are incomplete. Restore the private directory before starting.",
+        )),
+    }
+}
+
+/// Initial ownership is a terminal operation. No browser can claim an unconfigured workspace.
+pub async fn enroll_owner(config: &AppConfig) -> io::Result<()> {
+    use std::io::IsTerminal;
+    let _ownership = terminalq_store::startup::acquire_local_ownership(&config.store_path())
+        .map_err(io::Error::other)?;
+    if account_path(config)?.is_some() {
+        return Err(io::Error::other(
+            "An owner already exists. Sign in to manage accounts.",
+        ));
+    }
+    if !io::stdin().is_terminal() {
+        return Err(io::Error::other("Run owner setup in a local terminal."));
+    }
+    let mut username = String::new();
+    let mut display_name = String::new();
+    eprint!("Owner username (3–32 characters): ");
+    io::stdin().read_line(&mut username)?;
+    eprint!("Display name (Enter to use your username): ");
+    io::stdin().read_line(&mut display_name)?;
+    let name = if display_name.trim().is_empty() {
+        username.trim()
+    } else {
+        display_name.trim()
+    };
+    let password = rpassword::prompt_password("Password (15–128 characters): ")?;
+    if rpassword::prompt_password("Confirm password: ")? != password {
+        return Err(io::Error::other("The two entries did not match."));
+    }
+    let db = config.active_root().join("accounts.sqlite3");
+    if !create_if_absent(&db, "")? {
+        return Err(io::Error::other("An account directory already exists."));
+    }
+    if let Err(error) =
+        terminalq_api::accounts::Accounts::enroll(&db, username.trim(), name, password).await
+    {
+        fs::remove_file(db)?;
+        return Err(io::Error::other(error));
+    }
+    create_if_absent(&config.active_root().join("accounts.enabled"), "1\n")?;
+    println!("Owner created. Start the workspace and sign in with your username.");
+    Ok(())
+}

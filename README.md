@@ -49,9 +49,9 @@ material and the separate rights needed for live data.
 
 ## Architecture & PRDs
 
-Ten PRDs are authored, reviewed, approved, and complete in `prds/`. All 10 PRDs
-(`01`–`10`) are complete (**132/132** active tasks done, **0** open, **5**
-withdrawn after scope splits).
+PRDs 01–10 are complete (**132/132** active tasks done, **0** open, **5**
+withdrawn after scope splits). [PRD 11](prds/terminalq-11-native-accounts.md)
+adds [optional workspace accounts](#workspace-accounts) and shared room access.
 
 | PRD ID | Title | Scope | Rev | Status | Total | Done | Open | Waves |
 | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
@@ -137,7 +137,7 @@ Owner decisions recorded under `## Decisions` in the PRDs:
 
 ```bash
 # Prepare isolated synthetic and live state under ~/.terminalq-standalone (or TERMINALQ_HOME)
-tq setup [--home PATH] [--mode synthetic|live]
+tq setup [--home PATH] [--mode synthetic|live] [--accounts]
 
 # Serve the local browser application on 127.0.0.1:7313 (use --port 0 for ephemeral)
 tq start [--home PATH] [--mode synthetic|live] [--port N] [--allowed-origin URL]
@@ -158,6 +158,38 @@ directories. Live mode reports an unconfigured readiness state until the opt-in
 local Anvil smoke adapter (`TERMINALQ_LIVE_OPT_IN` plus
 `TERMINALQ_LIVE_ENDPOINT`) is supplied. Health, diagnostics and browser chrome
 share the same mode and status vocabulary.
+
+### Workspace accounts
+
+For a separate preview with real sign-in and synthetic research data, run
+these commands from the repository root. Choose an unused home directory.
+
+```sh
+cargo build --locked --bin tq
+./target/debug/tq setup --accounts --mode synthetic --home ~/.tq-preview
+./target/debug/tq start --mode synthetic --home ~/.tq-preview --port 0
+```
+
+Create the owner once in a local terminal. Choose a username of 3–32 letters,
+digits, underscores or hyphens starting with an ASCII letter. Use a password
+of 15–128 characters. Open the loopback URL printed by `start`. On subsequent
+runs use just the last command. Workspaces without accounts keep the launcher.
+
+1. Select your initials, then **People** and **Add member**. Share the
+   temporary password privately. The member chooses a new one at first sign-in.
+2. Create a general room and use **Room access** to invite a person as a
+   **Member** (read and post) or **Read only**. They review the room and
+   history scope before accepting. Night Wire stays private to the owner.
+3. Revoke a pending invitation, change a role or remove access in **Room
+   access**. Under **People**, disabling an account or resetting its password
+   ends its sessions. Enabling it restores access to existing memberships.
+   Changing your own password signs you out on every device.
+
+Accounts are local to the chosen home and mode. No public signup, external
+identity provider or live data service is required. Keep the owner password
+safe. There is no owner reset flow. With the app stopped, protect and back up
+the private mode directory as a unit. The application store backup alone
+omits `accounts.sqlite3` and `accounts.enabled`. Startup stops if one is missing.
 
 ## Design review provenance
 

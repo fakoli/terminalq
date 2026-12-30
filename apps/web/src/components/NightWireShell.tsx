@@ -1,3 +1,4 @@
+import { AccountButton } from "../accounts/AccountButton";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { FocusEvent, FocusEventHandler, KeyboardEvent, KeyboardEventHandler } from "react";
 
@@ -623,6 +624,7 @@ export function NightWireShellView({
 
         <div className="nw-masthead-meta">
           <span className="nw-mode-badge">{modeBadgeLabel}</span>
+          <AccountButton />
           {privacyTrigger ? (
             <button
               ref={privacyTrigger.buttonRef}

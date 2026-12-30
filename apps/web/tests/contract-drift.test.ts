@@ -54,9 +54,12 @@ const ROOMS_EXAMPLE_PATH = resolve(EXAMPLES_DIR, "rooms.json");
 const OPENAPI_TS_CLI = resolve(WEB_ROOT, "node_modules/openapi-typescript/bin/cli.js");
 
 const EXPECTED_GOLDEN_FIXTURES = [
+  "accounts.json",
   "approval-decision.json",
+  "change-required.json",
   "events.stream.txt",
   "health.json",
+  "invitation-inbox.json",
   "mandate-update.json",
   "memories.json",
   "message-create.json",
@@ -75,6 +78,7 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "runtime-bots.json",
   "services.json",
   "session.json",
+  "signed-out.json",
   "submission.json",
 ] as const;
 

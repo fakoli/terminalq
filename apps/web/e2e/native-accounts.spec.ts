@@ -1,0 +1,416 @@
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, renameSync, rmSync, statSync } from "node:fs";
+import { join } from "node:path";
+import AxeBuilder from "@axe-core/playwright";
+import { expect, test, type Page } from "@playwright/test";
+
+test.use({ screenshot: "off", trace: "off", video: "off" });
+const password = () => crypto.randomUUID();
+const binary = process.env.TERMINALQ_TQ_BIN!;
+const capture = process.env.TERMINALQ_ACCOUNT_CAPTURES;
+
+// Exercise the actual hidden prompts. No password in argv, environment, saved state or logs.
+function enroll(home: string, passphrase: string) {
+  const result = spawnSync("python3", ["-c", String.raw`
+import os, pty, sys
+password = sys.stdin.buffer.read()
+pid, terminal = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], [sys.argv[1], "setup", "--accounts", "--home", sys.argv[2]])
+for prompt, value in [(b"Owner username", b"alex"), (b"Display name", b"Alex Rivera"),
+                      (b"Password (", password), (b"Confirm password", password)]:
+    output = b""
+    while prompt not in output:
+        output += os.read(terminal, 1024)
+    os.write(terminal, value + b"\n")
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+`, binary, home], { input: passphrase, timeout: 20_000 });
+  expect(result.status, "local owner enrollment").toBe(0);
+  for (const file of ["accounts.sqlite3", "accounts.enabled"]) {
+    expect(statSync(join(home, "synthetic", file)).mode & 0o077).toBe(0);
+  }
+}
+
+async function start(home: string) {
+  const child = spawn(binary, ["start", "--home", home, "--port", "0"], { stdio: ["ignore", "pipe", "ignore"] });
+  const ready = await new Promise<string>((resolve) => {
+    let output = "";
+    const timeout = setTimeout(() => resolve(""), 12_000);
+    child.stdout.on("data", (chunk) => {
+      output += chunk.toString();
+      if (output.includes("\n")) { clearTimeout(timeout); resolve(output); }
+    });
+    child.once("exit", () => { clearTimeout(timeout); resolve(""); });
+  });
+  const origin = ready.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+  if (!origin || !ready.includes("mode=synthetic") || ready.includes("handoff")) {
+    child.kill();
+    throw new Error("Expected a synthetic account workspace without a handoff");
+  }
+  return { origin, async stop() {
+    if (child.exitCode === null && child.signalCode === null) {
+      const stopped = new Promise((resolve) => child.once("exit", resolve));
+      child.kill();
+      await stopped;
+    }
+  }};
+}
+
+const button = (page: Page, name: string | RegExp) => page.getByRole("button", { name, exact: typeof name === "string" });
+const composer = (page: Page) => page.locator(".tq-rooms-composer-dock textarea");
+const thread = (page: Page) => page.getByTestId("rooms-wire-scroll");
+const panel = (page: Page) => page.getByRole("dialog");
+const account = (page: Page) => button(page, /Account for /);
+
+async function field(page: Page, value: string, name = "password") {
+  const input = page.locator(`input[type="password"][name="${name}"]`);
+  await expect(input).toBeVisible();
+  try { await input.fill(value); } catch { throw new Error("Could not fill a password field."); }
+}
+
+async function signIn(page: Page, username: string, value: string, replacement?: string) {
+  await page.getByLabel("Username", { exact: true }).fill(username);
+  await field(page, value);
+  await button(page, "Sign in").press("Enter");
+  if (replacement) {
+    await expect(page.getByRole("heading", { name: "Choose your password" })).toBeVisible();
+    expect((await page.request.get(new URL("/api/v1/session", page.url()).href)).status()).toBe(401);
+    await field(page, replacement, "new_password");
+    await button(page, "Save and sign in").click();
+  }
+  await expect(account(page)).toBeVisible();
+  expect((await page.context().cookies(page.url() + "api/v1/session")).some((cookie) =>
+    cookie.name === "tq_session" && cookie.path === "/api/v1" && cookie.httpOnly && cookie.sameSite === "Strict")).toBe(true);
+}
+
+async function inspect(page: Page, label: string, width = 1280) {
+  const previous = page.viewportSize()!;
+  await page.setViewportSize({ width, height: width < 500 ? 780 : 820 });
+  await page.evaluate(() => document.fonts.ready.then(() => undefined));
+  const violations = (await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+    .analyze()).violations.map((v) => [v.id, v.nodes.map((node) => node.target)]);
+  if (capture) {
+    const safe = await page.locator('input[autocomplete$="-password"]').evaluateAll(
+      (fields) => fields.every((field) => field instanceof HTMLInputElement && field.value === ""),
+    );
+    expect(safe, "Never capture a populated password field").toBe(true);
+    await page.screenshot({ path: join(capture, `${label}-${width}.png`), animations: "disabled" });
+  }
+  expect(violations, label).toEqual([]);
+  expect(await page.evaluate(() => [document.documentElement, ...document.querySelectorAll("dialog[open], .account-body, .account-entry, .tq-rooms-shell")]
+    .every((node) => node.scrollWidth <= node.clientWidth + 1)), label + " reflows").toBe(true);
+  await page.setViewportSize(previous);
+}
+
+async function send(page: Page, body: string) {
+  await composer(page).fill(body);
+  await page.locator('.tq-rooms-composer-dock button[type="submit"]').click();
+  await expect(thread(page)).toContainText(body);
+  await expect(composer(page)).toHaveValue("");
+}
+
+test("native accounts keep the owner, member and read-only participant separate", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const home = mkdtempSync(join(process.env.TMPDIR || "/tmp", "tq-accounts-"));
+  const ownerKey = password();
+  const users = [
+    { username: "sam", name: "Sam Chen", role: "member", initial: password(), current: password() },
+    { username: "jules", name: "Jules Park", role: "viewer", initial: password(), current: password() },
+  ];
+  const pages = await Promise.all([0, 1, 2].map(async () => (await browser.newContext()).newPage()));
+  const [owner, member, viewer] = pages;
+  let server: Awaited<ReturnType<typeof start>> | undefined;
+  try {
+    enroll(home, ownerKey);
+    server = await start(home);
+    const { origin } = server;
+    let pageErrors = 0;
+    let externalRequests = 0;
+    for (const page of pages) {
+      page.on("pageerror", () => pageErrors++);
+      page.on("request", (request) => {
+        const url = new URL(request.url());
+        if (url.protocol.startsWith("http") && url.hostname !== "127.0.0.1") externalRequests++;
+      });
+    }
+    await Promise.all(pages.map((page) => page.goto(origin)));
+    const login = origin + "/api/v1/session/login";
+    const malformed = await owner.request.post(login, {
+      headers: { Origin: origin, "Content-Type": "application/json" },
+      data: '{"username":"alex","username":"alex"}',
+    });
+    expect(malformed.status()).toBe(400);
+    expect(malformed.headers()["cache-control"]).toBe("no-store");
+    expect(malformed.headers()["content-type"]).toContain("application/problem+json");
+    expect((await owner.request.post(login, { headers: { Origin: "https://example.invalid" }, data: {} })).status()).toBe(403);
+    expect((await owner.request.get(origin + "/api/v1/accounts")).status()).toBe(401);
+    await expect(button(owner, "Sign in")).toBeVisible();
+    await owner.keyboard.press("Tab");
+    await expect(owner.getByLabel("Username")).toBeFocused();
+    await inspect(owner, "01-sign-in");
+    await inspect(owner, "01-sign-in", 320);
+    await owner.getByLabel("Username", { exact: true }).fill("alex");
+    await field(owner, password());
+    await button(owner, "Sign in").press("Enter");
+    await expect(owner.getByRole("alert")).toContainText("Check your username and password.");
+    expect((await owner.request.get(origin + "/api/v1/session")).status()).toBe(401);
+    await signIn(owner, "Alex", ownerKey);
+    await expect(owner.getByTestId("rail-new-room-button")).toBeVisible();
+    await inspect(owner, "02-owner");
+    await inspect(owner, "02-owner", 320);
+    const accountsUrl = origin + "/api/v1/accounts";
+    const ownerRecord = (await (await owner.request.get(accountsUrl)).json()).accounts[0];
+    expect((await owner.request.patch(accountsUrl + "/" + ownerRecord.principal_id, {
+      headers: { Origin: origin }, data: { enabled: false, expected_revision: ownerRecord.revision },
+    })).status()).toBe(400);
+    await account(owner).press("Enter");
+    await expect(panel(owner)).toBeVisible();
+    for (const user of users) {
+      await button(owner, "Add member").click();
+      await panel(owner).getByLabel("Display name").fill(user.name);
+      await panel(owner).getByLabel("Username").fill(user.username);
+      await field(owner, user.initial);
+      await button(owner, "Create account").click();
+      await expect(panel(owner)).toContainText(user.name);
+    }
+    const { accounts } = await (await owner.request.get(accountsUrl)).json();
+    expect(accounts).toHaveLength(3);
+    for (const person of accounts) {
+      expect(Object.keys(person).sort()).toEqual(["display_name", "enabled", "must_change", "principal_id", "revision", "role", "username"]);
+    }
+    expect((await owner.request.patch(accountsUrl + "/" + accounts[1].principal_id, {
+      headers: { Origin: origin }, data: { enabled: false, expected_revision: accounts[1].revision + 1 },
+    })).status()).toBe(409);
+    const nightWire = await owner.request.post(origin + "/api/v1/rooms/room_night_wire/invitations", {
+      headers: { Origin: origin }, data: { invitee_principal_id: accounts[1].principal_id, invitee_kind: "human",
+        room_role: "member", history_mode: "future_only", idempotency_key: crypto.randomUUID() },
+    });
+    expect(nightWire.status()).toBe(400);
+    await inspect(owner, "03-people");
+    await inspect(owner, "03-people", 320);
+    await owner.keyboard.press("Escape");
+    await expect(account(owner)).toBeFocused();
+    await owner.getByTestId("rail-new-room-button").click();
+    await panel(owner).getByLabel(/Room title/i).fill("Earnings research");
+    await panel(owner).getByRole("button", { name: /Create room/i }).click();
+    await expect(composer(owner)).toBeVisible();
+    await send(owner, "Earlier research, before invitations.");
+    for (const [index, page] of [member, viewer].entries()) {
+      const user = users[index];
+      await signIn(page, user.username, user.initial, user.current);
+      await expect(page.getByText(/No rooms shared yet/)).toBeVisible();
+      for (const path of ["accounts", "preferences", "diagnostics", "rooms/room_night_wire/snapshot"]) {
+        expect((await page.request.get(origin + "/api/v1/" + path)).status()).toBe(403);
+      }
+      expect((await (await page.request.get(origin + "/api/v1/rooms")).json()).rooms).toHaveLength(0);
+      expect((await page.request.get(origin + "/api/v1/rooms/room_night_wire")).ok()).toBe(false);
+    }
+    const inbox = origin + "/api/v1/invitations";
+    await button(owner, "Invite participant").click();
+    async function invite(user: typeof users[number]) {
+      await button(owner, "Invite").click();
+      await panel(owner).getByLabel("Person", { exact: true }).selectOption({ label: `${user.name} (@${user.username})` });
+      await panel(owner).getByLabel("Room role").selectOption(user.role);
+      if (user.role === "member") {
+        await inspect(owner, "04-invite");
+        await inspect(owner, "04-invite", 320);
+      }
+      await button(owner, "Send invitation").click();
+      await expect(panel(owner)).toContainText("Invitation sent.");
+      await expect(panel(owner).locator(".account-row").filter({ hasText: user.name })).toContainText("Invited");
+    }
+    for (const user of users) await invite(user);
+    const [withdrawn] = (await (await viewer.request.get(inbox)).json()).invitations;
+    expect(withdrawn.room_role).toBe("viewer");
+    await panel(owner).locator(".account-row").filter({ hasText: users[1].name })
+      .getByRole("button", { name: "Revoke" }).click();
+    await button(owner, "Revoke").click();
+    await expect(panel(owner)).toContainText("Invitation revoked.");
+    expect((await (await viewer.request.get(inbox)).json()).invitations).toHaveLength(0);
+    await expect(button(viewer, "Review invitation")).toHaveCount(0);
+    await invite(users[1]);
+    const [replacement] = (await (await viewer.request.get(inbox)).json()).invitations;
+    expect(replacement.invitation_id).not.toBe(withdrawn.invitation_id);
+    await button(owner, "Close dialog").click();
+    const pending = (await (await member.request.get(inbox)).json()).invitations;
+    expect(pending).toHaveLength(1);
+    expect([403, 404]).toContain((await viewer.request.get(inbox + "/" + pending[0].invitation_id)).status());
+    for (const page of [member, viewer]) {
+      await button(page, "Review invitation").click();
+      await expect(button(page, "Accept and join room")).toBeDisabled();
+      await panel(page).getByRole("checkbox").check();
+      if (page === member) {
+        await inspect(page, "05-consent");
+        await inspect(page, "05-consent", 320);
+      }
+      await button(page, "Accept and join room").click();
+      await expect(thread(page)).toBeVisible();
+      await expect(thread(page)).not.toContainText("Earlier research");
+    }
+    await expect(thread(member)).toContainText("3 participants");
+    await send(member, "What changed in the latest guidance?");
+    await expect(thread(viewer)).toContainText("What changed");
+    await expect(thread(owner)).toContainText("What changed");
+    await expect(composer(viewer)).toHaveCount(0);
+    await inspect(member, "06-member");
+    await inspect(member, "06-member", 320);
+    await inspect(viewer, "07-read-only");
+    await inspect(viewer, "07-read-only", 320);
+    const roomId = (await (await member.request.get(origin + "/api/v1/rooms")).json()).rooms[0].room_id;
+    const roomUrl = origin + "/api/v1/rooms/" + roomId;
+    const policy = (await (await viewer.request.get(roomUrl)).json()).policy;
+    const post = {
+      body: "A reader cannot send this.", addressing: { mode: "default_policy" },
+      expected_roster_revision: policy.roster_revision, expected_policy_revision: policy.policy_revision,
+      idempotency_key: crypto.randomUUID(),
+    };
+    const rejected = await viewer.request.post(roomUrl + "/messages", { headers: { Origin: origin }, data: post });
+    expect(rejected.status()).toBe(403);
+    await expect(thread(owner)).not.toContainText(post.body);
+
+    await button(owner, "Invite participant").click();
+    await expect(panel(owner).getByLabel("Access for Sam Chen")).toHaveValue("member");
+    await inspect(owner, "08-access");
+    await inspect(owner, "08-access", 390);
+    await inspect(owner, "08-access", 320);
+    const jules = panel(owner).getByLabel("Access for Jules Park");
+    await jules.selectOption("member");
+    await expect(composer(viewer)).toBeVisible();
+    await composer(viewer).fill("Jules’s private draft");
+    await expect(composer(member)).toHaveValue("");
+    await jules.selectOption("viewer");
+    await expect(composer(viewer)).toHaveCount(0);
+    await expect(viewer.getByText(/Read only · You/)).toBeVisible();
+    await jules.selectOption("member");
+    await expect(composer(viewer)).toHaveValue("");
+    await jules.selectOption("viewer");
+    await expect(composer(viewer)).toHaveCount(0);
+    await panel(owner).locator(".account-row").filter({ hasText: "Jules Park" }).getByRole("button", { name: "Remove" }).click();
+    await button(owner, "Remove").click();
+    await expect(viewer.getByText(/No rooms shared yet/)).toBeVisible();
+    await expect(thread(viewer)).toHaveCount(0);
+    for (const suffix of ["", "/members", "/messages"]) {
+      expect([403, 404]).toContain((await viewer.request.get(roomUrl + suffix)).status());
+    }
+    await expect(thread(member)).toContainText("What changed");
+    await button(owner, "Close dialog").click();
+
+    // The same person has different access in each room. Switching preserves exact draft whitespace.
+    const draft = "  draft for earnings\nsecond line  ";
+    await composer(member).fill(draft);
+    await owner.getByTestId("open-create-room-button").click();
+    await panel(owner).getByLabel(/Room title/i).fill("Market notes");
+    await panel(owner).getByRole("button", { name: /Create room/i }).click();
+    await expect(owner.getByRole("heading", { name: "Market notes" })).toBeVisible();
+    await button(owner, "Invite participant").click();
+    await button(owner, "Invite").click();
+    await panel(owner).getByLabel("Person", { exact: true }).selectOption({ label: "Sam Chen (@sam)" });
+    await expect(panel(owner).getByLabel("Room role")).toHaveValue("viewer");
+    await button(owner, "Send invitation").click();
+    await expect(panel(owner)).toContainText("Invitation sent.");
+    await expect(button(member, /pending invitation/)).toBeVisible();
+    await account(member).click();
+    await button(member, "Review invitation").click();
+    await panel(member).getByRole("checkbox").check();
+    await button(member, "Accept and join room").click();
+    await expect(member.getByRole("heading", { name: "Market notes" })).toBeVisible();
+    await expect(composer(member)).toHaveCount(0);
+    await expect(thread(member)).not.toContainText("What changed");
+    await member.locator(`button[data-room-id="${roomId}"]`).click();
+    await expect(composer(member)).toHaveValue(draft);
+    const history = await owner.request.get(roomUrl + "/messages");
+    expect(history.ok()).toBe(true);
+    const posted = await history.text();
+    expect(posted).toContain("What changed in the latest guidance?");
+    expect(posted).not.toContain("draft for earnings");
+    expect(posted).not.toContain("Jules’s private draft");
+    await button(owner, "People").click();
+    const sam = panel(owner).locator(".account-row").filter({ hasText: "Sam Chen" });
+    await composer(member).fill("Sam’s private draft");
+    await sam.getByRole("button", { name: "Disable" }).click();
+    await button(owner, "Disable").click();
+    await expect(button(member, "Sign in")).toBeVisible();
+    expect((await member.request.get(origin + "/api/v1/session")).status()).toBe(401);
+    await member.getByLabel("Username", { exact: true }).fill(users[0].username);
+    await field(member, users[0].current);
+    await button(member, "Sign in").press("Enter");
+    await expect(member.getByRole("alert")).toContainText("Check your username and password.");
+    await sam.getByRole("button", { name: "Enable" }).click();
+    await button(owner, "Enable").click();
+    await expect(sam.getByRole("button", { name: "Disable" })).toBeVisible();
+    await signIn(member, users[0].username, users[0].current);
+    await member.locator(`button[data-room-id="${roomId}"]`).click();
+    await expect(composer(member)).toHaveValue("");
+    await sam.getByRole("button", { name: "Reset password" }).click();
+    const reset = password();
+    await field(owner, reset);
+    await button(owner, "Reset password").click();
+    await expect(button(member, "Sign in")).toBeVisible();
+    const chosen = password();
+    await signIn(member, users[0].username, reset, chosen);
+    await account(member).click();
+    await button(member, "Change password").click();
+    await field(member, chosen);
+    const changed = password();
+    await field(member, changed, "new_password");
+    await button(member, "Change password").click();
+    await expect(button(member, "Sign in")).toBeVisible();
+    await signIn(member, users[0].username, changed);
+    await member.locator(`button[data-room-id="${roomId}"]`).click();
+    await expect(composer(member)).toHaveValue("");
+    const sessionUrl = origin + "/api/v1/session";
+    const staleTab = (await (await member.request.get(sessionUrl)).json()).session_id;
+    const secondTab = await member.context().newPage();
+    await secondTab.goto(origin);
+    await expect(account(secondTab)).toBeVisible();
+    await composer(member).fill("Draft left before sign-out");
+    await account(member).click();
+    await button(member, "Sign out").click();
+    await expect(button(member, "Sign in")).toBeVisible();
+    await expect(button(secondTab, "Sign in")).toBeVisible();
+    expect((await member.request.get(sessionUrl)).status()).toBe(401);
+    await signIn(member, users[1].username, users[1].current);
+    await expect(member.getByText(/No rooms shared yet/)).toBeVisible();
+    await expect(secondTab.getByText(/No rooms shared yet/)).toBeVisible();
+    expect((await secondTab.request.get(sessionUrl, { headers: { "X-TQ-Session-Id": staleTab } })).status()).toBe(401);
+    await secondTab.close();
+    await expect(member.locator("body")).not.toContainText("Draft left before sign-out");
+
+    await server.stop();
+    server = await start(home);
+    await owner.goto(server.origin);
+    await expect(button(owner, "Sign in")).toBeVisible();
+    await signIn(owner, "alex", ownerKey);
+    await account(owner).click();
+    await expect(panel(owner)).toContainText("Sam Chen");
+    await member.goto(server.origin);
+    await signIn(member, users[0].username, changed);
+    await member.locator(`button[data-room-id="${roomId}"]`).click();
+    await expect(thread(member)).toContainText("What changed");
+    await expect(thread(member)).not.toContainText("Earlier research");
+    await expect(composer(member)).toHaveValue("");
+    await button(owner, "My account").click();
+    await button(owner, "Change password").click();
+    await field(owner, ownerKey);
+    const nextOwnerKey = password();
+    await field(owner, nextOwnerKey, "new_password");
+    await button(owner, "Change password").click();
+    await expect(button(owner, "Sign in")).toBeVisible();
+    await signIn(owner, "alex", nextOwnerKey);
+    await expect(thread(member)).toContainText("What changed");
+    expect(pageErrors).toBe(0);
+    expect(externalRequests).toBe(0);
+    await server.stop();
+    server = undefined;
+    renameSync(join(home, "synthetic", "accounts.sqlite3"), join(home, "missing.sqlite3"));
+    const incomplete = spawnSync(binary, ["start", "--home", home, "--port", "0"], {
+      encoding: "utf8", timeout: 8_000,
+    });
+    expect(incomplete.status).toBe(1);
+    expect(incomplete.stderr).toContain("Account files are incomplete");
+  } finally {
+    await Promise.all(pages.map((page) => page.context().close()));
+    await server?.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

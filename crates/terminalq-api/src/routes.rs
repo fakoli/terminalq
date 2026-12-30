@@ -201,16 +201,10 @@ async fn bootstrap(
         );
     }
 
-    let secure_cookie = state.auth.allowed_origin().is_some_and(|allowed| {
-        headers
-            .get(ORIGIN)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|origin| AllowedOrigin::parse(origin).ok())
-            .is_some_and(|origin| &origin == allowed)
-    });
+    let secure_cookie = requires_secure_cookie(&state.auth, &headers);
     match state.auth.exchange(&payload.secret) {
         Ok(established) => {
-            bootstrap_success(established.session, &established.credential, secure_cookie)
+            session_success(established.session, &established.credential, secure_cookie)
         }
         Err(AuthError::InvalidBootstrapSecret) => ProblemDetails::bootstrap_unauthorized(
             BootstrapUnauthorizedCode::InvalidBootstrapSecret,
@@ -440,14 +434,33 @@ fn preference_error(error: PreferenceError, instance: &'static str) -> Response 
     }
 }
 
-fn bootstrap_success(session: Session, credential: &str, secure_cookie: bool) -> Response {
+pub(crate) fn requires_secure_cookie(auth: &AuthState, headers: &HeaderMap) -> bool {
+    auth.allowed_origin().is_some_and(|allowed| {
+        headers
+            .get(ORIGIN)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|origin| AllowedOrigin::parse(origin).ok())
+            .is_some_and(|origin| &origin == allowed)
+    })
+}
+
+pub(crate) fn session_success(
+    session: impl Serialize,
+    credential: &str,
+    secure_cookie: bool,
+) -> Response {
     let mut response = json_response(StatusCode::OK, session);
     let suffix = if secure_cookie {
         SECURE_COOKIE_SUFFIX
     } else {
         COOKIE_SUFFIX
     };
-    let cookie = format!("{COOKIE_NAME}={credential}{suffix}");
+    let expiry = if credential.is_empty() {
+        "; Max-Age=0"
+    } else {
+        ""
+    };
+    let cookie = format!("{COOKIE_NAME}={credential}{suffix}{expiry}");
     let Ok(value) = HeaderValue::from_str(&cookie) else {
         return internal_problem(BOOTSTRAP_PATH);
     };

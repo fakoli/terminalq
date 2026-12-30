@@ -167,6 +167,7 @@ export interface RoomsApiClient {
     roomId: Identifier,
     principalId: Identifier,
     signal?: AbortSignal,
+    expectedRosterRevision?: number,
   ): Promise<RoomMemberRemovalResult>;
   listInvitations(roomId: Identifier, signal?: AbortSignal): Promise<RoomInvitationList>;
   createInvitation(
@@ -1063,11 +1064,12 @@ export function createRoomsApiClient(options: ApiClientOptions = {}): RoomsApiCl
       );
     },
 
-    async removeMember(roomId, principalId, signal) {
+    async removeMember(roomId, principalId, signal, expectedRosterRevision) {
       const rId = assertIdentifier(roomId, "room identifier");
       const pId = assertIdentifier(principalId, "principal identifier");
       return requestJson(
-        `rooms/${rId}/members/${pId}`,
+        `rooms/${rId}/members/${pId}` +
+          (expectedRosterRevision === undefined ? "" : `?expected_roster_revision=${expectedRosterRevision}`),
         { method: "DELETE", signal },
         isRoomMemberRemovalResultShape,
       );

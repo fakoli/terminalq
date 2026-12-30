@@ -678,7 +678,7 @@ function scanStrictJsonObject(
   return cursor === raw.length ? rootIntegers : null;
 }
 
-function parseStrictJsonPayload(
+export function parseStrictJsonPayload(
   rawPayload: string,
   maxBytes: number,
   scanOptions: StrictJsonScanOptions,

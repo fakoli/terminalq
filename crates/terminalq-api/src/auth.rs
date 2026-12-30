@@ -44,10 +44,10 @@ impl std::error::Error for AuthError {}
 
 /// Public, non-secret principal representation returned by the session API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SessionPrincipal {
-    pub principal_id: &'static str,
+pub struct SessionPrincipal<T = &'static str> {
+    pub principal_id: T,
     pub kind: &'static str,
-    pub display_name: &'static str,
+    pub display_name: T,
     pub role: &'static str,
     pub owner_principal_id: Option<&'static str>,
 }
@@ -56,7 +56,7 @@ pub struct SessionPrincipal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Session {
     pub session_id: String,
-    pub principal: SessionPrincipal,
+    pub principal: SessionPrincipal<String>,
     pub mode: Mode,
     pub issued_at: String,
     pub expires_at: String,
@@ -96,6 +96,7 @@ pub struct AuthState {
     mode: Mode,
     principal: SessionPrincipal,
     allowed_origin: Option<AllowedOrigin>,
+    pub(crate) accounts: Option<Arc<crate::accounts::Accounts>>,
 }
 
 /// Non-debuggable one-time value handed directly from `tq start` to its browser launcher.
@@ -212,6 +213,7 @@ impl AuthState {
             mode,
             principal,
             allowed_origin: None,
+            accounts: None,
         }
     }
 
@@ -225,6 +227,15 @@ impl AuthState {
             mode,
             principal: default_principal(),
             allowed_origin: None,
+            accounts: None,
+        }
+    }
+
+    /// Native workspaces never have a redeemable launcher capability.
+    pub fn for_accounts(mode: Mode, accounts: crate::accounts::Accounts) -> Self {
+        Self {
+            accounts: Some(Arc::new(accounts)),
+            ..Self::disabled(mode)
         }
     }
 
@@ -256,18 +267,60 @@ impl AuthState {
             return Err(AuthError::InvalidBootstrapSecret);
         }
 
+        let session = self.mint(
+            &mut inner,
+            SessionPrincipal {
+                principal_id: self.principal.principal_id.to_owned(),
+                display_name: self.principal.display_name.to_owned(),
+                kind: self.principal.kind,
+                role: self.principal.role,
+                owner_principal_id: self.principal.owner_principal_id,
+            },
+        )?;
+        inner.bootstrap = None;
+        Ok(session)
+    }
+
+    pub(crate) fn sign_in(
+        &self,
+        principal: SessionPrincipal<String>,
+    ) -> Result<EstablishedSession, AuthError> {
+        let mut inner = self.inner.lock().map_err(|_| AuthError::StateUnavailable)?;
+        self.mint(&mut inner, principal)
+    }
+
+    pub(crate) fn revoke_sessions(
+        &self,
+        principal_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<(), AuthError> {
+        let mut inner = self.inner.lock().map_err(|_| AuthError::StateUnavailable)?;
+        inner.sessions.retain(|_, record| {
+            record.session.principal.principal_id != principal_id
+                || session_id.is_some_and(|id| record.session.session_id != id)
+        });
+        Ok(())
+    }
+
+    fn mint(
+        &self,
+        inner: &mut AuthInner,
+        principal: SessionPrincipal<String>,
+    ) -> Result<EstablishedSession, AuthError> {
         let credential = random_token(TOKEN_BYTES)?;
         let session_id = format!("ses_{}", random_token(SESSION_ID_BYTES)?);
         let issued_at = utc_now();
         let expires_at = issued_at + ChronoDuration::hours(SESSION_LIFETIME_HOURS);
         let session = Session {
             session_id,
-            principal: self.principal.clone(),
+            principal,
             mode: self.mode,
             issued_at: issued_at.to_rfc3339_opts(SecondsFormat::Secs, true),
             expires_at: expires_at.to_rfc3339_opts(SecondsFormat::Secs, true),
         };
-        inner.bootstrap = None;
+        inner
+            .sessions
+            .retain(|_, record| record.expires_at > issued_at);
         inner.sessions.insert(
             digest(credential.as_bytes()),
             SessionRecord {
@@ -315,7 +368,7 @@ fn utc_now() -> DateTime<Utc> {
     SystemTime::now().into()
 }
 
-fn random_token(bytes: usize) -> Result<String, AuthError> {
+pub(crate) fn random_token(bytes: usize) -> Result<String, AuthError> {
     let mut random = vec![0_u8; bytes];
     getrandom::getrandom(&mut random).map_err(|_| AuthError::EntropyUnavailable)?;
     Ok(hex(&random))

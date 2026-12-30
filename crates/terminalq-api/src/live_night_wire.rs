@@ -1417,7 +1417,7 @@ async fn live_submit(
     };
 
     // Authorize room membership.
-    let actor_id = session.principal.principal_id;
+    let actor_id = session.principal.principal_id.as_str();
     match state
         .service
         .portfolio
@@ -1485,7 +1485,8 @@ async fn live_submit(
     let enqueued_epoch = state.service.portfolio.revocation_bus().epoch();
     let turn_seq = room.revision.saturating_add(1);
 
-    let Ok(owner_principal) = build_human_principal(actor_id, session.principal.display_name)
+    let Ok(owner_principal) =
+        build_human_principal(actor_id, session.principal.display_name.as_str())
     else {
         return internal_no_store(instance);
     };
@@ -1660,7 +1661,7 @@ async fn live_update_mandate(
         return unavailable_no_store(instance);
     };
 
-    let actor_id = session.principal.principal_id;
+    let actor_id = session.principal.principal_id.as_str();
     match state
         .service
         .portfolio
@@ -1821,7 +1822,8 @@ async fn live_update_mandate(
     let enqueued_epoch = state.service.portfolio.revocation_bus().epoch();
     let turn_seq = room.revision.saturating_add(1);
 
-    let Ok(owner_principal) = build_human_principal(actor_id, session.principal.display_name)
+    let Ok(owner_principal) =
+        build_human_principal(actor_id, session.principal.display_name.as_str())
     else {
         return internal_no_store(instance);
     };
@@ -2049,7 +2051,7 @@ async fn live_room_snapshot(
         );
     }
 
-    let actor_id = session.principal.principal_id;
+    let actor_id = session.principal.principal_id.as_str();
     match state
         .service
         .portfolio
@@ -2333,7 +2335,7 @@ async fn live_room_events(
         None => None,
     };
 
-    let actor_id = session.principal.principal_id;
+    let actor_id = session.principal.principal_id.as_str();
     match state
         .service
         .portfolio

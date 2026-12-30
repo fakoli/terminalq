@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { useAccountApi } from "./useNativeSession";
 import { ApiResponseError } from "../api/client";
 import {
   createRoomsApiClient,
@@ -260,9 +261,10 @@ export function useRoomsWorkspace({
 }: UseRoomsWorkspaceOptions): RoomsWorkspaceState {
   const onAuthorizationLostRef = useRef(onAuthorizationLost);
   onAuthorizationLostRef.current = onAuthorizationLost;
+  const nativeApi = useAccountApi();
   const resolvedClient = useMemo(
-    () => roomsClient ?? createRoomsApiClient(baseUrl ? { baseUrl } : undefined),
-    [baseUrl, roomsClient],
+    () => roomsClient ?? nativeApi?.rooms ?? createRoomsApiClient(baseUrl ? { baseUrl } : undefined),
+    [baseUrl, roomsClient, nativeApi],
   );
 
   const [ownerPrincipalId, setOwnerPrincipalId] = useState<Identifier | null>(principalId);
@@ -1133,6 +1135,26 @@ export function useRoomsWorkspace({
   const activeRoomDetail = scopedActiveRoomId
     ? (scopedRoomDetailsById[scopedActiveRoomId] ?? null)
     : null;
+  // Human members may accept an invitation while the owner is composing.
+  // Refresh the roster without replacing the local draft or reading position.
+  const rosterRevision = activeRoomDetail?.policy.roster_revision;
+  const profile = activeRoomDetail?.room.profile;
+  useEffect(() => {
+    if (!nativeApi || !scopedActiveRoomId || profile !== "general") return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const interval = window.setInterval(async () => {
+      try {
+        const detail = await resolvedClient.getRoom(scopedActiveRoomId, signal);
+        if (!signal.aborted && detail.room.room_id === scopedActiveRoomId &&
+            detail.policy.roster_revision > (rosterRevision ?? 0)) applyRoomDetailUpdate(detail);
+      } catch {
+        // A later refresh retries. Writes always require the current roster revision.
+      }
+    }, 2500);
+    return () => { controller.abort(); window.clearInterval(interval); };
+  }, [nativeApi, scopedActiveRoomId, profile, rosterRevision, resolvedClient, applyRoomDetailUpdate]);
+
   const activeMembers = activeRoomDetail?.members ?? [];
   const activeDraft = scopedActiveRoomId
     ? (draftsByScopeKey[scopeKey(principalId, scopedActiveRoomId)] ?? EMPTY_DRAFT)

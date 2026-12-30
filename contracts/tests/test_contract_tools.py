@@ -218,6 +218,24 @@ class ContractValidatorTests(unittest.TestCase):
         self.assertIn("contracts valid", stdout)
         self.assertIn("examples=1", stdout)
 
+    def test_account_inputs_stay_write_only_and_out_of_responses_and_examples(self) -> None:
+        doc = yaml.safe_load((self.root / "contracts" / "openapi.yaml").read_text(encoding="utf-8"))
+        schemas = doc["components"]["schemas"]
+        schemas["LoginRequest"]["properties"]["password"]["writeOnly"] = False
+        schemas["ChangePasswordRequest"]["properties"]["new_password"].pop("maxLength")
+        schemas["AccountCreateRequest"]["example"] = {}
+        schemas["AccountUpdateRequest"]["properties"]["password"]["minLength"] = 0
+        schemas["Account"]["properties"]["password_phc"] = {"type": "string"}
+        doc["paths"]["/api/v1/session/login"]["post"]["requestBody"]["description"] = "Changed"
+        errors: list[str] = []
+        validate.validate_openapi_structure(doc, errors)
+        for message in ("LoginRequest.password must be a bounded write-only input",
+                        "ChangePasswordRequest.new_password must be a bounded write-only input",
+                        "AccountUpdateRequest.password must be a bounded write-only input",
+                        "AccountCreateRequest must not contain sample credentials",
+                        "sessionLogin requires only LoginRequest", "exposes credential-like fields ['password_phc']"):
+            self.assertTrue(any(message in error for error in errors), message)
+
     def test_rejects_invalid_openapi_and_names_discrepancy(self) -> None:
         controlled_fixture = (
             "contracts/tests/fixtures/contract-gates-invalid.json#invalid-openapi-version"

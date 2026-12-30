@@ -422,7 +422,7 @@ async fn snapshot(
             return submission_problem(instance, SubmissionError::SyntheticModeRequired);
         };
         return match service
-            .room_snapshot(&room_id, session.principal.principal_id)
+            .room_snapshot(&room_id, session.principal.principal_id.as_str())
             .await
         {
             Ok(snapshot) => routes::json_response(StatusCode::OK, snapshot),
@@ -433,7 +433,7 @@ async fn snapshot(
     let Some(preferences) = state.preferences.as_ref() else {
         return room_not_found(instance);
     };
-    let principal = match PrincipalId::parse(session.principal.principal_id) {
+    let principal = match PrincipalId::parse(session.principal.principal_id.as_str()) {
         Ok(principal) => principal,
         Err(_) => return room_not_found(instance),
     };

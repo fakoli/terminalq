@@ -1,7 +1,8 @@
 import "./styles/tokens.css";
 import "./styles/global.css";
 
-import { useCallback, useEffect, useState } from "react";
+import { AccountContext } from "./accounts/context";
+import { useCallback, useContext, useEffect, useState } from "react";
 
 import type { MastheadPrivacyTriggerProps } from "./AppPrivacyController";
 import {
@@ -1285,6 +1286,7 @@ function MultiRoomWorkspaceView({
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [createDialogMode, setCreateDialogMode] = useState<"create" | "promote">("create");
   const [promotionTarget, setPromotionTarget] = useState<RoomPromotionTarget | null>(null);
+  const account = useContext(AccountContext);
   const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
   const [addBotDialogOpen, setAddBotDialogOpen] = useState(false);
   const [characterSheetOpen, setCharacterSheetOpen] = useState(false);
@@ -1712,6 +1714,7 @@ function MultiRoomWorkspaceView({
           botLoadoutBadgesByPrincipalId={botLoadoutBadgesByPrincipalId}
           onOpenPromoteRoom={handleOpenPromoteRoom}
           onOpenInvite={() => {
+            if (account) return account.open(effectiveActiveRoomId ?? undefined, true);
             setDialogError(null);
             setInviteDialogOpen(true);
           }}

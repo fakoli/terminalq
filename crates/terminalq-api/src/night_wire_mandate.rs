@@ -236,7 +236,7 @@ pub(crate) async fn handle_update_mandate(
 
     if room_id != SEED_ROOM_ID {
         return match service
-            .authorize_room_member(&room_id, session.principal.principal_id)
+            .authorize_room_member(&room_id, session.principal.principal_id.as_str())
             .await
         {
             Ok(()) | Err(SubmissionError::RoomNotFound | SubmissionError::RoomMismatch) => {

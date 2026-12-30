@@ -426,6 +426,32 @@ async fn create_invitation(
             Ok(command) => command,
             Err(errors) => return ProblemDetails::validation(&instance, errors).into_response(),
         };
+    if command.invitee_kind == PrincipalKind::Human {
+        if let Some(accounts) = state
+            .auth_states
+            .iter()
+            .find_map(|auth| auth.accounts.as_ref())
+        {
+            match accounts
+                .can_invite(
+                    command.room_id.as_str(),
+                    command.invitee_principal_id.as_str(),
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return routes::validation(
+                        &instance,
+                        "invitee_principal_id",
+                        "invalid_identifier",
+                        "Choose an enabled member and a general room.",
+                    );
+                }
+                Err(error) => return error.into_response(),
+            }
+        }
+    }
     match state.store.create_invitation(command).await {
         Ok(invitation) => routes::json_response(StatusCode::CREATED, invitation),
         Err(error) => membership_error_response(&instance, error, true),

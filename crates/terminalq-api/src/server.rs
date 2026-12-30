@@ -784,18 +784,26 @@ async fn web_index(
     config: AppConfig,
     live: LiveDependencies,
     remote_bootstrap_enabled: bool,
+    native_accounts: bool,
 ) -> impl IntoResponse {
     let report = compute_report(config, live).await;
     let runtime_status = render_runtime_status_banner(&report);
-    let scripts = if remote_bootstrap_enabled {
+    let scripts = if native_accounts {
+        String::new()
+    } else if remote_bootstrap_enabled {
         format!("{BOOTSTRAP_RELAY_SCRIPT}{REMOTE_BOOTSTRAP_SCRIPT}")
     } else {
         BOOTSTRAP_RELAY_SCRIPT.to_owned()
     };
+    let account_flag = if native_accounts {
+        " data-auth=\"accounts\""
+    } else {
+        ""
+    };
     let body = WEB_INDEX_HTML
         .replacen(
             "<div id=\"root\"></div>",
-            &format!("{runtime_status}<div id=\"root\"></div>"),
+            &format!("{runtime_status}<div id=\"root\"{account_flag}></div>"),
             1,
         )
         .replacen("</body>", &format!("{scripts}</body>"), 1);
@@ -1174,13 +1182,18 @@ fn router_with_components(
     };
     let allowed_origin = auth.allowed_origin().cloned();
     let remote_bootstrap_enabled = allowed_origin.is_some();
+    let native_auth = auth
+        .accounts
+        .as_ref()
+        .map(|accounts| (auth.clone(), accounts.clone()));
+    let native_accounts = native_auth.is_some();
     let default_journal_path = default_journal_path_for_store(&config.store_path());
     let index_config = config.clone();
     let index_live = live.clone();
     let index = move || {
         let config = index_config.clone();
         let live = index_live.clone();
-        async move { web_index(config, live, remote_bootstrap_enabled).await }
+        async move { web_index(config, live, remote_bootstrap_enabled, native_accounts).await }
     };
 
     let health_config = config.clone();
@@ -1331,8 +1344,10 @@ fn router_with_components(
         let lifecycle_state =
             RoomsLifecycleState::new(auth.clone(), RoomLifecycleStore::new(pool.clone()))
                 .with_promotion_privacy_hook(effective_promotion_hook);
-        let membership_state =
-            RoomsMembershipState::new(auth.clone(), MembershipStore::new(pool.clone()));
+        let membership_state = RoomsMembershipState::new(
+            auth.clone(),
+            MembershipStore::new(pool.clone()).with_shared_human_rooms_enabled(native_accounts),
+        );
         let mut messages_state =
             RoomsMessagesState::new(auth.clone(), MessageStore::new(pool.clone()));
         if let Some(wakeup) = scheduler_wakeup.as_ref() {
@@ -1439,6 +1454,14 @@ fn router_with_components(
     }
     if let Some(cancel_router) = run_cancel_fallback {
         app = app.fallback_service(cancel_router);
+    }
+    if let Some((auth, accounts)) = native_auth {
+        app = app
+            .merge(crate::account_routes::router(auth.clone(), accounts))
+            .layer(middleware::from_fn_with_state(
+                auth,
+                crate::account_routes::authorize,
+            ));
     }
     let app = app
         .layer(DefaultBodyLimit::max(DEFAULT_JSON_BODY_LIMIT_BYTES))

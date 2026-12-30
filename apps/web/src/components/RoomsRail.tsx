@@ -439,16 +439,17 @@ export function RoomsRailView({
                         {member.display_name}
                       </span>
                       <span className="tq-member-status">
-                        <span
+                        {humanPresenceById.has(member.principal_id) && <span
                           className={
                             presenceInfo.status === "online"
                               ? "nw-dot nw-dot-ready"
                               : "nw-dot nw-dot-watching"
                           }
                           aria-hidden="true"
-                        />
+                        />}
                         <span data-testid={`human-presence-${member.principal_id}`}>
-                          {member.room_role} · {presenceInfo.text}
+                          {member.room_role === "viewer" ? "Read only" : member.room_role}
+                          {humanPresenceById.has(member.principal_id) && <> · {presenceInfo.text}</>}
                         </span>
                       </span>
                     </span>

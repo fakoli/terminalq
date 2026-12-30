@@ -199,6 +199,8 @@ Use the standard radius for controls, selected rows and desktop dissent. Give th
 
 **Header.** Keep a quiet wordmark, current room, pinned brief version where applicable, truthful synthetic/live mode and privacy count. Group exact session metadata and UTC opening time once. On phones use one menu for Rooms, Inspector and Privacy. Restore focus to a visible control.
 
+**Workspace accounts.** In an enrolled workspace, keep sign-in to one column with visible labels and a password reveal control. Open account settings from the person’s initials. Keep People and Room access with the owner. Before joining, show the person their room, role and history boundary. Require explicit consent. For read-only access, replace the composer with a clear explanation. Keep unsent text private to the signed-in person and room. Discard it when write access or the session ends.
+
 **Rooms and desk.** Keep one room tree with the selected room’s members indented. Keep Desk and Rooms views for Night Wire. Reserve flexible width for the room and member names. Keep private, draft and unread states distinct. Use one visible Bots launcher, an inline settings gear and a separate information action per configurable bot. Keep roster selection distinct from addressing.
 
 **Messages.** Keep time order, roles and handles. Show single-bot replies inline. Put the collapsible group for two or more specialist replies after its parent. Preserve live progress, handoffs, stop and approval controls. Never synthesize a missing reply. Distinguish bot availability, configuration status and an individual outcome.

@@ -635,11 +635,11 @@ fn session_to_caller_identity(session: &Session) -> Option<CallerIdentity> {
     if session.principal.kind != "human" {
         return None;
     }
-    let principal_id = PrincipalId::parse(session.principal.principal_id).ok()?;
+    let principal_id = PrincipalId::parse(session.principal.principal_id.as_str()).ok()?;
     let principal = Principal::new(
         principal_id,
         PrincipalKind::Human,
-        session.principal.display_name,
+        session.principal.display_name.as_str(),
     )
     .ok()?;
     let role = match session.principal.role {

@@ -4422,6 +4422,28 @@ function embedsFixtureData(component: ComponentDeclaration): boolean {
   return embedded;
 }
 
+// React 19 contexts can be rendered directly. Recognize only a top-level
+// createContext<T>(null) from React and audit T like any other component input.
+function reactContextValue(component: ProductionComponent): ts.TypeNode | undefined {
+  const call = component.declaration;
+  if (!ts.isCallExpression(call) || !ts.isIdentifier(call.expression) ||
+      call.expression.text !== "createContext" || call.typeArguments?.length !== 1 ||
+      call.arguments.length !== 1 || call.arguments[0].kind !== ts.SyntaxKind.NullKeyword ||
+      !ts.isVariableDeclaration(call.parent) ||
+      !ts.isVariableDeclarationList(call.parent.parent) ||
+      !(call.parent.parent.flags & ts.NodeFlags.Const) ||
+      !ts.isSourceFile(call.parent.parent.parent.parent)) return;
+  for (const statement of call.getSourceFile().statements) {
+    if (!ts.isImportDeclaration(statement) || literalText(statement.moduleSpecifier) !== "react" ||
+        statement.importClause?.isTypeOnly) continue;
+    const imports = statement.importClause?.namedBindings;
+    if (imports && ts.isNamedImports(imports) && imports.elements.some((binding) =>
+      !binding.isTypeOnly && binding.name.text === "createContext" && !binding.propertyName)) {
+      return call.typeArguments[0];
+    }
+  }
+}
+
 function declaredPropsType(component: ProductionComponent): ts.TypeNode | undefined {
   if (ts.isClassDeclaration(component.declaration) || ts.isClassExpression(component.declaration)) {
     for (const clause of component.declaration.heritageClauses ?? []) {
@@ -4435,7 +4457,7 @@ function declaredPropsType(component: ProductionComponent): ts.TypeNode | undefi
     return undefined;
   }
   if (ts.isCallExpression(component.declaration)) {
-    return contextualPropsType(component.contextualType);
+    return reactContextValue(component) ?? contextualPropsType(component.contextualType);
   }
   return component.declaration.parameters[0]?.type ?? contextualPropsType(component.contextualType);
 }
@@ -4883,7 +4905,7 @@ function componentPropsViolation(
     if (component.unresolvedValue) {
       return `${file.path}: component ${component.name} resolves through an unmodeled component value`;
     }
-    if (component.unrecognizedHoc) {
+    if (component.unrecognizedHoc && !reactContextValue(component)) {
       return `${file.path}: component ${component.name} uses an unrecognized HOC wrapper`;
     }
     const propsType = declaredPropsType(component);
@@ -5525,6 +5547,16 @@ describe("browser transport boundaries", () => {
     clientContract,
     new Set(["ApiClient", "RoomStreamTransport"]),
   );
+
+  it("checks context value types and rejects other factories, defaults and untyped inputs", () => {
+    const source = "import {createContext} from 'react'; export const Scope = createContext<{name:string}|null>(null);";
+    const check = (source: string) => componentPropsViolation({ path: "src/Scope.ts", source });
+    expect(check(source)).toBeNull();
+    expect(check(source.replace("react", "./other"))).toContain("unrecognized HOC");
+    expect(check(source.replace("(null)", "(fixture)"))).toContain("unrecognized HOC");
+    expect(check(source.replace("name:string", "name:any"))).toContain("explicit any");
+    expect(check(source.replace("name:string", "name:Missing"))).toContain("unresolved props");
+  });
 
   it("keeps components transport-free and limits ownership to hooks/API modules", () => {
     expect(files.map((file) => componentTransportViolation(file, clientMethods)).filter(Boolean)).toEqual([]);

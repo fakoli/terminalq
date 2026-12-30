@@ -1,3 +1,4 @@
+import { AccountButton } from "../accounts/AccountButton";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, KeyboardEventHandler } from "react";
 import { wrapDialogTab } from "./dialogFocus";
@@ -115,6 +116,9 @@ export interface WorkspaceLiveAnnouncement {
 }
 
 export interface RoomsWorkspaceLayoutProps {
+  readonly sharedRole?: "member" | "viewer";
+  // A member feed is filtered by event sequence in storage. Contribution order is a separate counter.
+  readonly sharedHistoryStart?: number;
   readonly productName?: string;
   readonly rooms: readonly RailRoomSummary[];
   readonly activeRoomId: string | null;
@@ -702,6 +706,8 @@ function extractNewAnnouncements(
 export function RoomsWorkspaceLayoutView({
   baseId,
   productName = "TerminalQ",
+  sharedRole,
+  sharedHistoryStart,
   rooms,
   activeRoomId,
   activeRoomTitle,
@@ -1093,8 +1099,8 @@ export function RoomsWorkspaceLayoutView({
               <h2 className="tq-rooms-main-title">{activeRoomTitle}</h2>
               <div className="tq-rooms-main-meta">
                 <span>
-                  {activeRoomKind === "temporary" ? "Temporary room" : "Persistent room"} ·{" "}
-                  {activeRoomStatus}
+                  {sharedRole ? (sharedRole === "viewer" ? "Read only" : "Member") :
+                    <>{activeRoomKind === "temporary" ? "Temporary room" : "Persistent room"} · {activeRoomStatus}</>}
                 </span>
               </div>
             </div>
@@ -1195,7 +1201,8 @@ export function RoomsWorkspaceLayoutView({
             </button>
           ) : null}
 
-          {effectiveViewport !== "mobile" && inspectorCollapsed ? (
+          <AccountButton roomId={activeRoomId} />
+          {!sharedRole && effectiveViewport !== "mobile" && inspectorCollapsed ? (
             <button
               type="button"
               className="tq-icon-btn"
@@ -1251,7 +1258,7 @@ export function RoomsWorkspaceLayoutView({
                 {rooms.length} {rooms.length === 1 ? "room" : "rooms"}
               </span>
             </button>
-            <button
+            {!sharedRole && <button
               ref={onInspectorTriggerElement}
               type="button"
               className="tq-mobile-nav-item"
@@ -1264,7 +1271,7 @@ export function RoomsWorkspaceLayoutView({
             >
               <span>Inspector</span>
               <span className="tq-mobile-nav-meta">Details and sources</span>
-            </button>
+            </button>}
             {privacyTrigger ? (
               <button
                 type="button"
@@ -1331,16 +1338,20 @@ export function RoomsWorkspaceLayoutView({
             <div className="tq-room-context">
               <span data-testid="room-profile-badge">
                 <LockIcon />
-                {activeRoomProfile === "night_wire" ? "Night Wire" : activeRoomKind === "temporary" ? "Temporary room" : "Private room"}
+                {activeRoomProfile === "night_wire" ? "Night Wire" : sharedRole || members.some((member) =>
+                  member.kind === "human" && member.status === "active" && member.room_role !== "owner") ?
+                  "Shared room" : activeRoomKind === "temporary" ? "Temporary room" : "Private room"}
               </span>
               <span>·</span>
               <span>{participantCount} {participantCount === 1 ? "participant" : "participants"}</span>
-              {historyVisibleFromSeq > 0 && <span data-history-boundary-notice="true">History starts at #{historyVisibleFromSeq}</span>}
+              {(sharedHistoryStart ?? historyVisibleFromSeq) > 0 && <span data-history-boundary-notice="true">
+                {sharedRole ? "Earlier history is restricted" : `History starts at #${historyVisibleFromSeq}`}
+              </span>}
               {readingPosition?.contributionId && (
                 <span data-reading-anchor={readingPosition.contributionId} title={readingPosition.contributionId}>Reading position saved</span>
               )}
               <span data-stream-status={streamStatus} className={streamStatus === "open" || streamStatus === "idle" ? "nw-sr-only" : "tq-room-status"}>
-                {streamStatusWords(streamStatus)}
+                {sharedRole ? "Checking for new messages periodically" : streamStatusWords(streamStatus)}
               </span>
             </div>
             <InspectorAlertsBanner
@@ -1436,7 +1447,7 @@ export function RoomsWorkspaceLayoutView({
               focusRequest={contributionFocusRequest}
               historyVisibleFromSeq={historyVisibleFromSeq}
               filterPrincipalIds={selectedPrincipalId ? [selectedPrincipalId] : []}
-              onReply={onReply}
+              onReply={sharedRole === "viewer" ? undefined : onReply}
               onSelectEvidence={onSelectEvidenceFromWire}
               onStopBranch={onStopBranch}
               onCancelTurn={onCancelTurn}
@@ -1462,6 +1473,7 @@ export function RoomsWorkspaceLayoutView({
             </div>
           ) : null}
 
+          {sharedRole === "viewer" && <p className="account-readonly" role="status">Read only · You can follow this conversation.</p>}
           {activeRoomId && composerPolicy ? (
             <div className="tq-rooms-composer-dock">
               <RoomComposer
@@ -1557,7 +1569,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const [detectedViewport, setDetectedViewport] =
     useState<WorkspaceViewportMode>(detectViewportMode);
   const [inspectorCollapsed, setInspectorCollapsed] = useState<boolean>(
-    () => (props.viewportMode ?? detectViewportMode()) === "intermediate",
+    () => !!props.sharedRole || (props.viewportMode ?? detectViewportMode()) === "intermediate",
   );
   const [openMobileDrawer, setOpenMobileDrawer] = useState<"rooms" | "inspector" | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -2238,7 +2250,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       {...props}
       baseId={baseId}
       detectedViewport={detectedViewport}
-      inspectorCollapsed={inspectorCollapsed}
+      inspectorCollapsed={!!props.sharedRole || inspectorCollapsed}
       openMobileDrawer={openMobileDrawer}
       mobileMenuOpen={mobileMenuOpen}
       inspectorTab={inspectorTab}
