@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use terminalq_domain::room::RoomId;
 use terminalq_runtime::submission::{
     NIGHT_WIRE_STARTER_PROMPT, NightWireSubmissionService, ProgressSchedule, SubmissionCommand,
@@ -30,6 +31,37 @@ impl TestStore {
             SyntheticSubmissionStore::from_isolated_paths(&self.store_path, &self.live_store_path)
                 .expect("bind configured synthetic store");
         NightWireSubmissionService::new(capability)
+    }
+
+    async fn wait_for_active_progress<T>(
+        &self,
+        room: &RoomId,
+        submission: &tokio::task::JoinHandle<T>,
+    ) {
+        // A fast reader can exhaust a fixed poll count before the writer runs.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                assert!(
+                    !submission.is_finished(),
+                    "submission ended before the progress gate"
+                );
+                let events = self
+                    .store
+                    .committed_events(room, 0)
+                    .await
+                    .expect("poll committed progress");
+                if events.iter().any(|event| {
+                    let payload: Value =
+                        serde_json::from_str(event.payload_json()).expect("event payload");
+                    payload["status"] == "active"
+                }) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("active progress must commit while finalization is gated");
     }
 }
 
@@ -241,32 +273,13 @@ async fn progress_subscriber_and_snapshot_observe_active_filing_before_final_com
             .await
     });
 
-    let mut active_snapshot = None;
-    for _ in 0..1000 {
-        let events = test_store
-            .store
-            .committed_events(&room, 0)
-            .await
-            .expect("poll committed progress");
-        let has_active = events.iter().any(|event| {
-            let payload: Value = serde_json::from_str(event.payload_json()).expect("event payload");
-            payload["status"] == "active"
-        });
-        if has_active {
-            active_snapshot = Some(
-                service
-                    .room_snapshot("room_night_wire", "prn_owner_human")
-                    .await
-                    .expect("active authoritative snapshot"),
-            );
-            break;
-        }
-        if submission.is_finished() {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    let active_snapshot = active_snapshot.expect("active progress was externally observable");
+    test_store
+        .wait_for_active_progress(&room, &submission)
+        .await;
+    let active_snapshot = service
+        .room_snapshot("room_night_wire", "prn_owner_human")
+        .await
+        .expect("active authoritative snapshot");
     assert!(
         !submission.is_finished(),
         "deterministic progress gate must hold finalization until observation completes"
@@ -318,29 +331,9 @@ async fn startup_reconciliation_finalizes_orphaned_staged_progress() {
             .await
     });
 
-    let mut staged_active = false;
-    for _ in 0..1000 {
-        let events = test_store
-            .store
-            .committed_events(&room, 0)
-            .await
-            .expect("poll committed progress");
-        if events.iter().any(|event| {
-            let payload: Value = serde_json::from_str(event.payload_json()).expect("event payload");
-            payload["status"] == "active"
-        }) {
-            staged_active = true;
-            break;
-        }
-        if submission.is_finished() {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        staged_active,
-        "staged progress must be durable before reconciliation"
-    );
+    test_store
+        .wait_for_active_progress(&room, &submission)
+        .await;
     assert!(!submission.is_finished());
     submission.abort();
     let _ = submission.await;
