@@ -104,12 +104,14 @@ Run `./scripts/test-e2e` for the full suite or
 uses a disposable synthetic store, a private in-memory inbox compiled only
 for tests and a Chromium virtual authenticator. For Firefox’s native account,
 email and password journeys, run `./scripts/test-e2e --account-firefox`.
-The Chromium virtual authenticator test is skipped in Firefox. The Firefox
-role test reloads the owner page after the People checks and verifies that
-the same session survives. This avoids a content process crash observed
-in Firefox 159 after repeated axe scans. Chromium uses a single document.
+Firefox skips the Chromium virtual authenticator test. Both browsers wait
+for the idle desk and check the Mandate, Portfolio and Sources regions
+before the desktop and phone accessibility scans. The owner continues from
+People to room creation without reloading. The threaded reply test checks
+that the same owner session survives a reload.
+
 Allow just over a minute for the real resend cooldown. The test passes
 codes over a private pipe and never opens an external mailbox. These
-checks do not qualify physical
-authenticators, live delivery or the public origin. See
+checks do not qualify physical authenticators, live delivery or the
+public origin. See
 [live verification](live-verification.md) before testing any of those.

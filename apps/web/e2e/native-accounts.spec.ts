@@ -187,7 +187,7 @@ test("local sign-in respects a configured HTTPS passkey site", async ({ browser 
   }
 });
 
-test("native accounts keep the owner, member and read-only participant separate", async ({ browser, browserName }) => {
+test("native accounts keep the owner, member and read-only participant separate", async ({ browser }) => {
   test.setTimeout(120_000);
   const home = mkdtempSync(join(process.env.TMPDIR || "/tmp", "tq-accounts-"));
   const ownerKey = password();
@@ -241,6 +241,11 @@ test("native accounts keep the owner, member and read-only participant separate"
     expect((await outOfSequence.json()).errors[0].message).toContain("Sign in first");
     await signIn(owner, "Alex", ownerKey);
     await expect(owner.getByTestId("rail-new-room-button")).toBeVisible();
+    await expect(owner.getByRole("region", { name: "Idle desk" })).toBeVisible();
+    for (const name of ["Mandate", "Portfolio", "Sources"]) {
+      const region = owner.getByRole("region", { name, exact: true });
+      await expect(region.getByRole("heading", { name, level: 2 })).toBeVisible();
+    }
     await inspect(owner, "02-owner");
     await inspect(owner, "02-owner", 320);
     const accountsUrl = origin + "/api/v1/accounts";
@@ -275,17 +280,6 @@ test("native accounts keep the owner, member and read-only participant separate"
     await inspect(owner, "03-people", 320);
     await owner.keyboard.press("Escape");
     await expect(account(owner)).toBeFocused();
-    if (browserName === "firefox") {
-      // Firefox 159 can terminate the content process on the next room transition
-      // after these six axe scans. Retain all scans and verify session continuity
-      // across a fresh document. Chromium exercises the uninterrupted transition.
-      const currentSession = async () => (await (await owner.request.get(origin + "/api/v1/session")).json()).session_id;
-      const before = await currentSession();
-      expect(typeof before).toBe("string");
-      await owner.reload();
-      await expect(account(owner)).toBeVisible();
-      expect(await currentSession() === before).toBe(true);
-    }
     await createRoom(owner, "Earnings research");
     await expect(composer(owner)).toBeVisible();
     // An independent creation must be visible without a page reload or changing the active draft.
@@ -856,7 +850,17 @@ test("room filters preserve the audience and replies stay under their original m
     });
 
     await owner.setViewportSize({ width: 1280, height: 820 });
+    const ownerSessionId = async () => {
+      const session = await owner.request.get(origin + "/api/v1/session");
+      expect(session.status()).toBe(200);
+      const { session_id } = await session.json();
+      expect(typeof session_id === "string" && session_id.length > 0).toBe(true);
+      return session_id;
+    };
+    const beforeReload = await ownerSessionId();
     await owner.reload();
+    await expect(account(owner)).toBeVisible();
+    expect(await ownerSessionId() === beforeReload).toBe(true);
     await owner.getByRole("tab", { name: /^Rooms/ }).click();
     await button(owner, /Morning research/).click();
     await expect(replyText).toHaveText([firstReply, nextReply]);
