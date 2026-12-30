@@ -35,7 +35,7 @@ interface AccountDialogProps {
 function useAccountPanel(owner: boolean, { initialRoom, access }: AccountDialogProps) {
   const [view, setView] = useState<View>(owner ? access ? "Room access" : "People" : "My account");
   const [action, setAction] = useState<Action>();
-  const admin = useAccountAdmin(owner, initialRoom, view === "Room access" && !action);
+  const admin = useAccountAdmin(owner && !action && view !== "My account", initialRoom, view === "Room access");
   const titleId = useId();
   const focusedControl = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
@@ -211,8 +211,7 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
                 <button type="button" className="account-action" onClick={cancel} disabled={busy}>Cancel</button>
               </div>
             </form>
-          ) : owner && view !== "My account" && (!admin.accounts ||
-            (view === "Room access" && admin.room && !admin.current)) ? (
+          ) : owner && ((view === "People" && !admin.accounts) || (view === "Room access" && !admin.rooms)) ? (
             !admin.error && !notice && <p role="status">Loading {view.toLowerCase()}…</p>
           ) : view === "People" ? <>
             <div className="account-row">
@@ -241,6 +240,7 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
                   {admin.rooms.map((room) => <option value={room.room_id} key={room.room_id}>{room.title}</option>)}
                 </select>
               </label>
+              {!admin.current && !admin.error && !notice && <p role="status">Loading room access…</p>}
               {admin.current && <>
                 <div className="account-row">
                   <p>Members can read and post. Read-only access lets people follow the conversation.</p>

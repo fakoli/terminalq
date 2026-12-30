@@ -26,14 +26,17 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
     const controller = new AbortController();
     const { signal } = controller;
     setError("");
-    void Promise.all([api.accounts(signal), api.rooms.listRooms(signal)]).then(([accounts, list]) => {
-      if (signal.aborted) return;
-      setAccounts(accounts);
-      setRooms(list.rooms.filter((item) => item.room_role === "owner" &&
-        item.room_status === "active" && item.profile === "general"));
-    }).catch((error) => { if (!signal.aborted) setError(accountError(error)); });
+    // Room access reads its directory alongside membership. People only needs the directory.
+    const load = showingAccess
+      ? api.rooms.listRooms(signal).then((list) => {
+        if (signal.aborted) return;
+        setRooms(list.rooms.filter((item) => item.room_role === "owner" &&
+          item.room_status === "active" && item.profile === "general"));
+      })
+      : api.accounts(signal).then((directory) => { if (!signal.aborted) setAccounts(directory); });
+    void load.catch((error) => { if (!signal.aborted) setError(accountError(error)); });
     return () => controller.abort();
-  }, [api, enabled, version]);
+  }, [api, enabled, showingAccess, version]);
 
   useEffect(() => {
     if (!enabled || !roomId || !showingAccess) return;
@@ -77,11 +80,10 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
 
   return {
     accounts, rooms, room, current, members, pending, eligible, accountError,
-    error: error || (showingAccess ? accessError : ""),
+    error: enabled ? error || (showingAccess ? accessError : "") : "",
     refresh() {
       // Retire both revisions before another action can use either one.
       setAccounts(undefined);
-      setRooms(undefined);
       setAccess(undefined);
       reload((version) => version + 1);
     },

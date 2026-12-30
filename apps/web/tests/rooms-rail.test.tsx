@@ -2,6 +2,8 @@ import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@t
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { AccountDialog } from "../src/accounts/AccountDialog";
+import { createAccountApi } from "../src/api/accounts";
 import { ApiPayloadError } from "../src/api/client";
 import {
   createRoomsApiClient,
@@ -18,6 +20,7 @@ import {
 import { RoomCreateDialog } from "../src/components/RoomCreateDialog";
 import { RoomInviteDialog, type InvitableBotCandidate } from "../src/components/RoomInviteDialog";
 import { RoomsRail } from "../src/components/RoomsRail";
+import * as nativeSession from "../src/hooks/useNativeSession";
 import { useRoomsWorkspace } from "../src/hooks/useRoomsWorkspace";
 
 afterEach(() => {
@@ -426,6 +429,41 @@ function createStubRoomsClient(): RoomsApiClient {
     updatePresence: vi.fn(async () => PRESENCE_FIXTURE),
   };
 }
+
+it("keeps room focus and hides stale access actions through a failed refresh and recovery", async () => {
+  const rooms = createStubRoomsClient();
+  vi.mocked(rooms.listMembers).mockResolvedValue({
+    room_id: ROOM_B.room_id, roster_revision: 1, members: [...MEMBERS_FIXTURE],
+  });
+  vi.mocked(rooms.listInvitations).mockResolvedValue({ room_id: ROOM_B.room_id, invitations: [] });
+  const accounts = vi.fn(async () => [{
+    principal_id: "prn_reviewer_human", display_name: "Desk Reviewer", username: "reviewer",
+    role: "member" as const, enabled: true, must_change: false, revision: 1,
+  }]);
+  const session = vi.spyOn(nativeSession, "useAccountApi").mockReturnValue({ ...createAccountApi(), rooms, accounts });
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      render(<AccountDialog principal={{ display_name: "Demo Owner", role: "owner" }} access
+        initialRoom={ROOM_B.room_id} inbox={null} close={vi.fn()} signOut={vi.fn()} changePassword={vi.fn()} />);
+    });
+    screen.getByLabelText("Access for Desk Reviewer").focus();
+    expect(accounts).toHaveBeenCalledTimes(1);
+    vi.mocked(rooms.listInvitations).mockRejectedValueOnce(new Error("Connection interrupted"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
+    expect(document.activeElement).toBe(screen.getByLabelText("Room"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500); });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByLabelText("Access for Desk Reviewer")).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByLabelText("Room"));
+    expect(accounts).toHaveBeenCalledTimes(3);
+  } finally {
+    session.mockRestore();
+    vi.useRealTimers();
+  }
+});
 
 describe("Typed room REST client (apps/web/src/api/rooms.ts)", () => {
   it("calls room lifecycle, draft, read-state, and presence endpoints with same-origin credentials", async () => {
