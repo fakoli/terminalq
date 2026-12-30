@@ -50,7 +50,7 @@ function format(nodes: Token[], depth = 0): ReactNode {
       }
       case "text":
         if (part.tokens) return <Fragment key={i}>{children(part.tokens)}</Fragment>;
-        return part.text.split(/(@[A-Za-z0-9_-]+)/g).map((text, j) =>
+        return part.text.split(/(?<![\w.+-])(@[a-zA-Z0-9](?:[\w.-]{0,61}\w)?)(?![\w.-]*\w)/g).map((text, j) =>
           j % 2 ? <span key={j} data-mention-token={text}>{text}</span> : text);
       case "escape": return part.text;
       default: return part.raw;

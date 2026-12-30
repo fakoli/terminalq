@@ -317,23 +317,25 @@ async fn auth_loopback_origin_host_spoofing_and_validation_fail_closed() {
     }
 
     // 4. Client-supplied principal spoofing header is rejected with 403 forbidden.
-    let (status, headers, body) = send_raw(
-        &harness.app,
-        RawRequest {
-            method: Method::GET,
-            uri: "/api/v1/rooms",
-            host: LOOPBACK_HOST,
-            origin: None,
-            cookie: Some(&harness.cookie),
-            content_type: None,
-            extra_header: Some(("x-principal-id", "prn_outsider_human")),
-            body: Body::empty(),
-        },
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_no_store_headers(&headers);
-    assert_eq!(body["code"], "forbidden");
+    for uri in ["/api/v1/rooms", "/api/v1/room-list/events"] {
+        let (status, headers, body) = send_raw(
+            &harness.app,
+            RawRequest {
+                method: Method::GET,
+                uri,
+                host: LOOPBACK_HOST,
+                origin: None,
+                cookie: Some(&harness.cookie),
+                content_type: None,
+                extra_header: Some(("x-principal-id", "prn_outsider_human")),
+                body: Body::empty(),
+            },
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_no_store_headers(&headers);
+        assert_eq!(body["code"], "forbidden");
+    }
 
     // 5. Validation errors return HTTP 400 (never 422), closed schema, non-echoing.
     let (status, headers, body) = api_json(

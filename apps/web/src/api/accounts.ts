@@ -5,7 +5,7 @@ import {
 import { parseMarketHistory, type ChartRequest } from "./marketHistory";
 import { createRoomsApiClient } from "./rooms";
 import type { components } from "./schema";
-import { parseNightWireSessionText, parseStrictJsonPayload, readBoundedResponseText } from "../nightwire/api";
+import { parseNightWireSession, parseNightWireSessionText, parseStrictJsonPayload, readBoundedResponseText } from "../nightwire/api";
 
 type Data = components["schemas"];
 export type NativeSession = Data["Session"];
@@ -84,12 +84,11 @@ export function createAccountApi(sessionId?: string) {
       return parseNightWireSessionText(await send("session", "GET", undefined, signal));
     },
     async login(data: Data["LoginRequest"]): Promise<Data["LoginResult"]> {
-      const raw = await send("session/login", "POST", data);
-      const result = parse(raw);
+      const result = parse(await send("session/login", "POST", data));
       if (isRecord(result) && hasExactKeys(result, ["change_required"]) && result.change_required === true) {
         return { change_required: true };
       }
-      return parseNightWireSessionText(raw);
+      return parseNightWireSession(result);
     },
     async logout() { signedOut(await send("session/logout", "POST")); },
     async changePassword(data: Data["ChangePasswordRequest"]) {

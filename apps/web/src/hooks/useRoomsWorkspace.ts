@@ -492,14 +492,13 @@ export function useRoomsWorkspace({
     let subscription: ReturnType<typeof subscribeRoomList> | undefined;
     let retry: number | undefined;
     function connect() {
-      if (!nativeApi) return;
-      subscription = subscribeRoomList(nativeApi.request, refreshRooms, (error) => {
+      subscription = subscribeRoomList(refreshRooms, (error) => {
         if (error instanceof ApiResponseError && [401, 403].includes(error.status)) return;
         retry = window.setTimeout(() => {
           void refreshRooms();
           connect();
         }, 4000);
-      });
+      }, { baseUrl, fetchImplementation: nativeApi?.request });
     }
     connect();
     return () => {
@@ -507,7 +506,7 @@ export function useRoomsWorkspace({
       subscription?.close();
       window.clearTimeout(retry);
     };
-  }, [autoLoad, principalId, nativeApi, refreshRooms]);
+  }, [autoLoad, principalId, baseUrl, nativeApi, refreshRooms]);
 
   useEffect(() => {
     if (!autoLoad || !principalId || !isCurrentPrincipal || !scopedActiveRoomId) {

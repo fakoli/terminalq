@@ -831,11 +831,12 @@ export function mergeRoomEvent(
 }
 
 export function subscribeRoomList(
-  request: FetchImplementation,
   refresh: () => void,
   disconnected: (error?: Error) => void,
+  options: FetchRoomStreamTransportOptions = {},
 ): RoomStreamSubscription {
-  return subscribeToEndpoint("/api/v1/room-list/events", {
+  const base = (options.baseUrl ?? "/api/v1").replace(/\/$/, "");
+  return subscribeToEndpoint(`${base}/room-list/events`, {
     onOpen: refresh,
     onFrame(frame) {
       if (frame.event !== "room.created" || frame.id !== null || frame.data !== "{}") {
@@ -845,7 +846,7 @@ export function subscribeRoomList(
     },
     onClose: disconnected,
     onError: disconnected,
-  }, { fetchImplementation: request });
+  }, options);
 }
 
 function isAbortLikeError(error: unknown, signal: AbortSignal): boolean {

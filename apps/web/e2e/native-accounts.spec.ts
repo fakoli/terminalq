@@ -163,6 +163,11 @@ test("native accounts keep the owner, member and read-only participant separate"
     await button(owner, "Sign in").press("Enter");
     await expect(owner.getByRole("alert")).toContainText("Check your username and password.");
     expect((await owner.request.get(origin + "/api/v1/session")).status()).toBe(401);
+    const outOfSequence = await owner.request.post(login, {
+      headers: { Origin: origin }, data: { username: "alex", password: ownerKey, new_password: password() },
+    });
+    expect(outOfSequence.status()).toBe(400);
+    expect((await outOfSequence.json()).errors[0].message).toContain("Sign in first");
     await signIn(owner, "Alex", ownerKey);
     await expect(owner.getByTestId("rail-new-room-button")).toBeVisible();
     await inspect(owner, "02-owner");
@@ -243,6 +248,25 @@ test("native accounts keep the owner, member and read-only participant separate"
     for (const user of users) await invite(user);
     const [withdrawn] = (await (await viewer.request.get(inbox)).json()).invitations;
     expect(withdrawn.room_role).toBe("viewer");
+    // A second owner session can invite the same person with a different role.
+    // Revoke the second visible row and verify the other invitation survives.
+    const duplicate = await owner.request.post(origin + "/api/v1/rooms/" + withdrawn.room_id + "/invitations", {
+      headers: { Origin: origin }, data: {
+        invitee_principal_id: accounts.find((item: { username: string }) => item.username === users[1].username).principal_id,
+        invitee_kind: "human", room_role: "member", history_mode: "future_only", idempotency_key: crypto.randomUUID(),
+      },
+    });
+    expect(duplicate.status()).toBe(201);
+    await button(owner, "Close dialog").click();
+    await button(owner, "Invite participant").click();
+    const invites = panel(owner).locator(".account-row").filter({ hasText: users[1].name });
+    await expect(invites).toHaveCount(2);
+    const remainingRole = (await invites.first().innerText()).includes("Read only") ? "viewer" : "member";
+    await invites.last().getByRole("button", { name: "Revoke" }).click();
+    await button(owner, "Revoke").click();
+    await expect(invites).toHaveCount(1);
+    const remaining = (await (await viewer.request.get(inbox)).json()).invitations;
+    expect(remaining.map((invite: { room_role: string }) => invite.room_role)).toEqual([remainingRole]);
     await panel(owner).locator(".account-row").filter({ hasText: users[1].name })
       .getByRole("button", { name: "Revoke" }).click();
     await button(owner, "Revoke").click();

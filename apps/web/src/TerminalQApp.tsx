@@ -954,24 +954,26 @@ function RoomsWorkspaceRoomView({
   const evidence = mapSnapshotEvidence(deskSnapshot);
   // A provisional revision can look like a roster change when the real policy arrives.
   const composerPolicy = activeDetail?.policy ?? null;
-  const roomBots = bots.filter(bot => members.some(member =>
-    member.principal_id === bot.principal_id && member.status === "active"));
-  const hasOtherResponder = (id: string) => members.some(member =>
-    member.principal_id !== id && member.kind === "bot" && member.status === "active" &&
-    member.room_role === "member" && member.availability_status !== "paused" &&
-    member.availability_status !== "unavailable" &&
-    roomBots.some(bot => bot.principal_id === member.principal_id && bot.status === "active"));
+  const activeBotMembers = new Map(members
+    .filter(member => member.kind === "bot" && member.status === "active")
+    .map(member => [member.principal_id, member]));
+  const roomBots = bots.filter(bot => activeBotMembers.has(bot.principal_id));
+  const responders = roomBots.filter(bot => {
+    const member = activeBotMembers.get(bot.principal_id)!;
+    return bot.status === "active" && member.room_role === "member" &&
+      member.availability_status !== "paused" && member.availability_status !== "unavailable";
+  });
   const inspectorBots: BadgeBotSummary[] = roomBots.map(bot => {
-    const member = members.find(item => item.principal_id === bot.principal_id)!;
+    const member = activeBotMembers.get(bot.principal_id)!;
     const paused = member.availability_status === "paused";
     const lead = bot.bot_id === "bot_atlas" ||
       composerPolicy?.reply_policy.coordinator_principal_id === bot.principal_id;
     const locked = bot.status !== "active" ? "Disabled in this workspace"
       : member.room_role !== "member" ? "Read-only access"
       : lead ? "Always available"
-      : !paused && !hasOtherResponder(bot.principal_id) ? "Keep one bot available"
       : !paused && member.availability_status && member.availability_status !== "available"
-        ? "Wait for this bot to finish" : undefined;
+        ? "Wait for this bot to finish"
+      : !paused && responders.length <= 1 ? "Keep one bot available" : undefined;
     const canManage = activeDetail && activeRoomProfile === "general" && activeRoomStatus === "active" &&
       activePrincipalId === activeDetail.room.owner_principal_id;
     return {

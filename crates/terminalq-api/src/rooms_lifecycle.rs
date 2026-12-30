@@ -449,8 +449,9 @@ async fn room_list_events(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let Some(session) = routes::authenticated_session(&state.auth, &headers) else {
-        return routes::unauthorized(ROOM_LIST_EVENTS);
+    let session = match authenticated_room_session(&state.auth, &headers, ROOM_LIST_EVENTS) {
+        Ok(session) => session,
+        Err(response) => return response,
     };
     if session.principal.role != "owner" || session.principal.kind != "human" {
         return routes::forbidden("forbidden", ROOM_LIST_EVENTS);
@@ -1275,6 +1276,16 @@ fn authenticate_caller(
     headers: &HeaderMap,
     instance: &str,
 ) -> Result<PrincipalId, Response> {
+    let session = authenticated_room_session(auth, headers, instance)?;
+    PrincipalId::parse(session.principal.principal_id).map_err(|_| routes::unauthorized(instance))
+}
+
+#[allow(clippy::result_large_err)]
+fn authenticated_room_session(
+    auth: &AuthState,
+    headers: &HeaderMap,
+    instance: &str,
+) -> Result<crate::auth::Session, Response> {
     let Some(session) = routes::authenticated_session(auth, headers) else {
         return Err(routes::unauthorized(instance));
     };
@@ -1285,7 +1296,7 @@ fn authenticate_caller(
     {
         return Err(ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response());
     }
-    PrincipalId::parse(session.principal.principal_id).map_err(|_| routes::unauthorized(instance))
+    Ok(session)
 }
 
 #[allow(clippy::result_large_err)]

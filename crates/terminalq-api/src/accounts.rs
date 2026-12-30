@@ -320,7 +320,7 @@ impl Accounts {
         } else if replacement.is_some() {
             return Err(invalid(
                 LOGIN,
-                "Sign in again before changing your password.",
+                "Sign in first, then make this change in My account.",
             ));
         }
         auth.sign_in(SessionPrincipal {

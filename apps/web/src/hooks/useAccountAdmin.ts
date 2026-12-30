@@ -55,7 +55,12 @@ export function useAccountAdmin(enabled: boolean, initialRoom?: string) {
 
   return {
     accounts, rooms, room, current, error, members, pending, eligible, accountError,
-    refresh: () => reload((version) => version + 1),
+    refresh() {
+      // Retire both revisions before another action can use either one.
+      setAccounts(undefined);
+      setAccess(undefined);
+      reload((version) => version + 1);
+    },
     selectRoom,
     create: api.create,
     update: api.update,

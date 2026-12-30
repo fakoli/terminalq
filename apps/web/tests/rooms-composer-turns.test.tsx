@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RoomMember, RoomPolicy } from "../src/api/rooms";
 import { AddBotDialog } from "../src/components/AddBotDialog";
 import { HandoffCard } from "../src/components/HandoffCard";
+import { MessageBody } from "../src/components/MessageBody";
 import { MessageThreadList } from "../src/components/MessageThreadList";
 import {
   RoomComposer,
@@ -31,6 +32,12 @@ import {
 
 afterEach(() => {
   cleanup();
+});
+
+it("highlights addressed handles without styling email addresses or inline code", () => {
+  const { container } = render(<MessageBody body="ops@atlas (ask @atlas). @desk.team. `@quill`" />);
+  const mentions = Array.from(container.querySelectorAll("[data-mention-token]"), el => el.textContent);
+  expect(mentions).toEqual(["@atlas", "@desk.team"]);
 });
 
 const ROOM_ID = "room_night_wire";

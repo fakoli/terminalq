@@ -9,6 +9,7 @@ type View = "People" | "Room access" | "My account";
 type Action = "Add member" | "Reset password" | "Disable" | "Enable" | "Remove" | "Revoke" | "Invite" | "Change password";
 
 interface Person {
+  invitation?: { invitation_id: string; room_role: string };
   principal_id: string;
   display_name: string;
   username: string;
@@ -87,7 +88,7 @@ export function AccountDialog(props: AccountDialogProps) {
       case "Remove":
         return run(() => admin.remove(person!.principal_id), "Room access removed.");
       case "Revoke": {
-        const invite = admin.pending.find((item) => item.invitee_principal_id === person?.principal_id);
+        const invite = person?.invitation;
         if (invite) return run(() => admin.revoke(invite.invitation_id), "Invitation revoked.");
       }
     }
@@ -134,7 +135,7 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
       onCreateInvitation={(request) => run(() => admin.invite(request), "Invitation sent.")} />;
   }
 
-  const target = (id: string) => admin.accounts?.find((item) => item.principal_id === id);
+  const people = new Map(admin.accounts?.map((item) => [item.principal_id, item]));
   const tabs: View[] = ["People", "Room access", "My account"];
   const cancel = () => { if (!busy) action ? show() : close(); };
   return (
@@ -180,12 +181,15 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
               {action === "Disable" && <p>This signs them out everywhere and blocks sign-in. Their room memberships stay in place.</p>}
               {action === "Enable" && <p>They’ll be able to sign in and use their existing rooms again.</p>}
               {action === "Remove" && <p>They’ll lose access to {admin.room?.title}. Their contributions will stay in the room.</p>}
-              {action === "Revoke" && <p>They’ll no longer be able to join {admin.room?.title} with this invitation.</p>}
+              {action === "Revoke" && <p>Revoke the {person?.invitation?.room_role === "viewer" ? "read-only" : "member"} invitation to {admin.room?.title}?</p>}
               <div className="account-actions">
                 <button className="account-primary" disabled={busy}>{action === "Add member" ? "Create account" : action}</button>
                 <button type="button" className="account-action" onClick={cancel} disabled={busy}>Cancel</button>
               </div>
             </form>
+          ) : owner && view !== "My account" && (!admin.accounts ||
+            (view === "Room access" && admin.room && !admin.current)) ? (
+            !admin.error && !notice && <p role="status">Loading {view.toLowerCase()}…</p>
           ) : view === "People" ? <>
             <div className="account-row">
               <p>New members start without room access.</p>
@@ -222,7 +226,7 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
                 {!admin.members.length && !admin.pending.length && <p>No one else has access yet.
                   {!admin.eligible.length && " Add a member under People first."}</p>}
                 {admin.members.map((member) => {
-                  const item = target(member.principal_id);
+                  const item = people.get(member.principal_id);
                   return item && <div key={item.principal_id} className="account-row">
                     <div><strong>{item.display_name}</strong><small>@{item.username}{!item.enabled && " · Disabled"}</small></div>
                     <div className="account-actions">
@@ -239,11 +243,11 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
                   </div>;
                 })}
                 {admin.pending.map((invite) => {
-                  const item = target(invite.invitee_principal_id);
+                  const item = people.get(invite.invitee_principal_id);
                   return item && <div key={invite.invitation_id} className="account-row">
                     <div><strong>{item.display_name}</strong>
                       <small>Invited · {invite.room_role === "viewer" ? "Read only" : "Member"}</small></div>
-                    <button className="account-action" disabled={busy} onClick={() => show("Revoke", item)}>Revoke</button>
+                    <button className="account-action" disabled={busy} onClick={() => show("Revoke", { ...item, invitation: invite })}>Revoke</button>
                   </div>;
                 })}
               </>}
