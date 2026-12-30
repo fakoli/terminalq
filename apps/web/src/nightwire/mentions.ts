@@ -1,5 +1,10 @@
 import type { components } from "../api/schema";
 
+// Keep cursor offsets while excluding literal code from room addressing.
+export function messageProse(text: string): string {
+  return text.replace(/(`+|~{3,})[\s\S]*?(?:\1|$)/g, match => " ".repeat(match.length));
+}
+
 export interface WirePrincipalSummary {
   readonly principal_id: string;
   readonly kind: "human" | "bot";

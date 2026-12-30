@@ -793,6 +793,11 @@ describe("RoomsRail component (unread counters, background activity, presence vs
       "Away",
     );
 
+    const owner = screen.getByRole("button", { name: /4 bots/ });
+    expect(owner.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByTestId("bot-availability-prn_wire_bot")).toBeNull();
+    fireEvent.click(owner);
+    expect(owner.getAttribute("aria-expanded")).toBe("true");
     // Bot operational availability, work, approval waits, pauses in words
     expect(screen.getByTestId("bot-availability-prn_wire_bot").textContent).toContain(
       "Working on Q4 filings",

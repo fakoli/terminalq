@@ -1,3 +1,5 @@
+import { MarketChartButton } from "./MarketChart";
+import { AccountButton } from "../accounts/AccountButton";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, KeyboardEventHandler } from "react";
 import { wrapDialogTab } from "./dialogFocus";
@@ -115,6 +117,9 @@ export interface WorkspaceLiveAnnouncement {
 }
 
 export interface RoomsWorkspaceLayoutProps {
+  readonly sharedRole?: "member" | "viewer";
+  // A member feed is filtered by event sequence in storage. Contribution order is a separate counter.
+  readonly sharedHistoryStart?: number;
   readonly productName?: string;
   readonly rooms: readonly RailRoomSummary[];
   readonly activeRoomId: string | null;
@@ -702,6 +707,8 @@ function extractNewAnnouncements(
 export function RoomsWorkspaceLayoutView({
   baseId,
   productName = "TerminalQ",
+  sharedRole,
+  sharedHistoryStart,
   rooms,
   activeRoomId,
   activeRoomTitle,
@@ -823,6 +830,7 @@ export function RoomsWorkspaceLayoutView({
 }: RoomsWorkspaceLayoutViewProps) {
   const effectiveViewport = viewportMode ?? detectedViewport;
   const isMobileDrawerOpen = effectiveViewport === "mobile" && openMobileDrawer !== null;
+  const filteredMember = members.find(member => member.principal_id === selectedPrincipalId && member.status !== "removed");
   const participantCount = members.filter((member) => member.status !== "removed").length;
   const mainLandmarkId = `${baseId}-main`;
   const railLandmarkId = `${baseId}-rail`;
@@ -1090,15 +1098,24 @@ export function RoomsWorkspaceLayoutView({
         </div>
           <div className="tq-rooms-main-header">
             <div className="tq-rooms-main-title-block">
-              <h2 className="tq-rooms-main-title">{activeRoomTitle}</h2>
-              <div className="tq-rooms-main-meta">
+              <h2 className="tq-rooms-main-title">
+                {filteredMember ? (
+                  <button type="button" className="tq-room-filter-clear"
+                    onClick={() => onSelectPrincipal(null)}>
+                    {activeRoomTitle}
+                    <span>{filteredMember.display_name} · Show all messages</span>
+                  </button>
+                ) : activeRoomTitle}
+              </h2>
+              <div className="tq-rooms-main-meta" hidden={Boolean(filteredMember)}>
                 <span>
-                  {activeRoomKind === "temporary" ? "Temporary room" : "Persistent room"} ·{" "}
-                  {activeRoomStatus}
+                  {sharedRole ? (sharedRole === "viewer" ? "Read only" : "Member") :
+                    <>{activeRoomKind === "temporary" ? "Temporary room" : "Persistent room"} · {activeRoomStatus}</>}
                 </span>
               </div>
             </div>
             <div className="tq-rooms-main-actions">
+              {!sharedRole && activeRoomMode === "live" && <MarketChartButton compact={effectiveViewport === "mobile"} />}
               {primaryHeaderPin ? (
                 <button
                   type="button"
@@ -1195,7 +1212,8 @@ export function RoomsWorkspaceLayoutView({
             </button>
           ) : null}
 
-          {effectiveViewport !== "mobile" && inspectorCollapsed ? (
+          <AccountButton roomId={activeRoomId} />
+          {!sharedRole && effectiveViewport !== "mobile" && inspectorCollapsed ? (
             <button
               type="button"
               className="tq-icon-btn"
@@ -1251,7 +1269,7 @@ export function RoomsWorkspaceLayoutView({
                 {rooms.length} {rooms.length === 1 ? "room" : "rooms"}
               </span>
             </button>
-            <button
+            {!sharedRole && <button
               ref={onInspectorTriggerElement}
               type="button"
               className="tq-mobile-nav-item"
@@ -1264,7 +1282,7 @@ export function RoomsWorkspaceLayoutView({
             >
               <span>Inspector</span>
               <span className="tq-mobile-nav-meta">Details and sources</span>
-            </button>
+            </button>}
             {privacyTrigger ? (
               <button
                 type="button"
@@ -1331,16 +1349,20 @@ export function RoomsWorkspaceLayoutView({
             <div className="tq-room-context">
               <span data-testid="room-profile-badge">
                 <LockIcon />
-                {activeRoomProfile === "night_wire" ? "Night Wire" : activeRoomKind === "temporary" ? "Temporary room" : "Private room"}
+                {activeRoomProfile === "night_wire" ? "Night Wire" : sharedRole || members.some((member) =>
+                  member.kind === "human" && member.status === "active" && member.room_role !== "owner") ?
+                  "Shared room" : activeRoomKind === "temporary" ? "Temporary room" : "Private room"}
               </span>
               <span>·</span>
               <span>{participantCount} {participantCount === 1 ? "participant" : "participants"}</span>
-              {historyVisibleFromSeq > 0 && <span data-history-boundary-notice="true">History starts at #{historyVisibleFromSeq}</span>}
+              {(sharedHistoryStart ?? historyVisibleFromSeq) > 0 && <span data-history-boundary-notice="true">
+                {sharedRole ? "Earlier history is restricted" : `History starts at #${historyVisibleFromSeq}`}
+              </span>}
               {readingPosition?.contributionId && (
                 <span data-reading-anchor={readingPosition.contributionId} title={readingPosition.contributionId}>Reading position saved</span>
               )}
               <span data-stream-status={streamStatus} className={streamStatus === "open" || streamStatus === "idle" ? "nw-sr-only" : "tq-room-status"}>
-                {streamStatusWords(streamStatus)}
+                {sharedRole ? "Checking for new messages periodically" : streamStatusWords(streamStatus)}
               </span>
             </div>
             <InspectorAlertsBanner
@@ -1436,7 +1458,7 @@ export function RoomsWorkspaceLayoutView({
               focusRequest={contributionFocusRequest}
               historyVisibleFromSeq={historyVisibleFromSeq}
               filterPrincipalIds={selectedPrincipalId ? [selectedPrincipalId] : []}
-              onReply={onReply}
+              onReply={sharedRole === "viewer" ? undefined : onReply}
               onSelectEvidence={onSelectEvidenceFromWire}
               onStopBranch={onStopBranch}
               onCancelTurn={onCancelTurn}
@@ -1453,7 +1475,7 @@ export function RoomsWorkspaceLayoutView({
               <button
                 type="button"
                 data-testid="new-reply-jump-pill"
-                aria-label="Jump to latest reply"
+                aria-label="New reply, jump to latest"
                 style={NEW_REPLY_PILL_BUTTON_STYLE}
                 onClick={onJumpToLatestReply}
               >
@@ -1462,6 +1484,7 @@ export function RoomsWorkspaceLayoutView({
             </div>
           ) : null}
 
+          {sharedRole === "viewer" && <p className="account-readonly" role="status">Read only · You can follow this conversation.</p>}
           {activeRoomId && composerPolicy ? (
             <div className="tq-rooms-composer-dock">
               <RoomComposer
@@ -1557,7 +1580,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const [detectedViewport, setDetectedViewport] =
     useState<WorkspaceViewportMode>(detectViewportMode);
   const [inspectorCollapsed, setInspectorCollapsed] = useState<boolean>(
-    () => (props.viewportMode ?? detectViewportMode()) === "intermediate",
+    () => !!props.sharedRole || (props.viewportMode ?? detectViewportMode()) === "intermediate",
   );
   const [openMobileDrawer, setOpenMobileDrawer] = useState<"rooms" | "inspector" | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -1582,6 +1605,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const [inspectedBotPrincipalId, setInspectedBotPrincipalId] = useState<string | null>(null);
   const [selectedMessage, setSelectedMessage] = useState<InspectorSelectedMessage | null>(null);
   const [replyParent, setReplyParent] = useState<ThreadContribution | null>(null);
+  const sentReplyId = useRef<string | null>(null);
   const [batchedLiveText, setBatchedLiveText] = useState<string>("");
   const [markingRead, setMarkingRead] = useState(false);
   const [readStateError, setReadStateError] = useState<string | null>(null);
@@ -1781,6 +1805,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     setInspectedBotPrincipalId(null);
     setSelectedMessage(null);
     setReplyParent(null);
+    sentReplyId.current = null;
     setHighlightedEvidenceId(null);
     setHighlightedContributionId(null);
     setHighlightedArtifactId(null);
@@ -1834,6 +1859,20 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     const currentIds = currentMain.map((entry) => entry.contribution_id);
 
     const el = wireScrollRef.current;
+
+    // A local reply can land far above the newest thread. Reveal that exact
+    // contribution once without moving keyboard focus out of the composer.
+    if (sentReplyId.current && el) {
+      const row = findElementByDataAttr(el, "data-contribution-id", sentReplyId.current);
+      if (row) {
+        knownVisibleIdsRef.current = new Set(currentIds);
+        programmaticScrollTargetRef.current = null;
+        row.scrollIntoView?.({ block: "nearest" });
+        sentReplyId.current = null;
+        setShowNewReplyPill(false);
+        return;
+      }
+    }
 
     if (knownVisibleIdsRef.current === null || knownIdsRoomIdRef.current !== props.activeRoomId) {
       knownVisibleIdsRef.current = new Set(currentIds);
@@ -1986,7 +2025,18 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     wrapDialogTab(event, drawerContainerRef.current);
   };
 
+  useEffect(() => {
+    setSelectedPrincipalId(current => current && props.members?.some(member =>
+      member.principal_id === current && member.status !== "removed") ? current : null);
+  }, [props.members]);
+
+  const handleSelectPrincipal = (id: string | null) => {
+    setSelectedPrincipalId(id);
+    if (openMobileDrawer === "rooms") handleCloseDrawer();
+  };
+
   const handleSelectRoomFromWorkspace = (nextRoomId: string) => {
+    setSelectedPrincipalId(null);
     if (props.activeRoomId && props.activeRoomId !== nextRoomId) {
       const scrollTop = wireScrollRef.current?.scrollTop ?? 0;
       const snapshot = {
@@ -2187,6 +2237,17 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     requestAnimationFrame(() => inspectorTriggerRef.current?.focus());
   };
 
+  const handleMessageSent = (result: ComposerMessageCreated) => {
+    const reply = result.contribution;
+    if (reply.parent_contribution_id) {
+      setReplyParent((current) =>
+        current?.contribution_id === reply.parent_contribution_id ? null : current);
+      sentReplyId.current = reply.contribution_id;
+      setSelectedPrincipalId(null);
+    }
+    props.onMessageSent?.(result);
+  };
+
   const handleClearReplyParent = () => {
     setReplyParent(null);
   };
@@ -2238,7 +2299,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       {...props}
       baseId={baseId}
       detectedViewport={detectedViewport}
-      inspectorCollapsed={inspectorCollapsed}
+      inspectorCollapsed={!!props.sharedRole || inspectorCollapsed}
       openMobileDrawer={openMobileDrawer}
       mobileMenuOpen={mobileMenuOpen}
       inspectorTab={inspectorTab}
@@ -2274,7 +2335,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       onCloseDrawer={handleCloseDrawer}
       onDrawerKeyDown={handleDrawerKeyDown}
       onSelectRoomFromWorkspace={handleSelectRoomFromWorkspace}
-      onSelectPrincipal={setSelectedPrincipalId}
+      onSelectPrincipal={handleSelectPrincipal}
       onInspectBotSpec={handleInspectBotSpec}
       onSelectInspectorTab={setInspectorTab}
       onOpenInspectorToTab={openInspectorToTab}
@@ -2285,6 +2346,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       onJumpToLatestReply={handleJumpToLatestReply}
       onWireScroll={handleWireScroll}
       onReply={setReplyParent}
+      onMessageSent={handleMessageSent}
       onClearReplyParent={handleClearReplyParent}
       onMarkAllRead={handleMarkAllRead}
       onConsumeFocusedArtifactRequest={handleConsumeFocusedArtifactRequest}

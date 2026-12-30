@@ -1074,7 +1074,13 @@ async fn finish_cancelled(
 fn format_system_prompt(bot_instructions: &str, output_type: BotOutputType) -> String {
     match output_type {
         BotOutputType::Contribution => format!(
-            "{bot_instructions}\nReturn strictly valid JSON matching the required schema for {output_type}: put your complete, direct, concise answer in `summary`. Only populate `observations` and `citations` when citing explicit `ev_*` evidence IDs present in the prompt context; otherwise set `observations` and `citations` to `null` (you may include optional analytical notes in `interpretations`). Native tool calls are disabled."
+            "{bot_instructions}\nAnswer the room message marked triggering. Use earlier turns only for context. \
+             Respect the requested length. For a simple price comparison, quote the supplied dated prices, \
+             changes, source and caveats directly in a few lines. Use the figures for the requested interval.\n\
+             Return strictly valid JSON matching the required schema for {output_type}. \
+             Put the complete answer in `summary`. Keep `interpretations` null unless the user asks for analysis. \
+             Only populate `observations` and `citations` when citing explicit `ev_*` evidence IDs present in the prompt context. \
+             Otherwise set both to null. Native tool calls are disabled."
         ),
         _ => format!(
             "{bot_instructions}\nReturn strictly valid JSON matching the required schema for {output_type}. Native tool calls are disabled."

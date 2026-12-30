@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+tmp=$(mktemp -d)
+trap 'rm -f "$tmp/account_policy_test"; rmdir "$tmp"' EXIT
+rustc --edition=2024 --test crates/terminalq-api/src/account_policy.rs -o "$tmp/account_policy_test"
+"$tmp/account_policy_test"

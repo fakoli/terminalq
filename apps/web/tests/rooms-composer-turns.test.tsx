@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RoomMember, RoomPolicy } from "../src/api/rooms";
 import { AddBotDialog } from "../src/components/AddBotDialog";
 import { HandoffCard } from "../src/components/HandoffCard";
+import { MessageBody } from "../src/components/MessageBody";
 import { MessageThreadList } from "../src/components/MessageThreadList";
 import {
   RoomComposer,
@@ -31,6 +32,12 @@ import {
 
 afterEach(() => {
   cleanup();
+});
+
+it("highlights addressed handles without styling email addresses or inline code", () => {
+  const { container } = render(<MessageBody body="ops@atlas (ask @atlas). @desk.team. `@quill`" />);
+  const mentions = Array.from(container.querySelectorAll("[data-mention-token]"), el => el.textContent);
+  expect(mentions).toEqual(["@atlas", "@desk.team"]);
 });
 
 const ROOM_ID = "room_night_wire";
@@ -526,6 +533,68 @@ describe("useAddressingPreview hook", () => {
 });
 
 describe("RoomComposer", () => {
+  it("previews headings and exact values without executing markup or addressing code examples", async () => {
+    const transport = createMockTransport();
+    render(<RoomComposer roomId={ROOM_ID} roomTitle="Research" policy={BASE_POLICY}
+      members={MEMBERS} transport={transport} />);
+    const area = screen.getByLabelText("Draft message") as HTMLTextAreaElement;
+    const body = "Daily close\n\n**100.000012** and `example @desk`\n\n![note](https://example.invalid/a)\n\n<img src=x>\n\n[bad](javascript:void(0))";
+    fireEvent.change(area, { target: { value: body } });
+    area.setSelectionRange(0, 5);
+    fireEvent.click(screen.getByRole("button", { name: "Format message" }));
+    fireEvent.change(screen.getByLabelText("Heading style"), { target: { value: "## " } });
+    expect(area.value).toBe("## " + body);
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    const preview = screen.getByRole("region", { name: "Message preview" });
+    expect(within(preview).getByRole("heading", { name: "Daily close" })).toBeTruthy();
+    expect(preview.querySelector("strong")?.textContent).toBe("100.000012");
+    expect(preview.querySelector("code")?.textContent).toBe("example @desk");
+    expect(preview.querySelector("img, a, script")).toBeNull();
+    expect(transport.createMessage).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).not.toHaveProperty("disabled", true));
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(transport.createMessage).toHaveBeenCalledTimes(1));
+    const request = vi.mocked(transport.createMessage).mock.calls[0]![1];
+    expect(request.body).toBe("## " + body);
+    expect(request.addressing.mention_handles).toBeUndefined();
+    expect(request.addressing.desk_convened).toBeUndefined();
+  });
+
+  it("focuses the draft and asks the author of a bot reply without changing the text", async () => {
+    const transport = createMockTransport();
+    render(<RoomComposer
+      roomId={ROOM_ID}
+      roomTitle="Research"
+      policy={BASE_POLICY}
+      members={MEMBERS}
+      parentContributionId="ctb_quill_1"
+      parentSummary={{
+        contribution_id: "ctb_quill_1",
+        root_contribution_id: "ctb_root",
+        restricted_by_history_boundary: false,
+        author: PARTICIPANTS_BY_ID.prn_quill_bot!,
+      }}
+      transport={transport}
+    />);
+    const textarea = screen.getByLabelText("Draft message");
+    expect(document.activeElement).toBe(textarea);
+    const body = "What changed?";
+    fireEvent.change(textarea, { target: { value: body } });
+    const send = screen.getByRole("button", { name: "Send" });
+    await waitFor(() => expect(send).not.toHaveProperty("disabled", true));
+    fireEvent.click(send);
+    const target = expect.objectContaining({
+      body,
+      parent_contribution_id: "ctb_quill_1",
+      addressing: expect.objectContaining({
+        mode: "explicit_selection",
+        selected_principal_ids: ["prn_quill_bot"],
+      }),
+    });
+    await waitFor(() => expect(vi.mocked(transport.createMessage).mock.calls[0]?.[1]).toEqual(target));
+    expect(vi.mocked(transport.previewMessage).mock.calls[0]?.[1]).toEqual(target);
+  });
+
   it("shows room visibility beside Send, previews audience and responders separately, and populates scenario starters without sending", async () => {
     const transport = createMockTransport();
     const onMessageSent = vi.fn();

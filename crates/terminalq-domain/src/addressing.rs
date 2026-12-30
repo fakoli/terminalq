@@ -337,6 +337,20 @@ pub fn extract_body_mentions(body: &str) -> Vec<String> {
     let mut idx = 0;
 
     while idx < bytes.len() {
+        // Inline code and fenced examples are literal text, never requests to
+        // run a bot. Treat an unfinished fence as literal through end of input.
+        if bytes[idx] == b'`' || bytes[idx..].starts_with(b"~~~") {
+            let start = idx;
+            while idx < bytes.len() && bytes[idx] == bytes[start] {
+                idx += 1;
+            }
+            let delimiter = &body[start..idx];
+            let Some(end) = body[idx..].find(delimiter) else {
+                break;
+            };
+            idx += end + delimiter.len();
+            continue;
+        }
         if bytes[idx] == b'@' {
             let preceded_by_word = idx > 0
                 && (bytes[idx - 1].is_ascii_alphanumeric()
@@ -386,6 +400,8 @@ fn normalize_mention_token(raw: &str) -> Option<String> {
 fn excluded_reason_for(member: &RoomMember) -> Option<String> {
     if member.kind() == PrincipalKind::Human {
         Some("human principals do not execute bot runs".to_owned())
+    } else if member.bot_paused() {
+        Some("bot is paused in this room".to_owned())
     } else if member.role() == RoomMembershipRole::Viewer {
         Some("viewer role cannot respond".to_owned())
     } else {

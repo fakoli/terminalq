@@ -2514,6 +2514,7 @@ struct BotQueueRow {
 
 #[derive(sqlx::FromRow)]
 struct BotMemberAuthRow {
+    bot_paused: bool,
     kind: String,
     display_name: String,
     room_role: String,
@@ -2751,6 +2752,7 @@ async fn recheck_bot_execution_authority_tx(
 
     let member: Option<BotMemberAuthRow> = sqlx::query_as(
         "SELECT p.kind, p.display_name, rmd.room_role, rmd.status, \
+                COALESCE(rmd.availability_status = 'paused', 0) AS bot_paused, \
                 CASE WHEN rm.principal_id IS NOT NULL THEN 1 ELSE 0 END AS in_room_members, \
                 rmd.history_visible_from_seq, rmd.effective_permissions_json, \
                 rmd.personal_resource_access_granted, rmd.private_publish_permission_granted \
@@ -2781,6 +2783,12 @@ async fn recheck_bot_execution_authority_tx(
         return Err(TurnStoreError::AuthorizationDenied {
             reason: MissingContributionReason::Removed,
             detail: "bot membership was removed from the room".to_owned(),
+        });
+    }
+    if member.bot_paused {
+        return Err(TurnStoreError::AuthorizationDenied {
+            reason: MissingContributionReason::Unavailable,
+            detail: "bot is paused in this room".to_owned(),
         });
     }
     let bot_role = match member.room_role.as_str() {
@@ -3088,7 +3096,8 @@ async fn update_bot_availability_tx(
         "UPDATE room_member_details SET \
              availability_status = ?, \
              availability_label = ? \
-         WHERE room_id = ? AND principal_id = ? AND status = 'active'",
+         WHERE room_id = ? AND principal_id = ? AND status = 'active' \
+           AND availability_status IS NOT 'paused'",
     )
     .bind(availability_status)
     .bind(availability_label)

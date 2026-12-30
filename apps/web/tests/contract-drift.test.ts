@@ -37,6 +37,7 @@ import {
   type SubmissionResult,
   type ValidationProblem,
 } from "../src/api/client";
+import { parseMarketHistory } from "../src/api/marketHistory";
 import type { components, operations, paths } from "../src/api/schema";
 
 const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -54,10 +55,15 @@ const ROOMS_EXAMPLE_PATH = resolve(EXAMPLES_DIR, "rooms.json");
 const OPENAPI_TS_CLI = resolve(WEB_ROOT, "node_modules/openapi-typescript/bin/cli.js");
 
 const EXPECTED_GOLDEN_FIXTURES = [
+  "accounts.json",
   "approval-decision.json",
+  "bot-pause.json",
+  "change-required.json",
   "events.stream.txt",
   "health.json",
+  "invitation-inbox.json",
   "mandate-update.json",
+  "market-history.json",
   "memories.json",
   "message-create.json",
   "message-preview.json",
@@ -68,6 +74,7 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "problem.json",
   "provider-status.json",
   "room-detail.json",
+  "room-list-invalidation.json",
   "room-snapshot.json",
   "room-turn.json",
   "rooms.json",
@@ -75,6 +82,7 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "runtime-bots.json",
   "services.json",
   "session.json",
+  "signed-out.json",
   "submission.json",
 ] as const;
 
@@ -116,6 +124,8 @@ type ExpectedOperationIds =
   | "modeGet"
   | "sessionBootstrap"
   | "sessionCurrent"
+  | "marketHistory"
+  | "roomListEvents"
   | "roomsList"
   | "roomsCreate"
   | "roomGet"
@@ -202,6 +212,7 @@ type ExpectedApiPaths =
   | "/api/v1/mode"
   | "/api/v1/session/bootstrap"
   | "/api/v1/session"
+  | "/api/v1/room-list/events"
   | "/api/v1/rooms"
   | "/api/v1/rooms/{room_id}"
   | "/api/v1/rooms/{room_id}/archive"
@@ -259,6 +270,7 @@ type ExpectedApiPaths =
   | "/api/v1/rooms/{room_id}/privacy-policy"
   | "/api/v1/portfolio/imports"
   | "/api/v1/portfolio/imports/latest"
+  | "/api/v1/market/history"
   | "/api/v1/live/providers/status";
 
 type _ContractTypeAssertions = [
@@ -510,6 +522,25 @@ function parseSseTranscript(transcript: string): ParsedSseFrame[] {
 }
 
 describe("OpenAPI browser type generation and contract drift gates", () => {
+  it("reads daily candles without converting prices and rejects mismatched or malformed history", () => {
+    const raw = readFileSync(resolve(EXAMPLES_DIR, "market-history.json"), "utf8");
+    const query = { symbol: "EXMP", range: "1mo" } as const;
+    const chart = parseMarketHistory(raw, query);
+    expect(chart.bars.map(bar => bar.close)).toEqual(["23.00", "22.00"]);
+    expect(() => parseMarketHistory(raw, { ...query, range: "1y" })).toThrow(ApiPayloadError);
+    for (const invalid of [
+      raw.replace("EXMP", "OTHER"),
+      raw.replace('"slot": 0', '"slot": 0, "slot": 0'),
+      raw.replace('"slot": 1', '"slot": 1.00000000000000001'),
+      raw.replace('"23.00"', '23.00'),
+      raw.replace("2026-01-15", "2026-02-31"),
+      raw.replace('"open_y": 7500', '"open_y": 10001'),
+      raw.replace('"slot": 1', '"slot": 0'),
+    ]) {
+      expect(() => parseMarketHistory(invalid, query)).toThrow(ApiPayloadError);
+    }
+  });
+
   it("matches fresh regeneration from contracts/openapi.yaml byte-for-byte", () => {
     const committed = readFileSync(SCHEMA_PATH);
     const first = runOpenApiTypeScript(["../../contracts/openapi.yaml"], WEB_ROOT);

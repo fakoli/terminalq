@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+tmp=$(mktemp -d)
+trap 'rm -f "$tmp/member_access_test"; rmdir "$tmp"' EXIT
+rustc --edition=2024 --test crates/terminalq-api/src/member_access.rs -o "$tmp/member_access_test"
+"$tmp/member_access_test"

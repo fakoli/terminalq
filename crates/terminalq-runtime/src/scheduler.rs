@@ -418,11 +418,18 @@ pub fn outcome_from_run_execution_result(
         }
     }
 
-    let detail = result
-        .completion
-        .failure_detail
-        .clone()
-        .unwrap_or_else(|| result.completion.provenance_disclosure.clone());
+    // Keep technical validation diagnostics in the run record. The room
+    // receives an actionable explanation, never the rejected response.
+    let detail = if result.completion.outcome == CompletionOutcome::FailedInvalidOutput {
+        "This reply didn’t pass the workspace checks. Try asking a more specific question."
+            .to_owned()
+    } else {
+        result
+            .completion
+            .failure_detail
+            .clone()
+            .unwrap_or_else(|| result.completion.provenance_disclosure.clone())
+    };
     match result.completion.outcome {
         CompletionOutcome::TimedOut => BotExecutionOutcome::TimedOut { detail },
         CompletionOutcome::Cancelled => BotExecutionOutcome::Cancelled { detail },

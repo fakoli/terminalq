@@ -678,7 +678,7 @@ function scanStrictJsonObject(
   return cursor === raw.length ? rootIntegers : null;
 }
 
-function parseStrictJsonPayload(
+export function parseStrictJsonPayload(
   rawPayload: string,
   maxBytes: number,
   scanOptions: StrictJsonScanOptions,
@@ -1936,6 +1936,10 @@ export function parseNightWireSessionText(rawPayload: string): Session {
   const { parsed } = parseStrictJsonPayload(rawPayload, MAX_JSON_PAYLOAD_BYTES, {
     integerKeys: noIntegerKeys,
   });
+  return parseNightWireSession(parsed);
+}
+
+export function parseNightWireSession(parsed: unknown): Session {
   if (
     !isRecord(parsed) ||
     !hasExactKeys(parsed, ["session_id", "principal", "mode", "issued_at", "expires_at"]) ||

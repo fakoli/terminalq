@@ -7,6 +7,7 @@ import {
   ChevronIcon,
   InfoIcon,
   LockIcon,
+  MessageIcon,
   GlobeIcon,
   HeartbeatIcon,
   PlusIcon,
@@ -112,6 +113,8 @@ export interface RoomsRailProps {
 }
 
 export interface RoomsRailViewProps extends RoomsRailProps {
+  readonly botsExpanded?: boolean;
+  readonly onToggleBots?: () => void;
   readonly railBaseId?: string;
   readonly uncontrolledRailTab?: "desk" | "rooms";
   readonly onUncontrolledRailTabChange?: (tab: "desk" | "rooms") => void;
@@ -274,6 +277,8 @@ export function RoomsRailView({
   dualModeTabs = false,
   activeRailTab,
   onSelectRailTab,
+  botsExpanded = false,
+  onToggleBots,
   railBaseId = "rooms-rail",
   uncontrolledRailTab = "desk",
   onUncontrolledRailTabChange,
@@ -362,6 +367,142 @@ export function RoomsRailView({
     }
   };
 
+  // Only the single workspace owner manages bots. Membership limits the list to this room.
+  const botOwner = !dualModeTabs && botMembers.length
+    ? humanMembers.find(member => member.room_role === "owner" && member.status === "active")
+    : undefined;
+  const people = botOwner ? [botOwner, ...humanMembers.filter(member => member !== botOwner)] : humanMembers;
+  const botRows = botMembers.map((member) => {
+    const availability = resolveBotAvailability(
+      member,
+      botAvailabilityById.get(member.principal_id),
+    );
+    const dissentNotes = dissentByBotId.get(member.principal_id) ?? [];
+    const isSelected = selectedPrincipalId === member.principal_id;
+    const isSpecSelected = inspectedBotPrincipalId === member.principal_id;
+
+    const loadoutBadges = botLoadoutBadgesByPrincipalId?.[member.principal_id];
+    const hasRightActions = Boolean(onInspectBotSpec || onConfigureBot);
+
+    return (
+      <li
+        key={member.principal_id}
+        data-principal-id={member.principal_id}
+        style={
+          hasRightActions
+            ? {
+                display: "grid",
+                gridTemplateColumns: "minmax(0, 1fr) auto",
+                alignItems: "stretch",
+                gap: "2px",
+              }
+            : undefined
+        }
+      >
+        <button
+          type="button"
+          className="tq-member"
+          data-roster-member={member.principal_id}
+          data-principal-kind="bot"
+          title={member.handle}
+          data-bot-availability={availability.status}
+          aria-pressed={isSelected}
+          onClick={() =>
+            onSelectPrincipal?.(isSelected ? null : member.principal_id)
+          }
+        >
+          <BotAvatar
+            principalId={member.principal_id}
+            displayName={member.display_name}
+            characterId={botAvatarByPrincipalId?.[member.principal_id]}
+            size={38}
+          />
+          <span className="tq-member-copy">
+            <span className="tq-member-name">
+              {member.display_name}
+              {loadoutBadges?.internet ? (
+                <span
+                  className="tq-rail-mini-flag"
+                  title="Internet access enabled"
+                  aria-label="Internet access enabled"
+                >
+                  <GlobeIcon size={11} />
+                </span>
+              ) : null}
+              {loadoutBadges?.heartbeat ? (
+                <span
+                  className="tq-rail-mini-flag is-heartbeat"
+                  title="Scheduled check-ins active"
+                  aria-label="Scheduled check-ins active"
+                >
+                  <HeartbeatIcon size={11} />
+                </span>
+              ) : null}
+              {member.handle ? (
+                <span className="nw-sr-only"> {member.handle}</span>
+              ) : null}
+            </span>
+            {member.specialty ? (
+              <span className="tq-member-role">
+                {member.specialty}
+              </span>
+            ) : null}
+            <span className="tq-member-status">
+              <span className={botDotClass(availability.status)} aria-hidden="true" />
+              <span data-testid={`bot-availability-${member.principal_id}`}>
+                {availability.text}
+              </span>
+            </span>
+            {dissentNotes.length > 0 ? (
+              <span
+                data-testid={`bot-dissent-note-${member.principal_id}`}
+                className="nw-micro"
+                style={{
+                  color: "var(--nw-dissent-red)",
+                  marginTop: "2px",
+                  display: "block",
+                }}
+              >
+                Dissent on {pluralWord(dissentNotes.length, "contribution", "contributions")} (does not affect availability)
+              </span>
+            ) : null}
+          </span>
+        </button>
+        {hasRightActions ? (
+          <div className="tq-rail-bot-actions">
+            {onConfigureBot ? (
+              <button
+                type="button"
+                className="tq-icon-btn"
+                data-testid={`configure-bot-${member.principal_id}`}
+                aria-label={`Configure ${member.display_name} settings`}
+                title={`Configure ${member.display_name} (prompt, tools, internet, heartbeat)`}
+                data-tooltip="Bot settings"
+                onClick={() => onConfigureBot(member.principal_id)}
+              >
+                <SettingsGearIcon size={16} />
+              </button>
+            ) : null}
+            {onInspectBotSpec ? (
+              <button
+                type="button"
+                className="tq-icon-btn"
+                data-spec-principal-id={member.principal_id}
+                aria-label={`Inspect ${member.display_name} bot details`}
+                title={`Inspect ${member.display_name} bot details`}
+                data-tooltip="Bot details"
+                aria-pressed={isSpecSelected}
+                onClick={() => onInspectBotSpec(member.principal_id)}
+              >
+                <InfoIcon size={16} />
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </li>
+    );
+  });
+
   const rosterSection = (
       <section aria-labelledby="nw-roster-rail-heading">
         <div className="tq-roster-head">
@@ -407,24 +548,26 @@ export function RoomsRailView({
           <p className="nw-desk-empty">No room participants loaded.</p>
         ) : (
           <ul ref={onRosterListElement} style={LIST_STYLE} onKeyDown={onRosterKeyDown}>
-            {humanMembers.map((member) => {
+            {people.map((member) => {
+              const ownsBots = member === botOwner;
               const presenceInfo = formatHumanPresenceWords(
                 humanPresenceById.get(member.principal_id),
               );
               const isSelected = selectedPrincipalId === member.principal_id;
 
               return (
-                <li key={member.principal_id} data-principal-id={member.principal_id}>
+                <li key={member.principal_id} data-principal-id={member.principal_id}
+                  className={ownsBots ? "tq-bot-owner" : undefined}>
                   <button
                     type="button"
                     className="tq-member"
                     data-roster-member={member.principal_id}
                     data-principal-kind="human"
                     data-human-presence={presenceInfo.status}
-                    aria-pressed={isSelected}
-                    onClick={() =>
-                      onSelectPrincipal?.(isSelected ? null : member.principal_id)
-                    }
+                    aria-expanded={ownsBots ? botsExpanded : undefined}
+                    aria-pressed={ownsBots ? undefined : isSelected}
+                    onClick={ownsBots ? onToggleBots :
+                      () => onSelectPrincipal?.(isSelected ? null : member.principal_id)}
                   >
                     <span className="tq-human-portrait" aria-hidden="true">
                       {member.display_name
@@ -439,154 +582,39 @@ export function RoomsRailView({
                         {member.display_name}
                       </span>
                       <span className="tq-member-status">
-                        <span
+                        {humanPresenceById.has(member.principal_id) && <span
                           className={
                             presenceInfo.status === "online"
                               ? "nw-dot nw-dot-ready"
                               : "nw-dot nw-dot-watching"
                           }
                           aria-hidden="true"
-                        />
+                        />}
                         <span data-testid={`human-presence-${member.principal_id}`}>
-                          {member.room_role} · {presenceInfo.text}
+                          {member.room_role === "viewer" ? "Read only" : member.room_role}
+                          {humanPresenceById.has(member.principal_id) && <> · {presenceInfo.text}</>}
+                          {ownsBots && <> · {pluralWord(botMembers.length, "bot", "bots")}</>}
                         </span>
                       </span>
                     </span>
+                    {ownsBots && <ChevronIcon direction={botsExpanded ? "down" : "right"} />}
                   </button>
+                  {ownsBots && (
+                    <button type="button" className="tq-icon-btn" aria-pressed={isSelected}
+                      aria-label={`Messages from ${member.display_name}`} data-tooltip="Show messages"
+                      onClick={() => onSelectPrincipal?.(isSelected ? null : member.principal_id)}>
+                      <MessageIcon />
+                    </button>
+                  )}
+                  {ownsBots && botsExpanded && (
+                    <ul aria-label={`Bots managed by ${member.display_name}`} style={{ ...LIST_STYLE, marginLeft: 12, paddingLeft: 7 }}>
+                      {botRows}
+                    </ul>
+                  )}
                 </li>
               );
             })}
-
-            {botMembers.map((member) => {
-              const availability = resolveBotAvailability(
-                member,
-                botAvailabilityById.get(member.principal_id),
-              );
-              const dissentNotes = dissentByBotId.get(member.principal_id) ?? [];
-              const isSelected = selectedPrincipalId === member.principal_id;
-              const isSpecSelected = inspectedBotPrincipalId === member.principal_id;
-
-              const loadoutBadges = botLoadoutBadgesByPrincipalId?.[member.principal_id];
-              const hasRightActions = Boolean(onInspectBotSpec || onConfigureBot);
-
-              return (
-                <li
-                  key={member.principal_id}
-                  data-principal-id={member.principal_id}
-                  style={
-                    hasRightActions
-                      ? {
-                          display: "grid",
-                          gridTemplateColumns: "minmax(0, 1fr) auto",
-                          alignItems: "stretch",
-                          gap: "2px",
-                        }
-                      : undefined
-                  }
-                >
-                  <button
-                    type="button"
-                    className="tq-member"
-                    data-roster-member={member.principal_id}
-                    data-principal-kind="bot"
-                    title={member.handle}
-                    data-bot-availability={availability.status}
-                    aria-pressed={isSelected}
-                    onClick={() =>
-                      onSelectPrincipal?.(isSelected ? null : member.principal_id)
-                    }
-                  >
-                    <BotAvatar
-                      principalId={member.principal_id}
-                      displayName={member.display_name}
-                      characterId={botAvatarByPrincipalId?.[member.principal_id]}
-                      size={38}
-                    />
-                    <span className="tq-member-copy">
-                      <span className="tq-member-name">
-                        {member.display_name}
-                        {loadoutBadges?.internet ? (
-                          <span
-                            className="tq-rail-mini-flag"
-                            title="Internet access enabled"
-                            aria-label="Internet access enabled"
-                          >
-                            <GlobeIcon size={11} />
-                          </span>
-                        ) : null}
-                        {loadoutBadges?.heartbeat ? (
-                          <span
-                            className="tq-rail-mini-flag is-heartbeat"
-                            title="Scheduled check-ins active"
-                            aria-label="Scheduled check-ins active"
-                          >
-                            <HeartbeatIcon size={11} />
-                          </span>
-                        ) : null}
-                        {member.handle ? (
-                          <span className="nw-sr-only"> {member.handle}</span>
-                        ) : null}
-                      </span>
-                      {member.specialty ? (
-                        <span className="tq-member-role">
-                          {member.specialty}
-                        </span>
-                      ) : null}
-                      <span className="tq-member-status">
-                        <span className={botDotClass(availability.status)} aria-hidden="true" />
-                        <span data-testid={`bot-availability-${member.principal_id}`}>
-                          {availability.text}
-                        </span>
-                      </span>
-                      {dissentNotes.length > 0 ? (
-                        <span
-                          data-testid={`bot-dissent-note-${member.principal_id}`}
-                          className="nw-micro"
-                          style={{
-                            color: "var(--nw-dissent-red)",
-                            marginTop: "2px",
-                            display: "block",
-                          }}
-                        >
-                          Dissent on {pluralWord(dissentNotes.length, "contribution", "contributions")} (does not affect availability)
-                        </span>
-                      ) : null}
-                    </span>
-                  </button>
-                  {hasRightActions ? (
-                    <div className="tq-rail-bot-actions">
-                      {onConfigureBot ? (
-                        <button
-                          type="button"
-                          className="tq-icon-btn"
-                          data-testid={`configure-bot-${member.principal_id}`}
-                          aria-label={`Configure ${member.display_name} settings`}
-                          title={`Configure ${member.display_name} (prompt, tools, internet, heartbeat)`}
-                          data-tooltip="Bot settings"
-                          onClick={() => onConfigureBot(member.principal_id)}
-                        >
-                          <SettingsGearIcon size={16} />
-                        </button>
-                      ) : null}
-                      {onInspectBotSpec ? (
-                        <button
-                          type="button"
-                          className="tq-icon-btn"
-                          data-spec-principal-id={member.principal_id}
-                          aria-label={`Inspect ${member.display_name} bot details`}
-                          title={`Inspect ${member.display_name} bot details`}
-                          data-tooltip="Bot details"
-                          aria-pressed={isSpecSelected}
-                          onClick={() => onInspectBotSpec(member.principal_id)}
-                        >
-                          <InfoIcon size={16} />
-                        </button>
-                      ) : null}
-                    </div>
-                  ) : null}
-                </li>
-              );
-            })}
+            {!botOwner && botRows}
           </ul>
         )}
       </section>
@@ -852,6 +880,8 @@ export function RoomsRailView({
 
 export function RoomsRail(props: RoomsRailProps) {
   const railBaseId = useId();
+  const [expandedRoom, setExpandedRoom] = useState<string | null>(null);
+  const handleToggleBots = () => setExpandedRoom(current => current === props.activeRoomId ? null : props.activeRoomId);
   const [uncontrolledRailTab, setUncontrolledRailTab] = useState<"desk" | "rooms">("desk");
 
   const roomsListRef = useRef<HTMLElement | null>(null);
@@ -934,6 +964,8 @@ export function RoomsRail(props: RoomsRailProps) {
     <RoomsRailView
       {...props}
       railBaseId={railBaseId}
+      botsExpanded={expandedRoom !== null && expandedRoom === props.activeRoomId}
+      onToggleBots={handleToggleBots}
       uncontrolledRailTab={uncontrolledRailTab}
       onUncontrolledRailTabChange={setUncontrolledRailTab}
       onRoomsListElement={handleRoomsListElement}

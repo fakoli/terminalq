@@ -262,14 +262,14 @@ export function AddBotDialogView({
                         </div>
                         <p className="tq-bot-library-summary">{bot.instructions_summary}</p>
                         <div className="tq-bot-library-meta">
-                          <span>{bot.provider_alias}</span>
+                          <span>{bot.provider_alias === "local_anvil" ? "Local" : bot.provider_alias}</span>
                           <span>·</span>
                           <span>{bot.model_id}</span>
                           {loadout ? (
                             <>
                               <span>·</span>
                               <span>
-                                {loadout.tool_ids.length} tools · {loadout.skill_ids.length} skills
+                                {loadout.tool_ids.length} {loadout.tool_ids.length === 1 ? "tool" : "tools"} · {loadout.skill_ids.length} {loadout.skill_ids.length === 1 ? "skill" : "skills"}
                               </span>
                             </>
                           ) : null}

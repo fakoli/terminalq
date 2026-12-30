@@ -255,6 +255,9 @@ pub fn run_blocking_with_allowed_origin(
     port: u16,
     allowed_origin: Option<AllowedOrigin>,
 ) -> Result<(), String> {
+    if config.mode == Mode::Live && live.opt_in {
+        terminalq_api::router_access::authorization(live.endpoint.as_deref().unwrap_or_default())?;
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -271,6 +274,7 @@ pub fn run_blocking_with_allowed_origin(
                 },
             )?,
         );
+        let account_path = setup::account_path(config).map_err(|error| error.to_string())?;
         let (_, coordinated_pool) =
             crate::backup::initialize_application_store_for_runtime(&config.store_path())
                 .await
@@ -300,15 +304,10 @@ pub fn run_blocking_with_allowed_origin(
             let prepared = initialize_services_with_ownership_and_preferences(
                 config,
                 service_ownership,
-                preferences,
+                preferences.clone(),
             )
             .await
             .map_err(|error| error.to_string())?;
-            let (auth, bootstrap) = match allowed_origin.as_ref() {
-                Some(origin) => AuthState::generate_for_remote_origin(config.mode, origin.clone()),
-                None => AuthState::generate_for_launcher(config.mode),
-            }
-            .map_err(|error| format!("cannot initialize local authentication: {error}"))?;
             let (listener, local) = bind(port)
                 .await
                 .map_err(|error: ServerError| error.to_string())?;
@@ -316,6 +315,27 @@ pub fn run_blocking_with_allowed_origin(
             if let Some(model_id) = live_model_id {
                 prepared = prepared.with_local_anvil_model_id(model_id);
             }
+            if let Some(path) = account_path {
+                let accounts = terminalq_api::accounts::Accounts::open(&path, preferences).await?;
+                let auth = AuthState::for_accounts(config.mode, accounts)
+                    .with_allowed_origin(allowed_origin);
+                let services = prepared.start_dispatcher();
+                write_readiness(config, live, local, None)?;
+                return serve_on_with_auth_and_services(
+                    listener,
+                    config.clone(),
+                    live.clone(),
+                    auth,
+                    services,
+                )
+                .await
+                .map_err(|error| error.to_string());
+            }
+            let (auth, bootstrap) = match allowed_origin.as_ref() {
+                Some(origin) => AuthState::generate_for_remote_origin(config.mode, origin.clone()),
+                None => AuthState::generate_for_launcher(config.mode),
+            }
+            .map_err(|error| format!("cannot initialize local authentication: {error}"))?;
             let services = prepared.start_dispatcher();
             let (handoff, handoff_lifetime) = match allowed_origin.as_ref() {
                 Some(origin) => (

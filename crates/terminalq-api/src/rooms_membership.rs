@@ -174,6 +174,8 @@ pub async fn authorize_room_http_action(
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoomMemberUpdateRequest {
+    #[serde(default, deserialize_with = "deserialize_bot_paused")]
+    pub bot_paused: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_non_null_room_role")]
     pub room_role: Option<String>,
     #[serde(default, deserialize_with = "deserialize_non_null_u64_history_seq")]
@@ -426,6 +428,32 @@ async fn create_invitation(
             Ok(command) => command,
             Err(errors) => return ProblemDetails::validation(&instance, errors).into_response(),
         };
+    if command.invitee_kind == PrincipalKind::Human {
+        if let Some(accounts) = state
+            .auth_states
+            .iter()
+            .find_map(|auth| auth.accounts.as_ref())
+        {
+            match accounts
+                .can_invite(
+                    command.room_id.as_str(),
+                    command.invitee_principal_id.as_str(),
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return routes::validation(
+                        &instance,
+                        "invitee_principal_id",
+                        "invalid_identifier",
+                        "Choose an enabled member and a general room.",
+                    );
+                }
+                Err(error) => return error.into_response(),
+            }
+        }
+    }
     match state.store.create_invitation(command).await {
         Ok(invitation) => routes::json_response(StatusCode::CREATED, invitation),
         Err(error) => membership_error_response(&instance, error, true),
@@ -746,11 +774,14 @@ fn build_update_member_command(
     now: String,
 ) -> Result<UpdateMemberCommand, Vec<ProblemFieldError>> {
     let mut errors = Vec::new();
-    if request.room_role.is_none() && request.history_visible_from_seq.is_none() {
+    if request.room_role.is_none()
+        && request.history_visible_from_seq.is_none()
+        && request.bot_paused.is_none()
+    {
         errors.push(ProblemFieldError::sanitized(
             "$body",
             "at_least_one_field_required",
-            "At least one of room_role or history_visible_from_seq must be provided.",
+            "Provide room_role, history_visible_from_seq or bot_paused.",
         ));
     }
 
@@ -790,6 +821,7 @@ fn build_update_member_command(
 
     Ok(UpdateMemberCommand {
         room_id,
+        bot_paused: request.bot_paused,
         actor_principal_id: actor,
         target_principal_id,
         room_role,
@@ -1678,6 +1710,12 @@ where
     u32::deserialize(deserializer)
         .map(Some)
         .map_err(|_| serde::de::Error::custom(INVALID_EXPIRES_IN_HOURS_MARKER))
+}
+
+fn deserialize_bot_paused<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_non_null_confirm_bot<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>

@@ -49,9 +49,9 @@ material and the separate rights needed for live data.
 
 ## Architecture & PRDs
 
-Ten PRDs are authored, reviewed, approved, and complete in `prds/`. All 10 PRDs
-(`01`–`10`) are complete (**132/132** active tasks done, **0** open, **5**
-withdrawn after scope splits).
+PRDs 01–10 are complete (**132/132** active tasks done, **0** open, **5**
+withdrawn after scope splits). [PRD 11](prds/terminalq-11-native-accounts.md)
+adds [optional workspace accounts](#workspace-accounts) and shared room access.
 
 | PRD ID | Title | Scope | Rev | Status | Total | Done | Open | Waves |
 | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
@@ -111,11 +111,11 @@ Owner decisions recorded under `## Decisions` in the PRDs:
 - **Delivery:** local-first browser application served on `127.0.0.1` first
   (`tq setup`, `tq start`, `tq diagnose`); hosted deployment out of scope.
   Native packaging deferred; later native client is GPUI, not Tauri.
-- **Auth:** `tq start` opens the browser session with a one-time bootstrap
-  secret exchanged for an HttpOnly, SameSite=Strict cookie.
-- **Identity:** single local owner at launch; object ownership and
-  multi-principal isolation modeled and tested from day one; shared human rooms
-  not enabled at launch.
+- **Sign-in.** Local workspaces keep their original launcher. Enrolled
+  workspaces use [native accounts](#workspace-accounts). Both issue an
+  HttpOnly, SameSite=Strict cookie.
+- **Identity.** One local owner manages accounts. People join individual
+  general rooms by invitation and can post or read according to their room role.
 - **Routing:** selected recipients and resolved @mentions by default;
   coordinator-led replies opt-in by the owner.
 - **Room layout.** The owner refreshed the visual system after PRDs 06 and 10.
@@ -137,7 +137,7 @@ Owner decisions recorded under `## Decisions` in the PRDs:
 
 ```bash
 # Prepare isolated synthetic and live state under ~/.terminalq-standalone (or TERMINALQ_HOME)
-tq setup [--home PATH] [--mode synthetic|live]
+tq setup [--home PATH] [--mode synthetic|live] [--accounts]
 
 # Serve the local browser application on 127.0.0.1:7313 (use --port 0 for ephemeral)
 tq start [--home PATH] [--mode synthetic|live] [--port N] [--allowed-origin URL]
@@ -158,6 +158,84 @@ directories. Live mode reports an unconfigured readiness state until the opt-in
 local Anvil smoke adapter (`TERMINALQ_LIVE_OPT_IN` plus
 `TERMINALQ_LIVE_ENDPOINT`) is supplied. Health, diagnostics and browser chrome
 share the same mode and status vocabulary.
+
+For an authenticated local router, point `TERMINALQ_LIVE_ROUTER_KEY_FILE`
+at a private file outside the checkout with the router key on one line.
+Use an absolute path to a regular file with owner-only permissions (0600 on Unix).
+Limit the grant to the configured local chat model and chat completions. This
+setting requires live opt-in and the exact configured loopback endpoint.
+It is ignored in synthetic mode. Restart the live process after rotating
+the key. No paid provider or external fallback is enabled.
+
+When the router grants a specific model alias, set `model_id` under `[live]`
+in the workspace’s `live/config.toml` before the first live start. For example,
+use `model_id = "llm.primary"` for a grant restricted to that alias. A healthy
+router can reject chat requests for the default `local-configured` model.
+
+### Workspace accounts
+
+For a separate preview with real sign-in and synthetic research data, run
+these commands from the repository root. Choose an unused home directory.
+
+```sh
+cargo build --locked --bin tq
+./target/debug/tq setup --accounts --mode synthetic --home ~/.tq-preview
+./target/debug/tq start --mode synthetic --home ~/.tq-preview --port 0
+```
+
+Create the owner once in a local terminal. Choose a username of 3–32 letters,
+digits, underscores or hyphens starting with an ASCII letter. Use a password
+of 15–128 characters. Open the loopback URL printed by `start`. On subsequent
+runs use just the last command. Workspaces without accounts keep the launcher.
+
+1. Select your initials, then **People** and **Add member**. Share the
+   temporary password privately. The member chooses a new one at first sign-in.
+2. Create a general room and use **Room access** to invite a person as a
+   **Member** (read and post) or **Read only**. They review the room and
+   history scope before accepting. Night Wire stays private to the owner.
+3. Revoke a pending invitation, change a role or remove access in **Room
+   access**. Under **People**, disabling an account or resetting its password
+   ends its sessions. Enabling it restores access to existing memberships.
+   Changing your own password signs you out on every device.
+
+Accounts are local to the chosen home and mode. No public signup, external
+identity provider or live data service is required. Keep the owner password
+safe. There is no owner reset flow. With the app stopped, protect and back up
+the private mode directory as a unit. The application store backup alone
+omits `accounts.sqlite3` and `accounts.enabled`. Startup stops if one is missing.
+
+### Rooms and charts
+
+New rooms appear in other open owner windows without changing the current
+room or draft. Other people see only rooms they have joined. Select a room
+title to see every message available to you. Expand the owner
+to find the room’s bots. A name filter only changes what you see. To answer
+someone, hover over a post or focus it with the keyboard and choose **Reply**.
+On touch screens the action stays visible. Use **Format message** to apply
+headings or lists, then **Preview** to check the result. Bot handles in inline
+code or fenced examples are literal.
+
+In a live workspace the owner can open **Chart** in the room header, enter a
+stock or ETF ticker and choose **View chart**. Choose a period from one month
+to one year, then use **Candles** or **Line**. Point at a session or move
+the slider with the arrow keys. The displayed day, open, high, low, close and
+volume follow the selection. The line uses daily closes. Incomplete price
+rows leave gaps and the chart reports omissions.
+
+This personal research preview sends a ticker and period to Yahoo Finance.
+It does not publish a chart to the room, send holdings or create evidence.
+The data may be delayed. Check [provider rights](https://help.yahoo.com/kb/SLN2352.html)
+before commercial use or redistribution. The Apache license covers original
+code, and separate terms apply to market data.
+
+For a room discussion, open a bot’s **Tools & skills** and select **Price
+history**, then **Save changes**. The bot also needs internet access and
+permission to reach `query1.finance.yahoo.com`. **Market quotes** is a
+separate choice. Ask the bot for a ticker and time period, for example
+`@atlas Compare the last three months of MSFT daily closes.` The bot makes
+its own request. Everyone with access to the reply can read the result.
+The history tool compares available closing prices, excludes dividends and
+reports gaps. The latest session can still be in progress.
 
 ## Design review provenance
 

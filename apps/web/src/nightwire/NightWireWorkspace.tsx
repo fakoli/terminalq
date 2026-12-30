@@ -1048,6 +1048,7 @@ export function NightWireWorkspacePresentation({
           rooms={rooms}
           activeRoomId={roomId}
           onSelectRoom={onSelectRoom && ((selectedRoomId) => {
+            if (effectiveSelectedAgentId) onClearFilter();
             if (mobilePanel === "desk") onChangePanel("wire");
             onSelectRoom(selectedRoomId);
           })}
@@ -1372,14 +1373,14 @@ export function NightWireWorkspacePresentation({
 
                     return (
                       <div style={{ display: "flex", flexDirection: "column", gap: "8px", minWidth: 0 }}>
-                        {displayBots.map((bot) => (
+                        {availableBots.map((bot) => (
                           <BotCapabilityBadge
-                            key={bot.bot_id}
+                            key={bot.bot_id + "-" + (inspectedBotPrincipalId ?? "list")}
                             bot={bot}
                             activeRuns={activeRuns}
                             busyRunIds={busyRunIds}
                             cancelConflictByRunId={cancelConflictByRunId}
-                            defaultExpanded={true}
+                            defaultExpanded={inspectedBotPrincipalId === bot.principal_id || inspectedBotPrincipalId === bot.bot_id}
                             onCancelRun={onCancelRun}
                             onRefreshState={onRefreshRuntimeState}
                           />

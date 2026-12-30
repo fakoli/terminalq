@@ -9,14 +9,18 @@ info:
     truth for the versioned `/api/v1` REST surface. Server-sent event frames are
     defined independently in `contracts/events.yaml`.
 
-    Authentication: `POST /api/v1/session/bootstrap` exchanges a one-time
-    bootstrap secret supplied by `tq start` for an HttpOnly, SameSite=Strict
-    `tq_session` cookie. The cookie value is an opaque random session credential
-    and is never returned in JSON, URLs, logs or diagnostics; the public
-    `session_id` handle in responses is a separate non-secret display id and is
-    never accepted as a credential. Every protected operation requires the
-    cookie; no long-lived bearer token is present in browser assets, URLs, logs
-    or diagnostics.
+    By default `POST /api/v1/session/bootstrap` exchanges a one-time launcher
+    secret supplied by `tq start`. In a workspace enrolled by `tq setup --accounts`,
+    the launcher exchange is disabled and `POST /api/v1/session/login` signs
+    users in with local accounts. Account operations and the invitation inbox
+    are mounted only when enrolled. Human invitations are for general rooms.
+
+    Both flows issue an HttpOnly, SameSite=Strict `tq_session` cookie scoped to
+    `/api/v1`, with Secure for remote HTTPS. This opaque credential never appears
+    in JSON, URLs, logs or diagnostics. All protected requests require the cookie.
+    The public `session_id` cannot authenticate a request. In account mode a client
+    can supply it as `X-TQ-Session-Id` to reject a stale tab with HTTP 401 if
+    the current session has changed.
 
     Errors: every failed request returns RFC 9457 `application/problem+json`
     with matching HTTP status, a stable machine-readable `code`, safe
@@ -222,6 +226,235 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/session/login:
+    post:
+      operationId: sessionLogin
+      tags: [session]
+      summary: Sign in to an enrolled workspace. A temporary password requires a replacement before a session is issued.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Sign in to an enrolled workspace. A temporary password requires a replacement before a session is issued.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Set-Cookie:
+              description: Sets the HttpOnly, SameSite=Strict session cookie with Path=/api/v1 only on completed sign-in.
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/session/logout:
+    post:
+      operationId: sessionLogout
+      tags: [session]
+      summary: End this browser session.
+      security: [{cookieAuth: []}]
+      responses:
+        '200':
+          description: End this browser session.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Set-Cookie:
+              description: Immediately expires the HttpOnly, SameSite=Strict session cookie with Path=/api/v1 for this browser.
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SignedOut'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/session/password:
+    post:
+      operationId: sessionChangePassword
+      tags: [session]
+      summary: Change your password and sign out on every device.
+      security: [{cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordRequest'
+      responses:
+        '200':
+          description: Change your password and sign out on every device.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Set-Cookie:
+              description: Immediately expires the HttpOnly, SameSite=Strict session cookie with Path=/api/v1 for this browser.
+              schema: {type: string}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SignedOut'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/accounts:
+    get:
+      operationId: accountsList
+      tags: [session]
+      summary: List accounts in this workspace. Owner only.
+      security: [{cookieAuth: []}]
+      responses:
+        '200':
+          description: List accounts in this workspace. Owner only.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountList'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      operationId: accountCreate
+      tags: [session]
+      summary: Create a member with a temporary password and no room access. Owner only.
+      security: [{cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccountCreateRequest'
+      responses:
+        '201':
+          description: Create a member with a temporary password and no room access. Owner only.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/accounts/{principal_id}:
+    patch:
+      operationId: accountUpdate
+      tags: [session]
+      summary: Enable, disable or reset a member account. Any change ends all its sessions. Owner only.
+      security: [{cookieAuth: []}]
+      parameters:
+      - name: principal_id
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccountUpdateRequest'
+      responses:
+        '200':
+          description: Enable, disable or reset a member account. Any change ends all its sessions. Owner only.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: The account changed since it was displayed.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/StaleRevisionConflictProblem'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/invitations:
+    get:
+      operationId: invitationInbox
+      tags: [session]
+      summary: List pending invitations addressed to the signed-in person.
+      security: [{cookieAuth: []}]
+      responses:
+        '200':
+          description: List pending invitations addressed to the signed-in person.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvitationInbox'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/session:
     get:
       operationId: sessionCurrent
@@ -241,6 +474,42 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Session'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/room-list/events:
+    get:
+      operationId: roomListEvents
+      tags: [events]
+      summary: Notify the workspace owner of newly created rooms.
+      description: |
+        A coalescing, owner-only signal separate from durable per-room events.
+        On connect, reconnect and every room.created signal, reload roomsList.
+        The empty payload carries no room or account data. No replay cursor.
+      security:
+      - cookieAuth: []
+      responses:
+        '200':
+          description: Room list notifications as defined in contracts/events.yaml.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Content-Type:
+              schema:
+                type: string
+                const: text/event-stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: "event: room.created\ndata: {}\n\n"
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -885,10 +1154,13 @@ paths:
     patch:
       operationId: roomMemberUpdate
       tags: [membership]
-      summary: Update a room member's role or history visibility boundary.
+      summary: Update a room role, history boundary or bot availability.
       description: |
         Owner-only update of a participant's room role (bots may only be
-        `member` or `viewer`, never `owner`) or `history_visible_from_seq`.
+        `member` or `viewer`, never `owner`), `history_visible_from_seq` or
+        `bot_paused`. Send a pause or resume by itself. It leaves membership,
+        grants, history and other rooms intact. The desk chief, room coordinator
+        and last active responder cannot be paused.
         Guarded by `expected_roster_revision`.
       security:
       - cookieAuth: []
@@ -3905,6 +4177,44 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/market/history:
+    post:
+      operationId: marketHistory
+      tags: [live]
+      summary: Read a private daily price chart for an explicitly requested stock or ETF.
+      description: |
+        Live workspace owner only. Sends the ticker and period to Yahoo Finance on
+        demand. No room content, portfolio, account data or bot tools are involved.
+        Does not publish a message, persist evidence or enable a provider binding.
+        Data may be delayed or incomplete. This preview is for personal research.
+      security:
+      - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MarketHistoryRequest'
+      responses:
+        '200':
+          description: Daily price bars and server-computed drawing coordinates.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketHistory'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/live/providers/status:
     get:
       operationId: liveProvidersStatusGet
@@ -4556,6 +4866,101 @@ components:
           type: boolean
           description: True when synthetic state is strictly isolated from live-mode storage and feeds.
       additionalProperties: false
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [username, password]
+      properties:
+        username: {type: string, minLength: 1, maxLength: 128}
+        password: {type: string, writeOnly: true, minLength: 1, maxLength: 128}
+        new_password: {type: string, writeOnly: true, minLength: 15, maxLength: 128}
+    ChangePasswordRequest:
+      type: object
+      additionalProperties: false
+      required: [password, new_password]
+      properties:
+        password: {type: string, writeOnly: true, minLength: 1, maxLength: 128}
+        new_password: {type: string, writeOnly: true, minLength: 15, maxLength: 128}
+    AccountCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [username, display_name, password]
+      properties:
+        username:
+          type: string
+          pattern: '^[a-zA-Z][a-zA-Z0-9_-]{2,31}$'
+        display_name: {type: string, minLength: 1, maxLength: 80}
+        password: {type: string, writeOnly: true, minLength: 15, maxLength: 128}
+    AccountUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_revision]
+      oneOf:
+      - required: [enabled]
+      - required: [password]
+      properties:
+        expected_revision: {type: integer, minimum: 1}
+        enabled: {type: boolean}
+        password: {type: string, writeOnly: true, minLength: 15, maxLength: 128}
+    Account:
+      type: object
+      additionalProperties: false
+      required: [principal_id, username, display_name, role, enabled, must_change, revision]
+      properties:
+        principal_id:
+          $ref: '#/components/schemas/Identifier'
+        username:
+          type: string
+          pattern: '^[a-z][a-z0-9_-]{2,31}$'
+        display_name: {type: string, minLength: 1, maxLength: 80}
+        role: {type: string, enum: [owner, member]}
+        enabled: {type: boolean}
+        must_change: {type: boolean}
+        revision: {type: integer, minimum: 1}
+    AccountList:
+      type: object
+      additionalProperties: false
+      required: [accounts]
+      properties:
+        accounts:
+          type: array
+          items:
+            $ref: '#/components/schemas/Account'
+    LoginResult:
+      oneOf:
+      - $ref: '#/components/schemas/Session'
+      - type: object
+        additionalProperties: false
+        required: [change_required]
+        properties:
+          change_required: {type: boolean, const: true}
+    SignedOut:
+      type: object
+      additionalProperties: false
+      required: [signed_out]
+      properties:
+        signed_out: {type: boolean, const: true}
+    InvitationInbox:
+      type: object
+      additionalProperties: false
+      required: [invitations]
+      properties:
+        invitations:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [invitation_id, room_id, room_title, room_role, history_boundary_summary, expires_at]
+            properties:
+              invitation_id:
+                $ref: '#/components/schemas/Identifier'
+              room_id:
+                $ref: '#/components/schemas/Identifier'
+              room_title: {type: string}
+              room_role: {type: string, enum: [member, viewer]}
+              history_boundary_summary: {type: string}
+              expires_at:
+                $ref: '#/components/schemas/Timestamp'
     BootstrapRequest:
       type: object
       required: [secret]
@@ -4716,6 +5121,10 @@ components:
           $ref: '#/components/schemas/UnreadCounts'
         execution_limits:
           $ref: '#/components/schemas/RoomExecutionLimits'
+      additionalProperties: false
+    RoomListInvalidation:
+      description: The room list must be fetched again using the current session.
+      type: object
       additionalProperties: false
     RoomList:
       type: object
@@ -6814,6 +7223,9 @@ components:
       additionalProperties: false
       required: [expected_roster_revision]
       properties:
+        bot_paused:
+          type: boolean
+          description: Pause new replies, handoffs and scheduled checks for this bot in this room. Finish active turns first.
         room_role:
           $ref: '#/components/schemas/RoomMembershipRole'
         history_visible_from_seq:
@@ -6828,6 +7240,12 @@ components:
       - anyOf:
         - required: [room_role]
         - required: [history_visible_from_seq]
+        - required: [bot_paused]
+      - not:
+          required: [bot_paused]
+          anyOf:
+          - required: [room_role]
+          - required: [history_visible_from_seq]
     RoomMemberRemovalResult:
       type: object
       additionalProperties: false
@@ -11342,6 +11760,102 @@ components:
       pattern: '^[a-z][a-z0-9_.-]{0,63}$'
       description: Stable lowercase identifier for a read-only live financial data or local inference provider.
       example: sec_edgar
+    MarketPeriod:
+      type: string
+      enum: [1mo, 3mo, 6mo, 1y]
+    MarketSymbol:
+      type: string
+      pattern: '^[A-Z0-9][A-Z0-9.-]{0,15}$'
+    MarketHistoryRequest:
+      type: object
+      additionalProperties: false
+      required: [symbol, range]
+      properties:
+        symbol:
+          $ref: '#/components/schemas/MarketSymbol'
+        range:
+          $ref: '#/components/schemas/MarketPeriod'
+    MarketPrice:
+      type: string
+      pattern: '^[0-9]{1,12}\.[0-9]{2,8}$'
+      description: Price at provider display precision. No client-side rounding.
+    MarketCoordinate:
+      type: integer
+      minimum: 0
+      maximum: 10000
+      description: Normalized vertical position from top to bottom, or volume height from the baseline.
+    MarketBar:
+      type: object
+      additionalProperties: false
+      required: [slot, date, open, high, low, close, volume, direction, open_y, high_y, low_y, close_y, volume_height]
+      properties:
+        slot:
+          type: integer
+          minimum: 0
+          maximum: 369
+          description: Index in the source series. Do not connect lines across missing slots.
+        date:
+          type: string
+          format: date
+        open:
+          $ref: '#/components/schemas/MarketPrice'
+        high:
+          $ref: '#/components/schemas/MarketPrice'
+        low:
+          $ref: '#/components/schemas/MarketPrice'
+        close:
+          $ref: '#/components/schemas/MarketPrice'
+        volume:
+          type: string
+          pattern: '^([0-9]{1,3}(,[0-9]{3}){0,6}|Unavailable)$'
+        direction:
+          type: string
+          enum: [up, down, flat]
+          description: Daily close compared with open, at display precision.
+        open_y:
+          $ref: '#/components/schemas/MarketCoordinate'
+        high_y:
+          $ref: '#/components/schemas/MarketCoordinate'
+        low_y:
+          $ref: '#/components/schemas/MarketCoordinate'
+        close_y:
+          $ref: '#/components/schemas/MarketCoordinate'
+        volume_height:
+          $ref: '#/components/schemas/MarketCoordinate'
+    MarketHistory:
+      type: object
+      additionalProperties: false
+      required: [symbol, range, currency, source, fetched_at, note, scale, bars]
+      properties:
+        symbol:
+          $ref: '#/components/schemas/MarketSymbol'
+        range:
+          $ref: '#/components/schemas/MarketPeriod'
+        currency:
+          type: string
+          pattern: '^[A-Za-z]{3}$'
+        source:
+          type: string
+          const: Yahoo Finance
+        fetched_at:
+          $ref: '#/components/schemas/Timestamp'
+        note:
+          type: string
+          minLength: 1
+          maxLength: 240
+        scale:
+          type: array
+          description: Top, middle and bottom price labels.
+          minItems: 3
+          maxItems: 3
+          items:
+            $ref: '#/components/schemas/MarketPrice'
+        bars:
+          type: array
+          minItems: 1
+          maxItems: 370
+          items:
+            $ref: '#/components/schemas/MarketBar'
     LiveProviderKind:
       type: string
       enum: [local_portfolio, market_quotes, macro_fred, sec_edgar, local_anvil]

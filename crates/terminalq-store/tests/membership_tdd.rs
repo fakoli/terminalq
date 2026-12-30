@@ -1212,6 +1212,7 @@ async fn multi_room_membership_update_idempotency_and_archived_readonly_invarian
     // Update member role in Room Alpha with optimistic concurrency & idempotency replay.
     let updated = store
         .update_member(UpdateMemberCommand {
+            bot_paused: None,
             room_id: room_a.clone(),
             actor_principal_id: pid("prn_owner_human"),
             target_principal_id: pid("prn_viewer_human"),
@@ -1229,6 +1230,7 @@ async fn multi_room_membership_update_idempotency_and_archived_readonly_invarian
     // Exact idempotency replay returns identical member without bumping revision again.
     let replay = store
         .update_member(UpdateMemberCommand {
+            bot_paused: None,
             room_id: room_a.clone(),
             actor_principal_id: pid("prn_owner_human"),
             target_principal_id: pid("prn_viewer_human"),
@@ -1245,6 +1247,7 @@ async fn multi_room_membership_update_idempotency_and_archived_readonly_invarian
     // Conflicting idempotency payload fails with ConflictingIdempotencyKey.
     let conflict = store
         .update_member(UpdateMemberCommand {
+            bot_paused: None,
             room_id: room_a.clone(),
             actor_principal_id: pid("prn_owner_human"),
             target_principal_id: pid("prn_viewer_human"),
@@ -1266,6 +1269,7 @@ async fn multi_room_membership_update_idempotency_and_archived_readonly_invarian
     // Stale roster revision fails with StaleRosterRevision.
     let stale = store
         .update_member(UpdateMemberCommand {
+            bot_paused: None,
             room_id: room_a.clone(),
             actor_principal_id: pid("prn_owner_human"),
             target_principal_id: pid("prn_viewer_human"),
@@ -1468,6 +1472,7 @@ async fn fail_closed_bot_grants_denied_caps_wraparound_receipts_and_owner_histor
         .expect("accept vigil");
     let updated_vigil = store
         .update_member(UpdateMemberCommand {
+            bot_paused: None,
             room_id: room_id.clone(),
             actor_principal_id: pid("prn_owner_human"),
             target_principal_id: pid("prn_vigil_bot"),
@@ -1497,6 +1502,7 @@ async fn fail_closed_bot_grants_denied_caps_wraparound_receipts_and_owner_histor
         .expect("simulate missing receipt");
     let missing_rcpt_err = store
         .update_member(UpdateMemberCommand {
+            bot_paused: None,
             room_id: room_id.clone(),
             actor_principal_id: pid("prn_owner_human"),
             target_principal_id: pid("prn_vigil_bot"),
@@ -1516,6 +1522,7 @@ async fn fail_closed_bot_grants_denied_caps_wraparound_receipts_and_owner_histor
     // F11: cannot raise room owner's history_visible_from_seq above 0.
     let owner_hist_err = store
         .update_member(UpdateMemberCommand {
+            bot_paused: None,
             room_id: room_id.clone(),
             actor_principal_id: pid("prn_owner_human"),
             target_principal_id: pid("prn_owner_human"),
@@ -1640,6 +1647,7 @@ async fn fail_closed_bot_grants_denied_caps_wraparound_receipts_and_owner_histor
     // Emit an intervening non-content event (update vigil history_visible_from_seq).
     store
         .update_member(UpdateMemberCommand {
+            bot_paused: None,
             room_id: room_id.clone(),
             actor_principal_id: pid("prn_owner_human"),
             target_principal_id: pid("prn_vigil_bot"),
@@ -1755,5 +1763,104 @@ async fn fail_closed_bot_grants_denied_caps_wraparound_receipts_and_owner_histor
             "room.updated",
             "member.removed"
         ]
+    );
+}
+
+#[tokio::test]
+async fn paused_bots_keep_grants_and_the_last_responder_cannot_be_paused() {
+    let fx = open_fixture("pause").await;
+    let store = MembershipStore::new(fx.pool.clone());
+    let owner = pid("prn_owner_human");
+    let now = "2026-01-10T10:00:00Z";
+    let room = fx
+        .lifecycle
+        .create_room(CreateRoomCommand {
+            actor_principal_id: owner.clone(),
+            title: "Team".into(),
+            purpose: None,
+            profile: RoomProfile::General,
+            room_kind: RoomKind::Persistent,
+            preset_id: None,
+            initial_bot_principal_ids: vec![pid("prn_quill_bot"), pid("prn_vigil_bot")],
+            reply_policy: None,
+            execution_limits: None,
+            ttl_hours: None,
+            acknowledge_temporary_exceptions: false,
+            idempotency_key: idem("idem_pause_setup"),
+            now: now.into(),
+        })
+        .await
+        .unwrap();
+    let room_id = RoomId::parse(room.room.room_id).unwrap();
+    let revision = room.policy.roster_revision;
+    let pause = UpdateMemberCommand {
+        bot_paused: Some(true),
+        room_id: room_id.clone(),
+        actor_principal_id: owner.clone(),
+        target_principal_id: pid("prn_quill_bot"),
+        room_role: None,
+        history_visible_from_seq: None,
+        expected_roster_revision: revision,
+        idempotency_key: Some(idem("idem_pause")),
+        now: now.into(),
+    };
+    assert!(matches!(
+        store
+            .update_member(UpdateMemberCommand {
+                actor_principal_id: pid("prn_member_human"),
+                ..pause.clone()
+            })
+            .await,
+        Err(MembershipStoreError::Forbidden)
+    ));
+    assert!(matches!(
+        store
+            .update_member(UpdateMemberCommand {
+                room_role: Some(RoomMembershipRole::Viewer),
+                ..pause.clone()
+            })
+            .await,
+        Err(MembershipStoreError::Validation(_))
+    ));
+    let saved = store.update_member(pause.clone()).await.unwrap();
+    assert_eq!(saved.availability_status.as_deref(), Some("paused"));
+    assert_eq!(
+        saved.bot_disclosure,
+        room.members
+            .iter()
+            .find(|m| m.principal_id == "prn_quill_bot")
+            .unwrap()
+            .bot_disclosure
+    );
+    assert_eq!(store.update_member(pause.clone()).await.unwrap(), saved);
+    assert!(matches!(
+        store
+            .update_member(UpdateMemberCommand {
+                target_principal_id: pid("prn_vigil_bot"),
+                expected_roster_revision: revision + 1,
+                idempotency_key: None,
+                ..pause.clone()
+            })
+            .await,
+        Err(MembershipStoreError::Validation(_))
+    ));
+    let resumed = store
+        .update_member(UpdateMemberCommand {
+            bot_paused: Some(false),
+            expected_roster_revision: revision + 1,
+            idempotency_key: None,
+            ..pause
+        })
+        .await
+        .unwrap();
+    assert_eq!(resumed.availability_status.as_deref(), Some("available"));
+    assert_eq!(resumed.bot_disclosure, saved.bot_disclosure);
+    assert_eq!(
+        store
+            .list_members(&owner, &room_id, now)
+            .await
+            .unwrap()
+            .roster_revision,
+        revision + 2
     );
 }

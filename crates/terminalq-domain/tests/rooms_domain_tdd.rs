@@ -804,6 +804,10 @@ fn addressing_separates_audience_and_responders_and_ignores_display_filters() {
     assert_eq!(preview_filtered.audience, preview_unfiltered.audience);
     assert_eq!(preview_filtered.responders, preview_unfiltered.responders);
 
+    assert_eq!(
+        extract_body_mentions("`ignore @desk`\n```text\n@vigil\n```\n**@quill**\n~~~\n@atlas"),
+        vec!["quill".to_owned()]
+    );
     // Email address was not misparsed as a mention.
     assert!(
         extract_body_mentions("contact ops@example.test about @quill.")

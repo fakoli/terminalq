@@ -663,6 +663,7 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
     expect(document.activeElement).toBe(warRoomPrivacyBtn);
 
     // 5. Inside RoomsWorkspaceLayout, split SPEC opens RoomInspector BOT SPEC tab without altering chat filter
+    fireEvent.click(screen.getByRole("button", { name: /Demo Owner.*2 bots/i }));
     const warSpecBtn = screen.getByRole("button", { name: "Inspect Vigil bot details" });
     fireEvent.click(warSpecBtn);
     const roomsBotSpecPanel = await screen.findByTestId("inspector-bot-spec-panel");
@@ -1404,6 +1405,7 @@ describe("T1001: Visible masthead Privacy control and mounted Rooms shell", () =
     expect(screen.getByTestId("open-add-bot-button")).toBeTruthy();
 
     // F7 (RoomInspector): clicking SPEC for Atlas (missing runtime spec) shows targeted empty notice without falling back to Vigil
+    fireEvent.click(await screen.findByRole("button", { name: /Demo Owner.*2 bots/i }));
     fireEvent.click(screen.getByRole("button", { name: "Inspect Atlas bot details" }));
     const roomsSpecPanel = await screen.findByTestId("inspector-bot-spec-panel");
     expect(

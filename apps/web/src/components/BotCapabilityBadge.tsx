@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { BotAvatar, type BotCharacterId } from "./BotAvatar";
-import { CheckIcon } from "./Icons";
+import { CheckIcon, ChevronIcon } from "./Icons";
 
 export type BadgeBotCapability =
   | "read_room_context"
@@ -68,6 +68,13 @@ export interface BadgeBotVersionRecord {
 }
 
 export interface BadgeBotSummary {
+  readonly roomAvailability?: {
+    readonly paused: boolean;
+    readonly label: string;
+    readonly locked?: string;
+    readonly internet?: boolean;
+    readonly setPaused?: (paused: boolean) => Promise<void>;
+  };
   readonly bot_id: string;
   readonly principal_id: string;
   readonly status: "active" | "disabled";
@@ -183,6 +190,9 @@ interface BotCapabilityBadgeViewProps {
   readonly busyRunIds?: ReadonlySet<string>;
   readonly cancelConflictByRunId?: Readonly<Record<string, BadgeCancelConflictNotice>>;
   readonly expanded: boolean;
+  readonly savingAvailability: boolean;
+  readonly availabilityError: boolean;
+  readonly onToggleAvailability: () => void;
   readonly headingId: string;
   readonly detailsId: string;
   readonly onToggleExpanded: () => void;
@@ -198,6 +208,9 @@ function BotCapabilityBadgeView({
   busyRunIds,
   cancelConflictByRunId,
   expanded,
+  savingAvailability,
+  availabilityError,
+  onToggleAvailability,
   headingId,
   detailsId,
   onToggleExpanded,
@@ -214,6 +227,8 @@ function BotCapabilityBadgeView({
   const botRuns = activeRuns.filter((run) => run.bot_id === bot.bot_id);
   const cancellableRuns = botRuns.filter((run) => CANCELLABLE_RUN_STATUSES.has(run.status));
 
+  const room = bot.roomAvailability;
+  const status = bot.status === "disabled" ? "Disabled" : room?.label ?? "Active";
   const declared = bot.definition.declared_capabilities;
   const capabilities = new Set([
     ...declared,
@@ -228,80 +243,97 @@ function BotCapabilityBadgeView({
       data-bot-status={bot.status}
       className="tq-bot-permissions"
     >
-      <header>
-        <BotAvatar principalId={bot.principal_id} characterId={characterId}
-          displayName={bot.definition.display_name} size={54} />
-        <div>
-          <h3 id={headingId}>{bot.definition.display_name}</h3>
-          {bot.definition.role}
-        </div>
-      </header>
-      <div className="tq-permission-row">
-        <span>{bot.status === "active" ? "Active" : "Disabled"}</span>
-        <span>Version {bot.current_version}</span>
-      </div>
-      {!expanded && <p>{effectiveDestination ?? declaredDestination}</p>}
+      <h3 aria-label={bot.definition.display_name}>
+        <button type="button" className="tq-bot-summary" aria-expanded={expanded} aria-controls={detailsId}
+          onClick={onToggleExpanded}>
+          <BotAvatar principalId={bot.principal_id} characterId={characterId}
+            displayName={bot.definition.display_name} size={36} />
+          <span>
+            <strong id={headingId}>{bot.definition.display_name}</strong>{" "}
+            <span>{status}</span>
+          </span>
+          <ChevronIcon direction={expanded ? "up" : "down"} />
+        </button>
+      </h3>
 
-      <div id={detailsId} hidden={!expanded}>
-        <h4>Processing</h4>
-        <dl>
-          <dt>Default</dt><dd>{declaredDestination}</dd>
-          {effectiveDestination && <><dt>In this room</dt><dd>{effectiveDestination}</dd></>}
-        </dl>
-        <p>Paid APIs disabled in v1</p>
-        <h4 className="tq-permission-row">
-          Room permissions
-          {effective && <span>Policy v{effective.policy_revision}</span>}
-        </h4>
-        {effective ? (
+      <div id={detailsId} className="tq-bot-expanded" hidden={!expanded}>
+        <strong>{bot.definition.role}</strong>
+        {room && <div className="tq-bot-availability">
+          {room.setPaused ? (
+            <button type="button" role="switch" aria-checked={!room.paused}
+              aria-label={bot.definition.display_name + " active in this room"}
+              disabled={savingAvailability || cancellableRuns.length > 0}
+              onClick={onToggleAvailability}>
+              Active in this room <span aria-hidden="true" />
+            </button>
+          ) : room.locked && <b>{room.locked}</b>}
+          {savingAvailability && <span role="status">Saving…</span>}
+          {availabilityError && <span role="alert">Couldn’t change availability. Check the current room and try again.</span>}
+          {room.internet !== undefined && <span>Internet access {room.internet ? "on" : "off"}</span>}
+        </div>}
+        <details open={!room}>
+          <summary>Permissions and processing</summary>
+          <h4>Processing</h4>
           <dl>
-            <dt>Personal resources</dt>
-            <dd>{effective.personal_resource_access_granted ? "Granted" : "Denied"}</dd>
-            <dt>Private publishing</dt>
-            <dd>{effective.private_publish_permission_granted ? "Granted" : "Denied"}</dd>
-            {effective.allowed_tool_ids.length > 0 && (
-              <>
-                <dt>Allowed tools</dt>
-                <dd className="tq-allowed-tools">
-                  {effective.allowed_tool_ids.map((toolId) => (
-                    <code key={toolId} style={{ overflowWrap: "anywhere" }}>{toolId}</code>
-                  ))}
-                </dd>
-              </>
-            )}
+            <dt>Default</dt><dd>{declaredDestination}</dd>
+            {effectiveDestination && <><dt>In this room</dt><dd>{effectiveDestination}</dd></>}
           </dl>
-        ) : <p>Room permissions unavailable. Select a room to check access.</p>}
+          <p>Paid APIs are off</p>
+          <h4 className="tq-permission-row">
+            Room permissions
+            {effective && <span>Policy v{effective.policy_revision}</span>}
+          </h4>
+          {effective ? (
+            <dl>
+              <dt>Personal resources</dt>
+              <dd>{effective.personal_resource_access_granted ? "Granted" : "Denied"}</dd>
+              <dt>Private publishing</dt>
+              <dd>{effective.private_publish_permission_granted ? "Granted" : "Denied"}</dd>
+              {effective.allowed_tool_ids.length > 0 && (
+                <>
+                  <dt>Allowed tools</dt>
+                  <dd className="tq-allowed-tools">
+                    {effective.allowed_tool_ids.map((toolId) => (
+                      <code key={toolId} style={{ overflowWrap: "anywhere" }}>{toolId}</code>
+                    ))}
+                  </dd>
+                </>
+              )}
+            </dl>
+          ) : <p>Room permissions unavailable. Select a room to check access.</p>}
 
-        <h4>Capabilities</h4>
-        {capabilities.size > 0 ? (
-          <table aria-label="Declared capabilities and room permissions">
-            <thead>
-              <tr><th scope="col">Declared</th><th scope="col">In this room</th></tr>
-            </thead>
-            <tbody>
-              {Array.from(capabilities, (capability) => {
-                const granted = effective?.granted_capabilities.includes(capability);
-                const denied = effective?.denied_capabilities.includes(capability);
-                return (
-                  <tr key={capability}>
-                    <th scope="row">
-                      {CAPABILITY_LABELS[capability]}
-                      {!declared.includes(capability) && " (not declared)"}
-                    </th>
-                    <td>
-                      {granted && <span className="tq-grant"><CheckIcon size={14} /> Granted</span>}
-                      {denied && <span className="tq-denial">Denied</span>}
-                      {!granted && !denied && (effective ? "Unspecified" : "Unavailable")}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        ) : <p>No capabilities declared</p>}
+          <h4>Capabilities</h4>
+          {capabilities.size > 0 ? (
+            <table aria-label="Declared capabilities and room permissions">
+              <thead>
+                <tr><th scope="col">Declared</th><th scope="col">In this room</th></tr>
+              </thead>
+              <tbody>
+                {Array.from(capabilities, (capability) => {
+                  const granted = effective?.granted_capabilities.includes(capability);
+                  const denied = effective?.denied_capabilities.includes(capability);
+                  return (
+                    <tr key={capability}>
+                      <th scope="row">
+                        {CAPABILITY_LABELS[capability]}
+                        {!declared.includes(capability) && " (not declared)"}
+                      </th>
+                      <td>
+                        {granted && <span className="tq-grant"><CheckIcon size={14} /> Granted</span>}
+                        {denied && <span className="tq-denial">Denied</span>}
+                        {!granted && !denied && (effective ? "Unspecified" : "Unavailable")}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          ) : <p>No capabilities declared</p>}
+        </details>
         <details>
           <summary>Technical details</summary>
           <dl>
+            <dt>Version</dt><dd>{bot.current_version}</dd>
             <dt>Bot</dt><dd>{bot.bot_id}</dd>
             <dt>Harness</dt><dd>{bot.definition.harness_id}</dd>
             <dt>Model</dt><dd>{bot.definition.model_selection.model_id}</dd>
@@ -309,9 +341,6 @@ function BotCapabilityBadgeView({
           </dl>
         </details>
       </div>
-      <button type="button" aria-expanded={expanded} aria-controls={detailsId} onClick={onToggleExpanded}>
-        {expanded ? "Hide capabilities" : "Inspect capabilities"}
-      </button>
 
       {cancellableRuns.length > 0 ? (
         <div
@@ -399,6 +428,21 @@ export function BotCapabilityBadge({
   onRefreshState,
 }: BotCapabilityBadgeProps) {
   const [expanded, setExpanded] = useState<boolean>(defaultExpanded);
+  const [savingAvailability, setSavingAvailability] = useState(false);
+  const [availabilityError, setAvailabilityError] = useState(false);
+  const toggleAvailability = async () => {
+    const room = bot.roomAvailability;
+    if (!room?.setPaused || savingAvailability) return;
+    setSavingAvailability(true);
+    setAvailabilityError(false);
+    try {
+      await room.setPaused(!room.paused);
+    } catch {
+      setAvailabilityError(true);
+    } finally {
+      setSavingAvailability(false);
+    }
+  };
   const headingId = useId();
   const detailsId = useId();
   const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -424,6 +468,9 @@ export function BotCapabilityBadge({
       busyRunIds={busyRunIds}
       cancelConflictByRunId={cancelConflictByRunId}
       expanded={expanded}
+      savingAvailability={savingAvailability}
+      availabilityError={availabilityError}
+      onToggleAvailability={toggleAvailability}
       headingId={headingId}
       detailsId={detailsId}
       onToggleExpanded={() => setExpanded((current) => !current)}

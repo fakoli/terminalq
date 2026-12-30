@@ -52,6 +52,10 @@ pub struct BotExtensionsRoutesState {
 
 pub fn router(state: BotExtensionsRoutesState) -> Router {
     Router::new()
+        .route(
+            crate::market_history::PATH,
+            post(crate::market_history::history),
+        )
         .route("/api/v1/catalog", get(get_catalog))
         .route("/api/v1/catalog/skills", post(create_skill))
         .route(
@@ -101,7 +105,7 @@ fn now_utc() -> DateTime<Utc> {
     DateTime::<Utc>::from(SystemTime::now())
 }
 
-fn require_session(
+pub(crate) fn require_session(
     auth: &AuthState,
     headers: &HeaderMap,
     instance: &str,

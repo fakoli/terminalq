@@ -1017,7 +1017,7 @@ export function RoomInspectorView({
                         bot.bot_id === selectedBotPrincipalId,
                     )
                   : availableBots;
-                const displayBots = focusedBots;
+                const displayBots = focusedBots.length ? availableBots : [];
 
                 if (displayBots.length === 0) {
                   return (
@@ -1033,13 +1033,13 @@ export function RoomInspectorView({
                   <div style={{ display: "flex", flexDirection: "column", gap: "var(--nw-space-sm)", minWidth: 0 }}>
                     {displayBots.map((bot) => (
                       <BotCapabilityBadge
-                        key={bot.bot_id}
+                        key={bot.bot_id + "-" + (selectedBotPrincipalId ?? "list")}
                         bot={bot}
                         characterId={botAvatarByPrincipalId?.[bot.principal_id]}
                         activeRuns={activeRuns}
                         busyRunIds={busyRunIds}
                         cancelConflictByRunId={cancelConflictByRunId}
-                        defaultExpanded={true}
+                        defaultExpanded={selectedBotPrincipalId === bot.principal_id || selectedBotPrincipalId === bot.bot_id}
                         onCancelRun={onCancelRun}
                         onRefreshState={onRefreshRuntimeState}
                       />

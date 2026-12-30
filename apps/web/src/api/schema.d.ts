@@ -94,6 +94,109 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/session/login": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Sign in to an enrolled workspace. A temporary password requires a replacement before a session is issued. */
+        post: operations["sessionLogin"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/session/logout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** End this browser session. */
+        post: operations["sessionLogout"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/session/password": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Change your password and sign out on every device. */
+        post: operations["sessionChangePassword"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/accounts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List accounts in this workspace. Owner only. */
+        get: operations["accountsList"];
+        put?: never;
+        /** Create a member with a temporary password and no room access. Owner only. */
+        post: operations["accountCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/accounts/{principal_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Enable, disable or reset a member account. Any change ends all its sessions. Owner only. */
+        patch: operations["accountUpdate"];
+        trace?: never;
+    };
+    "/api/v1/invitations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List pending invitations addressed to the signed-in person. */
+        get: operations["invitationInbox"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/session": {
         parameters: {
             query?: never;
@@ -106,6 +209,28 @@ export interface paths {
          * @description Protected. Requires a valid `tq_session` cookie and allowed host and origin.
          */
         get: operations["sessionCurrent"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/room-list/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Notify the workspace owner of newly created rooms.
+         * @description A coalescing, owner-only signal separate from durable per-room events.
+         *     On connect, reconnect and every room.created signal, reload roomsList.
+         *     The empty payload carries no room or account data. No replay cursor.
+         */
+        get: operations["roomListEvents"];
         put?: never;
         post?: never;
         delete?: never;
@@ -441,9 +566,12 @@ export interface paths {
         options?: never;
         head?: never;
         /**
-         * Update a room member's role or history visibility boundary.
+         * Update a room role, history boundary or bot availability.
          * @description Owner-only update of a participant's room role (bots may only be
-         *     `member` or `viewer`, never `owner`) or `history_visible_from_seq`.
+         *     `member` or `viewer`, never `owner`), `history_visible_from_seq` or
+         *     `bot_paused`. Send a pause or resume by itself. It leaves membership,
+         *     grants, history and other rooms intact. The desk chief, room coordinator
+         *     and last active responder cannot be paused.
          *     Guarded by `expected_roster_revision`.
          */
         patch: operations["roomMemberUpdate"];
@@ -1556,6 +1684,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/market/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read a private daily price chart for an explicitly requested stock or ETF.
+         * @description Live workspace owner only. Sends the ticker and period to Yahoo Finance on
+         *     demand. No room content, portfolio, account data or bot tools are involved.
+         *     Does not publish a message, persist evidence or enable a provider binding.
+         *     Data may be delayed or incomplete. This preview is for personal research.
+         */
+        post: operations["marketHistory"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/live/providers/status": {
         parameters: {
             query?: never;
@@ -1889,6 +2040,57 @@ export interface components {
             /** @description True when synthetic state is strictly isolated from live-mode storage and feeds. */
             synthetic_isolated?: boolean;
         };
+        LoginRequest: {
+            username: string;
+            password: string;
+            new_password?: string;
+        };
+        ChangePasswordRequest: {
+            password: string;
+            new_password: string;
+        };
+        AccountCreateRequest: {
+            username: string;
+            display_name: string;
+            password: string;
+        };
+        AccountUpdateRequest: {
+            expected_revision: number;
+            enabled?: boolean;
+            password?: string;
+        } & (unknown | unknown);
+        Account: {
+            principal_id: components["schemas"]["Identifier"];
+            username: string;
+            display_name: string;
+            /** @enum {string} */
+            role: "owner" | "member";
+            enabled: boolean;
+            must_change: boolean;
+            revision: number;
+        };
+        AccountList: {
+            accounts: components["schemas"]["Account"][];
+        };
+        LoginResult: components["schemas"]["Session"] | {
+            /** @constant */
+            change_required: true;
+        };
+        SignedOut: {
+            /** @constant */
+            signed_out: true;
+        };
+        InvitationInbox: {
+            invitations: {
+                invitation_id: components["schemas"]["Identifier"];
+                room_id: components["schemas"]["Identifier"];
+                room_title: string;
+                /** @enum {string} */
+                room_role: "member" | "viewer";
+                history_boundary_summary: string;
+                expires_at: components["schemas"]["Timestamp"];
+            }[];
+        };
         BootstrapRequest: {
             /** @description One-time bootstrap secret presented by tq start; consumed on exchange. */
             secret: string;
@@ -1980,6 +2182,8 @@ export interface components {
             unread_counts?: components["schemas"]["UnreadCounts"];
             execution_limits?: components["schemas"]["RoomExecutionLimits"];
         };
+        /** @description The room list must be fetched again using the current session. */
+        RoomListInvalidation: Record<string, never>;
         RoomList: {
             rooms: components["schemas"]["RoomSummary"][];
         };
@@ -2880,11 +3084,13 @@ export interface components {
             members: components["schemas"]["RoomMember"][];
         };
         RoomMemberUpdateRequest: {
+            /** @description Pause new replies, handoffs and scheduled checks for this bot in this room. Finish active turns first. */
+            bot_paused?: boolean;
             room_role?: components["schemas"]["RoomMembershipRole"];
             history_visible_from_seq?: number;
             expected_roster_revision: number;
             idempotency_key?: components["schemas"]["IdempotencyKey"];
-        } & (unknown | unknown);
+        } & ((unknown | unknown | unknown) & unknown);
         RoomMemberRemovalResult: {
             room_id: components["schemas"]["Identifier"];
             principal_id: components["schemas"]["Identifier"];
@@ -4416,6 +4622,50 @@ export interface components {
          * @example sec_edgar
          */
         LiveProviderId: string;
+        /** @enum {string} */
+        MarketPeriod: "1mo" | "3mo" | "6mo" | "1y";
+        MarketSymbol: string;
+        MarketHistoryRequest: {
+            symbol: components["schemas"]["MarketSymbol"];
+            range: components["schemas"]["MarketPeriod"];
+        };
+        /** @description Price at provider display precision. No client-side rounding. */
+        MarketPrice: string;
+        /** @description Normalized vertical position from top to bottom, or volume height from the baseline. */
+        MarketCoordinate: number;
+        MarketBar: {
+            /** @description Index in the source series. Do not connect lines across missing slots. */
+            slot: number;
+            /** Format: date */
+            date: string;
+            open: components["schemas"]["MarketPrice"];
+            high: components["schemas"]["MarketPrice"];
+            low: components["schemas"]["MarketPrice"];
+            close: components["schemas"]["MarketPrice"];
+            volume: string;
+            /**
+             * @description Daily close compared with open, at display precision.
+             * @enum {string}
+             */
+            direction: "up" | "down" | "flat";
+            open_y: components["schemas"]["MarketCoordinate"];
+            high_y: components["schemas"]["MarketCoordinate"];
+            low_y: components["schemas"]["MarketCoordinate"];
+            close_y: components["schemas"]["MarketCoordinate"];
+            volume_height: components["schemas"]["MarketCoordinate"];
+        };
+        MarketHistory: {
+            symbol: components["schemas"]["MarketSymbol"];
+            range: components["schemas"]["MarketPeriod"];
+            currency: string;
+            /** @constant */
+            source: "Yahoo Finance";
+            fetched_at: components["schemas"]["Timestamp"];
+            note: string;
+            /** @description Top, middle and bottom price labels. */
+            scale: components["schemas"]["MarketPrice"][];
+            bars: components["schemas"]["MarketBar"][];
+        };
         /**
          * @description Category of read-only live financial data adapter or local Anvil inference provider.
          * @enum {string}
@@ -4936,6 +5186,222 @@ export interface operations {
             503: components["responses"]["Unavailable"];
         };
     };
+    sessionLogin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LoginRequest"];
+            };
+        };
+        responses: {
+            /** @description Sign in to an enrolled workspace. A temporary password requires a replacement before a session is issued. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    /** @description Sets the HttpOnly, SameSite=Strict session cookie with Path=/api/v1 only on completed sign-in. */
+                    "Set-Cookie"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoginResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    sessionLogout: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description End this browser session. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    /** @description Immediately expires the HttpOnly, SameSite=Strict session cookie with Path=/api/v1 for this browser. */
+                    "Set-Cookie"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignedOut"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    sessionChangePassword: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChangePasswordRequest"];
+            };
+        };
+        responses: {
+            /** @description Change your password and sign out on every device. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    /** @description Immediately expires the HttpOnly, SameSite=Strict session cookie with Path=/api/v1 for this browser. */
+                    "Set-Cookie"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignedOut"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    accountsList: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List accounts in this workspace. Owner only. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountList"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    accountCreate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccountCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Create a member with a temporary password and no room access. Owner only. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Account"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    accountUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                principal_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccountUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Enable, disable or reset a member account. Any change ends all its sessions. Owner only. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Account"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description The account changed since it was displayed. */
+            409: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["StaleRevisionConflictProblem"];
+                };
+            };
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    invitationInbox: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List pending invitations addressed to the signed-in person. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvitationInbox"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
     sessionCurrent: {
         parameters: {
             query?: never;
@@ -4955,6 +5421,37 @@ export interface operations {
                     "application/json": components["schemas"]["Session"];
                 };
             };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomListEvents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Room list notifications as defined in contracts/events.yaml. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    "Content-Type"?: "text/event-stream";
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example event: room.created
+                     *     data: {}
+                     */
+                    "text/event-stream": string;
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             500: components["responses"]["InternalError"];
@@ -7627,6 +8124,36 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    marketHistory: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MarketHistoryRequest"];
+            };
+        };
+        responses: {
+            /** @description Daily price bars and server-computed drawing coordinates. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarketHistory"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["Unavailable"];
         };

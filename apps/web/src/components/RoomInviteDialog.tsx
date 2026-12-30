@@ -62,9 +62,17 @@ export interface InvitableBotCandidate {
   readonly disclosure: InviteBotDisclosure;
 }
 
+interface InvitablePerson {
+  principal_id: string;
+  display_name: string;
+  username: string;
+}
+
 export interface RoomInviteDialogProps {
   readonly open: boolean;
   readonly mode: "create" | "accept";
+  readonly people?: readonly InvitablePerson[];
+  readonly nativeAccounts?: boolean;
   readonly roomTitle?: string;
   readonly includedContextSummary?: string;
   readonly currentWatermarkSeq?: number;
@@ -84,6 +92,8 @@ export interface RoomInviteDialogProps {
 export interface RoomInviteDialogViewProps {
   readonly open: boolean;
   readonly mode: "create" | "accept";
+  readonly people?: readonly InvitablePerson[];
+  readonly nativeAccounts?: boolean;
   readonly titleId: string;
   readonly roomTitle: string;
   readonly includedContextSummary: string;
@@ -227,6 +237,8 @@ function BotDisclosureSection({ disclosure }: BotDisclosureSectionProps) {
 export function RoomInviteDialogView({
   open,
   mode,
+  people,
+  nativeAccounts,
   titleId,
   roomTitle,
   includedContextSummary,
@@ -313,7 +325,7 @@ export function RoomInviteDialogView({
                       Assigned role
                     </dt>
                     <dd style={{ margin: 0 }} data-testid="invite-accept-role">
-                      {preview.invitation.room_role}
+                      {nativeAccounts ? preview.invitation.room_role === "viewer" ? "Read only" : "Member" : preview.invitation.room_role}
                     </dd>
                   </div>
                   <div>
@@ -329,23 +341,28 @@ export function RoomInviteDialogView({
                               ? ` through seq ${preview.invitation.history_boundary.visible_through_seq}`
                               : ""
                           }`}
-                      {" — "}
-                      {preview.invitation.history_boundary.summary}
+                      {!nativeAccounts && <>{" — "}{preview.invitation.history_boundary.summary}</>}
                     </dd>
                   </div>
-                  <div>
+                  {!nativeAccounts && <div>
                     <dt className="nw-micro" style={{ color: "var(--nw-dim)" }}>
                       Included context
                     </dt>
                     <dd style={{ margin: 0 }} data-testid="invite-accept-context">
                       {preview.invitation.included_context_summary}
                     </dd>
-                  </div>
+                  </div>}
                 </dl>
-                <p className="nw-micro" style={{ margin: "8px 0 0 0", color: "var(--nw-copy)" }}>
+                {nativeAccounts ? <>
+                  <p>Joining gives you access to this room only. Personal data and private results stay private.</p>
+                  <details>
+                    <summary>Invitation details</summary>
+                    <p data-testid="invite-accept-context">{preview.invitation.included_context_summary}</p>
+                  </details>
+                </> : <p className="nw-micro" style={{ margin: "8px 0 0 0", color: "var(--nw-copy)" }}>
                   Joining grants neither personal resource access nor permission to publish private
                   results.
-                </p>
+                </p>}
               </div>
 
               {preview.invitation.bot_disclosure ? (
@@ -373,8 +390,9 @@ export function RoomInviteDialogView({
                     data-testid="confirm-accept-invite-checkbox"
                   />
                   <span>
-                    I confirm my assigned role ({preview.invitation.room_role}) and history
-                    boundary before joining.
+                    {nativeAccounts ? "I accept this access level and message history." : <>
+                      I confirm my assigned role ({preview.invitation.room_role}) and history boundary before joining.
+                    </>}
                   </span>
                 </label>
               )}
@@ -401,7 +419,7 @@ export function RoomInviteDialogView({
             onSubmit={onCreateSubmit}
             style={{ display: "flex", flexDirection: "column", gap: "var(--nw-space-md)" }}
           >
-            <div style={FIELD_STYLE}>
+            {!people && <div style={FIELD_STYLE}>
               <label htmlFor="nw-invite-kind" className="nw-micro">
                 Participant type
               </label>
@@ -421,9 +439,23 @@ export function RoomInviteDialogView({
                     : "Bot participant"}
                 </option>
               </select>
-            </div>
+            </div>}
 
-            {inviteeKind === "bot" && botCandidates.length > 0 ? (
+            {people ? (
+              <div style={FIELD_STYLE}>
+                <label htmlFor="nw-invite-person" className="nw-micro">Person</label>
+                <select id="nw-invite-person" className="tq-room-input" required
+                  ref={onInitialFocusElement} value={inviteePrincipalId}
+                  onChange={(event) => onInviteePrincipalIdChange(event.target.value)}>
+                  <option value="">Choose a member</option>
+                  {people.map((person) => (
+                    <option key={person.principal_id} value={person.principal_id}>
+                      {person.display_name} (@{person.username})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : inviteeKind === "bot" && botCandidates.length > 0 ? (
               <div style={FIELD_STYLE}>
                 <label htmlFor="nw-invite-bot-select" className="nw-micro">
                   Choose bot
@@ -473,8 +505,8 @@ export function RoomInviteDialogView({
                 }
                 className="tq-room-input"
               >
-                <option value="viewer">Viewer (read only)</option>
-                <option value="member">Member (participate within room policy)</option>
+                <option value="viewer">{people ? "Read only" : "Viewer (read only)"}</option>
+                <option value="member">{people ? "Member · read and post" : "Member (participate within room policy)"}</option>
               </select>
             </div>
 
@@ -492,7 +524,7 @@ export function RoomInviteDialogView({
                     onChange={() => onHistoryModeChange("future_only")}
                   />
                   <span>
-                    <strong>Future messages only</strong>. Earlier messages stay hidden. Current sequence {currentWatermarkSeq}.
+                    <strong>Future messages only</strong>. Earlier messages stay hidden.{!people && <> Current sequence {currentWatermarkSeq}.</>}
                   </span>
                 </label>
                 <label style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}>
@@ -533,7 +565,8 @@ export function RoomInviteDialogView({
                 What they’ll see
               </p>
               <p style={{ margin: "0 0 6px 0" }}>
-                Role: <strong>{roomRole}</strong> · Boundary:{" "}
+                {people ? <strong>{roomRole === "member" ? "Member" : "Read only"} · </strong> :
+                  <>Role: <strong>{roomRole}</strong> · Boundary:{" "}</>}
                 <strong>
                   {historyMode === "future_only"
                     ? "Future messages only"
@@ -590,6 +623,8 @@ export function RoomInviteDialogView({
 export function RoomInviteDialog({
   open,
   mode,
+  people,
+  nativeAccounts,
   roomTitle = "Room",
   includedContextSummary = "Active room roster, future authorized dispatches, and permitted evidence citations within the history boundary.",
   currentWatermarkSeq = 0,
@@ -820,6 +855,8 @@ export function RoomInviteDialog({
     <RoomInviteDialogView
       open={open}
       mode={mode}
+      people={people}
+      nativeAccounts={nativeAccounts}
       titleId={titleId}
       roomTitle={roomTitle}
       includedContextSummary={includedContextSummary}

@@ -3068,13 +3068,13 @@ fn authenticate_resolved_caller(
 }
 
 fn session_to_caller_identity(session: &Session) -> Option<CallerIdentity> {
-    let principal_id = PrincipalId::parse(session.principal.principal_id).ok()?;
+    let principal_id = PrincipalId::parse(session.principal.principal_id.as_str()).ok()?;
     match session.principal.kind {
         "human" => {
             let principal = Principal::new(
                 principal_id,
                 PrincipalKind::Human,
-                session.principal.display_name,
+                session.principal.display_name.as_str(),
             )
             .ok()?;
             let role = match session.principal.role {
@@ -3089,7 +3089,7 @@ fn session_to_caller_identity(session: &Session) -> Option<CallerIdentity> {
             let bot_principal = Principal::new(
                 principal_id,
                 PrincipalKind::Bot,
-                session.principal.display_name,
+                session.principal.display_name.as_str(),
             )
             .ok()?;
             let owner_id_str = session.principal.owner_principal_id?;
@@ -3102,7 +3102,7 @@ fn session_to_caller_identity(session: &Session) -> Option<CallerIdentity> {
                 "reader" => PrincipalRole::Reader,
                 _ => return None,
             };
-            let bot_id = BotId::parse(session.principal.principal_id).ok()?;
+            let bot_id = BotId::parse(session.principal.principal_id.as_str()).ok()?;
             let room_id = RoomId::parse("room_bot_session").ok()?;
             let run_id = BotRunId::parse("run_bot_session").ok()?;
             let attr = BotActionAttribution::new(

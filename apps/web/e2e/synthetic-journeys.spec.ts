@@ -66,6 +66,15 @@ test.describe("TerminalQ real synthetic backend journeys", () => {
       await expect(page.getByTestId("masthead-privacy-button")).toBeVisible();
       await expect(page.getByText("No saved room is selected.")).toHaveCount(0);
 
+      // A launcher owner receives room discoveries from another client, too.
+      const created = await context.request.post(`${backend.origin}/api/v1/rooms`, {
+        headers: { Origin: backend.origin },
+        data: { title: "Research in another window", profile: "general", room_kind: "persistent", idempotency_key: crypto.randomUUID() },
+      });
+      expect(created.status()).toBe(201);
+      await expect(page.getByRole("button", { name: /Research in another window/ })).toBeVisible();
+      await expect(activeRoomCard).toHaveAttribute("aria-current", "page");
+
       // 4. Seed the scripted Night Wire room and persist last-selected room preference in SQLite.
       await seedNightWireRoomAndSelect(context, backend.origin, "e2e-night-wire-starter-1");
 
@@ -82,8 +91,7 @@ test.describe("TerminalQ real synthetic backend journeys", () => {
       };
       page.on("response", onResponse);
 
-      await page.reload({ waitUntil: "networkidle" });
-      page.off("response", onResponse);
+      await page.reload({ waitUntil: "load" });
 
       // 5. Happy journey: Night Wire room reopens automatically with full server-provided state.
       await expect(main).toHaveAttribute("data-room-state", "ready");
@@ -109,6 +117,9 @@ test.describe("TerminalQ real synthetic backend journeys", () => {
       await expect(page.locator(".nw-dissent-line").first()).toBeVisible();
       await expect(page.locator(".nw-evidence-item").first()).toBeVisible();
 
+      // Room-list events keep a fetch open. Wait for the actual fonts and room.
+      await page.evaluate(async () => { await document.fonts.ready; });
+      page.off("response", onResponse);
       // Verify CSS and self-hosted .woff2 fonts loaded cleanly with zero degraded asset fallback.
       expect(stylesheetStatuses).toContain(200);
       expect(fontResponses.length).toBeGreaterThan(0);
@@ -232,7 +243,7 @@ test.describe("TerminalQ real synthetic backend journeys", () => {
       // 8. Degraded journey: block self-hosted .woff2 fonts at the browser network layer while
       // keeping all real backend API and shell responses intact.
       await cdp.send("Network.setBlockedURLs", { urls: ["*/*.woff2"] });
-      await page.reload({ waitUntil: "networkidle" });
+      await page.reload({ waitUntil: "load" });
       await expect(main).toHaveAttribute("data-room-state", "ready");
       const assetNotice = page.locator('[data-asset-status="degraded"]');
       await expect(assetNotice).toBeVisible();
@@ -254,7 +265,7 @@ test.describe("TerminalQ real synthetic backend journeys", () => {
       await expect(main.locator('[data-state="interrupted"] [role="status"]')).toHaveText("The saved room could not be restored.");
 
       await cdp.send("Network.setBlockedURLs", { urls: [] });
-      await page.reload({ waitUntil: "networkidle" });
+      await page.reload({ waitUntil: "load" });
       await expect(main).toHaveAttribute("data-room-state", "ready");
       await expect(main).toHaveAttribute("data-room-id", SEED_ROOM_ID);
       await expect(dispatchCards).toHaveCount(totalDispatches);

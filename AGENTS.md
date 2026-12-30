@@ -11,8 +11,8 @@ TerminalQ Standalone is a fresh, local-first application where **multiple bots
 join rooms and work together in chat**, carrying tools, memory, services, and
 attributable evidence. Night Wire is the first application profile.
 
-All 10 PRDs (`prds/terminalq-01-foundation.md` through
-`prds/terminalq-10-chat-room-ui-v2.md`) are implemented and verified.
+PRDs 01–10 cover the original application. See
+`prds/terminalq-11-native-accounts.md` for opt-in identity and sharing.
 
 This repository imports **no implementation** from the former TerminalQ plugin
 repository. The former repository is design provenance only; code, contracts,
@@ -21,7 +21,7 @@ fixtures, migrations, tests, and configuration are authored here.
 ## Non-negotiables
 
 - **Synthetic mode is the default.** `tq setup` / `tq start` / `tq diagnose`
-  default to synthetic mode. Synthetic mode uses no credentials, makes no
+  default to synthetic mode. Synthetic mode uses no provider credentials, makes no
   external network requests, and reproduces identical durable snapshots and
   ordered events for identical scripted inputs from the same initial state.
 - **Server owns derived truth.** The browser renders server-provided counts,
@@ -32,9 +32,11 @@ fixtures, migrations, tests, and configuration are authored here.
   or credentials in code, browser assets, URLs, logs, transcripts, diagnostics,
   fixtures, or documentation requirements. Browser auth is an HttpOnly,
   SameSite=Strict `tq_session` cookie (with `; Secure` for HTTPS remote origins)
-  exchanged from a one-time bootstrap token delivered through a launcher-bound
-  channel; cookie path is exactly `/api/v1`. Verification checks presence only;
-  never print credential values.
+  scoped to exactly `/api/v1`. Use the one-time launcher handoff by default.
+  In a workspace enrolled with `tq setup --accounts`, only native sign-in
+  issues sessions. Keep the directory outside the room database and never
+  fall back to launcher access on a directory error. Check credential presence
+  only and never print values.
 - **Truthful evidence.** Never claim a live capability or completed check from a
   skipped, missing, partial, or stale run. Live verification is explicit,
   capability/destination/data-scope/cost-bound, default-deny, and documented in
@@ -59,7 +61,7 @@ fixtures, migrations, tests, and configuration are authored here.
 ## Repository map
 
 ```
-prds/                         Completed PRDs (01–10) with decision logs
+prds/                         PRDs (01–11) with decision logs
 contracts/                    Authoritative OpenAPI/SSE contract, examples, validator, frozen v1 baseline
 docs/astra-review/            Pre-PRD architecture and UX design reviews (provenance)
 docs/live-verification.md     Live-smoke default-deny policy and release gate contract
@@ -82,7 +84,7 @@ apps/web/                     React 19 + TypeScript + Vite browser app, typed AP
 
 Local `tq` commands (run from repo root):
 ```bash
-cargo run --locked -p terminalq-cli --bin tq -- setup [--home PATH] [--mode synthetic|live]
+cargo run --locked -p terminalq-cli --bin tq -- setup [--home PATH] [--mode synthetic|live] [--accounts]
 cargo run --locked -p terminalq-cli --bin tq -- start [--home PATH] [--mode synthetic|live] [--port N] [--allowed-origin URL]
 cargo run --locked -p terminalq-cli --bin tq -- diagnose [--home PATH] [--mode synthetic|live]
 ```

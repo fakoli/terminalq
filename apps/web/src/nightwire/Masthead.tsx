@@ -1,3 +1,4 @@
+import { AccountButton } from "../accounts/AccountButton";
 import type { ReactNode } from "react";
 import { CloseIcon, MenuIcon, PanelRightIcon, ShieldIcon, TerminalMark } from "../components/Icons";
 import type { MastheadPrivacyTriggerProps } from "../AppPrivacyController";
@@ -77,6 +78,7 @@ export function Masthead({
             </span>
           </button>
         ) : null}
+        <AccountButton />
       </div>
     </header>
   );

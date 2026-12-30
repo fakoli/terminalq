@@ -1,5 +1,7 @@
 import { ChevronIcon, EvidenceIcon, ReplyIcon } from "./Icons";
-import { Fragment, useEffect, useRef, useState } from "react";
+import { messageProse } from "../nightwire/mentions";
+import { MessageBody } from "./MessageBody";
+import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, KeyboardEventHandler } from "react";
 
 import { BotAvatar, type BotCharacterId } from "./BotAvatar";
@@ -121,7 +123,6 @@ interface ThreadGroup {
 }
 
 const DESK_MENTION_RE = /\B@desk\b/i;
-const MENTION_SPLIT_RE = /(@[A-Za-z0-9_-]+)/g;
 
 const LIST_CONTAINER_STYLE: CSSProperties = {
   display: "flex",
@@ -298,7 +299,7 @@ function isDeskPrompt(contribution: ThreadContribution | undefined): boolean {
   if (!contribution || !isHumanMessageRow(contribution)) {
     return false;
   }
-  return DESK_MENTION_RE.test(contribution.body);
+  return DESK_MENTION_RE.test(messageProse(contribution.body));
 }
 
 function truncateExcerpt(text: string, maxLength = 96): string {
@@ -336,23 +337,6 @@ function formatReceiptCost(receipt: InspectorToolReceipt): string {
   const currency = receipt.cost.currency.trim();
   const numeric = `${sign}${whole}.${frac}`;
   return currency.length > 0 ? `${numeric} ${currency}` : numeric;
-}
-
-function renderFormattedText(text: string) {
-  const parts = text.split(MENTION_SPLIT_RE);
-  if (parts.length <= 1) {
-    return text;
-  }
-  return parts.map((part, index) => {
-    if (!part.startsWith("@")) {
-      return <Fragment key={index}>{part}</Fragment>;
-    }
-    return (
-      <span key={index} data-mention-token={part}>
-        {part}
-      </span>
-    );
-  });
 }
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -436,7 +420,6 @@ export function MessageThreadListView({
     turnById,
     turnsByTriggerId,
     tuckedByTurnId,
-    tuckedContributionIds,
     mainContributions,
   } = partitionCollapsedThreadContributions(contributions, turns, historyVisibleFromSeq);
 
@@ -447,10 +430,12 @@ export function MessageThreadListView({
   // Level 1 = direct non-tucked replies sharing root/trigger in strict filing order.
   const roots: ThreadContribution[] = [];
   const repliesByRoot = new Map<string, ThreadContribution[]>();
+  const displayedRoot = new Map<string, string>();
 
   for (const item of mainContributions) {
     const linkedTurn = item.turn_id ? turnById.get(item.turn_id) : undefined;
     if (isSynthesisOrBriefItem(item, linkedTurn)) {
+      displayedRoot.set(item.contribution_id, item.contribution_id);
       roots.push(item);
       continue;
     }
@@ -463,16 +448,15 @@ export function MessageThreadListView({
       item.parent_contribution_id ??
       null;
 
-    const isReplyUnderVisibleRoot =
-      candidateRootId !== null &&
-      candidateRootId !== item.contribution_id &&
-      visibleById.has(candidateRootId) &&
-      !tuckedContributionIds.has(candidateRootId);
-
-    if (isReplyUnderVisibleRoot) {
-      const list = repliesByRoot.get(candidateRootId) ?? [];
+    // Replies can target a reply or a brief. Only attach to a rendered group,
+    // even when a history boundary hides the original root.
+    const rootId = (item.parent_contribution_id && displayedRoot.get(item.parent_contribution_id)) ||
+      (candidateRootId && displayedRoot.get(candidateRootId));
+    displayedRoot.set(item.contribution_id, rootId || item.contribution_id);
+    if (rootId) {
+      const list = repliesByRoot.get(rootId) ?? [];
       list.push(item);
-      repliesByRoot.set(candidateRootId, list);
+      repliesByRoot.set(rootId, list);
     } else {
       roots.push(item);
     }
@@ -593,7 +577,8 @@ export function MessageThreadListView({
 
     const parentAuthor = visibleParent.author.display_name;
     const excerpt = truncateExcerpt(
-      summary?.excerpt ?? (visibleParent.title || visibleParent.body),
+      summary?.excerpt ?? (isGenericAutoTitle(visibleParent.title, parentAuthor)
+        ? visibleParent.body : visibleParent.title || visibleParent.body),
     );
 
     return (
@@ -1075,25 +1060,13 @@ export function MessageThreadListView({
                   type="button"
                   className="tq-icon-btn tq-chat-reply-btn"
                   aria-label={`Reply to ${item.author.display_name}`}
-                  title="Reply"
                   onClick={() => onReply(item)}
                 >
-                  <ReplyIcon />
+                  <ReplyIcon /><span aria-hidden="true">Reply</span>
                 </button>
               ) : null}
             </div>
-            <p
-              style={{
-                margin: 0,
-                fontSize: "var(--nw-size-body)",
-                lineHeight: 1.5,
-                color: "var(--nw-copy)",
-                whiteSpace: "pre-wrap",
-                overflowWrap: "anywhere",
-              }}
-            >
-              {renderFormattedText(item.body)}
-            </p>
+            <MessageBody body={item.body} />
           </div>
         </article>
       );
@@ -1234,10 +1207,9 @@ export function MessageThreadListView({
                 type="button"
                 className="tq-icon-btn tq-chat-reply-btn"
                   aria-label={`Reply to ${item.author.display_name}`}
-                  title="Reply"
                   onClick={() => onReply(item)}
                 >
-                  <ReplyIcon />
+                  <ReplyIcon /><span aria-hidden="true">Reply</span>
                 </button>
             ) : null}
           </div>
@@ -1268,19 +1240,7 @@ export function MessageThreadListView({
             </p>
           ) : null}
 
-          <p
-            style={{
-              margin: 0,
-              fontFamily: "var(--nw-font-ui)",
-              fontSize: "var(--nw-size-body)",
-              lineHeight: 1.5,
-              color: "var(--nw-copy)",
-              whiteSpace: "pre-wrap",
-              overflowWrap: "anywhere",
-            }}
-          >
-            {renderFormattedText(item.body)}
-          </p>
+          <MessageBody body={item.body} />
 
           {renderInlineApprovalsAndDisclosures(item)}
           {renderInlineReceipts(item)}
@@ -1442,9 +1402,11 @@ export function MessageThreadListView({
       Boolean(entry.dissent || entry.stance === "challenges"),
     ).length;
 
-    const isExpanded = Object.hasOwn(turnExpansionOverrides, turn.turn_id)
-      ? Boolean(turnExpansionOverrides[turn.turn_id])
-      : turn.thread_summary?.default_collapsed === false;
+    // A participant's history should reveal their own replies without changing
+    // the room's default or the user's expansion choices in the full feed.
+    const key = expansionKey(turn.turn_id, filterPrincipalIds);
+    const isExpanded = turnExpansionOverrides[key] ??
+      (visibleTuckedItems.length > 0 && displayFilterActive || turn.thread_summary?.default_collapsed === false);
 
     const threadContent =
       timeline.length > 0 ? (
@@ -1499,23 +1461,14 @@ export function MessageThreadListView({
   return (
     <section aria-label="Room message threads" style={LIST_CONTAINER_STYLE}>
       {filterSet.size > 0 ? (
-        <div
-          role="status"
-          style={{
-            fontFamily: "var(--nw-font-ui)",
-            fontSize: "var(--nw-size-label)",
-            color: "var(--nw-accent)",
-            border: "1px solid var(--nw-hairline-accent)",
-            padding: "4px 8px",
-          }}
-        >
+        <div role="status" className="nw-sr-only">
           Filtered messages · Recipients stay the same
         </div>
       ) : null}
 
       {filteredGroups.length === 0 ? (
         <p style={{ margin: 0, color: "var(--nw-dim)", fontSize: "var(--nw-size-note)" }}>
-          No visible messages in this room yet.
+          {filterSet.size > 0 ? "No messages involving this participant yet." : "No visible messages in this room yet."}
         </p>
       ) : (
         filteredGroups.map(({ group, visibleReplies }) => {
@@ -1567,6 +1520,10 @@ export function MessageThreadListView({
   );
 }
 
+function expansionKey(turnId: string, filter: readonly string[] = []) {
+  return [turnId, ...filter].join(":");
+}
+
 export function MessageThreadList(props: MessageThreadListProps) {
   const itemRefs = useRef<Map<string, HTMLElement>>(new Map());
   const handledFocusRequestIdRef = useRef<number>(0);
@@ -1582,7 +1539,7 @@ export function MessageThreadList(props: MessageThreadListProps) {
   const handleToggleTurnExpand = (turnId: string, currentlyExpanded: boolean) => {
     setTurnExpansionOverrides((prev) => ({
       ...prev,
-      [turnId]: !currentlyExpanded,
+      [expansionKey(turnId, props.filterPrincipalIds)]: !currentlyExpanded,
     }));
   };
 
@@ -1626,8 +1583,9 @@ export function MessageThreadList(props: MessageThreadListProps) {
     const owningTurnId = tuckedTurnIdByContributionId.get(contributionId);
     if (owningTurnId) {
       pendingFocusContributionIdRef.current = contributionId;
+      const key = expansionKey(owningTurnId, props.filterPrincipalIds);
       setTurnExpansionOverrides((prev) =>
-        prev[owningTurnId] === true ? prev : { ...prev, [owningTurnId]: true },
+        prev[key] === true ? prev : { ...prev, [key]: true },
       );
     }
   };

@@ -3049,11 +3049,11 @@ pub(crate) fn authenticate_runtime_caller(
     let spoofed = extract_client_supplied_principals(headers);
     if spoofed
         .iter()
-        .any(|claimed| claimed.trim() != session.principal.principal_id)
+        .any(|claimed| claimed.trim() != session.principal.principal_id.as_str())
     {
         return Err(forbidden_response(ForbiddenCode::Forbidden, instance));
     }
-    let Ok(principal_id) = PrincipalId::parse(session.principal.principal_id) else {
+    let Ok(principal_id) = PrincipalId::parse(session.principal.principal_id.as_str()) else {
         let mut response = routes::unauthorized(instance);
         apply_no_store_headers(&mut response);
         return Err(response);

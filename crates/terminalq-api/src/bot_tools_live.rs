@@ -1,4 +1,4 @@
-//! Live read-only bot tools (`web_search`, `web_fetch`, `market_quotes`,
+//! Live read-only bot tools (`web_search`, `web_fetch`, `market_quotes`, `market_history`,
 //! `fred_macro`, `sec_edgar`, `deterministic_calculate`, plus equipped MCPs)
 //! and bounded local LLM tool-call planning for `Mode::Live`.
 //!
@@ -27,6 +27,7 @@ use crate::mcp_bridge::{McpServerConfig, call_mcp_tool, discover_mcp_tools};
 pub const LIVE_TOOL_WEB_SEARCH: &str = "web_search";
 pub const LIVE_TOOL_WEB_FETCH: &str = "web_fetch";
 pub const LIVE_TOOL_MARKET_QUOTES: &str = "market_quotes";
+pub const LIVE_TOOL_MARKET_HISTORY: &str = "market_history";
 pub const LIVE_TOOL_FRED_MACRO: &str = "fred_macro";
 pub const LIVE_TOOL_SEC_EDGAR: &str = "sec_edgar";
 pub const LIVE_TOOL_CALC: &str = "deterministic_calculate";
@@ -159,6 +160,11 @@ pub async fn plan_live_tool_calls(
             r#"- market_quotes: Fetch live stock/ETF/index price quote from Yahoo Finance. Args: {"symbol": "AAPL"}"#.to_owned(),
         );
     }
+    if has_internet && enabled_tools.contains(LIVE_TOOL_MARKET_HISTORY) {
+        descriptors.push(
+            r#"- market_history: Use for stock or ETF trends, historical prices and performance over time. Fetch dated daily closes and price changes from Yahoo Finance. Use range 1mo, 3mo, 6mo or 1y. For a trend with no period specified use 3mo. Args: {"symbol":"AAPL","range":"3mo"}"#.to_owned(),
+        );
+    }
     if has_internet && enabled_tools.contains(LIVE_TOOL_FRED_MACRO) {
         descriptors.push(
             r#"- fred_macro: Fetch latest macro economic observations from Federal Reserve FRED (e.g. DGS10, DGS2, FEDFUNDS, CPIAUCSL, UNRATE, T10Y2Y, VIXCLS). Args: {"series_id": "DGS10"}"#.to_owned(),
@@ -256,11 +262,8 @@ pub async fn plan_live_tool_calls(
         }
     });
 
-    let endpoint = format!(
-        "{}/v1/chat/completions",
-        local_endpoint_url.trim_end_matches('/')
-    );
     let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(18))
@@ -269,7 +272,10 @@ pub async fn plan_live_tool_calls(
         return Vec::new();
     };
 
-    let Ok(resp) = client.post(&endpoint).json(&body).send().await else {
+    let Ok(request) = crate::router_access::chat_request(&client, local_endpoint_url) else {
+        return Vec::new();
+    };
+    let Ok(resp) = request.json(&body).send().await else {
         return Vec::new();
     };
     if !resp.status().is_success() {
@@ -399,6 +405,28 @@ pub async fn execute_live_tool(
         LIVE_TOOL_WEB_FETCH => execute_web_fetch(&call.arguments, egress_policy, started).await,
         LIVE_TOOL_MARKET_QUOTES => {
             execute_market_quotes(&call.arguments, egress_policy, started).await
+        }
+        LIVE_TOOL_MARKET_HISTORY => {
+            match crate::market_history::bot_price_history(&call.arguments, egress_policy).await {
+                Ok((source_locator, content)) => LiveToolExecutionOutcome {
+                    tool_id: tool.to_owned(),
+                    ok: true,
+                    status_code: "ok".to_owned(),
+                    source_name: "Yahoo Finance".to_owned(),
+                    source_locator,
+                    summary: content.lines().next().unwrap_or_default().to_owned(),
+                    content,
+                    elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                },
+                Err(denial) => failed_outcome(
+                    tool,
+                    denial.code,
+                    "Yahoo Finance",
+                    "https://query1.finance.yahoo.com",
+                    denial.message,
+                    started,
+                ),
+            }
         }
         LIVE_TOOL_FRED_MACRO => execute_fred_macro(&call.arguments, egress_policy, started).await,
         LIVE_TOOL_SEC_EDGAR => execute_sec_edgar(&call.arguments, egress_policy, started).await,
@@ -720,6 +748,53 @@ async fn execute_web_fetch(
     }
 }
 
+/// A multi-session chart's chartPreviousClose predates the entire window.
+/// Only use an explicit previous close or the immediately preceding session
+/// when the current quote and the last bar share an exchange-local date.
+fn prior_session_close(result: &Value) -> Option<f64> {
+    let meta = result.get("meta")?;
+    if let Some(previous) = meta.get("previousClose").and_then(Value::as_f64) {
+        return Some(previous);
+    }
+    let offset = meta.get("gmtoffset")?.as_i64()?;
+    if !(-86400..=86400).contains(&offset) {
+        return None;
+    }
+    let session_day = |ts: &Value| {
+        ts.as_i64()?
+            .checked_add(offset)
+            .map(|t| t.div_euclid(86400))
+    };
+    let timestamps = result.get("timestamp")?.as_array()?;
+    let prices = result.pointer("/indicators/quote/0/close")?.as_array()?;
+    let previous = timestamps.len().checked_sub(2)?;
+    let day = session_day(meta.get("regularMarketTime")?)?;
+    if timestamps.len() != prices.len()
+        || session_day(timestamps.last()?)? != day
+        || session_day(&timestamps[previous])? >= day
+    {
+        return None;
+    }
+    prices[previous].as_f64()
+}
+
+pub(crate) fn market_chart_url(symbol: &str, range: &str) -> String {
+    format!("https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range={range}")
+}
+
+pub(crate) async fn fetch_market_chart(
+    url: &str,
+    policy: &BotEgressPolicy,
+) -> Result<(String, String), EgressDenial> {
+    hardened_https_get(
+        url,
+        policy,
+        "application/json",
+        Some("Mozilla/5.0 (compatible; TerminalQ-Quotes/0.1)"),
+    )
+    .await
+}
+
 async fn execute_market_quotes(
     args: &Value,
     policy: &BotEgressPolicy,
@@ -748,16 +823,8 @@ async fn execute_market_quotes(
         );
     }
 
-    let url =
-        format!("https://query1.finance.yahoo.com/v8/finance/chart/{raw_sym}?interval=1d&range=5d");
-    match hardened_https_get(
-        &url,
-        policy,
-        "application/json",
-        Some("Mozilla/5.0 (compatible; TerminalQ-Quotes/0.1)"),
-    )
-    .await
-    {
+    let url = market_chart_url(&raw_sym, "5d");
+    match fetch_market_chart(&url, policy).await {
         Ok((final_url, body)) => {
             let Ok(parsed) = serde_json::from_str::<Value>(&body) else {
                 return failed_outcome(
@@ -769,7 +836,8 @@ async fn execute_market_quotes(
                     started,
                 );
             };
-            let Some(meta) = parsed.pointer("/chart/result/0/meta") else {
+            let result = &parsed["chart"]["result"][0];
+            let Some(meta) = result.get("meta").filter(|v| v.is_object()) else {
                 return failed_outcome(
                     LIVE_TOOL_MARKET_QUOTES,
                     "symbol_not_found",
@@ -780,14 +848,17 @@ async fn execute_market_quotes(
                 );
             };
             let price = meta.get("regularMarketPrice").and_then(Value::as_f64);
-            let prev = meta
-                .get("chartPreviousClose")
-                .or_else(|| meta.get("previousClose"))
-                .and_then(Value::as_f64);
+            let prev = prior_session_close(result);
+            let observation = meta
+                .get("regularMarketTime")
+                .and_then(Value::as_i64)
+                .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+                .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                .unwrap_or_else(|| "unavailable".to_owned());
             let currency = meta
                 .get("currency")
                 .and_then(Value::as_str)
-                .unwrap_or("USD");
+                .unwrap_or("(currency unspecified)");
             let exchange = meta
                 .get("fullExchangeName")
                 .or_else(|| meta.get("exchangeName"))
@@ -815,6 +886,9 @@ async fn execute_market_quotes(
                 ),
             };
 
+            let content = format!(
+                "{content} Regular market observation time: {observation}. Data may be delayed."
+            );
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             LiveToolExecutionOutcome {
                 tool_id: LIVE_TOOL_MARKET_QUOTES.to_owned(),
@@ -1388,6 +1462,51 @@ fn floor_char_boundary(s: &str, idx: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn price_history_requires_a_separate_grant_internet_and_a_permitted_site() {
+        let mut call = PlannedLiveToolCall {
+            tool: LIVE_TOOL_MARKET_HISTORY.to_owned(),
+            arguments: json!({"symbol": "exmp", "range": "3mo"}),
+        };
+        let mut tools = BTreeSet::from([LIVE_TOOL_MARKET_QUOTES.to_owned()]);
+        let offline = BotEgressPolicy::local_only();
+        let restricted = BotEgressPolicy::allowlist(["example.org"]);
+        let result = execute_live_tool(&call, &tools, &offline, &[]).await;
+        assert_eq!(result.status_code, "tool_not_equipped");
+        tools.insert(call.tool.clone());
+        for (policy, reason) in [
+            (&offline, "internet_disabled"),
+            (&restricted, "domain_not_allowlisted"),
+        ] {
+            let result = execute_live_tool(&call, &tools, policy, &[]).await;
+            assert!(!result.ok);
+            assert_eq!(result.status_code, reason);
+        }
+        for args in [
+            json!({"symbol":"EXMP", "range":"5y"}),
+            json!({"symbol":"BAD TICKER", "range":"1mo"}),
+            json!({"symbol":"EXMP", "range":"1mo", "room":"desk"}),
+        ] {
+            call.arguments = args;
+            let result = execute_live_tool(&call, &tools, &offline, &[]).await;
+            assert_eq!(result.status_code, "invalid_chart_request");
+        }
+    }
+
+    #[test]
+    fn daily_change_uses_the_previous_trading_session_not_the_start_of_the_chart() {
+        let mut result = json!({
+            "meta": {"gmtoffset": -18000, "regularMarketTime": 428400, "chartPreviousClose": 28.0},
+            "timestamp": [105000, 364000],
+            "indicators": {"quote": [{"close": [36.5, null]}]}
+        });
+        assert_eq!(prior_session_close(&result), Some(36.5));
+        result["timestamp"][1] = json!(190000);
+        assert_eq!(prior_session_close(&result), None);
+        result["meta"]["previousClose"] = json!(32.5);
+        assert_eq!(prior_session_close(&result), Some(32.5));
+    }
 
     #[test]
     fn arithmetic_evaluator_handles_financial_expressions_safely() {

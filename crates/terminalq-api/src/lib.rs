@@ -7,6 +7,9 @@
 
 #![forbid(unsafe_code)]
 
+mod account_policy;
+mod account_routes;
+pub mod accounts;
 pub mod auth;
 pub mod bot_egress;
 pub mod bot_extensions_routes;
@@ -19,7 +22,9 @@ pub mod health;
 pub mod live_night_wire;
 pub mod live_portfolio;
 pub mod live_starter_seed;
+mod market_history;
 pub mod mcp_bridge;
+mod member_access;
 pub mod memory_routes;
 pub mod night_wire_mandate;
 pub mod policy_guard;
@@ -30,6 +35,7 @@ pub mod rooms_messages;
 pub mod rooms_search_pins;
 pub mod rooms_state;
 pub mod rooms_turns;
+pub mod router_access;
 pub mod routes;
 pub mod runtime_approval_routes;
 pub mod runtime_routes;

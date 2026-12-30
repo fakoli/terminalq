@@ -177,7 +177,7 @@ export async function openAuthenticatedQualificationPage(
   try {
     await context.addCookies(session.cookies);
     const page = await context.newPage();
-    await page.goto(`${session.origin}/`, { waitUntil: "networkidle" });
+    await page.goto(`${session.origin}/`, { waitUntil: "load" });
     const main = page.locator("main#night-wire-main");
     await expect(main).toHaveAttribute("data-room-state", "ready");
     await expect(main).toHaveAttribute("data-room-id", SEED_ROOM_ID);

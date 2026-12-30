@@ -74,7 +74,7 @@ def collect(archive):
     if manifest["dependencies"] != lock[""]["dependencies"]:
         raise SystemExit("Browser dependencies and lockfile disagree")
     browser = {path for path, package in lock.items() if path and not package.get("dev")}
-    if browser != {"node_modules/react", "node_modules/react-dom", "node_modules/scheduler"}:
+    if browser != {"node_modules/marked", "node_modules/react", "node_modules/react-dom", "node_modules/scheduler"}:
         raise SystemExit("Review browser notices for the changed runtime dependencies")
     index.extend(["", "Browser libraries and generated helpers"])
     for path in sorted(browser | {"node_modules/vite", "node_modules/rollup"}):

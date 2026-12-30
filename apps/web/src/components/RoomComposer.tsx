@@ -2,7 +2,8 @@ import { useId, useState } from "react";
 import type { CSSProperties, FormEventHandler, KeyboardEventHandler } from "react";
 
 import { BotAvatar, type BotCharacterId } from "./BotAvatar";
-import { PeopleIcon, SendIcon, SlidersIcon } from "./Icons";
+import { MessageFormatting, type FormatPanel } from "./MessageFormatting";
+import { FormatIcon, PeopleIcon, SendIcon, SlidersIcon } from "./Icons";
 import { useRoomComposerController } from "../hooks/useAddressingPreview";
 
 export type ComposerAddressingMode = "default_policy" | "explicit_selection" | "broadcast";
@@ -146,6 +147,8 @@ export interface RoomComposerViewProps {
   readonly controlsPanelId: string;
   readonly mentionListboxId: string;
   readonly controlsOpen: boolean;
+  readonly formatPanel: FormatPanel;
+  readonly onFormatPanelChange: (mode: FormatPanel) => void;
   readonly onToggleControls: () => void;
   readonly draft: string;
   readonly starters: readonly ComposerScenarioStarter[];
@@ -310,6 +313,36 @@ function invalidationHeadline(
   }
 }
 
+function formatSelection(body: string, start: number, end: number, style: string) {
+  const selected = body.slice(start, end);
+  if (!style || style.endsWith(" ")) {
+    const from = body.slice(0, start).lastIndexOf("\n") + 1;
+    const limit = body.indexOf("\n", selected.endsWith("\n") ? end - 1 : end);
+    const to = limit < 0 ? body.length : limit;
+    const lines = body.slice(from, to).split("\n");
+    const revised = lines.map((line, index) => {
+      const marker = style === "1. " ? (index + 1) + ". " : style;
+      return marker + line.replace(/^(?:#{1,6}|>|[-*+]|\d+\.)[ \t]+/, "");
+    }).join("\n");
+    const cursor = from + revised.length;
+    return { body: body.slice(0, from) + revised + body.slice(to), start: cursor, end: cursor };
+  }
+
+  const before = body.slice(0, start);
+  const after = body.slice(end);
+  const block = style === "```";
+  const left = block ? (before && !before.endsWith("\n") ? "\n" : "") + "```\n" : style;
+  const right = block ? "\n```" + (after && !after.startsWith("\n") ? "\n" : "") : style;
+  const bold = style === "*" && before.endsWith("**") && !before.endsWith("***");
+  if (selected && !bold && before.endsWith(left) && after.startsWith(right)) {
+    return {
+      body: before.slice(0, -left.length) + selected + after.slice(right.length),
+      start: start - left.length, end: end - left.length,
+    };
+  }
+  return { body: before + left + selected + right + after, start: start + left.length, end: end + left.length };
+}
+
 function formatRecipientSummary(recipient: ComposerResolvedRecipient): string {
   const handleSuffix = recipient.handle ? ` (${recipient.handle})` : "";
   const excludedSuffix = recipient.excluded_reason ? ` — ${recipient.excluded_reason}` : "";
@@ -324,6 +357,8 @@ export function RoomComposerView({
   controlsPanelId,
   mentionListboxId,
   controlsOpen,
+  formatPanel,
+  onFormatPanelChange,
   onToggleControls,
   draft,
   starters,
@@ -367,6 +402,23 @@ export function RoomComposerView({
   const effectiveControlsOpen =
     controlsOpen || mode === "broadcast" || (confirmationRequired && Boolean(invalidationReason));
 
+  const formatId = textareaId + "-format";
+  const formatting = formatPanel !== "closed";
+  const applyFormat = (style: string) => {
+    const input = document.getElementById(textareaId);
+    if (!(input instanceof HTMLTextAreaElement) || input.disabled || input.value !== draft) return;
+    const next = formatSelection(draft, input.selectionStart, input.selectionEnd, style);
+    if (next.body.length > input.maxLength) {
+      onFormatPanelChange("limit");
+      return;
+    }
+    if (formatting) onFormatPanelChange("editing");
+    onDraftChange(next.body, next.end);
+    input.focus();
+    requestAnimationFrame(() => {
+      if (input.value === next.body && document.activeElement === input) input.setSelectionRange(next.start, next.end);
+    });
+  };
   const effectiveParentSummary = preview?.parent_summary ?? parentSummary;
   const visibilityLabel = preview
     ? `Visible to ${preview.audience.length} ${
@@ -379,7 +431,9 @@ export function RoomComposerView({
     mode === "broadcast"
       ? `Broadcast (${broadcastResponders.length})`
       : mode === "explicit_selection"
-        ? `Selected (${selectedBotIds.length})`
+        ? parentContributionId && responderCount === 1
+          ? `Asking ${broadcastResponders[0]!.display_name}`
+          : `Selected (${selectedBotIds.length})`
         : responderCount > 0
           ? `Auto · ${responderCount} ${responderCount === 1 ? "bot" : "bots"}`
           : "Room policy";
@@ -392,6 +446,11 @@ export function RoomComposerView({
     <section aria-label="Room addressing composer" className="tq-room-composer"
       data-room-kind={roomKind}
       onKeyDown={(event) => {
+        if (event.key === "Escape" && formatting && !mentionMenuOpen && !event.defaultPrevented) {
+          event.preventDefault();
+          onFormatPanelChange("closed");
+          event.currentTarget.querySelector<HTMLButtonElement>(".tq-format-trigger")?.focus();
+        }
         if (event.key === "Escape" && controlsOpen && !mentionMenuOpen && !event.defaultPrevented) {
           event.preventDefault();
           onToggleControls();
@@ -433,16 +492,11 @@ export function RoomComposerView({
 
       {parentContributionId ? (
         <div
-          style={{
-            ...ROW_STYLE,
-            backgroundColor: "var(--nw-panel-bg)",
-            border: "1px solid var(--nw-hairline)",
-            padding: "6px 10px",
-            fontSize: "var(--nw-size-note)",
-          }}
+          className="tq-reply-context"
+          role="status"
           data-reply-context={parentContributionId}
         >
-          <span>
+          <span className="tq-reply-excerpt">
             {effectiveParentSummary?.restricted_by_history_boundary
               ? "Replying to earlier message (restricted by history boundary)"
               : effectiveParentSummary?.author
@@ -671,6 +725,13 @@ export function RoomComposerView({
         </div>
       ) : null}
 
+      {!effectiveControlsOpen && preview?.audience.map(recipient =>
+        recipient.kind === "bot" && recipient.reason !== "room_member" &&
+        !recipient.eligible_to_respond && recipient.excluded_reason ? (
+          <p key={recipient.principal_id} role="status" className="tq-composer-exclusion">
+            {recipient.display_name} won’t reply — {recipient.excluded_reason}
+          </p>
+        ) : null)}
       {confirmationRequired && invalidationReason ? (
         <div
           role="alert"
@@ -755,6 +816,8 @@ export function RoomComposerView({
           </div>
         ) : null}
 
+        {formatting && <MessageFormatting id={formatId} mode={formatPanel} draft={draft}
+          disabled={disabled || isReadOnlyRoom || sending} apply={applyFormat} changeMode={onFormatPanelChange} />}
         <label htmlFor={textareaId} className="nw-sr-only">
           Draft message
         </label>
@@ -772,6 +835,7 @@ export function RoomComposerView({
             disabled={disabled || isReadOnlyRoom}
             onClick={(event) => {
               const composer = event.currentTarget.closest("section");
+              onFormatPanelChange("closed");
               onToggleControls();
               if (!effectiveControlsOpen) {
                 requestAnimationFrame(() => composer?.querySelector<HTMLButtonElement>(
@@ -781,6 +845,20 @@ export function RoomComposerView({
             }}
           >
             <SlidersIcon size={15} />
+          </button>
+
+          <button type="button" className="tq-icon-btn tq-format-trigger"
+            title="Format message" aria-label="Format message" data-tooltip="Format message"
+            aria-expanded={formatting} aria-controls={formatting ? formatId : undefined}
+            disabled={disabled || isReadOnlyRoom || sending}
+            onClick={(event) => {
+              if (controlsOpen) onToggleControls();
+              onFormatPanelChange(formatting ? "closed" : "editing");
+              if (!formatting && event.detail === 0) {
+                requestAnimationFrame(() => document.getElementById(formatId)?.querySelector("select")?.focus());
+              }
+            }}>
+            <FormatIcon />
           </button>
 
           <textarea
@@ -801,7 +879,14 @@ export function RoomComposerView({
             onChange={(event) => onDraftChange(event.target.value, event.target.selectionStart)}
             onClick={(event) => onCursorActivity(event.currentTarget.selectionStart)}
             onKeyUp={(event) => onCursorActivity(event.currentTarget.selectionStart)}
-            onKeyDown={onTextareaKeyDown}
+            onKeyDown={(event) => {
+              const key = event.key.toLowerCase();
+              if (!event.nativeEvent.isComposing && (event.ctrlKey || event.metaKey) && !event.altKey &&
+                  (key === "b" || key === "i")) {
+                event.preventDefault();
+                applyFormat(key === "b" ? "**" : "*");
+              } else onTextareaKeyDown(event);
+            }}
           />
 
           <span className="tq-key-hint" aria-hidden="true">Ctrl + Enter</span>
@@ -862,12 +947,18 @@ export function RoomComposer({
 }: RoomComposerProps) {
   const controlsPanelId = useId();
   const [controlsOpen, setControlsOpen] = useState(false);
+  const [formatPanel, setFormatPanel] = useState<FormatPanel>("closed");
 
   const activeBots = members.filter(
     (member) => member.kind === "bot" && member.status === "active",
   );
 
+  const replyBotId = parentSummary?.author?.kind === "bot" &&
+    !parentSummary.restricted_by_history_boundary
+    ? activeBots.find((bot) => bot.principal_id === parentSummary.author?.principal_id)?.principal_id
+    : undefined;
   const controller = useRoomComposerController({
+    replyBotId,
     roomId,
     policy,
     value,
@@ -890,6 +981,8 @@ export function RoomComposer({
       controlsPanelId={controlsPanelId}
       mentionListboxId={controller.mentionListboxId}
       controlsOpen={controlsOpen}
+      formatPanel={formatPanel}
+      onFormatPanelChange={setFormatPanel}
       onToggleControls={() => setControlsOpen((open) => !open)}
       draft={controller.draft}
       starters={starters}

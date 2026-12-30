@@ -1,0 +1,267 @@
+import { useId, useState, type FormEvent, type FormEventHandler, type ReactNode } from "react";
+import { CloseIcon } from "../components/Icons";
+import { ModalFrame } from "../components/ModalFrame";
+import { RoomInviteDialog, type InviteCreatePayload } from "../components/RoomInviteDialog";
+import { useAccountAdmin } from "../hooks/useAccountAdmin";
+import { PasswordField } from "./SignIn";
+
+type View = "People" | "Room access" | "My account";
+type Action = "Add member" | "Reset password" | "Disable" | "Enable" | "Remove" | "Revoke" | "Invite" | "Change password";
+
+interface Person {
+  invitation?: { invitation_id: string; room_role: string };
+  principal_id: string;
+  display_name: string;
+  username: string;
+  enabled: boolean;
+  role: "owner" | "member";
+  must_change: boolean;
+  revision: number;
+}
+interface Room { room_id: string; title: string }
+
+interface AccountDialogProps {
+  principal: { display_name: string; role: string };
+  inbox: ReactNode;
+  initialRoom?: string;
+  access?: boolean;
+  close: () => void;
+  signOut: () => Promise<void>;
+  changePassword: (current: string, next: string) => Promise<void>;
+}
+
+export function AccountDialog(props: AccountDialogProps) {
+  const { principal, initialRoom, access, changePassword } = props;
+  const owner = principal.role === "owner";
+  const admin = useAccountAdmin(owner, initialRoom);
+  const titleId = useId();
+  const [view, setView] = useState<View>(owner ? access ? "Room access" : "People" : "My account");
+  const [action, setAction] = useState<Action>();
+  const [person, setPerson] = useState<Person>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  function show(next?: Action, target?: Person) {
+    setAction(next);
+    setPerson(target);
+    setError("");
+    setNotice("");
+  }
+
+  async function run(task: () => Promise<unknown>, message = "") {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await task();
+      if (message) {
+        show();
+        setNotice(message);
+        admin.refresh();
+      }
+    } catch (error) {
+      setError(admin.accountError(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    const password = String(fields.get("password") ?? "");
+    switch (action) {
+      case "Add member":
+        return run(() => admin.create({ username: String(fields.get("username")),
+          display_name: String(fields.get("display_name")), password }),
+          "Account created. Invite this person to a room under Room access.");
+      case "Change password":
+        return run(() => changePassword(password, String(fields.get("new_password"))));
+      case "Reset password":
+        return run(() => admin.update(person!, { password }), "Password reset. Previous sessions have ended.");
+      case "Enable":
+      case "Disable":
+        return run(() => admin.update(person!, { enabled: action === "Enable" }),
+          action === "Enable" ? "Account enabled." : "Account disabled. Previous sessions have ended.");
+      case "Remove":
+        return run(() => admin.remove(person!.principal_id), "Room access removed.");
+      case "Revoke": {
+        const invite = person?.invitation;
+        if (invite) return run(() => admin.revoke(invite.invitation_id), "Invitation revoked.");
+      }
+    }
+  }
+
+  return <AccountDialogView {...props} owner={owner} titleId={titleId}
+    admin={admin} view={view} setView={setView} person={person} action={action} show={show} submit={submit}
+    error={error} busy={busy} notice={notice} run={run} />;
+}
+
+function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, admin, view, setView, person, action,
+  show, submit, error, busy, notice, run }: AccountDialogProps & {
+    owner: boolean;
+    titleId: string;
+    admin: {
+      accounts?: Person[];
+      rooms?: Room[];
+      room?: Room;
+      current?: { roster: { roster_revision: number } };
+      eligible: Person[];
+      members: { principal_id: string; room_role: string }[];
+      pending: { invitation_id: string; invitee_principal_id: string; room_role: string }[];
+      error: string;
+      invite: (request: InviteCreatePayload) => Promise<unknown>;
+      setRole: (id: string, role: "viewer" | "member") => Promise<unknown>;
+      selectRoom: (id: string) => void;
+    };
+    view: View;
+    setView: (view: View) => void;
+    person?: Person;
+    action?: Action;
+    show: (action?: Action, person?: Person) => void;
+    submit: FormEventHandler;
+    error: string;
+    busy: boolean;
+    notice: string;
+    run: (task: () => Promise<unknown>, message?: string) => Promise<void>;
+  }) {
+  if (action === "Invite" && admin.current && admin.room) {
+    return <RoomInviteDialog open mode="create" roomTitle={admin.room.title} people={admin.eligible}
+      rosterRevision={admin.current.roster.roster_revision}
+      includedContextSummary="People in the room and messages within the history you choose."
+      submitting={busy} error={error} onClose={() => { if (!busy) show(); }}
+      onCreateInvitation={(request) => run(() => admin.invite(request), "Invitation sent.")} />;
+  }
+
+  const people = new Map(admin.accounts?.map((item) => [item.principal_id, item]));
+  const tabs: View[] = ["People", "Room access", "My account"];
+  const cancel = () => { if (!busy) action ? show() : close(); };
+  return (
+    <ModalFrame titleId={titleId} onDismiss={cancel}>
+      <div className="tq-modal account-dialog">
+        <header>
+          <h2 id={titleId}>{action ?? (owner ? "Workspace" : "My account")}</h2>
+          <button className="tq-icon-btn" disabled={busy} onClick={cancel} aria-label={action ? "Back" : "Close dialog"}>
+            <CloseIcon size={20} />
+          </button>
+        </header>
+        {owner && !action && <nav aria-label="Workspace settings">
+          {tabs.map((tab) => <button key={tab} disabled={busy} aria-current={tab === view ? "page" : undefined}
+            onClick={() => { show(); setView(tab); }}>{tab}</button>)}
+        </nav>}
+        <div className="account-body" key={action ?? view}>
+          {notice && <p className="account-success" role="status">{notice}</p>}
+          {(error || admin.error) && <p className="account-error" role="alert">{error || admin.error}</p>}
+          {!action && !owner && inbox}
+          {action ? (
+            <form className="account-form" onSubmit={submit} method="post">
+              {person && <strong>{person.display_name} · @{person.username}</strong>}
+              {action === "Add member" && <>
+                <label className="account-field">Display name
+                  <input name="display_name" autoComplete="off" required maxLength={80} />
+                </label>
+                <label className="account-field">Username
+                  <input name="username" required autoComplete="off" spellCheck={false} autoCapitalize="none"
+                    pattern="[a-zA-Z][a-zA-Z0-9_\-]{2,31}" aria-describedby={titleId + "-username"} />
+                  <small id={titleId + "-username"}>Start with a letter. Use 3–32 letters, numbers, dashes or underscores.</small>
+                </label>
+              </>}
+              {(action === "Add member" || action === "Reset password") && <>
+                <PasswordField label="Temporary password" />
+                <p>Share it privately. They’ll choose a new password at first sign-in.
+                  {action === "Reset password" && " Resetting signs them out everywhere."}</p>
+              </>}
+              {action === "Change password" && <>
+                <PasswordField label="Current password" current />
+                <PasswordField label="New password" name="new_password" />
+                <p>You’ll need to sign in again on each device.</p>
+              </>}
+              {action === "Disable" && <p>This signs them out everywhere and blocks sign-in. Their room memberships stay in place.</p>}
+              {action === "Enable" && <p>They’ll be able to sign in and use their existing rooms again.</p>}
+              {action === "Remove" && <p>They’ll lose access to {admin.room?.title}. Their contributions will stay in the room.</p>}
+              {action === "Revoke" && <p>Revoke the {person?.invitation?.room_role === "viewer" ? "read-only" : "member"} invitation to {admin.room?.title}?</p>}
+              <div className="account-actions">
+                <button className="account-primary" disabled={busy}>{action === "Add member" ? "Create account" : action}</button>
+                <button type="button" className="account-action" onClick={cancel} disabled={busy}>Cancel</button>
+              </div>
+            </form>
+          ) : owner && view !== "My account" && (!admin.accounts ||
+            (view === "Room access" && admin.room && !admin.current)) ? (
+            !admin.error && !notice && <p role="status">Loading {view.toLowerCase()}…</p>
+          ) : view === "People" ? <>
+            <div className="account-row">
+              <p>New members start without room access.</p>
+              <button className="account-primary" onClick={() => show("Add member")}>Add member</button>
+            </div>
+            {admin.accounts?.map((item) => (
+              <div key={item.principal_id} className="account-row">
+                <div><strong>{item.display_name}</strong>
+                  <small>@{item.username} · {item.role === "owner" ? "Owner" : !item.enabled ? "Disabled" :
+                    item.must_change ? "Temporary password" : "Member"}</small></div>
+                {item.role === "member" && <div className="account-actions">
+                  {item.enabled && <button className="account-action" disabled={busy}
+                    onClick={() => show("Reset password", item)}>Reset password</button>}
+                  <button className="account-action" disabled={busy}
+                    onClick={() => show(item.enabled ? "Disable" : "Enable", item)}>{item.enabled ? "Disable" : "Enable"}</button>
+                </div>}
+              </div>
+            ))}
+          </> : view === "Room access" ? (
+            !admin.rooms ? null : !admin.room ? <p>Create a general room from Rooms to invite someone. Night Wire stays private.</p> :
+            <>
+              <label className="account-field">Room
+                <select value={admin.room.room_id} disabled={busy}
+                  onChange={(event) => { show(); admin.selectRoom(event.target.value); }}>
+                  {admin.rooms.map((room) => <option value={room.room_id} key={room.room_id}>{room.title}</option>)}
+                </select>
+              </label>
+              {admin.current && <>
+                <div className="account-row">
+                  <p>Members can read and post. Read-only access lets people follow the conversation.</p>
+                  {admin.eligible.length > 0 && <button className="account-primary" disabled={busy}
+                    onClick={() => show("Invite")}>Invite</button>}
+                </div>
+                {!admin.members.length && !admin.pending.length && <p>No one else has access yet.
+                  {!admin.eligible.length && " Add a member under People first."}</p>}
+                {admin.members.map((member) => {
+                  const item = people.get(member.principal_id);
+                  return item && <div key={item.principal_id} className="account-row">
+                    <div><strong>{item.display_name}</strong><small>@{item.username}{!item.enabled && " · Disabled"}</small></div>
+                    <div className="account-actions">
+                      <select value={member.room_role} aria-label={`Access for ${item.display_name}`} disabled={busy}
+                        onChange={(event) => {
+                          const role = event.target.value === "member" ? "member" : "viewer";
+                          void run(() => admin.setRole(item.principal_id, role), "Room access updated.");
+                        }}>
+                        <option value="viewer">Read only</option>
+                        <option value="member">Member</option>
+                      </select>
+                      <button className="account-action" disabled={busy} onClick={() => show("Remove", item)}>Remove</button>
+                    </div>
+                  </div>;
+                })}
+                {admin.pending.map((invite) => {
+                  const item = people.get(invite.invitee_principal_id);
+                  return item && <div key={invite.invitation_id} className="account-row">
+                    <div><strong>{item.display_name}</strong>
+                      <small>Invited · {invite.room_role === "viewer" ? "Read only" : "Member"}</small></div>
+                    <button className="account-action" disabled={busy} onClick={() => show("Revoke", { ...item, invitation: invite })}>Revoke</button>
+                  </div>;
+                })}
+              </>}
+            </>
+          ) : <div className="account-row">
+            <div><strong>{principal.display_name}</strong><small>{owner ? "Workspace owner" : "Member"}</small></div>
+            <button className="account-action" onClick={() => show("Change password")}>Change password</button>
+          </div>}
+        </div>
+        {!action && <footer>
+          <span>{principal.display_name}</span>
+          <button className="account-action" disabled={busy} onClick={() => run(signOut)}>Sign out</button>
+        </footer>}
+      </div>
+    </ModalFrame>
+  );
+}

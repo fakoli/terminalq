@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::get;
 use chrono::{DateTime, SecondsFormat, Utc};
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -510,6 +510,16 @@ async fn room_events(
             let bytes = Bytes::from(frame.encode());
             (Ok::<Bytes, std::convert::Infallible>(bytes), stream)
         })
+    });
+    // A stream may outlive a session. Never send a frame after sign-out or rotation.
+    let auth_states = state.auth_states;
+    let credential = credential.to_owned();
+    let frames = frames.take_while(move |_| {
+        std::future::ready(
+            auth_states
+                .iter()
+                .any(|auth| auth.authenticate(&credential).is_some()),
+        )
     });
     let mut response = Response::new(Body::from_stream(frames));
     response

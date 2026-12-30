@@ -157,7 +157,8 @@ async fn find_primary_active_room_for_bot(
          JOIN room_settings rs ON rs.room_id = rmd.room_id \
          WHERE b.bot_id = ? \
            AND b.status = 'active' \
-           AND rmd.status = 'active' \
+           AND rmd.status = 'active' AND rmd.room_role = 'member' \
+           AND rmd.availability_status IS NOT 'paused' \
            AND rs.room_status = 'active' \
          ORDER BY rs.updated_at DESC \
          LIMIT 1",
@@ -335,15 +336,19 @@ pub async fn execute_bot_heartbeat_pulse(
         }
     });
 
-    let url = format!("{}/v1/chat/completions", endpoint_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("heartbeat client error: {e}"))?;
 
-    let resp = match client.post(&url).json(&body).send().await {
+    let resp = match crate::router_access::chat_request(&client, endpoint_url)?
+        .json(&body)
+        .send()
+        .await
+    {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             let outcome = format!("model_http_{}", r.status().as_u16());
@@ -486,7 +491,9 @@ async fn verify_bot_heartbeat_room_authorization(
     }
 
     let member_status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM room_member_details WHERE room_id = ? AND principal_id = ?",
+        "SELECT m.status FROM room_member_details m JOIN bots b USING (principal_id) \
+         WHERE m.room_id = ? AND m.principal_id = ? AND m.room_role = 'member' \
+         AND m.availability_status IS NOT 'paused' AND b.status = 'active'",
     )
     .bind(room_id)
     .bind(bot_principal_id)

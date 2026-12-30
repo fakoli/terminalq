@@ -830,8 +830,23 @@ export function mergeRoomEvent(
   return [...currentEvents, incoming];
 }
 
-function buildEventsUrl(baseUrl: string, roomId: Identifier): string {
-  return `${baseUrl.replace(/\/$/, "")}/rooms/${roomId}/events`;
+export function subscribeRoomList(
+  refresh: () => void,
+  disconnected: (error?: Error) => void,
+  options: FetchRoomStreamTransportOptions = {},
+): RoomStreamSubscription {
+  const base = (options.baseUrl ?? "/api/v1").replace(/\/$/, "");
+  return subscribeToEndpoint(`${base}/room-list/events`, {
+    onOpen: refresh,
+    onFrame(frame) {
+      if (frame.event !== "room.created" || frame.id !== null || frame.data !== "{}") {
+        throw new ApiPayloadError();
+      }
+      refresh();
+    },
+    onClose: disconnected,
+    onError: disconnected,
+  }, options);
 }
 
 function isAbortLikeError(error: unknown, signal: AbortSignal): boolean {
@@ -856,6 +871,15 @@ export function subscribeBoundedSseStream(
     throw new RangeError("Invalid room identifier");
   }
 
+  const base = (options.baseUrl ?? "/api/v1").replace(/\/$/, "");
+  return subscribeToEndpoint(`${base}/rooms/${roomId}/events`, handlers, options);
+}
+
+function subscribeToEndpoint(
+  url: string,
+  handlers: BoundedSseStreamHandlers,
+  options: BoundedSseStreamOptions,
+): RoomStreamSubscription {
   const lastEventId = options.lastEventId;
   if (
     lastEventId !== undefined &&
@@ -865,7 +889,6 @@ export function subscribeBoundedSseStream(
     throw new RangeError("Invalid Last-Event-ID cursor");
   }
 
-  const baseUrl = options.baseUrl ?? "/api/v1";
   const request = options.fetchImplementation ?? globalThis.fetch.bind(globalThis);
   const maxFrameBytes = options.maxFrameBytes ?? MAX_SSE_FRAME_BYTES;
   assertValidMaxFrameBytes(maxFrameBytes);
@@ -904,7 +927,7 @@ export function subscribeBoundedSseStream(
 
   void (async () => {
     try {
-      const response = await request(buildEventsUrl(baseUrl, roomId), {
+      const response = await request(url, {
         method: "GET",
         credentials: "same-origin",
         cache: "no-store",

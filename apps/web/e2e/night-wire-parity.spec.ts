@@ -817,6 +817,10 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
         await composer.press("Control+Enter");
         await expect(page.getByRole("article").filter({ hasText: question })).toBeVisible();
         await expect(page.getByRole("heading", { name: "Room overview" })).toBeVisible();
+        const botGroup = page.locator('[data-principal-kind="human"][aria-expanded]');
+        await expect(botGroup).toHaveAttribute("aria-expanded", "false");
+        await botGroup.press("Enter");
+        await expect(botGroup).toHaveAttribute("aria-expanded", "true");
         await page.getByRole("button", { name: "Inspect Sentinel bot details" }).press("Enter");
         await expect(page.getByRole("tab", { name: "Bot details" })).toHaveAttribute("aria-selected", "true");
         await expectZeroAxeViolations(page, "desktop chat with bot inspector");
@@ -840,6 +844,9 @@ test.describe("Night Wire v2 unmasked fold parity, tokens, threads, privacy, acc
         await menu.press("Enter");
         await expect(page.getByRole("button", { name: /^Rooms \d/ })).toBeFocused();
         await page.keyboard.press("Enter");
+        await expect(botGroup).toHaveAttribute("aria-expanded", "false");
+        await botGroup.press("Enter");
+        await expect(botGroup).toHaveAttribute("aria-expanded", "true");
         await configure.press("Enter");
         await expect(settings).toBeVisible();
         await page.getByTestId("sheet-tab-identity").focus();

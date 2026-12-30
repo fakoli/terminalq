@@ -126,6 +126,27 @@ async fn send_json(
 }
 
 #[tokio::test]
+async fn private_market_history_rejects_unauthenticated_and_synthetic_requests() {
+    let harness = boot_app("market-history").await;
+    for (cookie, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(harness.cookie.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        let (status, cache, body) = send_json(
+            &harness.app,
+            cookie,
+            Method::POST,
+            "/api/v1/market/history",
+            Some(json!({"symbol":"EXMP","range":"1mo"})),
+        )
+        .await;
+        assert_eq!(status, expected);
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert_eq!(body["instance"], "/api/v1/market/history");
+    }
+}
+
+#[tokio::test]
 async fn catalog_and_loadouts_require_auth_and_seed_starter_defaults() {
     let harness = boot_app("auth-and-seed").await;
 
@@ -156,6 +177,11 @@ async fn catalog_and_loadouts_require_auth_and_seed_starter_defaults() {
     let tools = catalog["tools"].as_array().expect("tools array");
     assert!(tools.iter().any(|t| t["id"] == "web_search"));
     assert!(tools.iter().any(|t| t["id"] == "fred_macro"));
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["id"] == "market_history" && t["requires_internet"] == true)
+    );
     assert!(!catalog["skills"].as_array().expect("skills").is_empty());
     assert!(!catalog["plugins"].as_array().expect("plugins").is_empty());
     assert!(!catalog["mcps"].as_array().expect("mcps").is_empty());
@@ -171,6 +197,12 @@ async fn catalog_and_loadouts_require_auth_and_seed_starter_defaults() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let items = loadouts["items"].as_array().expect("items");
+    assert!(items.iter().all(|item| {
+        !item["tool_ids"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("market_history"))
+    }));
     let mara = items
         .iter()
         .find(|item| item["bot_id"] == "bot_mara")

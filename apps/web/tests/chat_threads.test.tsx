@@ -623,6 +623,28 @@ function setScrollMetrics(
 }
 
 describe("Chronological chat stream & Slack-style collapsed specialist threads (T1003, D001, D004)", () => {
+  it("keeps a reply to a bot visible under its thread when only the immediate parent is loaded", () => {
+    const reply: ThreadContribution = {
+      ...DIRECT_VIGIL_PROMPT,
+      contribution_id: "ctb_follow_up",
+      order: 9,
+      body: "Explain the cost basis.",
+      parent_contribution_id: DIRECT_VIGIL_REPLY.contribution_id,
+      root_contribution_id: null,
+    };
+    const { container } = render(
+      <MessageThreadList
+        contributions={[DIRECT_VIGIL_PROMPT, DIRECT_VIGIL_REPLY, reply]}
+        turns={[]}
+        participantsById={PARTICIPANTS_BY_ID}
+      />,
+    );
+    const group = container.querySelector("[data-thread-root]")!;
+    expect(Array.from(group.querySelectorAll("article"), (row) => row.dataset.contributionId))
+      .toEqual([DIRECT_VIGIL_PROMPT.contribution_id, DIRECT_VIGIL_REPLY.contribution_id, reply.contribution_id]);
+    expect(screen.getByText(reply.body).closest("article")?.dataset.replyLevel).toBe("1");
+  });
+
   it("keeps @desk turns collapsed by default while running (live per-bot progress) and after completing (server parallel wall_time_ms & dissent badge)", () => {
     const runningTurn = buildRunningDeskTurn();
     const { rerender } = render(
@@ -866,7 +888,7 @@ describe("Chronological chat stream & Slack-style collapsed specialist threads (
 
     // Scroll position preserved untouched and accessible "↓ New reply" button rendered
     expect(wireScroll.scrollTop).toBe(400);
-    const pill = screen.getByRole("button", { name: "Jump to latest reply" }) as HTMLButtonElement;
+    const pill = screen.getByRole("button", { name: "New reply, jump to latest" }) as HTMLButtonElement;
     expect(pill.type).toBe("button");
     expect(pill.textContent).toBe("↓ New reply");
 
@@ -1278,8 +1300,7 @@ describe("Chronological chat stream & Slack-style collapsed specialist threads (
     const toggleBtn = screen.getByTestId("thread-toggle-trn_desk_aapl");
     expect(toggleBtn.textContent).toContain("1 specialist reply + 1 handoff");
     expect(toggleBtn.textContent).not.toContain("4 specialist replies");
-
-    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
     const panel = screen.getByTestId("thread-panel-trn_desk_aapl");
     expect(within(panel).getByText(/Concentration is the real trade/i)).toBeTruthy();
     expect(panel.querySelector('[data-handoff-id="hof_quill_vigil"]')).not.toBeNull();
