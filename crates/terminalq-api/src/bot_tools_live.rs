@@ -256,11 +256,8 @@ pub async fn plan_live_tool_calls(
         }
     });
 
-    let endpoint = format!(
-        "{}/v1/chat/completions",
-        local_endpoint_url.trim_end_matches('/')
-    );
     let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(18))
@@ -269,7 +266,10 @@ pub async fn plan_live_tool_calls(
         return Vec::new();
     };
 
-    let Ok(resp) = client.post(&endpoint).json(&body).send().await else {
+    let Ok(request) = crate::router_access::chat_request(&client, local_endpoint_url) else {
+        return Vec::new();
+    };
+    let Ok(resp) = request.json(&body).send().await else {
         return Vec::new();
     };
     if !resp.status().is_success() {

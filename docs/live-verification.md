@@ -29,6 +29,11 @@ service. They do **not** authorize release verification, and a live-mode
 `GET /api/v1/health` response with `status: "ok"` is runtime readiness only —
 never live-verification evidence.
 
+`TERMINALQ_LIVE_ROUTER_KEY_FILE` applies only to the explicitly configured
+live runtime's loopback chat requests (including planning and scheduled
+checks). It is separate from the release smoke adapter. Do not include the
+file, its path, or header values in any verification artifact.
+
 Runtime health, diagnostics, and CLI lifecycle boundaries remain distinct from
 live-verification authorization:
 

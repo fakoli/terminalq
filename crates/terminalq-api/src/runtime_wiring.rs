@@ -921,8 +921,13 @@ impl ServerRuntimeExecutor {
                             ModelSelection::new(DEFAULT_LOCAL_ENDPOINT_ID, "local-configured")
                                 .expect("valid default live model selection")
                         });
-                if let Some(endpoint_url) = local_anvil_endpoint_url {
-                    let config = LocalAnvilConfig::loopback(endpoint_url.clone());
+                if let Some((endpoint_url, header)) = local_anvil_endpoint_url.and_then(|url| {
+                    crate::router_access::authorization(&url)
+                        .ok()
+                        .map(|header| (url, header))
+                }) {
+                    let mut config = LocalAnvilConfig::loopback(endpoint_url.clone());
+                    config.local_router_auth_header = header;
                     match LocalAnvilAdapter::new(config) {
                         Ok(adapter) => {
                             let inner_harness: Arc<dyn HarnessAdapter> = Arc::new(adapter);

@@ -843,7 +843,8 @@ fn build_default_orchestrator(
     if validate_loopback_endpoint(endpoint).is_err() {
         return None;
     }
-    let cfg = LiveOrchestratorConfig::loopback(endpoint, &options.model_id);
+    let mut cfg = LiveOrchestratorConfig::loopback(endpoint, &options.model_id);
+    cfg.local_router_auth_header = crate::router_access::authorization(endpoint).ok()?;
     let verifier = StoreDisclosureVerifier::new(
         portfolio.live_store_path().to_path_buf(),
         portfolio.disclosure_consumption_db_path(),

@@ -335,15 +335,19 @@ pub async fn execute_bot_heartbeat_pulse(
         }
     });
 
-    let url = format!("{}/v1/chat/completions", endpoint_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|e| format!("heartbeat client error: {e}"))?;
 
-    let resp = match client.post(&url).json(&body).send().await {
+    let resp = match crate::router_access::chat_request(&client, endpoint_url)?
+        .json(&body)
+        .send()
+        .await
+    {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             let outcome = format!("model_http_{}", r.status().as_u16());

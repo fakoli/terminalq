@@ -159,6 +159,14 @@ local Anvil smoke adapter (`TERMINALQ_LIVE_OPT_IN` plus
 `TERMINALQ_LIVE_ENDPOINT`) is supplied. Health, diagnostics and browser chrome
 share the same mode and status vocabulary.
 
+For an authenticated local router, point `TERMINALQ_LIVE_ROUTER_KEY_FILE`
+at a private file outside the checkout with the router key on one line.
+Use an absolute path to a regular file with owner-only permissions (0600 on Unix).
+Limit the grant to the configured local chat model and chat completions. This
+setting requires live opt-in and the exact configured loopback endpoint.
+It is ignored in synthetic mode. Restart the live process after rotating
+the key. No paid provider or external fallback is enabled.
+
 ### Workspace accounts
 
 For a separate preview with real sign-in and synthetic research data, run

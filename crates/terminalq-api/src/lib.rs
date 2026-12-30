@@ -34,6 +34,7 @@ pub mod rooms_messages;
 pub mod rooms_search_pins;
 pub mod rooms_state;
 pub mod rooms_turns;
+pub mod router_access;
 pub mod routes;
 pub mod runtime_approval_routes;
 pub mod runtime_routes;

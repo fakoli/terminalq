@@ -255,6 +255,9 @@ pub fn run_blocking_with_allowed_origin(
     port: u16,
     allowed_origin: Option<AllowedOrigin>,
 ) -> Result<(), String> {
+    if config.mode == Mode::Live && live.opt_in {
+        terminalq_api::router_access::authorization(live.endpoint.as_deref().unwrap_or_default())?;
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
