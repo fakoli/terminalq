@@ -1,3 +1,5 @@
+mod access_requests;
+mod website;
 use super::*;
 use crate::config::{AppConfig, Mode};
 use std::time::Duration;
@@ -550,6 +552,8 @@ async fn email_browser_journey() {
         Some(std::env::var_os("TERMINALQ_TQ_BIN").expect("Run scripts/test-e2e --account-email")),
     )
     .await;
+    let mut accounts = accounts;
+    let website = website::start(&mut accounts, address.port()).await;
     let preferences = accounts.preferences.clone();
     let auth = AuthState::for_accounts(Mode::Synthetic, accounts);
     let server = tokio::spawn(serve_on_with_auth(
@@ -571,7 +575,7 @@ async fn email_browser_journey() {
     writeln!(
         pipe,
         "{}",
-        json!({"origin":format!("http://localhost:{}",address.port()),"password":password})
+        json!({"origin":format!("http://localhost:{}",address.port()),"website":website,"password":password})
     )
     .unwrap();
     let pump = tokio::spawn(async move {

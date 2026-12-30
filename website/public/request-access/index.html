@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'self'; connect-src https://test.terminalq.dev; style-src 'self'; font-src 'self'; img-src 'self'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <title>Request sandbox access · TerminalQ</title>
+  <link rel="canonical" href="https://terminalq.ai/request-access/">
+  <link rel="icon" href="/images/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/paper.css">
+  <link rel="stylesheet" href="/request-access/form.css">
+  <script src="/request-access/form.js" defer></script>
+</head>
+<body class="request">
+  <header>
+    <a class="wordmark" href="/">TerminalQ</a>
+    <a class="arrow" href="https://test.terminalq.dev/">Open sandbox</a>
+  </header>
+  <main>
+    <div class="introduction">
+      <h1 tabindex="-1">Request <em>sandbox access</em></h1>
+      <p>The owner reviews each request. If approved, you’ll get your username and a setup code by email.</p>
+      <p>Room invitations come separately.</p>
+    </div>
+    <div class="entry">
+      <p id="fallback">The form needs JavaScript. You can also <a href="https://sekoudoumbouya.com/contact/">contact us</a> to ask for access.</p>
+      <form hidden method="post" action="https://test.terminalq.dev/api/v1/access-requests">
+        <label>Name
+          <input name="display_name" autocomplete="name" maxlength="80" required>
+        </label>
+        <label>Email address
+          <input name="email" type="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254" required>
+        </label>
+        <label>What would you like to try?
+          <textarea name="reason" rows="3" maxlength="360" required aria-describedby="hint"></textarea>
+        </label>
+        <p id="hint">Up to 360 characters. Leave out financial and account details.</p>
+        <p id="problem" role="alert" hidden></p>
+        <button type="submit" class="button">Send request</button>
+      </form>
+    </div>
+  </main>
+  <footer>
+    <a class="brand" href="/"><img src="/images/mark.svg" alt="" width="25" height="25">Front page</a>
+    <a href="https://sekoudoumbouya.com/contact/">Contact</a>
+  </footer>
+</body>
+</html>

@@ -10,7 +10,7 @@ Investors use TerminalQ to ask a research question, compare the conclusions of A
 
 ## Access
 
-The sandbox requires an invitation. Client sign-in is planned. A private installation begins with a consultation through the public contact page. Keep installation instructions, credentials and personal data out of the public site. Use clearly labeled, synthetic research to demonstrate the product.
+The sandbox requires an invitation. Visitors can ask the owner for one on the TerminalQ site. The owner reviews requests in the workspace and invites people to rooms separately. Client sign-in is planned. A private installation begins with a consultation through the public contact page. Keep installation instructions and credentials off the public site. Send form entries directly to the workspace. Never publish or save them on the website. Use clearly labeled, synthetic research to demonstrate the product.
 
 ## Stack
 

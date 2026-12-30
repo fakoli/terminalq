@@ -16,7 +16,7 @@ const read = async () => {
     return JSON.parse(line.value);
   } finally { controller.abort(); }
 };
-const { origin, password } = await read();
+const { origin, password, website } = await read();
 const browserName = process.env.TERMINALQ_ACCOUNT_BROWSER ?? "chromium";
 if (!["firefox", "chromium"].includes(browserName)) throw new Error("Unknown account browser");
 const virtualDevice = browserName === "chromium";
@@ -44,7 +44,7 @@ const code = async (name, subject) => {
   return value;
 };
 const check = async (page, name) => {
-  for (const width of [1280, 320]) {
+  for (const width of name.startsWith("request-") ? [1280, 390, 320] : [1280, 320]) {
     await page.setViewportSize({ width, height: 800 });
     await page.evaluate(() => document.fonts.ready.then(() => undefined));
     const violations = (await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
@@ -83,8 +83,164 @@ try {
   await expect(button(owner, "Forgot password?")).toBeVisible();
   await check(owner, "12-email-sign-in");
   await login(owner, "alex", password);
-  stage = "Owner invites two accounts";
+  stage = "Visitors request access on the separate public site";
   await account(owner).click();
+  await expect(dialog(owner)).toContainText("No pending access requests.");
+  const visitor = await (await browser.newContext()).newPage();
+  visitor.setDefaultTimeout(10_000);
+  visitor.on("pageerror", () => errors++);
+  visitor.on("request", (request) => {
+    const url = new URL(request.url());
+    if (![website, origin].includes(url.origin)) external++;
+    if (url.origin === origin && (url.pathname !== "/api/v1/access-requests" || url.search ||
+        request.headers().authorization || request.headers().cookie)) errors++;
+  });
+  const openForm = async (linkIndex) => {
+    await visitor.goto(website);
+    await visitor.getByRole("link", { name: "Request access", exact: true }).nth(linkIndex).click();
+    await visitor.waitForURL(website + "/request-access/");
+  };
+  const fillForm = async (name, email, reason) => {
+    await fill(visitor, "display_name", name);
+    await fill(visitor, "email", email);
+    await visitor.locator("textarea").fill(reason);
+  };
+  const send = button(visitor, "Send request");
+  const submitRequest = async () => {
+    await send.press("Enter");
+    await expect(visitor.getByRole("heading", { name: "Request received" })).toBeFocused();
+    if (visitor.url() !== website + "/request-access/") throw new Error("Visitor left the request form");
+  };
+
+  stage = "Check the blank form and required name";
+  await openForm(0);
+  await check(visitor, "request-form");
+  await send.click();
+  await expect(visitor.getByLabel("Name", { exact: true })).toBeFocused();
+
+  stage = "Keep the visitor’s request on network and validation failures";
+  const firstReason = "I want to try research briefs.";
+  await fillForm("Taylor", "taylor@example.test", firstReason);
+  // Start offline before this visitor has a connection to the sandbox.
+  await visitor.context().setOffline(true);
+  await send.press("Enter");
+  await expect(visitor.getByRole("alert")).toContainText("Try again");
+  await expect(send).toBeFocused();
+  await expect(visitor.locator("textarea")).toHaveValue(firstReason);
+  await visitor.context().setOffline(false);
+  await visitor.locator("textarea").fill("First\tSecond");
+  const [invalid] = await Promise.all([
+    visitor.waitForResponse((response) => response.url() === origin + "/api/v1/access-requests" &&
+      response.request().method() === "POST"),
+    send.press("Enter"),
+  ]);
+  if (invalid.status() !== 400) throw new Error("Expected a validation response");
+  await expect(visitor.getByRole("alert")).toContainText("Check your name");
+  await expect(send).toBeFocused();
+  await expect(visitor.locator("textarea")).toHaveValue("First\tSecond");
+  await visitor.locator("textarea").fill(firstReason);
+  await submitRequest();
+  console.log("Blank form, required name, offline retry and HTTP 400 recovery passed.");
+
+  stage = "Preserve multiline text, trim boundary marks and ignore repeat submissions";
+  const reason = "Compare earnings forecasts with the filing.\nCheck last quarter’s assumptions.";
+  await openForm(1);
+  await fillForm("\ufeff Sam Lee\ufeff", "sam@example.test", "\ufeff " + reason + "\ufeff");
+  await submitRequest();
+  await check(visitor, "request-confirmed");
+  await openForm(0);
+  await fillForm("Different person", "SAM@example.test", "A repeated request.");
+  await submitRequest();
+  await visitor.context().close();
+  stage = "Owner declines a request without sending mail";
+  // Keep People open across submissions. No page reload or manual refresh.
+  await dialog(owner).getByText("Access requests (2)", { exact: true }).click({ timeout: 20000 });
+  await check(owner, "request-queue");
+  // A second owner window keeps the queue open while decisions arrive.
+  const observer = await openPage();
+  await login(observer, "alex", password);
+  await account(observer).click();
+  const observerQueue = dialog(observer).locator(".request-queue");
+  await observerQueue.getByText("Access requests (2)", { exact: true }).click();
+  await button(observer, "Review request from Taylor").focus();
+  let decisions = 0;
+  owner.on("request", request => {
+    if (request.method() === "POST" && request.url().startsWith(origin + "/api/v1/accounts/requests/")) decisions++;
+  });
+  stage = "Exit review and return to its open request";
+  const queue = dialog(owner).locator(".request-queue");
+  for (const dismiss of ["Escape", "Back", "Cancel"]) {
+    await click(owner, "Review request from Taylor");
+    await expect(inputField(owner, "username")).toBeVisible();
+    if (dismiss === "Escape") await owner.keyboard.press("Escape");
+    else await click(owner, dismiss);
+    await expect(button(owner, "Review request from Taylor")).toBeFocused();
+    await expect(queue).toHaveJSProperty("open", true);
+    if (decisions !== 0) throw new Error("Leaving review changed the queue");
+  }
+  await click(owner, "Review request from Taylor");
+  stage = "Cancel decline without losing account edits";
+  await fill(owner, "username", "taylor-sample");
+  await fill(owner, "display_name", "Taylor Morgan");
+  for (const dismiss of ["Escape", "Back", "Cancel"]) {
+    await click(owner, "Decline");
+    await expect(button(owner, "Decline request")).toBeVisible();
+    await expect(dialog(owner).getByText("This deletes the request without sending an email.")).toBeFocused();
+    if (dismiss === "Escape") await owner.keyboard.press("Escape");
+    else await click(owner, dismiss);
+    await expect(button(owner, "Decline")).toBeFocused();
+    await expect(inputField(owner, "username")).toHaveValue("taylor-sample");
+    await expect(inputField(owner, "display_name")).toHaveValue("Taylor Morgan");
+    if (decisions !== 0) throw new Error("Canceling changed the queue");
+  }
+  stage = "Open decline confirmation";
+  await click(owner, "Decline");
+  await expect(dialog(owner)).toContainText("without sending an email");
+  await check(owner, "request-decline");
+  await expect(button(owner, "Decline request")).toBeVisible();
+  stage = "Confirm decline";
+  await click(owner, "Decline request");
+  stage = "Only one request remains";
+  await expect(dialog(owner)).toContainText("Request declined.");
+  if (decisions !== 1) throw new Error("Expected one explicit decline");
+  await queue.getByText("Access requests (1)", { exact: true }).waitFor();
+  await expect(queue.locator("summary")).toBeFocused();
+  await expect(queue).toHaveJSProperty("open", true);
+  stage = "A remote decline returns focus to the surviving request list";
+  await expect(observerQueue.locator("summary")).toBeFocused({ timeout: 20000 });
+  await expect(observerQueue.locator("summary")).toHaveText("Access requests (1)");
+  stage = "Review the unchanged request";
+  await click(owner, "Review request from Sam Lee");
+  const submittedReason = dialog(owner).locator("blockquote");
+  await expect(submittedReason).toHaveJSProperty("textContent", reason);
+  await expect(submittedReason).toHaveCSS("white-space", "pre-wrap");
+  await expect(dialog(owner)).not.toContainText("A repeated request.");
+  await check(owner, "request-review");
+  stage = "Approve once and invite without room access";
+  await expect(inputField(owner, "username")).toHaveValue("sam-lee");
+  await fill(owner, "username", "alex");
+  await click(owner, "Approve and invite");
+  await expect(dialog(owner).getByRole("alert")).toContainText("different username");
+  await expect(dialog(owner).getByRole("alert")).toBeFocused();
+  await expect(submittedReason).toHaveJSProperty("textContent", reason);
+  await expect(inputField(owner, "username")).toHaveValue("alex");
+  await fill(owner, "username", "sam");
+  await click(owner, "Approve and invite");
+  await expect(dialog(owner)).toContainText("Account created. Setup email requested.");
+  await expect(dialog(owner)).toContainText("No pending access requests.");
+  await expect(button(owner, "People")).toBeFocused();
+  const memberSetup = await code("sam", "Set up");
+  stage = "A remote approval empties the list without stranding focus";
+  await expect(button(observer, "People")).toBeFocused({ timeout: 20000 });
+  await expect(dialog(observer)).toContainText("No pending access requests.");
+  stage = "The second People window shows the newly approved account without reopening";
+  const approvedMember = dialog(observer).locator(".account-row").filter({ hasText: "@sam" });
+  await expect(approvedMember).toContainText("@sam · Awaiting setup", { timeout: 8000 });
+  await expect(button(approvedMember, "Resend setup email")).toBeVisible();
+  await expect(button(observer, "People")).toBeFocused();
+  await observer.context().close();
+  console.log("Public form, duplicate suppression, owner review, decline and account-only approval passed.");
+  stage = "Owner invites another account manually";
   const setup = async (username) => {
     await click(owner, "Add member");
     if (username === "avery") await check(owner, "13-invite-account");
@@ -97,11 +253,16 @@ try {
   };
   const oldSetup = await setup("avery");
   const earliestSetup = Date.now() + 60_500;
-  const memberSetup = await setup("sam");
   const avery = dialog(owner).locator(".account-row").filter({ hasText: "@avery" });
-  await click(avery, "Resend setup email");
+  const resendAvery = button(avery, "Resend setup email");
+  await resendAvery.press("Enter");
   await expect(dialog(owner).getByRole("alert")).toContainText("Email limit");
+  await expect(resendAvery).toBeFocused();
   stage = "Member sets password and signs in";
+  const sam = dialog(owner).locator(".account-row").filter({ hasText: "@sam" });
+  const resendSam = button(sam, "Resend setup email");
+  await resendSam.focus();
+  await expect(resendSam).toBeFocused();
   const memberPassword = crypto.randomUUID();
   await click(member, "Set up account");
   await check(member, "14-first-setup");
@@ -112,11 +273,14 @@ try {
   await expect(member.locator(".account-entry").getByRole("status")).toContainText("Account ready");
   await login(member, "sam", memberPassword);
   await expect(member.getByText(/No rooms shared yet/)).toBeVisible();
-  await expect(dialog(owner).locator(".account-row").filter({ hasText: "@sam" })).toContainText("@sam · Member", { timeout: 8000 });
-  for (const route of ["accounts", "accounts/mail"]) {
+  stage = "Completing setup returns focus to People when Resend disappears";
+  await expect(sam).toContainText("@sam · Member", { timeout: 8000 });
+  await expect(resendSam).toHaveCount(0);
+  await expect(button(owner, "People")).toBeFocused();
+  for (const route of ["accounts", "accounts/mail", "accounts/requests"]) {
     if ((await member.request.get(origin + "/api/v1/" + route)).status() !== 403) throw new Error("Member directory");
   }
-  for (const route of ["accounts/resend", "accounts/invite", "invitations/email", "session/passkey/start",
+  for (const route of ["accounts/resend", "accounts/invite", "accounts/requests/approve", "accounts/requests/decline", "invitations/email", "session/passkey/start",
     "session/recovery/request", "session/recovery/complete"]) {
     const denied = await member.request.post(origin + "/api/v1/" + route, { headers: { Origin: origin }, data: {} });
     if (denied.status() !== 403 || denied.headers()["set-cookie"]) throw new Error("Shared account boundary");
@@ -162,7 +326,7 @@ try {
   await expect(owner.getByRole("heading", { name: title, exact: true })).toBeVisible();
   await click(owner, "Invite participant");
   await click(owner, "Invite");
-  await dialog(owner).getByLabel("Person", { exact: true }).selectOption({ label: "sam (@sam)" });
+  await dialog(owner).getByLabel("Person", { exact: true }).selectOption({ label: "Sam Lee (@sam)" });
   await dialog(owner).getByLabel("Room role").selectOption("viewer");
   await click(owner, "Send invitation");
   await expect(dialog(owner)).toContainText("Email requested.");
@@ -235,8 +399,10 @@ try {
 
   stage = "New setup code invalidates the old code";
   await delay(Math.max(0, earliestSetup - Date.now()));
-  await click(avery, "Resend setup email");
+  await resendAvery.press("Enter");
   const latest = await code("avery", "Set up");
+  await expect(dialog(owner).getByRole("status")).toContainText("Email requested.");
+  await expect(resendAvery).toBeFocused();
   await click(guest, "Set up account");
   await fill(guest, "username", "avery");
   await fill(guest, "verification_code", oldSetup);

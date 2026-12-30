@@ -45,6 +45,13 @@ responses out of evidence. Record provider acceptance and confirmed receipt
 separately. Physical passkey verification and the public HTTPS origin also
 require separate checks.
 
+The optional [sandbox request form](account-access.md#review-sandbox-requests)
+sends a name, email address and reason directly to the workspace. Only the
+owner’s **Approve and invite** action requests an account email. A preflight
+and an invalid, empty form can check the public connection without recording
+a request. Use the local inbox to test approval. Do not put a real address
+in a live test without explicit authorization.
+
 Runtime health, diagnostics, and CLI lifecycle boundaries remain distinct from
 live-verification authorization:
 

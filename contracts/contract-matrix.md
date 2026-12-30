@@ -87,6 +87,10 @@ Schema-only rows identify operations without a dedicated golden response.
 | OpenAPI operation | `elevationConfirm` (`POST /api/v1/session/elevation/confirm`) | `contracts/examples/account-action.json` |
 | OpenAPI operation | `emailConfirm` (`POST /api/v1/session/email/confirm`) | `contracts/examples/account-action.json` |
 | OpenAPI operation | `emailRemove` (`POST /api/v1/session/email/remove`) | `contracts/examples/account-action.json` |
+| OpenAPI operation | `accessRequest` (`POST /api/v1/access-requests`) | `contracts/examples/access-request.json`, `contracts/examples/account-action.json` |
+| OpenAPI operation | `accessRequestList` (`GET /api/v1/accounts/requests`) | `contracts/examples/access-requests.json` |
+| OpenAPI operation | `accessRequestApprove` (`POST /api/v1/accounts/requests/approve`) | `contracts/examples/mail-delivery.json` |
+| OpenAPI operation | `accessRequestDecline` (`POST /api/v1/accounts/requests/decline`) | `contracts/examples/account-action.json` |
 | OpenAPI operation | `accountMail` (`GET /api/v1/accounts/mail`) | `contracts/examples/account-mail.json` |
 | OpenAPI operation | `accountInvite` (`POST /api/v1/accounts/invite`) | `contracts/examples/mail-delivery.json` |
 | OpenAPI operation | `accountResend` (`POST /api/v1/accounts/resend`) | `contracts/examples/mail-delivery.json` |

@@ -70,6 +70,10 @@ runs use just the last command. Workspaces without accounts keep the launcher.
    the member’s recovery address. Enabling the member restores existing
    memberships. Changing your own password signs you out on every device.
 
+If the operator enables a public request form, the owner can
+[review requests in People](docs/account-access.md#review-sandbox-requests).
+Approval sends account setup instructions. Room invitations stay separate.
+
 Accounts are local to the chosen home and mode. No public signup, external
 identity provider or live data service is required. Keep the owner password
 safe. For self-service password recovery, first verify an address under

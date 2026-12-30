@@ -91,6 +91,10 @@ REQUIRED_OPERATIONS = {
     "elevationConfirm": ("/session/elevation/confirm", "post"),
     "emailConfirm": ("/session/email/confirm", "post"),
     "emailRemove": ("/session/email/remove", "post"),
+    "accessRequest": ("/access-requests", "post"),
+    "accessRequestList": ("/accounts/requests", "get"),
+    "accessRequestApprove": ("/accounts/requests/approve", "post"),
+    "accessRequestDecline": ("/accounts/requests/decline", "post"),
     "accountMail": ("/accounts/mail", "get"),
     "accountInvite": ("/accounts/invite", "post"),
     "accountResend": ("/accounts/resend", "post"),
@@ -348,7 +352,7 @@ REQUIRED_PROBLEM_RESPONSES: dict[str, tuple[int, str]] = {
     "Unavailable": (503, "UnavailableProblem"),
 }
 PUBLIC_OPERATIONS = {
-    "healthGet", "sessionBootstrap", "sessionLogin",
+    "healthGet", "sessionBootstrap", "sessionLogin", "accessRequest",
     "sessionOptions", "sessionPasskeyStart", "sessionPasskeyFinish", "sessionRecoveryRequest", "sessionRecoveryComplete",
 }
 # Only the named operation may consume these inputs. Response scans have no exceptions.
@@ -458,6 +462,8 @@ EXAMPLE_SCHEMA_MAP = {
     "session": "Session",
     "sign-in-options": "SignInOptions",
     "account-security": "AccountSecurity",
+    "access-request": "AccessRequest",
+    "access-requests": "AccessRequestList",
     "account-mail": "AccountMail",
     "mail-delivery": "MailDelivery",
     "account-action": "AccountAction",

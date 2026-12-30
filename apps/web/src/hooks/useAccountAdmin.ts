@@ -1,13 +1,18 @@
 import { useEffect, useState } from "react";
 import type { Account } from "../api/accounts";
-import type { AccountMail, Delivery } from "../api/accountAccess";
-import type { RoomSummary } from "../api/client";
+import type { AccessRequestList, AccountMail, Delivery } from "../api/accountAccess";
+import { ApiPayloadError, ApiResponseError, type RoomSummary } from "../api/client";
 import {
   inviteWithCurrentRoster, type RoomInvitation, type RoomInvitationCreateRequest, type RoomMemberList,
 } from "../api/rooms";
 import { accountError, useRequiredAccountApi } from "./useNativeSession";
 
 type Access = { roomId: string; roster: RoomMemberList; pending: RoomInvitation[] };
+
+function isTransientReadError(error: unknown) {
+  if (error instanceof ApiResponseError) return error.status === 408 || error.status === 429 || error.status >= 500;
+  return error instanceof Error && !(error instanceof ApiPayloadError) && error.name !== "AbortError";
+}
 
 export function mailNotice(result: Delivery, label: string) {
   if (result === "accepted") return label + " requested.";
@@ -18,6 +23,8 @@ export function mailNotice(result: Delivery, label: string) {
 export function useAccountAdmin(enabled: boolean, initialRoom: string | undefined, showingAccess: boolean) {
   const api = useRequiredAccountApi();
   const [accounts, setAccounts] = useState<Account[]>();
+  const [queue, setQueue] = useState<AccessRequestList>();
+  const [queueError, setQueueError] = useState("");
   const [mail, setMail] = useState<AccountMail>();
   const [rooms, setRooms] = useState<RoomSummary[]>();
   const [selected, selectRoom] = useState(initialRoom);
@@ -28,38 +35,100 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
   const room = rooms?.find((item) => item.room_id === selected) ?? rooms?.[0];
   const roomId = room?.room_id;
 
+  // Only refresh visible People reads. Never replay an owner decision or a send.
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || showingAccess) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let queueTimer: number;
+    let peopleTimer: number;
+    let peopleIdle = false;
+    setError("");
+    function stop() {
+      controller.abort();
+      window.clearTimeout(queueTimer);
+      window.clearTimeout(peopleTimer);
+      setQueue(undefined);
+      setQueueError("");
+    }
+    // A denial on any read immediately retires this view, even if another
+    // read is still pending. An old view cannot revoke its replacement.
+    function stopIfAccessDenied(error: unknown): never {
+      if (!signal.aborted && error instanceof ApiResponseError && (error.status === 401 || error.status === 403)) {
+        stop();
+        setAccounts(undefined);
+        setMail(undefined);
+        setError(accountError(error));
+      }
+      throw error;
+    }
+    async function loadRequests(initial = false) {
+      try {
+        const result = await api.accessRequests(signal).catch(stopIfAccessDenied);
+        if (signal.aborted) return;
+        setQueue(result);
+        setQueueError("");
+        // An entire request and approval can happen between two empty lists.
+        // Reuse the intake poll only when People has no read or retry pending.
+        if (!initial && result.enabled && peopleIdle) void loadPeople();
+        // Another owner window can still decline a pending request while approvals are paused.
+        if (!result.enabled && result.requests.length === 0) return;
+      } catch (error) {
+        if (signal.aborted) return;
+        setQueue(undefined);
+        if (!isTransientReadError(error)) {
+          setQueueError(accountError(error));
+          return;
+        }
+        setQueueError("Couldn’t load access requests. Trying again shortly.");
+      }
+      queueTimer = window.setTimeout(loadRequests, 10000);
+    }
+
+    async function loadPeople() {
+      peopleIdle = false;
+      const [directory, delivery] = await Promise.allSettled([
+        api.accounts(signal).catch(stopIfAccessDenied),
+        api.mailDirectory(signal).catch(stopIfAccessDenied),
+      ]);
+      if (signal.aborted) return;
+      if (directory.status === "rejected" || delivery.status === "rejected") {
+        for (const result of [directory, delivery]) {
+          if (result.status === "rejected" && !isTransientReadError(result.reason)) {
+            setError(accountError(result.reason));
+            return;
+          }
+        }
+        setError("Couldn’t refresh People. Trying again shortly.");
+      } else {
+        setAccounts(directory.value);
+        setMail(delivery.value);
+        setError("");
+        const pendingSetup = delivery.value.email_enabled && directory.value.some(account =>
+          account.enabled && delivery.value.setup.includes(account.principal_id));
+        if (!pendingSetup) {
+          peopleIdle = true;
+          return;
+        }
+      }
+      peopleTimer = window.setTimeout(loadPeople, 4000);
+    }
+    void loadRequests(true);
+    void loadPeople();
+    return stop;
+  }, [api, enabled, showingAccess, version]);
+
+  useEffect(() => {
+    if (!enabled || !showingAccess) return;
     const controller = new AbortController();
     const { signal } = controller;
     setError("");
-    let timer: number;
-    // Stop polling as soon as the last member finishes email setup.
-    async function loadPeople() {
-      try {
-        const [directory, delivery] = await Promise.all([api.accounts(signal), api.mailDirectory(signal)]);
-        if (signal.aborted) return;
-        setAccounts(directory);
-        setMail(delivery);
-        setError("");
-        if (delivery.email_enabled && directory.some((account) => account.enabled && delivery.setup.includes(account.principal_id))) {
-          timer = window.setTimeout(loadPeople, 4000);
-        }
-      } catch (error) {
-        if (!signal.aborted) setError(accountError(error));
-      }
-    }
-    if (showingAccess) {
-      void api.rooms.listRooms(signal).then((list) => {
-        if (signal.aborted) return;
-        setRooms(list.rooms.filter((item) => item.room_role === "owner" &&
-          item.room_status === "active" && item.profile === "general"));
-      }).catch((error) => { if (!signal.aborted) setError(accountError(error)); });
-    } else void loadPeople();
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-    };
+    void api.rooms.listRooms(signal).then((list) => {
+      if (signal.aborted) return;
+      setRooms(list.rooms.filter((item) => item.room_role === "owner" &&
+        item.room_status === "active" && item.profile === "general"));
+    }).catch((error) => { if (!signal.aborted) setError(accountError(error)); });
+    return () => controller.abort();
   }, [api, enabled, showingAccess, version]);
 
   useEffect(() => {
@@ -105,7 +174,7 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
     !pending.some((invite) => a.principal_id === invite.invitee_principal_id)) ?? [];
 
   return {
-    accounts, mail, rooms, room, current, members, pending, eligible, accountError, mailNotice,
+    accounts, queue, queueError, mail, rooms, room, current, members, pending, eligible, accountError, mailNotice,
     error: enabled ? error || (showingAccess ? accessError : "") : "",
     refresh() {
       // Retire both revisions before another action can use either one.
@@ -115,6 +184,9 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
     },
     selectRoom,
     create: api.create,
+    approveRequest: (request_id: string, username: string, display_name: string) =>
+      api.approveRequest({ request_id, username, display_name }),
+    declineRequest: api.declineRequest,
     inviteAccount: api.inviteAccount,
     resendSetup: api.resendSetup,
     emailInvitation: api.emailInvitation,

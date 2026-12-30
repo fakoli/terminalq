@@ -55,6 +55,8 @@ const ROOMS_EXAMPLE_PATH = resolve(EXAMPLES_DIR, "rooms.json");
 const OPENAPI_TS_CLI = resolve(WEB_ROOT, "node_modules/openapi-typescript/bin/cli.js");
 
 const EXPECTED_GOLDEN_FIXTURES = [
+  "access-request.json",
+  "access-requests.json",
   "account-action.json",
   "account-mail.json",
   "account-security.json",
@@ -142,6 +144,10 @@ type ExpectedOperationIds =
   | "emailStart"
   | "emailConfirm"
   | "emailRemove"
+  | "accessRequest"
+  | "accessRequestList"
+  | "accessRequestApprove"
+  | "accessRequestDecline"
   | "accountMail"
   | "accountInvite"
   | "accountResend"
@@ -270,6 +276,10 @@ type ExpectedApiPaths =
   | "/api/v1/session/email/start"
   | "/api/v1/session/email/confirm"
   | "/api/v1/session/email/remove"
+  | "/api/v1/access-requests"
+  | "/api/v1/accounts/requests"
+  | "/api/v1/accounts/requests/approve"
+  | "/api/v1/accounts/requests/decline"
   | "/api/v1/accounts/mail"
   | "/api/v1/accounts/invite"
   | "/api/v1/accounts/resend"

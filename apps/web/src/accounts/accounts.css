@@ -51,7 +51,7 @@
 button.account-primary { background: var(--nw-accent); color: white; padding: 10px 18px; min-height: 42px; }
 button.account-primary:hover { background: var(--nw-accent-hover); }
 .account-entry .account-primary { min-height: 46px; font-size: 16px; }
-.account-entry button:disabled, .account-dialog button:disabled { opacity: .65; cursor: wait; }
+.account-entry button:disabled, .account-dialog button:is(:disabled, [aria-disabled="true"]) { opacity: .65; cursor: wait; }
 .account-entry .account-help, .account-field small, .account-row small, .account-dialog footer {
   display: block;
   font: 400 14px/1.45 var(--nw-font-ui);
@@ -145,4 +145,31 @@ button.account-button:hover { background: var(--nw-agent-selected-bg); }
 .account-entry input[name="verification_code"], .account-security input[name="verification_code"] {
   font-variant-numeric: tabular-nums;
   letter-spacing: .1em;
+}
+
+.request-queue, .request-review { overflow-wrap: anywhere; }
+.request-queue, .account-body .request-empty { border-bottom: 1px solid var(--nw-hairline); }
+.account-body .request-empty { padding-bottom: 14px; font-size: 15px; }
+.request-queue summary {
+  cursor: pointer;
+  color: var(--nw-accent);
+  font-weight: 700;
+  padding: 12px 0;
+  min-height: 44px;
+}
+.request-queue summary:focus-visible { outline: 2px solid var(--nw-accent); outline-offset: 2px; }
+.request-fields { border: 0; margin: 0; padding: 0; min-width: 0; }
+.request-fields:not([hidden]) { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
+.request-review > div > small { display: block; margin-top: 4px; color: var(--nw-dim); font-size: 14px; }
+.request-review > [tabindex]:focus { outline-offset: 4px; }
+.request-review blockquote {
+  white-space: pre-wrap;
+  margin: 16px 0 0;
+  padding-inline-start: 14px;
+  border-inline-start: 3px solid var(--nw-hairline-accent);
+}
+.request-review button, .request-queue button { min-height: 44px; }
+@media (max-width: 360px) {
+  .request-review .account-primary { flex-basis: 100%; }
+  .request-review .account-action { flex: 1; }
 }

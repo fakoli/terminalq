@@ -1,0 +1,72 @@
+.request { width: min(90%, 67rem); overflow-wrap: anywhere; }
+.request header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .5rem;
+  border-bottom: 4px double;
+  padding-block: 1.125rem;
+}
+.request a { min-height: 2.75rem; }
+.wordmark {
+  display: inline-flex;
+  align-items: center;
+  font: 500 clamp(1.875rem, 4.25vw, 3.125rem)/1.2 var(--serif);
+  letter-spacing: -.055em;
+  text-decoration: none;
+}
+.request main {
+  display: grid;
+  grid-template-columns: minmax(0, .94fr) minmax(0, 1.06fr);
+  padding-block: clamp(2rem, 5vw, 4.5rem);
+  border-bottom: 1px solid;
+}
+.introduction { padding-right: clamp(1.5rem, 4vw, 4rem); }
+.request h1 {
+  font-size: clamp(3.125rem, 5.4vw, 4.875rem);
+  line-height: 1.06;
+  margin-bottom: 1.25rem;
+  letter-spacing: -.05em;
+  text-align: left;
+}
+.request h1 em { display: block; }
+.introduction p:first-of-type { font: 500 1.375rem/1.4 var(--serif); letter-spacing: -.018em; }
+.introduction p + p { margin-top: 1rem; }
+.entry { border-left: 1px solid var(--rule); padding-left: clamp(1.5rem, 4.75vw, 4rem); }
+.request label { display: block; font-weight: 700; }
+.request label + label { margin-top: 1.15rem; }
+.request input, .request textarea {
+  background: #fffefa;
+  color: var(--ink);
+  font: 400 1.0625rem/1.5 Lato, sans-serif;
+  display: block;
+  width: 100%;
+  margin-top: .375rem;
+  padding: .625rem .875rem;
+  border: 1px solid #716e65;
+  border-radius: 0;
+}
+.request textarea { resize: vertical; min-height: 6rem; }
+.request :is(input, textarea, button):focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+#hint { color: var(--muted); font-size: 1rem; margin-top: .5rem; }
+#problem { color: var(--accent); font-weight: 700; margin-top: 1rem; }
+.request button { border: 1px solid; font: inherit; font-weight: 700; margin-top: 1.4rem; cursor: pointer; }
+.request button:disabled { cursor: wait; background: var(--muted); }
+.request main.complete { display: block; }
+.complete .introduction { max-width: 39rem; padding: 0; }
+.complete h1:focus { outline: none; }
+.request footer { border: 0; }
+@media (max-width: 48rem) {
+  .request main { display: block; padding-block: 1.5rem; }
+  .introduction { padding: 0; }
+  .request h1 { font-size: clamp(2.625rem, 10vw, 3.5rem); margin-bottom: .875rem; }
+  .introduction p:first-of-type { font-size: 1.2rem; }
+  .introduction p + p { margin-top: .625rem; }
+  .request label + label { margin-top: .875rem; }
+  .entry { margin-top: 1.125rem; padding: 1.125rem 0 0; border-left: 0; border-top: 1px solid var(--rule); }
+}
+@media (max-width: 25rem) {
+  .request header { font-size: 1rem; padding-block: .5rem; }
+  .request button { width: 100%; }
+}

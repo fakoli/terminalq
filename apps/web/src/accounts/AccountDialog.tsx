@@ -1,15 +1,17 @@
 import {
   useId, useLayoutEffect, useRef, useState, type FormEvent, type FormEventHandler, type ReactNode,
 } from "react";
+import { AccessRequests, MemberFields, RequestReview, type Review } from "./AccessRequests";
 import { CloseIcon } from "../components/Icons";
 import { ModalFrame } from "../components/ModalFrame";
+import type { AccessRequestList } from "../api/accountAccess";
 import { RoomInviteDialog, type InviteCreatePayload } from "../components/RoomInviteDialog";
 import { useAccountAdmin } from "../hooks/useAccountAdmin";
 import { EmailField, PasswordField } from "./Fields";
 import { AccountSecurityPanel } from "./AccountSecurityPanel";
 
 type View = "People" | "Room access" | "My account";
-type Action = "Add member" | "Reset password" | "Disable" | "Enable" | "Remove" | "Revoke" | "Invite" | "Change password";
+type Action = "Review request" | "Add member" | "Reset password" | "Disable" | "Enable" | "Remove" | "Revoke" | "Invite" | "Change password";
 
 interface Person {
   invitation?: { invitation_id: string; room_role: string };
@@ -39,28 +41,66 @@ function useAccountPanel(owner: boolean, { initialRoom, access }: AccountDialogP
   const [action, setAction] = useState<Action>();
   const admin = useAccountAdmin(owner && !action && view !== "My account", initialRoom, view === "Room access");
   const titleId = useId();
-  const focusedControl = useRef<HTMLElement>(null);
+  const [selection, selectRequest] = useState<Review>();
+  useReviewReturn(titleId, selection, !action && view === "People", !!(admin.accounts && admin.queue));
+  const focusedControl = useRef<{ control: HTMLElement; view: View } | null>(null);
   useLayoutEffect(() => {
     const previous = focusedControl.current;
-    if (!previous || previous.isConnected) return;
+    if (!previous || previous.control.isConnected) return;
     focusedControl.current = null;
     // Only repair focus lost when a live refresh removes a control.
-    if (document.activeElement !== document.body) return;
-    const accessId = previous.dataset.accessId;
+    if (action || previous.view !== view || document.activeElement !== document.body) return;
+    if (view === "People") {
+      const summary = document.getElementById(titleId + "-requests")?.querySelector("summary");
+      (summary ?? document.getElementById(titleId + "-people"))?.focus();
+      return;
+    }
+    const accessId = previous.control.dataset.accessId;
     const access = accessId && document.getElementById(accessId);
     (access || document.getElementById(titleId + "-room"))?.focus();
-  }, [admin.current, titleId]);
+  }, [action, view, admin.current, admin.queue, admin.accounts, admin.mail, titleId]);
 
   function trackFocus(control: HTMLElement) {
-    focusedControl.current = !action && view === "Room access" ? control : null;
+    focusedControl.current = !action && (view === "People" || view === "Room access") ? { control, view } : null;
   }
-  return { view, setView, action, setAction, admin, titleId, trackFocus };
+  return { view, setView, action, setAction, admin, titleId, trackFocus, selection, selectRequest };
+}
+
+function useReviewReturn(titleId: string, selection: Review | undefined, people: boolean, ready: boolean) {
+  const pending = useRef<{ id: string; waiting: boolean } | null>(null);
+  useLayoutEffect(() => {
+    if (selection) {
+      pending.current = { id: selection.request.request_id, waiting: false };
+      return;
+    }
+    const target = pending.current;
+    if (!target) return;
+    pending.current = null;
+    if (!people) return;
+    // Keep focus in the dialog as the private list reloads. Once the owner
+    // moves on, a late response or a later poll must not take it back.
+    const tab = document.getElementById(titleId + "-people");
+    if (!target.waiting) tab?.focus();
+    if (!tab || document.activeElement !== tab) return;
+    if (!ready) {
+      pending.current = { ...target, waiting: true };
+      // A failed read can take more than one poll. Leaving the fallback,
+      // even if the owner tabs back later, cancels this one return.
+      const movedOn = () => { pending.current = null; };
+      tab.addEventListener("blur", movedOn, { once: true });
+      return () => tab.removeEventListener("blur", movedOn);
+    }
+    const queue = document.getElementById(titleId + "-requests");
+    if (!(queue instanceof HTMLDetailsElement)) return;
+    queue.open = true;
+    (document.getElementById(titleId + "-" + target.id) ?? queue.querySelector("summary"))?.focus();
+  }, [titleId, selection, people, ready]);
 }
 
 export function AccountDialog(props: AccountDialogProps) {
   const { principal, changePassword } = props;
   const owner = principal.role === "owner";
-  const { view, setView, action, setAction, admin, titleId, trackFocus } = useAccountPanel(owner, props);
+  const { view, setView, action, setAction, admin, titleId, trackFocus, selection, selectRequest } = useAccountPanel(owner, props);
   const [person, setPerson] = useState<Person>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -68,6 +108,7 @@ export function AccountDialog(props: AccountDialogProps) {
 
   function show(next?: Action, target?: Person) {
     setAction(next);
+    if (next !== "Review request") selectRequest(undefined);
     setPerson(target);
     setError("");
     setNotice("");
@@ -82,10 +123,17 @@ export function AccountDialog(props: AccountDialogProps) {
       const delivery = await task();
       if (delivery === "accepted" || delivery === "failed" || delivery === "limited") {
         show();
-        const status = [message, admin.mailNotice(delivery, "Email")].filter(Boolean).join(" ");
+        const setup = action === "Review request" || action === "Add member";
+        const setupResend = view === "People" && !action;
+        const result = (setup || setupResend) && delivery === "failed"
+          ? "We couldn’t confirm delivery. Ask the member to check their inbox before you use Resend setup email."
+          : admin.mailNotice(delivery, setup ? "Setup email" : "Email");
+        const status = [message, result].filter(Boolean).join(" ");
         if (delivery === "accepted") setNotice(status);
         else setError(status);
-        admin.refresh();
+        // Resending setup changes no directory rows. A late delivery result
+        // must not restart People reads after an intervening denial.
+        if (!setupResend) admin.refresh();
       } else if (message) {
         show();
         setNotice(message);
@@ -129,16 +177,26 @@ export function AccountDialog(props: AccountDialogProps) {
   }
 
   return <AccountDialogView {...props} owner={owner} titleId={titleId}
+    selection={selection} review={(entry) => { selectRequest(entry); show("Review request"); }}
     admin={admin} view={view} setView={setView} person={person} action={action} show={show} submit={submit}
     trackFocus={trackFocus} error={error} busy={busy} notice={notice} run={run} />;
 }
 
+function focusReviewError(alert: HTMLParagraphElement | null) {
+  // Submitting temporarily disables the form and can leave focus on the page.
+  if (document.activeElement === document.body) alert?.focus();
+}
+
 function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, admin, view, setView, person, action,
-  show, submit, trackFocus, error, busy, notice, run }: AccountDialogProps & {
+  show, submit, trackFocus, error, busy, notice, run, selection, review }: AccountDialogProps & {
     owner: boolean;
     titleId: string;
     admin: {
       accounts?: Person[];
+      queue?: AccessRequestList;
+      queueError: string;
+      approveRequest: (id: string, username: string, displayName: string) => Promise<unknown>;
+      declineRequest: (id: string) => Promise<unknown>;
       mail?: { email_enabled: boolean; setup: string[]; verified: string[] };
       resendSetup: (id: string) => Promise<unknown>;
       emailInvitation: (id: string) => Promise<unknown>;
@@ -153,6 +211,8 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
       setRole: (id: string, role: "viewer" | "member") => Promise<unknown>;
       selectRoom: (id: string) => void;
     };
+    selection?: Review;
+    review: (entry: Review) => void;
     view: View;
     setView: (view: View) => void;
     person?: Person;
@@ -177,7 +237,12 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
 
   const people = new Map(admin.accounts?.map((item) => [item.principal_id, item]));
   const tabs: View[] = ["People", "Room access", "My account"];
-  const cancel = () => { if (!busy) action ? show() : close(); };
+  function cancel() {
+    if (busy) return;
+    if (selection?.declining) return review({ ...selection, declining: false });
+    if (action) show();
+    else close();
+  }
   return (
     <ModalFrame titleId={titleId} onDismiss={cancel}>
       <div className="tq-modal account-dialog">
@@ -188,27 +253,30 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
           </button>
         </header>
         {owner && !action && <nav aria-label="Workspace settings">
-          {tabs.map((tab) => <button key={tab} disabled={busy} aria-current={tab === view ? "page" : undefined}
-            onClick={() => { show(); setView(tab); }}>{tab}</button>)}
+          {tabs.map((tab) => {
+            // People must still accept focus if the pending resend loses its row.
+            const keepFocus = busy && tab === "People" && view === tab;
+            return <button key={tab} id={tab === "People" ? titleId + "-people" : undefined}
+              disabled={busy && !keepFocus} aria-disabled={keepFocus || undefined} aria-current={tab === view ? "page" : undefined}
+              onClick={() => { if (!busy) { show(); setView(tab); } }}>{tab}</button>;
+          })}
         </nav>}
         <div className="account-body" key={action ?? view}
           onFocusCapture={(event) => trackFocus(event.target)}>
           {notice && <p className="account-success" role="status">{notice}</p>}
-          {(error || admin.error) && <p className="account-error" role="alert">{error || admin.error}</p>}
+          {(error || admin.error) && <p className="account-error" role="alert"
+            tabIndex={selection ? -1 : undefined} ref={selection ? focusReviewError : undefined}>{[error, admin.error].filter(Boolean).join(" ")}</p>}
           {!action && !owner && inbox}
-          {action ? (
+          {action === "Review request" && selection ? (
+            <RequestReview titleId={titleId} selection={selection} busy={busy} cancel={cancel}
+              beginDecline={() => review({ ...selection, declining: true })}
+              approve={(username, displayName) => run(() =>
+                admin.approveRequest(selection.request.request_id, username, displayName), "Account created.")}
+              decline={() => run(() => admin.declineRequest(selection.request.request_id), "Request declined. No email sent.")} />
+          ) : action ? (
             <form className="account-form" onSubmit={submit} method="post">
               {person && <strong>{person.display_name} · @{person.username}</strong>}
-              {action === "Add member" && <>
-                <label className="account-field">Display name
-                  <input name="display_name" autoComplete="off" required maxLength={80} />
-                </label>
-                <label className="account-field">Username
-                  <input name="username" required autoComplete="off" spellCheck={false} autoCapitalize="none"
-                    pattern="[a-zA-Z][a-zA-Z0-9_\-]{2,31}" aria-describedby={titleId + "-username"} />
-                  <small id={titleId + "-username"}>Start with a letter. Use 3–32 letters, numbers, dashes or underscores.</small>
-                </label>
-              </>}
+              {action === "Add member" && <MemberFields hint={titleId + "-username"} />}
               {action === "Add member" && <MemberSetup emailEnabled={!!admin.mail?.email_enabled} />}
               {action === "Reset password" && <>
                 <PasswordField label="Temporary password" />
@@ -231,6 +299,8 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
           ) : owner && ((view === "People" && !admin.accounts) || (view === "Room access" && !admin.rooms)) ? (
             !admin.error && !notice && <p role="status">Loading {view.toLowerCase()}…</p>
           ) : view === "People" ? <>
+            {admin.queueError && <p role="alert" className="account-error">{admin.queueError}</p>}
+            {admin.queue && <AccessRequests titleId={titleId} queue={admin.queue} review={review} busy={busy} />}
             <div className="account-row">
               <p>New members start without room access.</p>
               <button className="account-primary" disabled={busy} onClick={() => show("Add member")}>Add member</button>
@@ -243,7 +313,7 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
                       item.must_change ? "Temporary password" : "Member"}</small></div>
                 {item.role === "member" && <div className="account-actions">
                   {item.enabled && admin.mail?.email_enabled && admin.mail.setup.includes(item.principal_id) &&
-                    <button className="account-action" disabled={busy}
+                    <button className="account-action" aria-disabled={busy || undefined}
                       onClick={() => run(() => admin.resendSetup(item.principal_id))}>Resend setup email</button>}
                   {item.enabled && <button className="account-action" disabled={busy}
                     onClick={() => show("Reset password", item)}>Reset password</button>}

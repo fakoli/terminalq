@@ -1,4 +1,5 @@
 //! Local human identities. Only public names and principal IDs enter the room store.
+pub(crate) mod access_requests;
 pub(crate) mod mail;
 pub(crate) mod passkeys;
 use crate::account_policy::{
@@ -76,6 +77,7 @@ pub struct Accounts {
     directory: Mutex<Directory>,
     missing_account_hash: String,
     mailer: Option<mail::Mailer>,
+    pub(crate) request_site: Option<access_requests::RequestSite>,
     pub(crate) relying_party: Option<passkeys::RelyingParty>,
     pub(crate) preferences: PreferenceStore,
 }
@@ -212,6 +214,7 @@ impl Accounts {
                 mail: mail::Challenges::default(),
             }),
             mailer: None,
+            request_site: None,
             relying_party: None,
             missing_account_hash: hash_password(random_token(32).map_err(|_| UNAVAILABLE)?).await?,
             preferences,
@@ -230,6 +233,8 @@ impl Accounts {
         self.relying_party = Some(passkeys::RelyingParty::new(origin, port));
         if mode == crate::config::Mode::Live && live_opt_in {
             self.mailer = mail::Mailer::from_env(origin)?;
+            self.request_site =
+                access_requests::RequestSite::from_env(origin, self.email_enabled())?;
         }
         Ok(self)
     }
@@ -276,32 +281,49 @@ impl Accounts {
         let username =
             valid_fields(username, name).map_err(|message| invalid(DIRECTORY, message))?;
         let mut directory = self.directory.lock().await;
-        let id = format!("prn_user_{}", random_token(16).map_err(unavailable)?);
         let hash = new_hash(password, DIRECTORY).await?;
         let mut tx = directory.db.begin().await.map_err(unavailable)?;
+        let account = self
+            .insert_member(&mut tx, &username, name, hash, setup_email, DIRECTORY)
+            .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(account)
+    }
+
+    // A request approval consumes its pending row in this same transaction.
+    async fn insert_member(
+        &self,
+        db: &mut SqliteConnection,
+        username: &str,
+        name: &str,
+        hash: String,
+        setup_email: Option<&str>,
+        instance: &str,
+    ) -> Result<Account, ProblemDetails> {
+        let failed = || ProblemDetails::unavailable(instance);
+        let id = format!("prn_user_{}", random_token(16).map_err(|_| failed())?);
         let row = sqlx::query("INSERT INTO accounts(principal_id,username,display_name,password_phc,must_change)
             VALUES (?,?,?,?,1) RETURNING principal_id,username,display_name,enabled,must_change,revision")
-            .bind(id).bind(username).bind(name).bind(hash).fetch_one(&mut *tx).await
+            .bind(id).bind(username).bind(name).bind(hash).fetch_one(&mut *db).await
             .map_err(|err| match &err {
                 sqlx::Error::Database(error) if error.is_unique_violation() || error.is_check_violation()
-                    || error.message().contains("already exists") => invalid(DIRECTORY, "Choose a different username."),
-                _ => unavailable(err),
+                    || error.message().contains("already exists") => invalid(instance, "Choose a different username."),
+                _ => failed(),
             })?;
-        let account = Account::read(&row).map_err(unavailable)?;
+        let account = Account::read(&row).map_err(|_| failed())?;
         if let Some(address) = setup_email {
             sqlx::query(
                 "INSERT INTO account_email(principal_id, address, verified) VALUES (?, ?, 0)",
             )
             .bind(&account.principal_id)
             .bind(address)
-            .execute(&mut *tx)
+            .execute(&mut *db)
             .await
-            .map_err(unavailable)?;
+            .map_err(|_| failed())?;
         }
         provision_profile(&self.preferences, &account)
             .await
-            .map_err(unavailable)?;
-        tx.commit().await.map_err(unavailable)?;
+            .map_err(|_| failed())?;
         Ok(account)
     }
 
