@@ -358,7 +358,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Request owner review from a configured website without creating an account, session or invitation. */
+        /**
+         * Request owner review from a configured website without creating an account, session or invitation.
+         * @description The anonymous route is opt-in. Without configured website origins, the route is absent and no CORS grant is issued. The normal workspace policy rejects website preflights and submissions (403) and unauthenticated same-origin submissions (401). When enabled, only the configured website origins may submit requests without credentials.
+         */
         post: operations["accessRequest"];
         delete?: never;
         options?: never;
@@ -2925,6 +2928,7 @@ export interface components {
             verification_code: string;
             new_password: string;
         };
+        /** @description The server trims surrounding whitespace, including U+FEFF, from the name and reason as in JavaScript String.trim(). Both must remain nonempty. Interior line feeds are valid in the reason only. */
         AccessRequest: {
             display_name: string;
             /** Format: email */
@@ -2932,6 +2936,7 @@ export interface components {
             reason: string;
         };
         AccessRequestId: string;
+        /** @description The display name must remain nonempty after the same trimming as the request. */
         AccessRequestApproval: {
             request_id: components["schemas"]["AccessRequestId"];
             username: string;
@@ -2944,9 +2949,11 @@ export interface components {
             enabled: boolean;
             requests: {
                 request_id: components["schemas"]["AccessRequestId"];
+                /** @description An empty string means a legacy name contained only boundary whitespace. Supply a name before approval. */
                 display_name: string;
                 /** Format: email */
                 email: string;
+                /** @description An empty string means a legacy reason contained only boundary whitespace. */
                 reason: string;
                 created_at: components["schemas"]["Timestamp"];
             }[];
@@ -6634,7 +6641,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             500: components["responses"]["InternalError"];
-            /** @description Intake is unavailable. A full queue (100 pending requests) or a server-wide limit of 12 submissions per minute takes precedence over the receipt for every address, including pending and existing addresses. */
+            /** @description Configured intake is temporarily unavailable. A full queue (100 pending requests) or a server-wide limit of 12 submissions per minute takes precedence over the receipt for every address, including pending and existing addresses. */
             503: components["responses"]["Unavailable"];
         };
     };

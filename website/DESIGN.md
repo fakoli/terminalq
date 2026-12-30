@@ -108,7 +108,7 @@ Square corners suit the flat paper surface. Round portraits identify each speake
 - **Masthead and headline** carry the publication name and the editorial question. Keep the italic accent on the last phrase.
 - **Bylines and opinions** pair an app portrait with a name and role. Attribute the objection in words as well as color.
 - **Sandbox link** uses white on ink. Its background turns red on hover. Use a three-pixel outline with a five-pixel offset for keyboard focus. Reserve the arrow for a link and the plus or minus for the privacy disclosure. Give the expand icon an accessible name.
-- **Request access** opens a dedicated page with the same wordmark, type and rules. On wide screens, put the explanation beside the form. At phone widths, put it first. Label all three fields, explain what the owner reviews and keep entered text on a failed send. On success, clear the fields and focus the receipt heading. Keep the contact link available without JavaScript.
+- **Request access** opens a dedicated page with the same wordmark, type and rules. On wide screens, put the explanation beside the form. At phone widths, put it first. Label all three fields, explain what the owner reviews and keep entered text until the sandbox confirms receipt. If delivery is uncertain, leave the fields in place for retry. Restore lost focus to **Send request** unless the visitor moved on. On success, clear the fields and focus the receipt heading. Keep the contact link available without JavaScript.
 - **Sample chart** shows the investor’s limit in ink and the excess in red hatching. Keep both figures in text. On first view a 600ms reveal draws the rule and hatching. Respect reduced motion and leave the numbers still.
 
 ## Do’s and don’ts

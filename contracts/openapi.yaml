@@ -705,6 +705,12 @@ paths:
       operationId: accessRequest
       tags: [session]
       summary: Request owner review from a configured website without creating an account, session or invitation.
+      description: >-
+        The anonymous route is opt-in. Without configured website origins, the route
+        is absent and no CORS grant is issued. The normal workspace policy rejects
+        website preflights and submissions (403) and unauthenticated same-origin
+        submissions (401). When enabled, only the configured website origins may
+        submit requests without credentials.
       security: []
       requestBody:
         required: true
@@ -732,7 +738,11 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
-          description: Intake is unavailable. A full queue (100 pending requests) or a server-wide limit of 12 submissions per minute takes precedence over the receipt for every address, including pending and existing addresses.
+          description: >-
+            Configured intake is temporarily unavailable. A full queue (100 pending
+            requests) or a server-wide limit of 12 submissions per minute takes
+            precedence over the receipt for every address, including pending and
+            existing addresses.
   /api/v1/accounts/requests:
     get:
       operationId: accessRequestList
@@ -6464,6 +6474,10 @@ components:
         verification_code: {type: string, writeOnly: true, minLength: 10, maxLength: 10, pattern: '^[a-fA-F0-9]{10}$'}
         new_password: {type: string, writeOnly: true, minLength: 15, maxLength: 128}
     AccessRequest:
+      description: >-
+        The server trims surrounding whitespace, including U+FEFF, from the name
+        and reason as in JavaScript String.trim(). Both must remain nonempty.
+        Interior line feeds are valid in the reason only.
       type: object
       additionalProperties: false
       required: [display_name, email, reason]
@@ -6475,6 +6489,7 @@ components:
       type: string
       pattern: '^req_[a-f0-9]{32}$'
     AccessRequestApproval:
+      description: The display name must remain nonempty after the same trimming as the request.
       type: object
       additionalProperties: false
       required: [request_id, username, display_name]
@@ -6503,9 +6518,17 @@ components:
             required: [request_id, display_name, email, reason, created_at]
             properties:
               request_id: {$ref: '#/components/schemas/AccessRequestId'}
-              display_name: {type: string, minLength: 1, maxLength: 80}
+              display_name:
+                description: An empty string means a legacy name contained only boundary whitespace. Supply a name before approval.
+                type: string
+                minLength: 0
+                maxLength: 80
               email: {type: string, format: email, maxLength: 254}
-              reason: {type: string, minLength: 1, maxLength: 360}
+              reason:
+                description: An empty string means a legacy reason contained only boundary whitespace.
+                type: string
+                minLength: 0
+                maxLength: 360
               created_at: {$ref: '#/components/schemas/Timestamp'}
     AccountInvite:
       type: object

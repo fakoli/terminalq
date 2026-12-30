@@ -4,6 +4,30 @@ const problem = document.getElementById("problem");
 const submit = form.querySelector("button");
 const heading = document.querySelector("h1");
 
+async function confirmed(response) {
+  const type = response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
+  if (response.status !== 200 || type !== "application/json" || !response.body) return false;
+  // The only receipt is {"ok":true}. Bound the stream even without a length header.
+  const buffer = new Uint8Array(128);
+  const reader = response.body.getReader();
+  let length = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value.byteLength > buffer.length - length) {
+      await reader.cancel();
+      return false;
+    }
+    buffer.set(value, length);
+    length += value.byteLength;
+  }
+  const raw = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, length));
+  // A singleton boolean object has no comma. Reject duplicates before JSON.parse merges them.
+  if (raw.includes(",")) return false;
+  const receipt = JSON.parse(raw);
+  return receipt?.ok === true && Object.hasOwn(receipt, "ok") && Object.keys(receipt).length === 1;
+}
+
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (submit.disabled) return;
@@ -22,6 +46,7 @@ form.addEventListener("submit", async (event) => {
       return;
     }
   }
+  const sendingWithButton = document.activeElement === submit;
   submit.disabled = true;
   submit.textContent = "Sending…";
   try {
@@ -38,7 +63,7 @@ form.addEventListener("submit", async (event) => {
       problem.hidden = false;
       return;
     }
-    if (response.status !== 200 || (await response.json()).ok !== true) throw new Error();
+    if (!(await confirmed(response))) throw new Error();
     form.reset();
     document.querySelector(".entry").hidden = true;
     document.querySelector("main").classList.add("complete");
@@ -51,6 +76,7 @@ form.addEventListener("submit", async (event) => {
   } finally {
     submit.disabled = false;
     submit.textContent = "Send request";
+    if (sendingWithButton && !problem.hidden && document.activeElement === document.body) submit.focus();
   }
 });
 document.getElementById("fallback").hidden = true;

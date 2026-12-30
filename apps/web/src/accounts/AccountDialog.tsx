@@ -42,22 +42,27 @@ function useAccountPanel(owner: boolean, { initialRoom, access }: AccountDialogP
   const admin = useAccountAdmin(owner && !action && view !== "My account", initialRoom, view === "Room access");
   const titleId = useId();
   const [selection, selectRequest] = useState<Review>();
-  useReviewReturn(titleId, selection, !action && view === "People",
-    !!((admin.accounts && admin.queue) || admin.error || admin.queueError));
-  const focusedControl = useRef<HTMLElement>(null);
+  useReviewReturn(titleId, selection, !action && view === "People", !!(admin.accounts && admin.queue));
+  const focusedControl = useRef<{ control: HTMLElement; view: View } | null>(null);
   useLayoutEffect(() => {
     const previous = focusedControl.current;
-    if (!previous || previous.isConnected) return;
+    if (!previous || previous.control.isConnected) return;
     focusedControl.current = null;
     // Only repair focus lost when a live refresh removes a control.
-    if (document.activeElement !== document.body) return;
-    const accessId = previous.dataset.accessId;
+    if (action || previous.view !== view || document.activeElement !== document.body) return;
+    if (view === "People") {
+      const summary = document.getElementById(titleId + "-requests")?.querySelector("summary");
+      (summary ?? document.getElementById(titleId + "-people"))?.focus();
+      return;
+    }
+    const accessId = previous.control.dataset.accessId;
     const access = accessId && document.getElementById(accessId);
     (access || document.getElementById(titleId + "-room"))?.focus();
-  }, [admin.current, titleId]);
+  }, [action, view, admin.current, admin.queue, titleId]);
 
   function trackFocus(control: HTMLElement) {
-    focusedControl.current = !action && view === "Room access" ? control : null;
+    const inQueue = view === "People" && control.closest(".request-queue");
+    focusedControl.current = !action && (inQueue || view === "Room access") ? { control, view } : null;
   }
   return { view, setView, action, setAction, admin, titleId, trackFocus, selection, selectRequest };
 }
@@ -80,7 +85,11 @@ function useReviewReturn(titleId: string, selection: Review | undefined, people:
     if (!tab || document.activeElement !== tab) return;
     if (!ready) {
       pending.current = { ...target, waiting: true };
-      return;
+      // A failed read can take more than one poll. Leaving the fallback,
+      // even if the owner tabs back later, cancels this one return.
+      const movedOn = () => { pending.current = null; };
+      tab.addEventListener("blur", movedOn, { once: true });
+      return () => tab.removeEventListener("blur", movedOn);
     }
     const queue = document.getElementById(titleId + "-requests");
     if (!(queue instanceof HTMLDetailsElement)) return;

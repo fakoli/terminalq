@@ -67,9 +67,15 @@ describe("native sign-in and delivery contracts", () => {
     const queue = JSON.parse(raw);
     const item = queue.requests[0];
     expect(await reply(raw).accessRequests(signal)).toEqual(queue);
+    const legacy = { ...item, display_name: "", reason: "", email: "other@example.test", request_id: "req_" + "b".repeat(32) };
+    const mixed = { ...queue, requests: [item, legacy] };
+    expect(await reply(JSON.stringify(mixed)).accessRequests(signal)).toEqual(mixed);
     for (const change of [
+      { display_name: "\ufeffReader" }, { reason: "Compare.\ufeff" }, { reason: " " },
+      { display_name: "R\u0085eader" }, { reason: "First\rSecond" },
       { request_id: "other" }, { created_at: "tomorrow" }, { display_name: " " },
-      { email: "no address" }, { reason: "bad\u202eorder" }, { reason: "x".repeat(361) }, { room_id: "extra" },
+      { email: "no address" }, { email: "a\u0000b@example.test" }, { email: "a@example\u007f.test" },
+      { email: "r\u202eobin@example.test" }, { email: "a@\u2066example.test" }, { reason: "bad\u202eorder" }, { reason: "x".repeat(361) }, { room_id: "extra" },
     ]) await expect(reply(JSON.stringify({ ...queue, requests: [{ ...item, ...change }] }))
       .accessRequests(signal)).rejects.toThrow(ApiPayloadError);
     for (const items of [[item, item], [item, { ...item, request_id: "req_" + "b".repeat(32) }]]) {

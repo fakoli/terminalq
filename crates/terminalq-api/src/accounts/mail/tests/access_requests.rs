@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     accounts::access_requests::{APPROVE, DECLINE, INTAKE, Inquiry, LIST, RequestSite},
     health::LiveDependencies,
+    policy_guard::AllowedOrigin,
 };
 use axum::{
     body::Body,
@@ -11,7 +12,13 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 const SITE: &str = "https://site.example.test";
-const HOST: &str = "localhost:7317";
+const HOST: &str = "workspace.example.test";
+const WORKSPACE: &str = "https://workspace.example.test";
+
+fn workspace_auth(accounts: Accounts) -> AuthState {
+    AuthState::for_accounts(Mode::Synthetic, accounts)
+        .with_allowed_origin(Some(AllowedOrigin::parse(WORKSPACE).unwrap()))
+}
 
 fn enable(accounts: &mut Accounts) {
     accounts.request_site = Some(RequestSite::new(HOST.into(), vec![SITE.into()]));
@@ -33,6 +40,82 @@ fn inquiry(address: &str, reason: &str) -> Inquiry {
     serde_json::from_value(submission(address, reason)).unwrap()
 }
 
+async fn expect_intake_status(
+    router: &axum::Router,
+    method: &str,
+    origin: &str,
+    status: StatusCode,
+    code: Option<&str>,
+) {
+    let builder = request(method, INTAKE, origin);
+    let request = if method == "OPTIONS" {
+        builder
+            .header("Access-Control-Request-Method", "POST")
+            .header("Access-Control-Request-Headers", "content-type")
+            .body(Body::empty())
+    } else {
+        builder
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                submission(ADDRESS, "Compare notes.").to_string(),
+            ))
+    };
+    let response = router.clone().oneshot(request.unwrap()).await.unwrap();
+    assert_eq!(response.status(), status);
+    let headers = response.headers();
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(!headers.contains_key("set-cookie"));
+    assert!(!headers.contains_key("access-control-allow-credentials"));
+    if let Some(expected) = code {
+        assert!(!headers.contains_key("access-control-allow-origin"));
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(serde_json::from_slice::<Value>(&bytes).unwrap()["code"] == expected);
+    } else {
+        assert_eq!(headers["access-control-allow-origin"], SITE);
+    }
+}
+
+#[tokio::test]
+async fn without_website_origins_the_public_route_stays_unmounted_even_with_mail() {
+    for with_mail in [false, true] {
+        let Workspace {
+            _temporary,
+            config,
+            mut accounts,
+            mut inbox,
+            ..
+        } = workspace(7317).await;
+        if !with_mail {
+            accounts.mailer = None;
+        }
+        let auth = workspace_auth(accounts);
+        let accounts = auth.accounts.as_ref().unwrap();
+        assert!(crate::account_routes::public_router(accounts.clone()).is_none());
+        let router =
+            crate::server::router_with_auth(config, LiveDependencies::default(), auth.clone());
+        for method in ["OPTIONS", "POST"] {
+            expect_intake_status(
+                &router,
+                method,
+                SITE,
+                StatusCode::FORBIDDEN,
+                Some("forbidden_origin"),
+            )
+            .await;
+        }
+        expect_intake_status(
+            &router,
+            "POST",
+            WORKSPACE,
+            StatusCode::UNAUTHORIZED,
+            Some("unauthorized"),
+        )
+        .await;
+        assert!(accounts.pending_requests().await.unwrap().is_empty());
+        assert!(inbox.try_recv().is_err());
+    }
+}
+
 #[tokio::test]
 async fn anonymous_form_has_one_opt_in_cross_origin_destination() {
     let Workspace {
@@ -42,24 +125,14 @@ async fn anonymous_form_has_one_opt_in_cross_origin_destination() {
         mut inbox,
         ..
     } = workspace(7317).await;
-    let router = |accounts| {
-        crate::server::router_with_auth(
-            config.clone(),
-            LiveDependencies::default(),
-            AuthState::for_accounts(Mode::Synthetic, accounts),
-        )
-    };
     let body = submission(ADDRESS, "Compare notes.").to_string();
     let submit = || request("POST", INTAKE, SITE).header("Content-Type", "application/json");
-    let before = router(workspace(7317).await.accounts)
-        .oneshot(submit().body(Body::from(body.clone())).unwrap())
-        .await
-        .unwrap();
-    assert!(!before.status().is_success());
-    assert!(!before.headers().contains_key("access-control-allow-origin"));
-
     enable(&mut accounts);
-    let app = router(accounts);
+    let app = crate::server::router_with_auth(
+        config,
+        LiveDependencies::default(),
+        workspace_auth(accounts),
+    );
     let options =
         |path| request("OPTIONS", path, SITE).header("Access-Control-Request-Method", "POST");
     let preflight = app
@@ -147,6 +220,116 @@ async fn anonymous_form_has_one_opt_in_cross_origin_destination() {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         assert!(serde_json::from_slice::<Value>(&bytes).unwrap() == json!({"ok":true}));
     }
+    assert!(inbox.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn request_text_matches_browser_trimming_and_keeps_legacy_rows_reviewable() {
+    let Workspace {
+        _temporary,
+        mut accounts,
+        mut inbox,
+        password,
+        ..
+    } = workspace(7317).await;
+    enable(&mut accounts);
+    let name = "李".repeat(80);
+    let reason = format!("界\n{}", "é".repeat(358));
+    let submit = |name: &str, reason: &str| {
+        accounts.request_access(
+            serde_json::from_value(json!({"display_name":name, "email":ADDRESS, "reason":reason}))
+                .unwrap(),
+        )
+    };
+    for (invalid_name, invalid_reason) in [
+        ("\u{feff} \u{feff}", "Compare."),
+        ("Reader", "\n\u{feff}\u{2002}"),
+        ("\u{85}Reader", "Compare."),
+        ("Reader", "Compare.\u{85}"),
+        ("Reader", "\u{feff}First\rSecond"),
+        (&format!("{name}a"), "Compare."),
+        ("Reader", &format!("{reason}b")),
+    ] {
+        assert_eq!(
+            submit(invalid_name, invalid_reason)
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    submit(
+        &format!("\u{feff} {name}\u{feff}"),
+        &format!(" \u{feff}{reason}\u{feff}\n"),
+    )
+    .await
+    .unwrap();
+    let stored: (String, String) =
+        sqlx::query_as("SELECT display_name,reason FROM access_requests")
+            .fetch_one(&mut accounts.directory.lock().await.db)
+            .await
+            .unwrap();
+    assert!(stored.0 == name && stored.1 == reason);
+
+    // Recreate rows accepted before U+FEFF was treated as boundary whitespace.
+    let blank_id = "req_00000000000000000000000000000001";
+    let marked_id = "req_00000000000000000000000000000002";
+    let blank = "\u{feff} \u{feff}";
+    for (id, email, old_name, old_reason) in [
+        (blank_id, "first@example.test", blank, blank),
+        (
+            marked_id,
+            "second@example.test",
+            "\u{feff}Renée",
+            "One\nTwo\u{feff}",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO access_requests (request_id,display_name,email,reason,created_at)
+            VALUES (?,?,?,?,strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(id)
+        .bind(old_name)
+        .bind(email)
+        .bind(old_reason)
+        .execute(&mut accounts.directory.lock().await.db)
+        .await
+        .unwrap();
+    }
+    let pending = accounts.pending_requests().await.unwrap();
+    assert_eq!(pending.len(), 3);
+    let item = |id: &str| {
+        serde_json::to_value(pending.iter().find(|row| row.request_id == id).unwrap()).unwrap()
+    };
+    let missing = item(blank_id);
+    assert!(
+        missing["display_name"] == ""
+            && missing["reason"] == ""
+            && missing["email"] == "first@example.test"
+    );
+    let marked = item(marked_id);
+    assert!(marked["display_name"] == "Renée" && marked["reason"] == "One\nTwo");
+    let original: String =
+        sqlx::query_scalar("SELECT display_name FROM access_requests WHERE request_id=?")
+            .bind(blank_id)
+            .fetch_one(&mut accounts.directory.lock().await.db)
+            .await
+            .unwrap();
+    assert!(original == blank);
+
+    let auth = AuthState::disabled(Mode::Synthetic);
+    let owner = accounts
+        .login(&auth, "alex", password, None)
+        .await
+        .unwrap()
+        .unwrap()
+        .session;
+    let result = accounts
+        .approve_request(&auth, &owner, blank_id, "reader", blank)
+        .await;
+    assert!(matches!(result, Err(problem) if problem.status() == StatusCode::BAD_REQUEST));
+    accounts.decline_request(blank_id).await.unwrap();
+    assert_eq!(accounts.pending_requests().await.unwrap().len(), 2);
     assert!(inbox.try_recv().is_err());
 }
 
@@ -266,6 +449,16 @@ async fn pending_survives_restart_and_failed_delivery_recovers_by_resending() {
 }
 
 async fn expect_same_receipt(router: &axum::Router, addresses: &[&str], status: StatusCode) {
+    // A busy intake still permits preflight and still rejects the workspace as a form origin.
+    expect_intake_status(router, "OPTIONS", SITE, StatusCode::NO_CONTENT, None).await;
+    expect_intake_status(
+        router,
+        "POST",
+        WORKSPACE,
+        StatusCode::FORBIDDEN,
+        Some("forbidden_origin"),
+    )
+    .await;
     let mut first = None;
     for address in addresses {
         let body = submission(address, "Compare notes.").to_string();
@@ -283,6 +476,12 @@ async fn expect_same_receipt(router: &axum::Router, addresses: &[&str], status: 
         assert_eq!(reply.headers()["cache-control"], "no-store");
         assert_eq!(reply.headers()["access-control-allow-origin"], SITE);
         let bytes = reply.into_body().collect().await.unwrap().to_bytes();
+        let result = serde_json::from_slice::<Value>(&bytes).unwrap();
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            assert!(result["code"] == "store_unavailable");
+        } else {
+            assert!(result == json!({"ok": true}));
+        }
         assert!(&bytes == first.get_or_insert_with(|| bytes.clone()));
     }
 }
@@ -294,10 +493,11 @@ async fn queue_limit_and_expiry_apply_before_an_owner_decision() {
         mut accounts,
         password,
         mut inbox,
-        ..
+        config,
     } = workspace(7320).await;
     enable(&mut accounts);
-    let auth = AuthState::disabled(Mode::Synthetic);
+    let auth = workspace_auth(accounts);
+    let accounts = auth.accounts.as_ref().unwrap();
     let session = accounts
         .login(&auth, "alex", password, None)
         .await
@@ -310,8 +510,7 @@ async fn queue_limit_and_expiry_apply_before_an_owner_decision() {
         .await
         .unwrap();
     assert!(inbox.try_recv().is_ok());
-    let accounts = std::sync::Arc::new(accounts);
-    let router = crate::account_routes::public_router(accounts.clone()).unwrap();
+    let router = crate::server::router_with_auth(config, LiveDependencies::default(), auth.clone());
     // Populate the queue independently of the in-process admission budget.
     sqlx::query("WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n < 100)
         INSERT INTO access_requests SELECT printf('req_%032x', n),'Reader',printf('%d@example.test',n),'Try the sandbox.',datetime('now') FROM numbers")

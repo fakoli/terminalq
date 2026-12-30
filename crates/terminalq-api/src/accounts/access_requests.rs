@@ -104,6 +104,12 @@ pub(crate) struct Pending {
     created_at: String,
 }
 
+// Match the form's String.trim(): U+FEFF is a boundary space, U+0085
+// is a control. Preserve interior characters and line breaks verbatim.
+fn trim_request_text(value: &str) -> &str {
+    value.trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()))
+}
+
 fn invalid_id(id: &str) -> bool {
     !id.strip_prefix("req_").is_some_and(|suffix| {
         suffix.len() == 32
@@ -142,8 +148,8 @@ impl Accounts {
         if !self.email_enabled() || !site.allow(Instant::now()) {
             return Err(unavailable(INTAKE));
         }
-        let name = input.display_name.trim();
-        let reason = input.reason.trim();
+        let name = trim_request_text(&input.display_name);
+        let reason = trim_request_text(&input.reason);
         let email = input.email.trim();
         if !valid_email(email)
             || !valid_display_name(name)
@@ -182,13 +188,20 @@ impl Accounts {
     pub(crate) async fn pending_requests(&self) -> Result<Vec<Pending>, ProblemDetails> {
         let mut directory = self.directory.lock().await;
         directory.prune_requests(LIST).await?;
-        sqlx::query_as(
+        let mut requests = sqlx::query_as::<_, Pending>(
             "SELECT request_id,display_name,email,reason,created_at
             FROM access_requests ORDER BY created_at,request_id LIMIT 100",
         )
         .fetch_all(&mut directory.db)
         .await
-        .map_err(|_| unavailable(LIST))
+        .map_err(|_| unavailable(LIST))?;
+        // A legacy boundary mark must not hide the rest of the queue. Keep
+        // the stored submission intact, even when only spaces would remain.
+        for request in &mut requests {
+            request.display_name = trim_request_text(&request.display_name).to_owned();
+            request.reason = trim_request_text(&request.reason).to_owned();
+        }
+        Ok(requests)
     }
 
     pub(crate) async fn decline_request(&self, id: &str) -> Result<(), ProblemDetails> {
@@ -220,6 +233,7 @@ impl Accounts {
         if invalid_id(id) {
             return Err(stale(APPROVE));
         }
+        let name = trim_request_text(name);
         let username = valid_fields(username, name).map_err(|message| invalid(APPROVE, message))?;
         let mut directory = self.directory.lock().await;
         let mut tx = directory

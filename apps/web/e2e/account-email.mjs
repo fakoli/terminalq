@@ -108,11 +108,20 @@ try {
     await fill(visitor, "email", email);
     await visitor.locator("textarea").fill(reason);
     if (name === "Taylor") {
+      const send = button(visitor, "Send request");
+      // Start offline before this visitor has a connection to the sandbox.
       await visitor.context().setOffline(true);
-      await click(visitor, "Send request");
+      await send.press("Enter");
       await expect(visitor.getByRole("alert")).toContainText("Try again");
+      await expect(send).toBeFocused();
       await expect(visitor.locator("textarea")).toHaveValue(reason);
       await visitor.context().setOffline(false);
+      await visitor.locator("textarea").fill("First\tSecond");
+      await send.press("Enter");
+      await expect(visitor.getByRole("alert")).toContainText("Check your name");
+      await expect(send).toBeFocused();
+      await expect(visitor.locator("textarea")).toHaveValue("First\tSecond");
+      await visitor.locator("textarea").fill(reason);
     }
     await visitor.getByRole("button", { name: "Send request" }).press("Enter");
     await expect(visitor.getByRole("heading", { name: "Request received" })).toBeFocused();
@@ -120,7 +129,7 @@ try {
   };
   await ask("Taylor", "taylor@example.test", "I want to try research briefs.", 0);
   const reason = "Compare earnings forecasts with the filing.\nCheck last quarter’s assumptions.";
-  await ask("Sam Lee", "sam@example.test", reason, 1);
+  await ask("\ufeff Sam Lee\ufeff", "sam@example.test", "\ufeff " + reason + "\ufeff", 1);
   await check(visitor, "request-confirmed");
   await ask("Different person", "SAM@example.test", "A repeated request.", 0);
   await visitor.context().close();
@@ -128,6 +137,13 @@ try {
   // Keep People open across submissions. No page reload or manual refresh.
   await dialog(owner).getByText("Access requests (2)", { exact: true }).click({ timeout: 20000 });
   await check(owner, "request-queue");
+  // A second owner window keeps the queue open while decisions arrive.
+  const observer = await openPage();
+  await login(observer, "alex", password);
+  await account(observer).click();
+  const observerQueue = dialog(observer).locator(".request-queue");
+  await observerQueue.getByText("Access requests (2)", { exact: true }).click();
+  await button(observer, "Review request from Taylor").focus();
   let decisions = 0;
   owner.on("request", request => {
     if (request.method() === "POST" && request.url().startsWith(origin + "/api/v1/accounts/requests/")) decisions++;
@@ -150,6 +166,7 @@ try {
   for (const dismiss of ["Escape", "Back", "Cancel"]) {
     await click(owner, "Decline");
     await expect(button(owner, "Decline request")).toBeVisible();
+    await expect(dialog(owner).getByText("This deletes the request without sending an email.")).toBeFocused();
     if (dismiss === "Escape") await owner.keyboard.press("Escape");
     else await click(owner, dismiss);
     await expect(button(owner, "Decline")).toBeFocused();
@@ -170,6 +187,9 @@ try {
   await queue.getByText("Access requests (1)", { exact: true }).waitFor();
   await expect(queue.locator("summary")).toBeFocused();
   await expect(queue).toHaveJSProperty("open", true);
+  stage = "A remote decline returns focus to the surviving request list";
+  await expect(observerQueue.locator("summary")).toBeFocused({ timeout: 20000 });
+  await expect(observerQueue.locator("summary")).toHaveText("Access requests (1)");
   stage = "Review the unchanged request";
   await click(owner, "Review request from Sam Lee");
   const submittedReason = dialog(owner).locator("blockquote");
@@ -191,6 +211,10 @@ try {
   await expect(dialog(owner)).toContainText("No pending access requests.");
   await expect(button(owner, "People")).toBeFocused();
   const memberSetup = await code("sam", "Set up");
+  stage = "A remote approval empties the list without stranding focus";
+  await expect(button(observer, "People")).toBeFocused({ timeout: 20000 });
+  await expect(dialog(observer)).toContainText("No pending access requests.");
+  await observer.context().close();
   console.log("Public form, duplicate suppression, owner review, decline and account-only approval passed.");
   stage = "Owner invites another account manually";
   const setup = async (username) => {

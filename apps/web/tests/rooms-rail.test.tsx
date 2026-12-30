@@ -433,6 +433,126 @@ function createStubRoomsClient(): RoomsApiClient {
 const pendingRequest = { request_id: "req_" + "a".repeat(32), display_name: "Taylor Morgan", email: "reader@example.test",
   reason: "Compare filings.", created_at: "2026-01-10T12:00:00Z" };
 
+it("keeps an older request with missing text reviewable alongside a complete one", async () => {
+  const older = { ...pendingRequest, request_id: "req_" + "b".repeat(32), display_name: "", reason: "", email: "other@example.test" };
+  const approveRequest = vi.fn(async () => "accepted" as const);
+  const declineRequest = vi.fn(async () => {});
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), approveRequest, declineRequest, accounts: async () => [],
+    mailDirectory: async () => ({ email_enabled: true, setup: [], verified: [] }),
+    accessRequests: async () => ({ enabled: true, requests: declineRequest.mock.calls.length
+      ? [pendingRequest] : [pendingRequest, older] }),
+  });
+  try {
+    render(<AccountDialog principal={{ display_name: "Owner", role: "owner" }}
+      inbox={null} close={vi.fn()} signOut={vi.fn()} changePassword={vi.fn()} />);
+    fireEvent.click(await screen.findByText("Access requests (2)"));
+    expect(screen.getByRole("button", { name: "Review request from Taylor Morgan" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Review request from other@example.test" }));
+    expect(screen.getByText("Reason missing.")).toBeTruthy();
+    expect(screen.getByText("Name missing")).toBeTruthy();
+    const name = screen.getByLabelText("Display name") as HTMLInputElement;
+    expect(name.value).toBe("");
+    expect(name.validity.valueMissing).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Approve and invite" }));
+    expect(approveRequest).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Decline" }));
+    fireEvent.click(screen.getByRole("button", { name: "Decline request" }));
+    await screen.findByText("Access requests (1)");
+    expect(declineRequest).toHaveBeenCalledExactlyOnceWith(older.request_id);
+    expect(screen.getByRole("button", { name: "Review request from Taylor Morgan" })).toBeTruthy();
+  } finally {
+    session.mockRestore();
+  }
+});
+
+it("repairs lost request focus during polling without taking focus from surviving controls", async () => {
+  const other = { ...pendingRequest, request_id: "req_" + "b".repeat(32), display_name: "Lee", email: "lee@example.test" };
+  const requests = [pendingRequest, other];
+  const accessRequests = vi.fn(async () => ({ enabled: true, requests: [...requests] }));
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), accounts: async () => [], accessRequests,
+    mailDirectory: async () => ({ email_enabled: true, setup: [], verified: [] }),
+  });
+  const poll = () => act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+  const button = (name: string) => screen.getByRole("button", { name });
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      render(<AccountDialog principal={{ display_name: "Owner", role: "owner" }}
+        inbox={null} close={vi.fn()} signOut={vi.fn()} changePassword={vi.fn()} />);
+    });
+    const summary = screen.getByText("Access requests (2)");
+    fireEvent.click(summary);
+    const review = button("Review request from Taylor Morgan");
+    review.focus();
+    requests.reverse();
+    await poll();
+    expect(document.activeElement).toBe(review);
+    requests.pop();
+    await poll();
+    expect(document.activeElement).toBe(summary);
+    requests.pop();
+    await poll();
+    expect(document.activeElement).toBe(button("People"));
+    requests.push(other);
+    await poll();
+    fireEvent.click(screen.getByText("Access requests (1)"));
+    button("Review request from Lee").focus();
+    accessRequests.mockRejectedValueOnce(new Error("Connection interrupted"));
+    await poll();
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(document.activeElement).toBe(button("People"));
+    await poll();
+    expect(document.activeElement).toBe(button("People"));
+    fireEvent.click(screen.getByText("Access requests (1)"));
+    button("Review request from Lee").focus();
+    requests.pop();
+    await poll();
+    expect(document.activeElement).toBe(button("People"));
+    button("Add member").focus();
+    requests.push(other);
+    await poll();
+    expect(document.activeElement).toBe(button("Add member"));
+  } finally {
+    session.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it.each(["stay", "move", "move and return"])("restores a review after a failed read only if focus stayed in place (%s)", async (choice) => {
+  const accessRequests = vi.fn(async () => ({ enabled: true, requests: [pendingRequest] }));
+  const session = vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+    ...createAccountApi(), accounts: async () => [], accessRequests,
+    mailDirectory: async () => ({ email_enabled: true, setup: [], verified: [] }),
+  });
+  const button = (name: string) => screen.getByRole("button", { name });
+  const review = "Review request from Taylor Morgan";
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      render(<AccountDialog principal={{ display_name: "Owner", role: "owner" }}
+        inbox={null} close={vi.fn()} signOut={vi.fn()} changePassword={vi.fn()} />);
+    });
+    fireEvent.click(screen.getByText("Access requests (1)"));
+    fireEvent.click(button(review));
+    accessRequests.mockRejectedValueOnce(new Error("Interrupted queue read"));
+    await act(async () => { fireEvent.keyDown(document.activeElement!, { key: "Escape" }); });
+    expect(screen.getByText(/Couldn’t load access requests/)).toBeTruthy();
+    expect(document.activeElement).toBe(button("People"));
+    if (choice !== "stay") button("Add member").focus();
+    if (choice === "move and return") button("People").focus();
+    const current = document.activeElement;
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+    const summary = screen.getByText("Access requests (1)");
+    expect(summary.closest("details")?.open).toBe(choice === "stay");
+    expect(document.activeElement).toBe(choice === "stay" ? button(review) : current);
+  } finally {
+    session.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 it("keeps focus in People while reloading requests and respects the owner’s next choice", async () => {
   const queue = { enabled: true, requests: [pendingRequest] };
   let finish!: (value: typeof queue) => void;

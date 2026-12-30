@@ -20,13 +20,15 @@ function parse(raw: string) {
   return parseStrictJsonPayload(raw, 1024 * 1024, { integerKeys: new Set(), allowedNumberTokens: protocolNumbers }).parsed;
 }
 
+// Only the owner list may carry empty strings for older fields that
+// normalized to nothing. Nonempty text must already be trimmed.
 function isPendingRequest(value: unknown): value is PendingRequest {
   return isRecord(value) && hasExactKeys(value, ["request_id", "display_name", "email", "reason", "created_at"]) &&
     typeof value.request_id === "string" && /^req_[0-9a-f]{32}$/.test(value.request_id) &&
-    typeof value.display_name === "string" && !!value.display_name && value.display_name.trim() === value.display_name &&
+    typeof value.display_name === "string" && value.display_name.trim() === value.display_name &&
     !/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(value.display_name) && [...value.display_name].length <= 80 &&
-    typeof value.email === "string" && value.email.length <= 254 && /^[^@\s]+@[^@\s]+$/.test(value.email) &&
-    typeof value.reason === "string" && !!value.reason && value.reason.trim() === value.reason &&
+    typeof value.email === "string" && value.email.length <= 254 && /^[A-Za-z0-9._+-]{1,64}@[A-Za-z0-9.-]+$/.test(value.email) &&
+    typeof value.reason === "string" && value.reason.trim() === value.reason &&
     !/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(value.reason.replaceAll("\n", "")) && [...value.reason].length <= 360 &&
     typeof value.created_at === "string" && isUtcTimestamp(value.created_at);
 }

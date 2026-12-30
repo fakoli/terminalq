@@ -16,6 +16,9 @@ before sending a setup email. Private installation inquiries still go to
 [Contact](https://sekoudoumbouya.com/contact/).
 
 The preview server is for visual checks. Do not submit a live address.
+Run `npm --prefix apps/web test -- tests/request-form.test.ts` to check
+that the form keeps entries if a receipt is malformed, has duplicate fields
+or exceeds 128 bytes.
 Run `./scripts/test-e2e --account-email` for a separate local site, workspace
 and in-memory test inbox. Check both links, keyboard submission and the
 receipt. Check that disabling JavaScript leaves a working contact link.

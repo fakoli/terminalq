@@ -112,13 +112,25 @@ to the live process and restarts it after changes.
 To accept requests, also set `TERMINALQ_ACCESS_REQUEST_ORIGINS` to one
 through four distinct HTTPS website origins separated by commas. Use exact,
 lowercase origins without spaces, paths, wildcards or a trailing slash.
-Keep the workspace origin separate. Omit this setting to disable intake.
-Only the anonymous JSON submission accepts the configured website origins.
-It rejects cookies and authentication headers. The owner reviews requests
-on the signed-in workspace origin. The queue holds up to 100 requests.
-The server admits up to 12 submissions per minute across all visitors.
-At either limit the form asks every visitor to try again, including
-people with a pending request or an existing account.
+Keep the workspace origin separate.
+
+Omit the setting to leave the public route unmounted, even with email enabled.
+The workspace grants no cross-origin access. Website preflights and submissions
+receive 403. An anonymous submission from the workspace itself receives 401.
+
+When enabled, only the anonymous JSON submission accepts the configured
+website origins. It rejects cookies and authentication headers. The owner
+reviews requests in the signed-in workspace. A 503 means configured intake
+is temporarily unavailable. The queue holds 100 requests and the server
+admits up to 12 submissions per minute across all visitors. At either limit
+everyone receives 503, including people with a pending request or an
+existing account.
+
+TerminalQ trims whitespace and U+FEFF at the ends of names and reasons.
+If an older submission has nothing left in either field, People marks it
+as missing. You can still review the address and decline the request.
+To approve, enter a display name and a username. New requests always
+require both a name and a reason.
 
 Omit the request origins and both mail settings to turn delivery off. An incomplete pair, an
 invalid sender, a missing origin or an unreadable key stops startup in an
@@ -154,8 +166,9 @@ that the same owner session survives a reload.
 The email tests serve the marketing page and workspace on separate loopback
 origins. They check that a second submission preserves the first, a canceled
 decline keeps edits, a confirmed decline sends nothing, and an approved member
-starts without a shared room. They also check that the member cannot read or
-manage the queue.
+starts without a shared room. A second owner window checks that focus
+stays in People when another window removes a request. The member cannot
+read or manage the queue.
 
 Allow just over a minute for the real resend cooldown. The test passes
 codes over a private pipe and never opens an external mailbox. These

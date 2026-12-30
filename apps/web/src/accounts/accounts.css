@@ -161,7 +161,7 @@ button.account-button:hover { background: var(--nw-agent-selected-bg); }
 .request-fields { border: 0; margin: 0; padding: 0; min-width: 0; }
 .request-fields:not([hidden]) { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
 .request-review > div > small { display: block; margin-top: 4px; color: var(--nw-dim); font-size: 14px; }
-.request-review > div[tabindex]:focus { outline-offset: 4px; }
+.request-review > [tabindex]:focus { outline-offset: 4px; }
 .request-review blockquote {
   white-space: pre-wrap;
   margin: 16px 0 0;
