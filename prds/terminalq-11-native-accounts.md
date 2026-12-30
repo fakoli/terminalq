@@ -62,7 +62,7 @@ Implement a small standard-library Rust module with focused inline tests. Expose
 
 - When a trimmed 3 to 32 byte username starts with an ASCII letter and contains only ASCII alphanumerics, dash or underscore, then normalize to lower case. Reject other input. Accept already trimmed, nonempty display names up to 80 Unicode scalar values without control characters.
 - When a password is checked, then require 15 through 128 Unicode scalar values, at least one non-whitespace character and no controls. Preserve the supplied value exactly, allow spaces and avoid composition rules.
-- When sign-in attempts arrive, then admit at most 10 per canonical username and at most 120 overall in a rolling 60 second window. Do not retain rejected input, grow unbounded, evict live attempts or extend lockout on denial. Exercise the exact time boundary.
+- When sign-in attempts arrive, then admit at most 10 per canonical username and at most 120 overall in a rolling 60 second window. Do not retain rejected input, grow unbounded, evict live attempts or extend lockout on denial. Exercise the exact time boundary. Provide a standalone sh check script that compiles and runs the inline tests in a temporary directory and cleans up.
 
 **Verification:**
 
@@ -80,7 +80,7 @@ Author the initial private SQLite schema and exercise the actual DDL with Python
 **Acceptance criteria:**
 
 - When an owner or member is inserted, then enforce unique lower-case account names with the same 3-32 ASCII grammar, unique stable principal IDs (owner or prn_user_ followed by exactly 32 lowercase hex digits), trimmed nonempty display name up to 80 characters, nonempty password hash, boolean flags and positive revision.
-- When an account changes, then identities and usernames are immutable, revision advances exactly once and the owner can never be disabled, deleted, or assigned a temporary password. Explicitly test invalid inserts, stale writes, owner preservation and normal enable, disable and password-change updates.
+- When an account changes, then identities and usernames are immutable, revision advances exactly once and the owner can never be disabled, deleted, or assigned a temporary password. Explicitly test invalid inserts, stale writes, owner preservation and normal enable, disable and password-change updates. The test must resolve the schema path relative to the test file.
 
 **Verification:**
 
@@ -99,7 +99,7 @@ Implement a small standard-library Rust policy module with inline tests. Expose 
 
 - When a workspace member uses GET, then allow exactly /api/v1/session, /api/v1/invitations, /api/v1/invitations/{invitation_id}, /api/v1/rooms, /api/v1/rooms/{room_id}, /api/v1/rooms/{room_id}/members and /api/v1/rooms/{room_id}/messages.
 - When a member uses POST, then allow exactly /api/v1/session/logout, /api/v1/session/password, /api/v1/invitations/{invitation_id}/accept, /api/v1/rooms/{room_id}/messages and /api/v1/rooms/{room_id}/messages/preview. No other methods, paths, empty or malformed segments, encoded separators, admin endpoints, snapshots, privacy data, tools or financial routes are permitted.
-- When a path contains an identifier, then accept a single safe ASCII identifier segment matching room_[a-z0-9][a-z0-9_.-]* for room IDs and inv_[a-z0-9][a-z0-9_.-]* for invitation IDs, anchored at both ends. Reject path aliases. Cover the positive and negative cases.
+- When a path contains an identifier, then accept a single safe ASCII identifier segment matching room_[a-z0-9][a-z0-9_.-]* for room IDs and inv_[a-z0-9][a-z0-9_.-]* for invitation IDs, anchored at both ends. Reject path aliases. Cover the positive and negative cases. Provide a standalone sh check script that compiles and runs the inline tests in a temporary directory and cleans up.
 
 **Verification:**
 
