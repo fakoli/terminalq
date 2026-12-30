@@ -419,11 +419,9 @@ async fn http_client_retries_transient_5xx_with_bounds_and_never_retries_4xx() {
 }
 
 #[tokio::test]
-async fn http_client_enforces_response_utf8_byte_caps_and_total_deadline() {
+async fn http_client_enforces_response_utf8_and_byte_caps() {
     let mut cfg = fast_http_config();
     cfg.max_response_bytes = 64;
-    cfg.total_deadline = Duration::from_millis(250);
-    cfg.connect_timeout = Duration::from_millis(200);
     let client = BoundedHttpClient::new(cfg).expect("build bounded client");
 
     // 1. Preflight Content-Length > cap.
@@ -435,14 +433,17 @@ async fn http_client_enforces_response_utf8_byte_caps_and_total_deadline() {
         )))
         .await
         .expect_err("oversized Content-Length rejected");
-    assert!(matches!(
-        err,
-        HttpTransportError::ResponseTooLarge {
-            max_bytes: 64,
-            attempts: 1,
-            ..
-        }
-    ));
+    assert!(
+        matches!(
+            err,
+            HttpTransportError::ResponseTooLarge {
+                max_bytes: 64,
+                attempts: 1,
+                ..
+            }
+        ),
+        "expected Content-Length rejection, got {err:?}"
+    );
 
     // 2. Chunked streaming body exceeding cap without Content-Length.
     let big_chunked = spawn_mock_server(vec![MockAction::Chunked {
@@ -458,14 +459,17 @@ async fn http_client_enforces_response_utf8_byte_caps_and_total_deadline() {
         )))
         .await
         .expect_err("oversized chunked stream rejected");
-    assert!(matches!(
-        err,
-        HttpTransportError::ResponseTooLarge {
-            max_bytes: 64,
-            attempts: 1,
-            ..
-        }
-    ));
+    assert!(
+        matches!(
+            err,
+            HttpTransportError::ResponseTooLarge {
+                max_bytes: 64,
+                attempts: 1,
+                ..
+            }
+        ),
+        "expected streaming size rejection, got {err:?}"
+    );
 
     // 3. Invalid UTF-8 bytes fail closed without echoing raw bytes.
     let bad_utf8 = spawn_mock_server(vec![MockAction::Response {
@@ -481,16 +485,26 @@ async fn http_client_enforces_response_utf8_byte_caps_and_total_deadline() {
         )))
         .await
         .expect_err("invalid UTF-8 rejected");
-    assert!(matches!(
-        err,
-        HttpTransportError::InvalidUtf8 {
-            byte_len: 5,
-            attempts: 1,
-            ..
-        }
-    ));
+    assert!(
+        matches!(
+            err,
+            HttpTransportError::InvalidUtf8 {
+                byte_len: 5,
+                attempts: 1,
+                ..
+            }
+        ),
+        "expected invalid UTF-8 rejection, got {err:?}"
+    );
+}
 
-    // 4. Slow-drip response exceeds single end-to-end total deadline.
+#[tokio::test]
+async fn http_client_enforces_total_deadline_during_body_read() {
+    // Only the slow response needs a deadline shorter than the mock's delay.
+    let mut cfg = fast_http_config();
+    cfg.total_deadline = Duration::from_millis(250);
+    cfg.connect_timeout = Duration::from_millis(200);
+    let client = BoundedHttpClient::new(cfg).expect("build bounded client");
     let slow_server = spawn_mock_server(vec![MockAction::SlowDrip {
         status_line: "200 OK".to_string(),
         delay: Duration::from_secs(2),
@@ -506,7 +520,13 @@ async fn http_client_enforces_response_utf8_byte_caps_and_total_deadline() {
         .await
         .expect_err("slow-drip must time out at total_deadline");
     assert!(
-        matches!(err, HttpTransportError::TotalDeadlineExceeded { .. }),
+        matches!(
+            err,
+            HttpTransportError::TotalDeadlineExceeded {
+                deadline_ms: 250,
+                ..
+            }
+        ),
         "expected TotalDeadlineExceeded, got {err:?}"
     );
     assert!(

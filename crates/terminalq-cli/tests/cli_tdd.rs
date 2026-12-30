@@ -191,21 +191,36 @@ fn setup_is_repeatable_preserves_data_and_diagnose_reports_safe_readiness() {
 }
 
 #[cfg(unix)]
+fn install_capture_browser(home: &std::path::Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let browser_capture = home.join("browser-handoff-path");
+    let browser_launcher = home.join("fake-browser");
+    // The polling reader treats file existence as readiness. Publish both lines together.
+    std::fs::write(
+        &browser_launcher,
+        r#"#!/bin/sh
+set -eu
+umask 077
+capture_tmp="$TERMINALQ_BROWSER_CAPTURE.tmp.$$"
+printf '%s\n%s\n' "$1" "$$" > "$capture_tmp"
+exec mv "$capture_tmp" "$TERMINALQ_BROWSER_CAPTURE"
+"#,
+    )
+    .expect("write fake browser launcher");
+    std::fs::set_permissions(&browser_launcher, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake browser executable");
+    (browser_launcher, browser_capture)
+}
+
+#[cfg(unix)]
 #[test]
 fn start_serves_loopback_chrome_and_health_and_reports_readiness() {
     use std::os::unix::fs::PermissionsExt;
 
     let home = scratch_home("start");
     let home_arg = home.to_string_lossy().to_string();
-    let browser_capture = home.join("browser-handoff-path");
-    let browser_launcher = home.join("fake-browser");
-    std::fs::write(
-        &browser_launcher,
-        "#!/bin/sh\nprintf '%s\\n%s\\n' \"$1\" \"$$\" > \"$TERMINALQ_BROWSER_CAPTURE\"\n",
-    )
-    .expect("write fake browser launcher");
-    std::fs::set_permissions(&browser_launcher, std::fs::Permissions::from_mode(0o700))
-        .expect("make fake browser executable");
+    let (browser_launcher, browser_capture) = install_capture_browser(&home);
 
     let mut child_process = Command::new(env!("CARGO_BIN_EXE_tq"))
         .args([
@@ -1611,19 +1626,9 @@ fn unconfigured_live_start_reports_shared_unconfigured_state() {
 #[cfg(unix)]
 #[test]
 fn setup_fails_without_touching_active_store_while_server_owns_it() {
-    use std::os::unix::fs::PermissionsExt;
-
     let home = scratch_home("setup-active-server");
     let home_arg = home.to_string_lossy().to_string();
-    let browser_capture = home.join("browser-handoff-path");
-    let browser_launcher = home.join("fake-browser");
-    std::fs::write(
-        &browser_launcher,
-        "#!/bin/sh\nprintf '%s\\n' \"$1\" > \"$TERMINALQ_BROWSER_CAPTURE\"\n",
-    )
-    .expect("write fake browser launcher");
-    std::fs::set_permissions(&browser_launcher, std::fs::Permissions::from_mode(0o700))
-        .expect("make fake browser executable");
+    let (browser_launcher, browser_capture) = install_capture_browser(&home);
 
     let mut child_process = Command::new(env!("CARGO_BIN_EXE_tq"))
         .args([
