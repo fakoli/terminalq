@@ -147,6 +147,28 @@ async fn private_market_history_rejects_unauthenticated_and_synthetic_requests()
 }
 
 #[tokio::test]
+async fn protected_configuration_checks_the_session_before_decoding_the_body() {
+    let harness = boot_app("session-first").await;
+    for (method, path) in [
+        (Method::POST, "/api/v1/catalog/skills"),
+        (Method::PATCH, "/api/v1/catalog/skills/skill_one"),
+        (Method::POST, "/api/v1/catalog/plugins"),
+        (Method::PATCH, "/api/v1/catalog/plugins/plugin_one"),
+        (Method::POST, "/api/v1/catalog/mcps"),
+        (Method::PATCH, "/api/v1/catalog/mcps/mcp_one"),
+        (Method::PUT, "/api/v1/bots/bot_mara/loadout"),
+        (Method::POST, "/api/v1/bots/bot_mara/heartbeat/pulse"),
+        (Method::POST, "/api/v1/market/history"),
+    ] {
+        let (status, cache, problem) =
+            send_json(&harness.app, None, method, path, Some(json!([]))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        assert_eq!(problem["status"], 401);
+    }
+}
+
+#[tokio::test]
 async fn bot_settings_reject_invalid_bodies_with_no_store_problems() {
     let harness = boot_app("strict-input").await;
     for (media_type, body) in [

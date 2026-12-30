@@ -8,14 +8,14 @@
 use std::collections::BTreeSet;
 use std::time::SystemTime;
 
+use axum::Extension;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::Request;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::middleware::{self, Next};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -39,7 +39,8 @@ use crate::config::Mode;
 use crate::errors::{CACHE_CONTROL_NO_STORE, ForbiddenCode, NotFoundCode, ProblemDetails};
 use crate::mcp_bridge::{McpTransport, discover_mcp_tools, validate_stdio_executable_allowed};
 use crate::policy_guard::{
-    AllowedOrigin, apply_no_store_headers, validate_request_host_and_origin,
+    AuthenticatedCaller, PolicyGuardState, apply_no_store_headers,
+    enforce_authenticated_policy_guard,
 };
 use crate::routes::{Input, is_application_json};
 
@@ -85,50 +86,15 @@ pub fn router(state: BotExtensionsRoutesState) -> Router {
             "/api/v1/bots/{bot_id}/heartbeat/pulse",
             post(pulse_heartbeat),
         )
-        .layer(middleware::from_fn(enforce_extensions_safety))
+        .layer(middleware::from_fn_with_state(
+            PolicyGuardState::new(state.auth.clone(), state.mode),
+            enforce_authenticated_policy_guard,
+        ))
         .with_state(state)
-}
-
-async fn enforce_extensions_safety(request: Request, next: Next) -> Response {
-    let instance = request.uri().path().to_owned();
-    let allowed_origin = request.extensions().get::<AllowedOrigin>();
-    if let Err(code) =
-        validate_request_host_and_origin(request.headers(), request.method(), allowed_origin)
-    {
-        let mut resp = ProblemDetails::forbidden(code, &instance).into_response();
-        apply_no_store_headers(&mut resp);
-        return resp;
-    }
-    let mut response = next.run(request).await;
-    apply_no_store_headers(&mut response);
-    response
 }
 
 fn now_utc() -> DateTime<Utc> {
     DateTime::<Utc>::from(SystemTime::now())
-}
-
-pub(crate) fn require_session(
-    auth: &AuthState,
-    headers: &HeaderMap,
-    instance: &str,
-) -> Result<crate::auth::Session, Response> {
-    let Some(session) = crate::routes::authenticated_session(auth, headers) else {
-        let mut resp = ProblemDetails::unauthorized(instance).into_response();
-        apply_no_store_headers(&mut resp);
-        return Err(resp);
-    };
-    let spoofed = crate::policy_guard::extract_client_supplied_principals(headers);
-    if spoofed
-        .iter()
-        .any(|claimed| claimed.trim() != session.principal.principal_id)
-    {
-        let mut resp =
-            ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response();
-        apply_no_store_headers(&mut resp);
-        return Err(resp);
-    }
-    Ok(session)
 }
 
 fn json_ok<T: Serialize>(status: StatusCode, payload: &T) -> Response {
@@ -217,13 +183,7 @@ fn valid_avatar_id(raw: &str) -> String {
 // Catalog handlers
 // ============================================================================
 
-async fn get_catalog(
-    State(state): State<BotExtensionsRoutesState>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog") {
-        return resp;
-    }
+async fn get_catalog(State(state): State<BotExtensionsRoutesState>) -> Response {
     match state.extensions.get_catalog().await {
         Ok(snapshot) => json_ok(StatusCode::OK, &snapshot),
         Err(err) => internal_err(&err),
@@ -255,12 +215,8 @@ const fn default_true() -> bool {
 
 async fn create_skill(
     State(state): State<BotExtensionsRoutesState>,
-    headers: HeaderMap,
     Input(req): Input<UpsertSkillRequest>,
 ) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog/skills") {
-        return resp;
-    }
     if req.name.trim().is_empty() || req.prompt_markdown.trim().is_empty() {
         return bad_request("Skill name and prompt instructions are required.");
     }
@@ -298,13 +254,9 @@ async fn create_skill(
 
 async fn update_skill(
     State(state): State<BotExtensionsRoutesState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Input(req): Input<UpsertSkillRequest>,
 ) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog/skills") {
-        return resp;
-    }
     let existing = match state.extensions.get_skill(&id).await {
         Ok(Some(e)) => e,
         Ok(None) => return not_found("Skill not found."),
@@ -349,12 +301,8 @@ async fn update_skill(
 
 async fn delete_skill(
     State(state): State<BotExtensionsRoutesState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog/skills") {
-        return resp;
-    }
     match state.extensions.delete_skill(&id).await {
         Ok(true) => json_ok(
             StatusCode::OK,
@@ -387,12 +335,8 @@ struct UpsertPluginRequest {
 
 async fn create_plugin(
     State(state): State<BotExtensionsRoutesState>,
-    headers: HeaderMap,
     Input(req): Input<UpsertPluginRequest>,
 ) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog/plugins") {
-        return resp;
-    }
     if req.name.trim().is_empty() {
         return bad_request("Plugin name is required.");
     }
@@ -426,13 +370,9 @@ async fn create_plugin(
 
 async fn update_plugin(
     State(state): State<BotExtensionsRoutesState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Input(req): Input<UpsertPluginRequest>,
 ) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog/plugins") {
-        return resp;
-    }
     let existing = match state.extensions.get_plugin(&id).await {
         Ok(Some(e)) => e,
         Ok(None) => return not_found("Plugin not found."),
@@ -465,12 +405,8 @@ async fn update_plugin(
 
 async fn delete_plugin(
     State(state): State<BotExtensionsRoutesState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog/plugins") {
-        return resp;
-    }
     match state.extensions.delete_plugin(&id).await {
         Ok(true) => json_ok(
             StatusCode::OK,
@@ -516,12 +452,8 @@ const fn default_mcp_timeout() -> u64 {
 
 async fn create_mcp(
     State(state): State<BotExtensionsRoutesState>,
-    headers: HeaderMap,
     Input(req): Input<UpsertMcpRequest>,
 ) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog/mcps") {
-        return resp;
-    }
     if req.name.trim().is_empty() || req.endpoint_or_command.trim().is_empty() {
         return bad_request("MCP server name and endpoint/command are required.");
     }
@@ -569,13 +501,9 @@ async fn create_mcp(
 
 async fn update_mcp(
     State(state): State<BotExtensionsRoutesState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Input(req): Input<UpsertMcpRequest>,
 ) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog/mcps") {
-        return resp;
-    }
     let existing = match state.extensions.get_mcp(&id).await {
         Ok(Some(e)) => e,
         Ok(None) => return not_found("MCP server not found."),
@@ -627,12 +555,8 @@ async fn update_mcp(
 
 async fn delete_mcp(
     State(state): State<BotExtensionsRoutesState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog/mcps") {
-        return resp;
-    }
     match state.extensions.delete_mcp(&id).await {
         Ok(true) => json_ok(
             StatusCode::OK,
@@ -645,12 +569,8 @@ async fn delete_mcp(
 
 async fn discover_mcp(
     State(state): State<BotExtensionsRoutesState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/catalog/mcps") {
-        return resp;
-    }
     // Synthetic mode must never perform live outbound network requests or spawn local processes.
     if state.mode == Mode::Synthetic {
         return forbidden("/api/v1/catalog/mcps/discover");
@@ -708,13 +628,7 @@ struct BotLoadoutFullResponse {
     effective_mcp_ids: Vec<String>,
 }
 
-async fn list_bot_loadouts(
-    State(state): State<BotExtensionsRoutesState>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/bot-loadouts") {
-        return resp;
-    }
+async fn list_bot_loadouts(State(state): State<BotExtensionsRoutesState>) -> Response {
     match state.extensions.list_bot_loadouts().await {
         Ok(items) => json_ok(StatusCode::OK, &serde_json::json!({ "items": items })),
         Err(err) => internal_err(&err),
@@ -767,12 +681,8 @@ async fn build_full_bot_loadout_response(
 
 async fn get_bot_loadout(
     State(state): State<BotExtensionsRoutesState>,
-    headers: HeaderMap,
     Path(bot_id): Path<String>,
 ) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/bots/loadout") {
-        return resp;
-    }
     match build_full_bot_loadout_response(&state, &bot_id).await {
         Ok(resp) => json_ok(StatusCode::OK, &resp),
         Err(resp) => resp,
@@ -810,15 +720,11 @@ struct HeartbeatUpdatePatch {
 }
 
 async fn put_bot_loadout(
+    Extension(caller): Extension<AuthenticatedCaller>,
     State(state): State<BotExtensionsRoutesState>,
-    headers: HeaderMap,
     Path(bot_id_raw): Path<String>,
     Input(req): Input<PutBotLoadoutRequest>,
 ) -> Response {
-    let session = match require_session(&state.auth, &headers, "/api/v1/bots/loadout") {
-        Ok(s) => s,
-        Err(resp) => return resp,
-    };
     let bot_id = match BotId::parse(&bot_id_raw) {
         Ok(id) => id,
         Err(_) => return bad_request("Invalid bot_id."),
@@ -911,7 +817,8 @@ async fn put_bot_loadout(
             .parsed_output_types()
             .unwrap_or_default();
 
-        let Ok(operator_principal_id) = PrincipalId::parse(session.principal.principal_id) else {
+        let Ok(operator_principal_id) = PrincipalId::parse(caller.session.principal.principal_id)
+        else {
             return internal_err("Invalid operator principal_id.");
         };
 
@@ -1047,14 +954,11 @@ fn pulse_rejects_a_misspelled_target_instead_of_selecting_the_default_room() {
 }
 
 async fn pulse_heartbeat(
-    State(state): State<BotExtensionsRoutesState>,
     headers: HeaderMap,
+    State(state): State<BotExtensionsRoutesState>,
     Path(bot_id): Path<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    if let Err(resp) = require_session(&state.auth, &headers, "/api/v1/bots/heartbeat/pulse") {
-        return resp;
-    }
     let Some(endpoint_url) = state.local_anvil_endpoint_url.as_deref() else {
         return forbidden("/api/v1/bots/heartbeat/pulse");
     };

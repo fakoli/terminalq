@@ -1,4 +1,5 @@
 //! Daily prices for the private chart and separately authorized bot lookups.
+use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::extract::rejection::BytesRejection;
@@ -9,10 +10,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::bot_egress::{BotEgressPolicy, EgressDenial};
-use crate::bot_extensions_routes::{BotExtensionsRoutesState, require_session};
+use crate::bot_extensions_routes::BotExtensionsRoutesState;
 use crate::bot_tools_live::{fetch_market_chart, market_chart_url};
 use crate::config::Mode;
 use crate::errors::{ForbiddenCode, ProblemDetails};
+use crate::policy_guard::AuthenticatedCaller;
 use crate::routes::{
     StrictNoDuplicateKeys, extract_strict_json_bytes, is_application_json, json_response,
     validation,
@@ -45,13 +47,13 @@ impl ChartRequest {
 
 pub(crate) async fn history(
     State(state): State<BotExtensionsRoutesState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Response> {
-    let session = require_session(&state.auth, &headers, PATH)?;
     if state.mode != Mode::Live
-        || session.principal.role != "owner"
-        || session.principal.kind != "human"
+        || caller.session.principal.role != "owner"
+        || caller.session.principal.kind != "human"
     {
         return Err(ProblemDetails::forbidden(ForbiddenCode::Forbidden, PATH).into_response());
     }
