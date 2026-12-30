@@ -220,7 +220,8 @@ export async function inviteWithCurrentRoster(
 ): Promise<RoomInvitation> {
   async function currentRevision() {
     const roster = await client.listMembers(roomId);
-    if (roster.room_id !== roomId || roster.roster_revision < (request.expected_roster_revision ?? 0)) {
+    if (roster.room_id !== roomId ||
+        !isSafeIntegerAtLeast(roster.roster_revision, request.expected_roster_revision ?? 0)) {
       throw new ApiPayloadError();
     }
     return roster.roster_revision;

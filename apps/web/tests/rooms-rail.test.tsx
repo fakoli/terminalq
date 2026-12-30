@@ -77,8 +77,11 @@ describe("invitation roster checks", () => {
     },
   );
 
-  it.each([roster(0), { ...roster(2), room_id: "room_other" }])(
-    "rejects an old or mismatched roster from $room_id at revision $roster_revision", async (members) => {
+  it.each([
+    roster(0), { ...roster(2), room_id: "room_other" },
+    { ...roster(2), roster_revision: undefined }, { ...roster(2), roster_revision: "2" },
+  ])(
+    "rejects an old, mismatched or malformed roster from $room_id at revision $roster_revision", async (members) => {
       const listMembers = vi.fn().mockResolvedValue(members);
       const createInvitation = vi.fn();
       await expect(inviteWithCurrentRoster({ listMembers, createInvitation }, roomId, request))

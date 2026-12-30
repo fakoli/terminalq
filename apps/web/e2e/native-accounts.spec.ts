@@ -260,8 +260,6 @@ test("native accounts keep the owner, member and read-only participant separate"
       },
     });
     expect(duplicate.status()).toBe(201);
-    await button(owner, "Close dialog").click();
-    await button(owner, "Invite participant").click();
     const invites = panel(owner).locator(".account-row").filter({ hasText: users[1].name });
     await expect(invites).toHaveCount(2);
     const remainingRole = (await invites.first().innerText()).includes("Read only") ? "viewer" : "member";
@@ -282,6 +280,8 @@ test("native accounts keep the owner, member and read-only participant separate"
     const pending = (await (await member.request.get(inbox)).json()).invitations;
     expect(pending).toHaveLength(1);
     expect([403, 404]).toContain((await viewer.request.get(inbox + "/" + pending[0].invitation_id)).status());
+    await panel(owner).locator(".account-row").filter({ hasText: users[0].name })
+      .getByRole("button", { name: "Revoke" }).focus();
     for (const page of [member, viewer]) {
       await button(page, "Review invitation").click();
       await expect(button(page, "Accept and join room")).toBeDisabled();
@@ -298,6 +298,7 @@ test("native accounts keep the owner, member and read-only participant separate"
     await expect(panel(owner).getByLabel("Access for Sam Chen")).toHaveValue("member");
     await expect(panel(owner).getByLabel("Access for Jules Park")).toHaveValue("viewer");
     await expect(panel(owner)).not.toContainText("Invited");
+    await expect(panel(owner).getByLabel("Access for Sam Chen")).toBeFocused();
     await button(owner, "Close dialog").click();
     await expect(thread(member)).toContainText("3 participants");
     await send(member, "What changed in the latest guidance?");
@@ -524,14 +525,6 @@ test("open invitations use the current roster after someone joins, for people an
     const { origin } = server;
     await Promise.all(pages.map((page) => page.goto(origin)));
     await signIn(owner, "alex", ownerKey);
-    for (const [username, page] of [["sam", member], ["jules", reader]] as const) {
-      const initial = password();
-      const created = await owner.request.post(origin + "/api/v1/accounts", {
-        headers: { Origin: origin }, data: { username, display_name: username, password: initial },
-      });
-      expect(created.status()).toBe(201);
-      await signIn(page, username, initial, password());
-    }
 
     async function createRoom(title: string) {
       await owner.getByTestId("rail-new-room-button").or(owner.getByTestId("open-create-room-button")).first().click();
@@ -576,6 +569,17 @@ test("open invitations use the current roster after someone joins, for people an
     const draft = "Keep this unsent while the room changes.";
     await composer(owner).fill(draft);
     await button(owner, "Invite participant").click();
+    await expect(panel(owner)).toContainText("Add a member under People first.");
+    // Accounts created elsewhere must become eligible in this already-open list.
+    const accountsUrl = origin + "/api/v1/accounts";
+    for (const [username, page] of [["sam", member], ["jules", reader]] as const) {
+      const initial = password();
+      const created = await owner.request.post(accountsUrl, {
+        headers: { Origin: origin }, data: { username, display_name: username, password: initial },
+      });
+      expect(created.status()).toBe(201);
+      await signIn(page, username, initial, password());
+    }
     await prepareInvite("sam", "member");
     await button(owner, "Send invitation").click();
     await expect(panel(owner)).toContainText("Invitation sent.");
@@ -593,6 +597,19 @@ test("open invitations use the current roster after someone joins, for people an
     await expect(composer(owner)).toHaveValue(draft);
     await expect(thread(member)).not.toContainText(draft);
     await expect(composer(reader)).toHaveCount(0);
+
+    await button(owner, "Close bots dialog").click();
+    await button(owner, "Invite participant").click();
+    const access = panel(owner).getByLabel("Access for sam");
+    await access.focus();
+    const directory = await (await owner.request.get(accountsUrl)).json();
+    const jules = directory.accounts.find((item: { username: string }) => item.username === "jules");
+    const disabled = await owner.request.patch(accountsUrl + "/" + jules.principal_id, {
+      headers: { Origin: origin }, data: { enabled: false, expected_revision: jules.revision },
+    });
+    expect(disabled.status()).toBe(200);
+    await expect(panel(owner)).toContainText("@jules · Disabled");
+    await expect(access).toBeFocused();
   } finally {
     await Promise.all(pages.map((page) => page.context().close()));
     await server?.stop();

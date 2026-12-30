@@ -45,11 +45,13 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
     // Only watch the visible list. Keep open forms and confirmations intact.
     const load = async () => {
       try {
-        const [roster, result] = await Promise.all([
-          api.rooms.listMembers(roomId, signal), api.rooms.listInvitations(roomId, signal),
+        const [roster, result, directory] = await Promise.all([
+          api.rooms.listMembers(roomId, signal), api.rooms.listInvitations(roomId, signal), api.accounts(signal),
         ]);
         if (signal.aborted) return;
         if (roster.room_id !== roomId || result.room_id !== roomId) throw new Error();
+        // Another owner window can create or disable people without a roster change.
+        setAccounts(directory);
         setAccess({ roomId, roster, pending: result.invitations.filter((item) => item.status === "pending") });
         setAccessError("");
       } catch (error) {
@@ -79,6 +81,7 @@ export function useAccountAdmin(enabled: boolean, initialRoom: string | undefine
     refresh() {
       // Retire both revisions before another action can use either one.
       setAccounts(undefined);
+      setRooms(undefined);
       setAccess(undefined);
       reload((version) => version + 1);
     },
