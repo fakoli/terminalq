@@ -3,6 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import type { components } from "../api/schema";
 import { mandateSummaryText, type WireProblem, type WireProblemFieldError } from "./mentions";
 
+const PANEL_TITLE = "Mandate";
+
 export type MandateField = "risk_band" | "horizon" | "coverage";
 export type MandateProblemView = WireProblem;
 export type MandateProblemFieldError = WireProblemFieldError;
@@ -312,12 +314,12 @@ export function MandatePanelView({
     return (
       <section
         className="nightwire-panel nightwire-panel-mandate"
-        aria-labelledby={headingId}
+        aria-label={PANEL_TITLE}
         aria-busy={isLoading || undefined}
       >
         <div className="nightwire-panel-head">
           <h2 id={headingId} className="nightwire-micro nightwire-panel-title">
-            Mandate
+            {PANEL_TITLE}
           </h2>
         </div>
         {isLoading ? (
@@ -384,13 +386,13 @@ export function MandatePanelView({
   return (
     <section
       className="nightwire-panel nightwire-panel-mandate"
-      aria-labelledby={headingId}
+      aria-label={PANEL_TITLE}
       data-mandate-id={mandate.artifact_id}
       data-mandate-revision={mandate.revision}
     >
       <div className="nightwire-panel-head">
         <h2 id={headingId} className="nightwire-micro nightwire-panel-title">
-          Mandate
+          {PANEL_TITLE}
         </h2>
       </div>
 

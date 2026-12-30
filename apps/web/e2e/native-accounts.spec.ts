@@ -187,7 +187,7 @@ test("local sign-in respects a configured HTTPS passkey site", async ({ browser 
   }
 });
 
-test("native accounts keep the owner, member and read-only participant separate", async ({ browser, browserName }) => {
+test("native accounts keep the owner, member and read-only participant separate", async ({ browser }) => {
   test.setTimeout(120_000);
   const home = mkdtempSync(join(process.env.TMPDIR || "/tmp", "tq-accounts-"));
   const ownerKey = password();
@@ -241,6 +241,11 @@ test("native accounts keep the owner, member and read-only participant separate"
     expect((await outOfSequence.json()).errors[0].message).toContain("Sign in first");
     await signIn(owner, "Alex", ownerKey);
     await expect(owner.getByTestId("rail-new-room-button")).toBeVisible();
+    await expect(owner.getByRole("region", { name: "Idle desk" })).toBeVisible();
+    for (const name of ["Mandate", "Portfolio", "Sources"]) {
+      const region = owner.getByRole("region", { name, exact: true });
+      await expect(region.getByRole("heading", { name, level: 2 })).toBeVisible();
+    }
     await inspect(owner, "02-owner");
     await inspect(owner, "02-owner", 320);
     const accountsUrl = origin + "/api/v1/accounts";
@@ -275,17 +280,6 @@ test("native accounts keep the owner, member and read-only participant separate"
     await inspect(owner, "03-people", 320);
     await owner.keyboard.press("Escape");
     await expect(account(owner)).toBeFocused();
-    if (browserName === "firefox") {
-      // Firefox 159 can terminate the content process on the next room transition
-      // after these six axe scans. Retain all scans and verify session continuity
-      // across a fresh document. Chromium exercises the uninterrupted transition.
-      const currentSession = async () => (await (await owner.request.get(origin + "/api/v1/session")).json()).session_id;
-      const before = await currentSession();
-      expect(typeof before).toBe("string");
-      await owner.reload();
-      await expect(account(owner)).toBeVisible();
-      expect(await currentSession() === before).toBe(true);
-    }
     await createRoom(owner, "Earnings research");
     await expect(composer(owner)).toBeVisible();
     // An independent creation must be visible without a page reload or changing the active draft.
@@ -856,7 +850,17 @@ test("room filters preserve the audience and replies stay under their original m
     });
 
     await owner.setViewportSize({ width: 1280, height: 820 });
+    const ownerSessionId = async () => {
+      const session = await owner.request.get(origin + "/api/v1/session");
+      expect(session.status()).toBe(200);
+      const { session_id } = await session.json();
+      expect(typeof session_id === "string" && session_id.length > 0).toBe(true);
+      return session_id;
+    };
+    const beforeReload = await ownerSessionId();
     await owner.reload();
+    await expect(account(owner)).toBeVisible();
+    expect(await ownerSessionId() === beforeReload).toBe(true);
     await owner.getByRole("tab", { name: /^Rooms/ }).click();
     await button(owner, /Morning research/).click();
     await expect(replyText).toHaveText([firstReply, nextReply]);
@@ -895,27 +899,38 @@ test("optional passkeys sign in independent accounts across restart and revoke c
     enroll(home, ownerKey);
     server = await start(home);
     let origin = server.origin.replace("127.0.0.1", "localhost");
-    for (const page of pages) {
+    const openWithDevice = async (page: Page) => {
       page.on("pageerror", () => errors++);
       page.on("request", (request) => {
         if (/^https?:/.test(request.url()) && new URL(request.url()).hostname !== "localhost") external++;
       });
       const device = await page.context().newCDPSession(page);
       await device.send("WebAuthn.enable");
-      await device.send("WebAuthn.addVirtualAuthenticator", { options: {
+      // Hold the owner's first prompt open. An automatic response from an empty
+      // device can dismiss the prompt before the keyboard reaches Cancel.
+      const { authenticatorId } = await device.send("WebAuthn.addVirtualAuthenticator", { options: {
         protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true,
-        isUserVerified: true, automaticPresenceSimulation: true,
+        isUserVerified: true, automaticPresenceSimulation: page !== owner,
       } });
       await page.goto(origin);
-    }
+      return { device, authenticatorId };
+    };
+    const { device, authenticatorId } = await openWithDevice(owner);
+    await openWithDevice(member);
+    await openWithDevice(other);
     await expect(button(owner, "Sign in with a passkey")).toBeVisible();
     await expect(button(owner, "Forgot password?")).toHaveCount(0);
     await inspect(owner, "09-passkey-login", 320);
     await inspect(owner, "09-passkey-login");
-    // With no enrolled credential the prompt stays open until the user cancels.
-    await button(owner, "Sign in with a passkey").press("Enter");
+    const [challenge] = await Promise.all([
+      owner.waitForResponse((response) => response.url() === origin + "/api/v1/session/passkey/start"),
+      button(owner, "Sign in with a passkey").press("Enter"),
+    ]);
+    expect(challenge.status()).toBe(200);
     await button(owner, "Cancel passkey sign-in").press("Enter");
     await expect(owner.getByRole("alert")).toContainText("canceled or timed out");
+    expect((await owner.request.get(origin + "/api/v1/session")).status()).toBe(401);
+    await device.send("WebAuthn.setAutomaticPresenceSimulation", { authenticatorId, enabled: true });
     await signIn(owner, "alex", ownerKey);
     const initial = password();
     const created = await owner.request.post(origin + "/api/v1/accounts", {

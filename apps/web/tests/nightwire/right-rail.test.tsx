@@ -118,6 +118,25 @@ describe("Night Wire Right Rail CSS & architectural invariants (R011 / R015 / D0
     expect(css).toContain(".nightwire-ledger-tag:is(.is-flag, .is-warn)");
   });
 
+  it.each(["loading", "empty", "populated"])("names each %s region directly from its visible heading", (state) => {
+    const loading = state === "loading";
+    const populated = state === "populated";
+    render(
+      <>
+        <MandatePanel mandate={populated ? BASE_MANDATE : null} isLoading={loading} />
+        <BookPanel book={populated ? BASE_BOOK : null} isLoading={loading} />
+        <LedgerPanel ledger={populated ? BASE_LEDGER : null} isLoading={loading} />
+      </>,
+    );
+
+    for (const name of ["Mandate", "Portfolio", "Sources"]) {
+      const region = screen.getByRole("region", { name });
+      const heading = within(region).getByRole("heading", { level: 2, name });
+      expect(region.getAttribute("aria-label")).toBe(heading.textContent);
+      expect(region.hasAttribute("aria-labelledby")).toBe(false);
+    }
+  });
+
   it("never calls fetch or EventSource from any Right Rail component", () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     const eventSourceSpy = vi.fn();

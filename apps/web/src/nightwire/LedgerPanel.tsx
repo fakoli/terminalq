@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 import type { components } from "../api/schema";
 import type { WireProblem } from "./mentions";
 
+const PANEL_TITLE = "Sources";
+
 export type LedgerProblemView = WireProblem;
 
 export interface ProvenanceLedgerEntryView {
@@ -147,12 +149,12 @@ export function LedgerPanelView({
     return (
       <section
         className="nightwire-panel nightwire-panel-ledger"
-        aria-labelledby={headingId}
+        aria-label={PANEL_TITLE}
         aria-busy={isLoading || isPending || undefined}
       >
         <div className="nightwire-panel-head">
           <h2 id={headingId} className="nightwire-micro nightwire-panel-title">
-            Sources
+            {PANEL_TITLE}
           </h2>
         </div>
         {isPending ? (
@@ -199,13 +201,13 @@ export function LedgerPanelView({
   return (
     <section
       className="nightwire-panel nightwire-panel-ledger"
-      aria-labelledby={headingId}
+      aria-label={PANEL_TITLE}
       data-ledger-id={ledger.artifact_id}
       data-ledger-revision={ledger.revision}
     >
       <div className="nightwire-panel-head">
         <h2 id={headingId} className="nightwire-micro nightwire-panel-title">
-          Sources
+          {PANEL_TITLE}
         </h2>
         {countsLabel ? (
           <span className="nightwire-micro nightwire-panel-meta">{countsLabel}</span>
