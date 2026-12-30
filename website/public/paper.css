@@ -270,7 +270,8 @@ footer a { flex-shrink: 0; }
   .login { grid-area: login; justify-self: end; margin: 0; }
   nav a[href="#how-it-works"] { grid-area: guide; justify-self: start; }
   nav a[href="#private-installation"] { grid-area: private; justify-self: end; }
-  h1 { font-size: min(19vw, 7.5rem); }
+  /* Allow wider reader spacing without breaking the masthead across lines. */
+  h1 { font-size: min(14.25vw, 7.5rem); line-height: 1.45; }
   .edition { font-size: .875rem; letter-spacing: .035em; gap: .5rem; }
   .edition span:first-of-type { display: none; }
   .lead, .section-head, .guide, .access { display: block; }
