@@ -110,3 +110,40 @@ staging can still leave a partial copy. **Discard the entire failed stage.**
 The managed host publishes only a successful, complete stage after checking
 that the stopped desk still matches the preview. The host controller owns
 the confirmation, offline verification, restart, rollback and recovery.
+
+## Run the research locally
+
+Run `./scripts/research all` to preview without a network call. After setup,
+`./scripts/research all --live` starts a fresh loopback workspace, opens the
+normal launcher in Chromium, and asks two specialists and Atlas to review each
+case. Select `brief`, `earnings`, or `risk` in place of `all` for one room.
+This command never opens the managed test bed or changes the scripted rooms.
+
+| Case | Public evidence | Limit |
+| --- | --- | --- |
+| Morning brief | NVDA's final five-minute premarket bar versus the previous close, and the latest SEC 8-K acceptance time | The timestamps cannot explain a move. |
+| Earnings quality | NVDA net income and operating cash flow for the same two fiscal year-to-date periods in one 10-Q | Year-to-date cash flow cannot be compared to a single quarter of income. |
+| Shared risk | NVDA and AMD in SEC industry 3674, priced at the same session close | The $100,000 model holds 100 NVDA shares, 30 AMD shares and cash. A simultaneous 10% decline is hypothetical. |
+
+Use Python 3.11+, Node with the web package's Playwright and Chromium, and a
+local build of `tq` (`cargo build --locked -p terminalq-cli --bin tq`).
+Set `TERMINALQ_TQ_BIN` for a different local build. Use the
+[local router settings](../README.md#live-mode) with an explicitly authorized
+`llm.primary` on IPv4 loopback. Set `TERMINALQ_SEC_CONTACT` to a public
+email address authorized for the SEC user agent. Keep router credentials outside
+the checkout. Only enable this command where provider terms permit the intended use.
+
+The host requests the public tickers from Yahoo Finance and filings and company
+facts from [SEC EDGAR](https://www.sec.gov/search-filings/edgar-application-programming-interfaces).
+It calculates figures before sending the evidence to the room. The bots have
+Internet and external tools disabled in this new desk. No personal portfolio,
+invitation email or trading connection is used. Quotes can be delayed. Use
+`all` after the US close as risk requires completed daily bars. Missing,
+stale or mismatched inputs stop the run before any room is created.
+
+The command stops its local server and prints the new private desk path.
+`research.json` there contains the source observations, replies and run IDs.
+Only matching completed local-model runs qualify. Each invocation creates
+another desk. A failed run may leave a partial desk without a verified report.
+Treat the model's interpretations as commentary and check the dated inputs
+before using them. Run `python3 -B scripts/test_research.py` for offline checks.
