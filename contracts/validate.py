@@ -91,6 +91,8 @@ REQUIRED_OPERATIONS = {
     "elevationConfirm": ("/session/elevation/confirm", "post"),
     "emailConfirm": ("/session/email/confirm", "post"),
     "emailRemove": ("/session/email/remove", "post"),
+    "testBedPreview": ("/accounts/test-bed", "get"),
+    "testBedReset": ("/accounts/test-bed", "post"),
     "accessRequest": ("/access-requests", "post"),
     "accessRequestList": ("/accounts/requests", "get"),
     "accessRequestApprove": ("/accounts/requests/approve", "post"),
@@ -298,6 +300,7 @@ PROBLEM_SAFE_TITLES: dict[str, str] = {
 PROBLEM_SCHEMA_BY_STATUS: dict[str, set[str]] = {}
 OPERATION_CONFLICT_VARIANTS: dict[str, set[str]] = {
     "accountUpdate": {"StaleRevisionConflictProblem"},
+    "testBedReset": {"StaleRevisionConflictProblem"},
     "roomSubmissionCreate": {"SubmissionConflictProblem"},
     "preferencesUpdate": {"StaleRevisionConflictProblem"},
     "roomMandateUpdate": {"MandateConflictProblem"},
@@ -366,6 +369,7 @@ PASSWORD_INPUTS = {
     "sessionChangePassword": ("ChangePasswordRequest", {"password": 1, "new_password": 15}),
     "accountCreate": ("AccountCreateRequest", {"password": 15}),
     "accountUpdate": ("AccountUpdateRequest", {"password": 15}),
+    "testBedReset": ("TestBedReset", {"password": 1}),
 }
 # Verification codes and browser proofs may never appear in any response or example.
 PROOF_INPUTS = {
@@ -462,6 +466,8 @@ EXAMPLE_SCHEMA_MAP = {
     "session": "Session",
     "sign-in-options": "SignInOptions",
     "account-security": "AccountSecurity",
+    "test-bed-preview": "TestBedPreview",
+    "test-bed-reset": "TestBedReset",
     "access-request": "AccessRequest",
     "access-requests": "AccessRequestList",
     "account-mail": "AccountMail",

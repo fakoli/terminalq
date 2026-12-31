@@ -323,7 +323,8 @@ pub fn run_blocking_with_allowed_origin(
                         live.opt_in,
                         local.port(),
                         allowed_origin.as_ref(),
-                    )?;
+                    )?
+                    .with_test_bed(config, live.opt_in, allowed_origin.as_ref())?;
                 let auth = AuthState::for_accounts(config.mode, accounts)
                     .with_allowed_origin(allowed_origin);
                 let services = prepared.start_dispatcher();

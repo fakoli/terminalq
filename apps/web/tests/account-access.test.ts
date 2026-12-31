@@ -116,3 +116,48 @@ describe("native sign-in and delivery contracts", () => {
     expect(passkeyError(new Error("private"))).not.toContain("private");
   });
 });
+
+describe("managed test bed", () => {
+  const signal = new AbortController().signal;
+  it("keeps the owner-only flag opt-in and rejects malformed flags", async () => {
+    const security = JSON.parse(golden("account-security"));
+    const enabled = { ...security, test_bed: true };
+    expect(await reply(JSON.stringify(enabled)).security()).toEqual(enabled);
+    for (const test_bed of [false, "true", null, 1]) {
+      await expect(reply(JSON.stringify({ ...security, test_bed })).security()).rejects.toThrow(ApiPayloadError);
+    }
+  });
+
+  it("only displays the exact scoped counts and revision", async () => {
+    const raw = golden("test-bed-preview");
+    expect(await reply(raw).testBedPreview(signal)).toEqual(JSON.parse(raw));
+    for (const invalid of [
+      ...["-1", "1.00000000000000001", "1e-1", "4294967296", "9007199254740993", "null", '"1"'].map(number => raw.replace('"rooms": 3', '"rooms": ' + number)),
+      raw.replace('"busy": false', '"busy": 0'),
+      raw.replace('"busy": false', '"busy": false, "busy": true'),
+      raw.replace('"busy": false', '"busy": false, "current": true'),
+      raw.replace("aabb", "~~~~"), raw.replace('  "drafts": 1,', ""), raw + " ".repeat(513),
+    ]) await expect(reply(invalid).testBedPreview(signal)).rejects.toThrow(ApiPayloadError);
+  });
+
+  it("only sends the selected action after an explicit request and requires an acknowledgement", async () => {
+    const request = JSON.parse(golden("test-bed-reset"));
+    const calls: string[] = [];
+    const api = accountAccessApi(async (path, method, data) => {
+      calls.push(method + " " + path);
+      if (method === "GET") {
+        expect(data).toBeUndefined();
+        return golden("test-bed-preview");
+      }
+      expect(data).toEqual(request);
+      return golden("account-action");
+    });
+    await api.testBedPreview(signal);
+    expect(calls).toEqual(["GET accounts/test-bed"]);
+    await api.resetTestBed(request, signal);
+    expect(calls).toEqual(["GET accounts/test-bed", "POST accounts/test-bed"]);
+    for (const receipt of ['{"ok":true,"ok":true}', '{"ok":false}', '{"ok":true,"complete":true}']) {
+      await expect(reply(receipt).resetTestBed(request, signal)).rejects.toThrow(ApiPayloadError);
+    }
+  });
+});

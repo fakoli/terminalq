@@ -1,6 +1,7 @@
 //! Native sign-in and account administration. Mounted only for an enrolled workspace.
 mod access_requests;
 mod security;
+mod test_bed;
 use crate::accounts::Accounts;
 use crate::auth::{AuthState, Session};
 use crate::errors::{ProblemDetails, safe_known_instance};
@@ -32,6 +33,7 @@ struct Api {
 pub(crate) fn router(auth: AuthState, accounts: Arc<Accounts>) -> Router {
     security::router()
         .merge(access_requests::owner_router())
+        .merge(test_bed::router(accounts.test_bed.is_some()))
         .route(LOGIN, post(login))
         .route("/api/v1/session/logout", post(logout))
         .route("/api/v1/session/password", post(change_password))

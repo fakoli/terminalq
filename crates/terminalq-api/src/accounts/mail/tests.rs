@@ -1,4 +1,6 @@
 mod access_requests;
+#[cfg(unix)]
+mod test_bed;
 mod website;
 use super::*;
 use crate::config::{AppConfig, Mode};
@@ -554,6 +556,8 @@ async fn email_browser_journey() {
     .await;
     let mut accounts = accounts;
     let website = website::start(&mut accounts, address.port()).await;
+    #[cfg(unix)]
+    let controller = test_bed::browser_controller(&config, &mut accounts);
     let preferences = accounts.preferences.clone();
     let auth = AuthState::for_accounts(Mode::Synthetic, accounts);
     let server = tokio::spawn(serve_on_with_auth(
@@ -575,7 +579,7 @@ async fn email_browser_journey() {
     writeln!(
         pipe,
         "{}",
-        json!({"origin":format!("http://localhost:{}",address.port()),"website":website,"password":password})
+        json!({"origin":format!("http://localhost:{}",address.port()),"website":website,"password":password,"testBed":cfg!(unix)})
     )
     .unwrap();
     let pump = tokio::spawn(async move {
@@ -600,4 +604,9 @@ async fn email_browser_journey() {
     pump.abort();
     server.abort();
     assert!(status.success(), "The account email journey failed");
+    #[cfg(unix)]
+    tokio::time::timeout(Duration::from_secs(5), controller)
+        .await
+        .unwrap()
+        .unwrap();
 }

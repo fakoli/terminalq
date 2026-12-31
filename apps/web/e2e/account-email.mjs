@@ -16,7 +16,7 @@ const read = async () => {
     return JSON.parse(line.value);
   } finally { controller.abort(); }
 };
-const { origin, password, website } = await read();
+const { origin, password, website, testBed } = await read();
 const browserName = process.env.TERMINALQ_ACCOUNT_BROWSER ?? "chromium";
 if (!["firefox", "chromium"].includes(browserName)) throw new Error("Unknown account browser");
 const virtualDevice = browserName === "chromium";
@@ -44,7 +44,7 @@ const code = async (name, subject) => {
   return value;
 };
 const check = async (page, name) => {
-  for (const width of name.startsWith("request-") ? [1280, 390, 320] : [1280, 320]) {
+  for (const width of (name.startsWith("request-") || name.startsWith("reset-")) ? [1280, 390, 320] : [1280, 320]) {
     await page.setViewportSize({ width, height: 800 });
     await page.evaluate(() => document.fonts.ready.then(() => undefined));
     const violations = (await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
@@ -82,6 +82,30 @@ try {
   const [owner, member, guest] = await Promise.all([openPage(), openPage(), openPage()]);
   await expect(button(owner, "Forgot password?")).toBeVisible();
   await check(owner, "12-email-sign-in");
+  if (testBed) {
+    stage = "Preview, cancel and refresh a changed desk";
+    const previewOwner = await openPage();
+    await login(previewOwner, "alex", password);
+    await account(previewOwner).click();
+    await click(previewOwner, "My account");
+    await button(previewOwner, "Preview reset").focus();
+    await previewOwner.keyboard.press("Enter");
+    await expect(dialog(previewOwner).getByLabel("After reset")).toHaveValue("desk");
+    await check(previewOwner, "reset-preview");
+    await click(previewOwner, "Cancel");
+    await expect(button(previewOwner, "Preview reset")).toBeFocused();
+    await click(previewOwner, "Preview reset");
+    await click(previewOwner, "Continue");
+    await check(previewOwner, "reset-password");
+    await fill(previewOwner, "password", password);
+    await fill(previewOwner, "confirmation", "RESET");
+    await click(previewOwner, "Reset test bed");
+    await expect(dialog(previewOwner).getByRole("alert")).toContainText("desk changed");
+    await click(previewOwner, "Refresh preview");
+    await expect(dialog(previewOwner).getByLabel("After reset")).toHaveValue("desk");
+    await click(previewOwner, "Cancel");
+    await previewOwner.context().close();
+  }
   await login(owner, "alex", password);
   stage = "Visitors request access on the separate public site";
   await account(owner).click();
@@ -344,9 +368,9 @@ try {
   await expect(dialog(owner).getByRole("alert")).toContainText("Email limit");
   await click(owner, "Close dialog");
 
-  stage = "Owner verifies recovery address";
   await account(owner).click();
   await click(owner, "My account");
+  stage = "Owner verifies recovery address";
   await click(owner, "Add email");
   await fill(owner, "email", "alex@example.test");
   await fill(owner, "password", password);
@@ -428,6 +452,31 @@ try {
   const response = await owner.request.post(origin + "/api/v1/invitations/email", {
     headers: { Origin: origin }, data: { invitation_id: before[0].invitation_id },
   });
+  if (testBed) {
+    stage = "Owner-only confirmation with a new session and a private inbox";
+    const admin = await openPage();
+    await login(admin, "alex", password);
+    await account(admin).click();
+    await click(admin, "My account");
+    await click(admin, "Preview reset");
+    await dialog(admin).getByLabel("After reset").selectOption("owner_only");
+    await click(admin, "Send verification code");
+    await expect(inputField(admin, "verification_code")).toBeVisible();
+    await check(admin, "reset-verify");
+    await fill(admin, "verification_code", await code("alex", "identity"));
+    await click(admin, "Confirm code");
+    await expect(dialog(admin)).toContainText("remove all member accounts");
+    await check(admin, "reset-confirm");
+    await fill(admin, "confirmation", "reset");
+    await click(admin, "Reset test bed");
+    await expect(inputField(admin, "confirmation")).toBeFocused();
+    await fill(admin, "confirmation", "RESET");
+    await admin.keyboard.press("Enter");
+    await expect(dialog(admin)).toContainText("Reset requested");
+    await check(admin, "reset-scheduled");
+    await admin.context().close();
+    console.log("Owner reset previews, stale refusal, re-verification, typed confirmation and scheduling passed.");
+  }
   if (response.status() !== 400 || external || errors) throw new Error("Stale invitation, network or UI error");
   console.log("Setup resend, superseded code, room resend, explicit consent and read-only access passed.");
 } catch (error) {

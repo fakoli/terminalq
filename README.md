@@ -123,6 +123,12 @@ after **Save changes**. Editing the shared catalog is a separate operation.
 A bot must have the tool, internet permission and access to the relevant site
 for an online lookup. A configured integration can still be unavailable.
 
+### Show a research desk
+
+On a managed test bed, run `terminalq-demo` to preview three fictional
+research stories. [Give a short tour or reset the desk](docs/test-bed.md).
+Ordinary workspaces keep the same startup behavior.
+
 ## Commands
 
 ### TerminalQ local application

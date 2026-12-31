@@ -173,3 +173,18 @@ button.account-button:hover { background: var(--nw-agent-selected-bg); }
   .request-review .account-primary { flex-basis: 100%; }
   .request-review .account-action { flex: 1; }
 }
+
+.test-bed-entry { border-top: 1px solid var(--nw-hairline); }
+.test-bed { padding-top: 8px; line-height: 1.45; }
+.test-bed > p, .test-bed form { margin-top: 12px; }
+.test-bed form { gap: 14px; }
+.test-bed-counts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px 14px;
+  padding: 10px 0;
+  margin: 12px 0;
+  border-block: 1px solid var(--nw-hairline);
+}
+.test-bed-counts dd { margin: 0; text-align: end; font-variant-numeric: tabular-nums; font-weight: 700; }
+.test-bed select { width: 100%; max-width: 100%; min-width: 0; }

@@ -369,6 +369,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/accounts/test-bed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Preview a managed test bed reset. Owner only, when enabled. */
+        get: operations["testBedPreview"];
+        put?: never;
+        /** Schedule a reset from a current preview after confirming the owner’s identity. */
+        post: operations["testBedReset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/accounts/requests": {
         parameters: {
             query?: never;
@@ -3000,10 +3018,32 @@ export interface components {
             rp_id: string;
             created_at: components["schemas"]["Timestamp"];
         };
+        TestBedPreview: {
+            revision: string;
+            rooms: number;
+            messages: number;
+            drafts: number;
+            invitations: number;
+            members: number;
+            busy: boolean;
+        };
+        TestBedReset: {
+            /** @enum {string} */
+            scope: "desk" | "owner_only";
+            revision: string;
+            /** @constant */
+            confirmation: "RESET";
+            password?: string;
+        };
         AccountSecurity: {
             passkey_site: components["schemas"]["PasskeySite"];
             /** @enum {string} */
             verification: "password" | "email" | "confirmed";
+            /**
+             * @description Only present for the owner of an explicitly managed live test bed.
+             * @constant
+             */
+            test_bed?: true;
             email_enabled: boolean;
             /** Format: email */
             email: string | null;
@@ -6642,6 +6682,72 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             500: components["responses"]["InternalError"];
             /** @description Configured intake is temporarily unavailable. A full queue (100 pending requests) or a server-wide limit of 12 submissions per minute takes precedence over the receipt for every address, including pending and existing addresses. */
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    testBedPreview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Preview a managed test bed reset. Owner only, when enabled. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestBedPreview"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    testBedReset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestBedReset"];
+            };
+        };
+        responses: {
+            /** @description Accepted for an offline recheck, backup and restart. This does not guarantee completion. All sessions end on restart. */
+            202: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccountAction"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            /** @description The preview expired, the desk changed or work is in progress. Preview again. */
+            409: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["StaleRevisionConflictProblem"];
+                };
+            };
+            500: components["responses"]["InternalError"];
             503: components["responses"]["Unavailable"];
         };
     };

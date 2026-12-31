@@ -1,5 +1,6 @@
-import type { FormEvent, FormEventHandler } from "react";
+import { useState, useRef, useEffect, type FormEvent, type FormEventHandler } from "react";
 import { useAccountSecurity, type SecurityAction } from "../hooks/useAccountSecurity";
+import { TestBedReset } from "./TestBedReset";
 import { CodeField, EmailField, PasswordField } from "./Fields";
 
 interface SecurityProps {
@@ -16,11 +17,32 @@ interface KeyDetails {
 
 export function AccountSecurityPanel(props: SecurityProps) {
   const controls = useAccountSecurity();
+  const [preview, setPreview] = useState(false);
+  const returnFocus = useRef(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (returnFocus.current && !preview) {
+      returnFocus.current = false;
+      trigger.current?.focus();
+    }
+  }, [preview]);
+  const enabled = props.principal.role === "owner" && controls.settings?.test_bed === true;
+  if (enabled && preview) return <TestBedReset close={() => {
+    returnFocus.current = true;
+    setPreview(false);
+  }} />;
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     void controls.submit(new FormData(event.currentTarget));
   }
-  return <SecurityView {...props} controls={controls} submit={submit} />;
+  return <>
+    <SecurityView {...props} controls={controls} submit={submit} />
+    {enabled && !controls.action && <div className="account-row test-bed-entry">
+      <div><strong>Reset test bed</strong>
+        <small>Clear the desk and choose whose accounts to keep.</small></div>
+      <button ref={trigger} className="account-action" onClick={() => setPreview(true)}>Preview reset</button>
+    </div>}
+  </>;
 }
 
 function SecurityView({ principal, changePassword, controls, submit }: SecurityProps & {

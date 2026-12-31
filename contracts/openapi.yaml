@@ -743,6 +743,72 @@ paths:
             requests) or a server-wide limit of 12 submissions per minute takes
             precedence over the receipt for every address, including pending and
             existing addresses.
+  /api/v1/accounts/test-bed:
+    get:
+      operationId: testBedPreview
+      tags: [session]
+      summary: Preview a managed test bed reset. Owner only, when enabled.
+      security: [{cookieAuth: []}]
+      responses:
+        '200':
+          description: Preview a managed test bed reset. Owner only, when enabled.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TestBedPreview'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      operationId: testBedReset
+      tags: [session]
+      summary: Schedule a reset from a current preview after confirming the owner’s identity.
+      security: [{cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TestBedReset'
+      responses:
+        '202':
+          description: Accepted for an offline recheck, backup and restart. This does not guarantee completion. All sessions end on restart.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountAction'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: The preview expired, the desk changed or work is in progress. Preview again.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/StaleRevisionConflictProblem'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/accounts/requests:
     get:
       operationId: accessRequestList
@@ -6591,6 +6657,27 @@ components:
         label: {type: string, minLength: 1, maxLength: 48}
         rp_id: {type: string, minLength: 1, maxLength: 253}
         created_at: {$ref: '#/components/schemas/Timestamp'}
+    TestBedPreview:
+      type: object
+      additionalProperties: false
+      required: [revision, rooms, messages, drafts, invitations, members, busy]
+      properties:
+        revision: {type: string, pattern: '^[0-9a-f]{32}$'}
+        rooms: {type: integer, minimum: 0, maximum: 4294967295}
+        messages: {type: integer, minimum: 0, maximum: 4294967295}
+        drafts: {type: integer, minimum: 0, maximum: 4294967295}
+        invitations: {type: integer, minimum: 0, maximum: 4294967295}
+        members: {type: integer, minimum: 0, maximum: 4294967295}
+        busy: {type: boolean}
+    TestBedReset:
+      type: object
+      additionalProperties: false
+      required: [scope, revision, confirmation]
+      properties:
+        scope: {type: string, enum: [desk, owner_only]}
+        revision: {type: string, pattern: '^[0-9a-f]{32}$'}
+        confirmation: {type: string, const: RESET}
+        password: {type: string, writeOnly: true, minLength: 1, maxLength: 128}
     AccountSecurity:
       type: object
       additionalProperties: false
@@ -6598,6 +6685,7 @@ components:
       properties:
         passkey_site: {$ref: '#/components/schemas/PasskeySite'}
         verification: {type: string, enum: [password, email, confirmed]}
+        test_bed: {type: boolean, const: true, description: Only present for the owner of an explicitly managed live test bed.}
         email_enabled: {type: boolean}
         email: {type: [string, 'null'], format: email, maxLength: 254}
         passkeys: {type: array, items: {$ref: '#/components/schemas/PasskeySummary'}, maxItems: 8}

@@ -1,4 +1,4 @@
-//! Local administrative CLI (`tq admin rename-owner|migrate|backup|restore`) for owner names, schema
+//! Local administrative CLI (`tq admin rename-owner|demo|migrate|backup|restore`) for owner names, schema
 //! migration, consistent encrypted backup (`XChaCha20Poly1305` + `HKDF-SHA256`),
 //! tamper verification, 14-day rolling retention pruning and fail-closed
 //! journal-reconciled restoration (`terminalq-04-memory-services:T411`).
@@ -43,12 +43,18 @@ use terminalq_store::encrypted_backup::{
 use terminalq_store::migrations::inspect;
 use terminalq_store::startup::SEED_OWNER_PRINCIPAL_ID;
 
+#[path = "test_bed.rs"]
+mod test_bed;
+
 /// Usage text for `tq admin`.
 pub const USAGE: &str = "\
 TerminalQ local administrative CLI
 
 Usage:
   tq admin rename-owner --home PATH --mode synthetic|live
+  tq admin demo catalog
+  tq admin demo <load|clean> <brief|earnings|risk|all> --stage DIR
+    Only a disposable, offline desk.sqlite3 copy in a private staging directory.
   tq admin migrate [--home PATH] [--mode synthetic|live] [--store PATH]
                    [--check-only] [--json]
   tq admin backup create [--home PATH] [--mode synthetic|live] [--store PATH]
@@ -107,6 +113,7 @@ pub enum BackupKeySource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminCommand {
     RenameOwner(AppConfig),
+    Demo(test_bed::Command),
     Migrate(AdminMigrateArgs),
     BackupCreate(AdminBackupCreateArgs),
     BackupVerify(AdminBackupVerifyArgs),
@@ -118,6 +125,7 @@ impl AdminCommand {
     pub const fn json(&self) -> bool {
         match self {
             Self::RenameOwner(_) => false,
+            Self::Demo(_) => true,
             Self::Migrate(args) => args.json,
             Self::BackupCreate(args) => args.json,
             Self::BackupVerify(args) => args.json,
@@ -209,6 +217,7 @@ pub struct AdminMigrateSummary {
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum AdminOutput {
     RenameOwner,
+    Demo { result: serde_json::Value },
     Migrate(AdminMigrateSummary),
     BackupCreate(EncryptedBackupReceipt),
     BackupVerify(EncryptedBackupVerificationReceipt),
@@ -323,11 +332,12 @@ pub fn parse_admin_args(args: &[String]) -> Result<AdminCommand, AdminError> {
     let Some(subcommand) = args.first().map(String::as_str) else {
         return Err(AdminError::usage(
             "missing_subcommand",
-            "missing admin subcommand. Expected rename-owner, migrate, backup, or restore",
+            "missing admin subcommand. Expected rename-owner, demo, migrate, backup, or restore",
         ));
     };
 
     match subcommand {
+        "demo" => test_bed::parse(&args[1..]).map(AdminCommand::Demo),
         "rename-owner" => parse_rename_owner_args(&args[1..]).map(AdminCommand::RenameOwner),
         "migrate" => parse_migrate_args(&args[1..]).map(AdminCommand::Migrate),
         "backup" => parse_backup_args(&args[1..]),
@@ -335,7 +345,7 @@ pub fn parse_admin_args(args: &[String]) -> Result<AdminCommand, AdminError> {
         other => Err(AdminError::usage(
             "unknown_subcommand",
             format!(
-                "unknown admin subcommand {other:?}. Expected rename-owner, migrate, backup, or restore"
+                "unknown admin subcommand {other:?}. Expected rename-owner, demo, migrate, backup, or restore"
             ),
         )),
     }
@@ -761,6 +771,9 @@ pub async fn execute_admin_with_broker(
             .await
             .map(|()| AdminOutput::RenameOwner)
             .map_err(|message| AdminError::runtime("owner_rename_failed", message)),
+        AdminCommand::Demo(command) => test_bed::run(command)
+            .await
+            .map(|result| AdminOutput::Demo { result }),
         AdminCommand::Migrate(args) => execute_migrate(args).await.map(AdminOutput::Migrate),
         AdminCommand::BackupCreate(args) => {
             execute_backup_create(args, broker_override, extra_canary_markers)
@@ -1099,6 +1112,7 @@ pub fn read_key_from_fd(fd: u32) -> Result<BackupMasterKey, AdminError> {
 pub fn format_output_human(output: &AdminOutput) -> String {
     match output {
         AdminOutput::RenameOwner => "Owner renamed. Start the workspace and sign in with your new username and existing password.".to_owned(),
+        AdminOutput::Demo {result} => result.to_string(),
         AdminOutput::Migrate(summary) => format!(
             "admin migrate complete: mode={} check_only={} from_v{} to_v{} target_v{} compatible={} applied={:?} owners={}",
             summary.mode,

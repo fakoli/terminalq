@@ -818,6 +818,7 @@ pub const fn safe_known_instance(path: &str) -> &'static str {
         b"/api/v1/session/email/confirm" => "/api/v1/session/email/confirm",
         b"/api/v1/session/email/remove" => "/api/v1/session/email/remove",
         b"/api/v1/access-requests" => "/api/v1/access-requests",
+        b"/api/v1/accounts/test-bed" => "/api/v1/accounts/test-bed",
         b"/api/v1/accounts/requests" => "/api/v1/accounts/requests",
         b"/api/v1/accounts/requests/approve" => "/api/v1/accounts/requests/approve",
         b"/api/v1/accounts/requests/decline" => "/api/v1/accounts/requests/decline",
