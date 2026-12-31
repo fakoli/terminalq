@@ -97,6 +97,8 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "sign-in-options.json",
   "signed-out.json",
   "submission.json",
+  "test-bed-preview.json",
+  "test-bed-reset.json",
 ] as const;
 
 const REQUIRED_CONTRACT_SCRIPTS = [
@@ -144,6 +146,8 @@ type ExpectedOperationIds =
   | "emailStart"
   | "emailConfirm"
   | "emailRemove"
+  | "testBedPreview"
+  | "testBedReset"
   | "accessRequest"
   | "accessRequestList"
   | "accessRequestApprove"
@@ -277,6 +281,7 @@ type ExpectedApiPaths =
   | "/api/v1/session/email/confirm"
   | "/api/v1/session/email/remove"
   | "/api/v1/access-requests"
+  | "/api/v1/accounts/test-bed"
   | "/api/v1/accounts/requests"
   | "/api/v1/accounts/requests/approve"
   | "/api/v1/accounts/requests/decline"

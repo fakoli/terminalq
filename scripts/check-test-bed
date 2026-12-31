@@ -1,0 +1,5 @@
+#!/bin/sh
+# Focused, local, offline checks for the controller protocol and staged stories.
+set -eu
+cargo test --offline --locked -p terminalq-api --lib test_bed
+cargo test --offline --locked -p terminalq-cli --lib test_bed

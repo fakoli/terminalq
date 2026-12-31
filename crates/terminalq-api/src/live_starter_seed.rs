@@ -340,6 +340,10 @@ pub async fn ensure_live_starter_workspace(
     })
 }
 
+/// This reserved preset is for inert, scripted bot contributions. A restart
+/// must not turn their authors into live model runners.
+pub const SCRIPTED_DEMO_PRESET: &str = "tq_scripted_demo_v1";
+
 /// Idempotently repairs pre-existing active owner-operated bot memberships in
 /// owner rooms so bots added before `room.dispatch` / automatic local-only room
 /// grant provisioning have both a bounded `bot_room_grants` row (when missing)
@@ -356,15 +360,18 @@ async fn repair_existing_live_bot_room_grants(
         "SELECT rmd.room_id, rmd.principal_id, b.bot_id, rmd.effective_permissions_json \
          FROM room_member_details rmd \
          JOIN rooms r ON r.id = rmd.room_id \
+         JOIN room_settings rs ON rs.room_id = r.id \
          JOIN bots b ON b.principal_id = rmd.principal_id \
          WHERE r.owner_principal_id = ? \
            AND b.operator_principal_id = ? \
            AND b.status = 'active' \
            AND rmd.status = 'active' \
-           AND rmd.room_role = 'member'",
+           AND rmd.room_role = 'member' \
+           AND (rs.preset_id IS NULL OR rs.preset_id <> ?)",
     )
     .bind(owner_id.as_str())
     .bind(owner_id.as_str())
+    .bind(SCRIPTED_DEMO_PRESET)
     .fetch_all(pool)
     .await
     .map_err(|err| format!("failed to inspect existing bot memberships for grant repair: {err}"))?;

@@ -116,10 +116,14 @@ impl Accounts {
         .fetch_all(&mut directory.db)
         .await
         .map_err(unavailable)?;
-        Ok(json!({
+        let mut security = json!({
             "email_enabled":self.email_enabled(), "passkey_site":self.passkey_site(),
             "email":email, "verification":verification, "passkeys":keys
-        }))
+        });
+        if self.test_bed.is_some() && self.is_test_bed_owner(session) {
+            security["test_bed"] = json!(true);
+        }
+        Ok(security)
     }
 
     pub(crate) async fn mail_directory(&self) -> Result<Value, ProblemDetails> {

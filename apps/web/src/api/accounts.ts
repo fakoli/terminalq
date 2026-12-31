@@ -71,6 +71,7 @@ export function createAccountApi(sessionId?: string) {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (!response.ok) throw await parseProblemResponse(response);
+    if (path === "accounts/test-bed" && response.status !== (method === "GET" ? 200 : 202)) throw new ApiPayloadError();
     if (!hasMediaType(response.headers.get("content-type"), "application/json")) throw new ApiPayloadError();
     return readBoundedResponseText(response, maxBytes);
   }

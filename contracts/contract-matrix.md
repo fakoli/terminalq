@@ -87,6 +87,8 @@ Schema-only rows identify operations without a dedicated golden response.
 | OpenAPI operation | `elevationConfirm` (`POST /api/v1/session/elevation/confirm`) | `contracts/examples/account-action.json` |
 | OpenAPI operation | `emailConfirm` (`POST /api/v1/session/email/confirm`) | `contracts/examples/account-action.json` |
 | OpenAPI operation | `emailRemove` (`POST /api/v1/session/email/remove`) | `contracts/examples/account-action.json` |
+| OpenAPI operation | `testBedPreview` (`GET /api/v1/accounts/test-bed`) | `contracts/examples/test-bed-preview.json` |
+| OpenAPI operation | `testBedReset` (`POST /api/v1/accounts/test-bed`) | `contracts/examples/test-bed-reset.json`, `contracts/examples/account-action.json` |
 | OpenAPI operation | `accessRequest` (`POST /api/v1/access-requests`) | `contracts/examples/access-request.json`, `contracts/examples/account-action.json` |
 | OpenAPI operation | `accessRequestList` (`GET /api/v1/accounts/requests`) | `contracts/examples/access-requests.json` |
 | OpenAPI operation | `accessRequestApprove` (`POST /api/v1/accounts/requests/approve`) | `contracts/examples/mail-delivery.json` |

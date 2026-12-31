@@ -123,6 +123,13 @@ after **Save changes**. Editing the shared catalog is a separate operation.
 A bot must have the tool, internet permission and access to the relevant site
 for an online lookup. A configured integration can still be unavailable.
 
+### Show a research desk
+
+Run `tq admin demo catalog` to see three fictional research stories.
+The [demo guide](docs/test-bed.md) covers the offline staging commands
+and the optional host controller. Only a separately managed installation
+provides shortcuts for loading rooms and resetting the desk.
+
 ## Commands
 
 ### TerminalQ local application

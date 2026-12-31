@@ -3,6 +3,7 @@ pub(crate) mod access_requests;
 pub(crate) mod mail;
 mod owner_rename;
 pub(crate) mod passkeys;
+pub(crate) mod test_bed;
 use crate::account_policy::{
     LoginThrottle, normalize_username, valid_display_name, valid_password,
 };
@@ -78,6 +79,7 @@ pub struct Accounts {
     directory: Mutex<Directory>,
     missing_account_hash: String,
     mailer: Option<mail::Mailer>,
+    pub(crate) test_bed: Option<std::path::PathBuf>,
     pub(crate) request_site: Option<access_requests::RequestSite>,
     pub(crate) relying_party: Option<passkeys::RelyingParty>,
     pub(crate) preferences: PreferenceStore,
@@ -215,6 +217,7 @@ impl Accounts {
                 mail: mail::Challenges::default(),
             }),
             mailer: None,
+            test_bed: None,
             request_site: None,
             relying_party: None,
             missing_account_hash: hash_password(random_token(32).map_err(|_| UNAVAILABLE)?).await?,

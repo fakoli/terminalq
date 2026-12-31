@@ -1,10 +1,13 @@
 import type { FormEvent, FormEventHandler } from "react";
 import { useAccountSecurity, type SecurityAction } from "../hooks/useAccountSecurity";
+import type { TestBedEntry } from "../hooks/useTestBed";
+import { TestBedReset } from "./TestBedReset";
 import { CodeField, EmailField, PasswordField } from "./Fields";
 
 interface SecurityProps {
   principal: { display_name: string; role: string };
   changePassword: () => void;
+  entry: TestBedEntry;
 }
 
 interface KeyDetails {
@@ -23,7 +26,7 @@ export function AccountSecurityPanel(props: SecurityProps) {
   return <SecurityView {...props} controls={controls} submit={submit} />;
 }
 
-function SecurityView({ principal, changePassword, controls, submit }: SecurityProps & {
+function SecurityView({ principal, changePassword, controls, submit, entry }: SecurityProps & {
   submit: FormEventHandler;
   controls: {
     canUsePasskeys: boolean;
@@ -36,6 +39,7 @@ function SecurityView({ principal, changePassword, controls, submit }: SecurityP
       verification: "password" | "email" | "confirmed";
       email: string | null;
       email_enabled: boolean;
+      test_bed?: true;
     };
     selected?: KeyDetails;
     action?: SecurityAction;
@@ -49,6 +53,9 @@ function SecurityView({ principal, changePassword, controls, submit }: SecurityP
     reset: () => void;
   };
 }) {
+  const { preview, open, close, trigger, setPending } = entry;
+  const enabled = principal.role === "owner" && controls.settings?.test_bed === true;
+  if (enabled && preview) return <TestBedReset close={close} setPending={setPending} />;
   const { settings, action, selected, address, challenge, notice, error, busy, choose, resend, reset,
     canUsePasskeys, local, passkeyNotice } = controls;
   const addingEmail = action === "Add email" || action === "Change email";
@@ -123,5 +130,10 @@ function SecurityView({ principal, changePassword, controls, submit }: SecurityP
         </div>
       </div>}
     </>}
+    {enabled && !controls.action && <div className="account-row test-bed-entry">
+      <div><strong>Reset test bed</strong>
+        <small>Clear the desk and choose whose accounts to keep.</small></div>
+      <button ref={trigger} disabled={busy} className="account-action" onClick={open}>Preview reset</button>
+    </div>}
   </section>;
 }

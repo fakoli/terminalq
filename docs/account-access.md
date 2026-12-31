@@ -51,6 +51,13 @@ The old login stays reserved in the private account directory. There is no
 alias or second administrator. This command cannot reset a password or
 verify an email address.
 
+## Reset an enrolled test bed
+
+An owner on an explicitly managed test installation can open **My account →
+Preview reset**. Review the counts before choosing whether to keep member
+logins. Existing room access ends in both cases. See [reset options and
+backup limits](test-bed.md#reset-a-managed-test-bed).
+
 ## Review sandbox requests
 
 Visitors choose **Request access** on the [TerminalQ site](https://terminalq.ai/request-access/).

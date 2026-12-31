@@ -5,6 +5,8 @@ import type { components } from "./schema";
 
 type Data = components["schemas"];
 export type SignInOptions = Data["SignInOptions"];
+export type TestBedPreview = Data["TestBedPreview"];
+export type TestBedReset = Data["TestBedReset"];
 export type AccountSecurity = Data["AccountSecurity"];
 export type AccountMail = Data["AccountMail"];
 export type PasskeySummary = Data["PasskeySummary"];
@@ -46,8 +48,21 @@ function isPasskeySite(site: unknown): site is SignInOptions["passkey_site"] {
   return site === "localhost" || site === "https" || site === "disabled";
 }
 
+const countKeys = ["rooms", "messages", "drafts", "invitations", "members"];
+function testBedPreview(raw: string): TestBedPreview {
+  const { parsed, exactIntegers } = parseStrictJsonPayload(raw, 512, { integerKeys: new Set(countKeys) });
+  if (!isRecord(parsed) || !hasExactKeys(parsed, ["revision", "busy", ...countKeys]) ||
+      typeof parsed.revision !== "string" || !/^[a-f0-9]{32}$/.test(parsed.revision) || typeof parsed.busy !== "boolean" ||
+      !countKeys.every((key) => {
+        const count = exactIntegers.get(key);
+        return count !== undefined && count === parsed[key] && count >= 0 && count <= 4294967295;
+      })) throw new ApiPayloadError();
+  return parsed as TestBedPreview;
+}
+
 function security(value: unknown): AccountSecurity {
-  if (!isRecord(value) || !hasExactKeys(value, ["email", "email_enabled", "passkey_site", "verification", "passkeys"]) ||
+  if (!isRecord(value) || !hasExactKeys(value, ["email", "email_enabled", "passkey_site", "verification", "passkeys",
+      ...(value.test_bed === true ? ["test_bed"] : [])]) ||
       !isPasskeySite(value.passkey_site) ||
       typeof value.email_enabled !== "boolean" ||
       !(value.email === null || (typeof value.email === "string" && value.email.length <= 254 && /^[^@\s]+@[^@\s]+$/.test(value.email))) ||
@@ -58,6 +73,7 @@ function security(value: unknown): AccountSecurity {
   return {
     email_enabled: value.email_enabled, passkey_site: value.passkey_site, email: value.email,
     passkeys: value.passkeys, verification: value.verification,
+    ...(value.test_bed === true ? { test_bed: true } : {}),
   };
 }
 
@@ -84,8 +100,8 @@ export function accountAccessApi(send: Send) {
     const result = parse(await send(path, "POST", data, signal));
     if (!isRecord(result) || !hasExactKeys(result, ["ok"]) || result.ok !== true) throw new ApiPayloadError();
   }
-  async function deliver(path: string, data: unknown): Promise<Delivery> {
-    const result = parse(await send(path, "POST", data));
+  async function deliver(path: string, data: unknown, signal?: AbortSignal): Promise<Delivery> {
+    const result = parse(await send(path, "POST", data, signal));
     if (!isRecord(result) || !hasExactKeys(result, ["delivery"]) ||
         !(result.delivery === "accepted" || result.delivery === "failed" || result.delivery === "limited")) throw new ApiPayloadError();
     return result.delivery;
@@ -100,6 +116,10 @@ export function accountAccessApi(send: Send) {
     async security(signal?: AbortSignal) {
       return security(parse(await send("session/security", "GET", undefined, signal)));
     },
+    async testBedPreview(signal: AbortSignal) {
+      return testBedPreview(await send("accounts/test-bed", "GET", undefined, signal));
+    },
+    resetTestBed: (data: TestBedReset, signal: AbortSignal) => done("accounts/test-bed", data, signal),
     async accessRequests(signal: AbortSignal): Promise<AccessRequestList> {
       const data = parse(await send("accounts/requests", "GET", undefined, signal));
       if (!isRecord(data) || !hasExactKeys(data, ["enabled", "requests"]) || typeof data.enabled !== "boolean" ||
@@ -133,8 +153,8 @@ export function accountAccessApi(send: Send) {
     startEmail: (data: Data["EmailStart"]) => deliver("session/email/start", data),
     confirmEmail: (verification_code: string) => done("session/email/confirm", { verification_code }),
     removeEmail: (data: Data["EmailRemove"]) => done("session/email/remove", data),
-    startVerification: () => deliver("session/elevation/start", {}),
-    confirmVerification: (verification_code: string) => done("session/elevation/confirm", { verification_code }),
+    startVerification: (signal?: AbortSignal) => deliver("session/elevation/start", {}, signal),
+    confirmVerification: (verification_code: string, signal?: AbortSignal) => done("session/elevation/confirm", { verification_code }, signal),
     requestRecovery: (username: string) => done("session/recovery/request", { username }),
     completeRecovery: (data: Data["RecoveryComplete"]) => done("session/recovery/complete", data),
     inviteAccount: (data: Data["AccountInvite"]) => deliver("accounts/invite", data),
