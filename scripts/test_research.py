@@ -54,6 +54,15 @@ class PublicResearch(unittest.TestCase):
         self.assertIn("+25.00%", text)
         self.assertIn("2026-01-27 12:00:00 UTC", text)
 
+    def test_timestamp_only_evidence_keeps_causation_open(self):
+        with patch.object(data, "fetch", side_effect=[source("8-K"), prices(daily=False)]), \
+                patch.object(data, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = NOW
+            case, = data.collect("brief", "research@example.test")
+        self.assertIn("neither establish nor exclude", case["evidence"])
+        self.assertIn("unresolved in either direction", case["questions"][1][1])
+        self.assertIn("Do not rule the filing in or out", case["questions"][2][1])
+
     def test_reject_missing_and_stale_bars(self):
         for symbol, now in (("AMD", NOW), ("NVDA", NOW + timedelta(days=6)), ("NVDA", NOW)):
             payload = prices(symbol, daily=False)
