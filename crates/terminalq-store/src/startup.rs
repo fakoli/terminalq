@@ -562,7 +562,16 @@ enum StoreOpenPlan {
 /// separate from this descriptor.
 #[derive(Debug)]
 pub struct LocalStoreOwnership {
-    _file: File,
+    file: File,
+}
+
+impl Drop for LocalStoreOwnership {
+    fn drop(&mut self) {
+        // A child between fork and exec can briefly keep the open file
+        // description alive. Release ownership now, even in that window.
+        // Closing the file remains the fallback if unlocking fails.
+        let _ = FileExt::unlock(&self.file);
+    }
 }
 
 /// Failure to acquire exclusive ownership of a local store.
@@ -594,7 +603,7 @@ pub fn acquire_local_ownership(path: &Path) -> Result<LocalStoreOwnership, Store
     lock_name.push(".owner.lock");
     let file = open_private_store_file(Path::new(&lock_name)).map_err(StoreOwnershipError::Io)?;
     match file.try_lock_exclusive() {
-        Ok(()) => Ok(LocalStoreOwnership { _file: file }),
+        Ok(()) => Ok(LocalStoreOwnership { file }),
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
             Err(StoreOwnershipError::AlreadyOwned)
         }
@@ -1736,4 +1745,23 @@ async fn validate_room_scope_unique_index(pool: &SqlitePool) -> Result<(), sqlx:
 
 fn incompatible_schema() -> sqlx::Error {
     sqlx::Error::Protocol("local store schema is partial or incompatible".to_owned())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn dropping_workspace_ownership_releases_the_lock_even_with_an_inherited_descriptor() {
+    let directory = create_private_inspection_directory().unwrap();
+    let store = directory.join("desk.sqlite3");
+    let owner = acquire_local_ownership(&store).unwrap();
+    // A child between fork and exec still holds the same open file description.
+    let inherited = owner.file.try_clone().unwrap();
+    assert!(matches!(
+        acquire_local_ownership(&store),
+        Err(StoreOwnershipError::AlreadyOwned)
+    ));
+    drop(owner);
+    let next = acquire_local_ownership(&store);
+    drop(inherited);
+    drop(next.expect("the previous owner has released the workspace"));
+    std::fs::remove_dir_all(directory).unwrap();
 }

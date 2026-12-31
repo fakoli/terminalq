@@ -1,6 +1,7 @@
 //! Local human identities. Only public names and principal IDs enter the room store.
 pub(crate) mod access_requests;
 pub(crate) mod mail;
+mod owner_rename;
 pub(crate) mod passkeys;
 use crate::account_policy::{
     LoginThrottle, normalize_username, valid_display_name, valid_password,

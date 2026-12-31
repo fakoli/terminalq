@@ -420,3 +420,36 @@ pub async fn enroll_owner(config: &AppConfig) -> io::Result<()> {
     println!("Owner created. Start the workspace and sign in with your username.");
     Ok(())
 }
+
+/// The operator must select an existing private home. Never enroll, repair,
+/// restore or create a workspace as a side effect of this command.
+pub(crate) async fn rename_owner(config: &AppConfig) -> Result<(), &'static str> {
+    use std::io::IsTerminal;
+
+    const TERMINAL: &str = "Run the owner rename in a local terminal.";
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Err(TERMINAL);
+    }
+    let read = |prompt: &str| -> Result<String, &'static str> {
+        eprint!("{prompt}");
+        let mut input = String::new();
+        io::stdin().read_line(&mut input).map_err(|_| TERMINAL)?;
+        Ok(input.trim_end_matches(['\n', '\r']).to_owned())
+    };
+    eprintln!(
+        "The owner keeps the same workspace, password and passkeys. The old username will be retired permanently."
+    );
+    let current = read("Current owner username: ")?;
+    let next = read("New username: ")?;
+    let name = read("New display name: ")?;
+    let password = rpassword::prompt_password("Current owner password: ").map_err(|_| TERMINAL)?;
+    if read("Type RENAME to confirm: ")? != "RENAME" {
+        return Err("Rename canceled.");
+    }
+    if !config.modes_are_physically_isolated() || !config.state_paths_are_safe() {
+        return Err(
+            "Check the private workspace directories and permissions before renaming the owner.",
+        );
+    }
+    terminalq_api::accounts::Accounts::rename_owner(config, &current, &next, &name, password).await
+}
