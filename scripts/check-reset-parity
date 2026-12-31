@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Check the managed reset CLI against the web contract without opening a desk."""
+
+import argparse
+import ast
+from contextlib import nullcontext, redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import signal
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("controller", type=Path, help="trusted managed controller source")
+controller = parser.parse_args().controller
+examples = Path(__file__).resolve().parents[1] / "contracts" / "examples"
+preview = json.loads((examples / "test-bed-preview.json").read_text())
+request = json.loads((examples / "test-bed-reset.json").read_text())
+
+# Load only the two presentation functions. No controller initialization,
+# database, lock, process or service operations are available to the test.
+source = ast.parse(controller.read_text())
+source.body = [node for node in source.body
+               if isinstance(node, ast.FunctionDef) and node.name in ("cli", "show_desk")]
+
+
+class ResetParity(unittest.TestCase):
+    def run_cli(self, args, answer):
+        saved = SimpleNamespace(counts=preview)
+        confirm = Mock(return_value=answer)
+        maintain = Mock(return_value="Scheduled")
+        namespace = dict(argparse=argparse, signal=Mock(SIGHUP=signal.SIGHUP, SIGINT=signal.SIGINT),
+                         preflight=Mock(), preview=lambda: saved, require=self.assertTrue,
+                         exclusive=nullcontext, input=confirm, maintain=maintain)
+        exec(compile(source, str(controller), "exec"), namespace)
+        output = StringIO()
+        with redirect_stdout(output):
+            namespace["cli"]("terminalq-reset", args)
+        for label, key in (("Rooms", "rooms"), ("Messages", "messages"), ("Saved drafts", "drafts"),
+                           ("Room invitations", "invitations"), ("Member logins", "members")):
+            self.assertIn(f"{label} {preview[key]}", output.getvalue())
+        return saved, output.getvalue(), confirm, maintain
+
+    def test_preview(self):
+        _, text, confirm, maintain = self.run_cli([], "")
+        self.assertIn("terminalq-reset desk", text)
+        self.assertIn("terminalq-reset owner", text)
+        confirm.assert_not_called()
+        maintain.assert_not_called()
+
+    def test_confirmation_and_scope(self):
+        for command, scope, effect in (("desk", request["scope"], "Keep member logins"),
+                                       ("owner", "owner_only", "Remove all member accounts")):
+            for answer in ("", "reset", request["confirmation"]):
+                with self.subTest(command=command, answer=answer):
+                    saved, text, confirm, maintain = self.run_cli([command], answer)
+                    self.assertIn(effect, text)
+                    confirm.assert_called_once()
+                    self.assertIn(request["confirmation"], confirm.call_args.args[0])
+                    if answer == request["confirmation"]:
+                        maintain.assert_called_once_with(saved, "reset", scope, lock_fd=None)
+                    else:
+                        maintain.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main(argv=[__file__])

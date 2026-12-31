@@ -214,6 +214,19 @@ function jsonResponse(body: unknown, status = 200, contentType = "application/js
 }
 
 describe("ToolReceiptCard", () => {
+  it.each([
+    ["synthetic", "completed", "Synthetic mode", "Completed"],
+    ["live", "completed", "Live mode", "Completed"],
+    ["live", "failed", "Live mode", "Failed"],
+  ] as const)("preserves %s mode and %s outcome on a saved receipt", (execution_mode, status, mode, outcome) => {
+    const receipt = makeReceipt({ execution_mode, status, outcome_summary: status === "failed"
+      ? "Quote unavailable" : "Calculation complete" });
+    render(<ToolReceiptCard receipt={receipt} />);
+    expect(screen.getByText(mode)).toBeTruthy();
+    expect(screen.getByText(outcome)).toBeTruthy();
+    if (status === "failed") expect(screen.queryByText("Completed")).toBeNull();
+  });
+
   it("renders a bounded keyboard-expandable receipt with progress, cost, isolation and evidence links", () => {
     const onSelectEvidence = vi.fn();
     const onSelectCalculation = vi.fn();

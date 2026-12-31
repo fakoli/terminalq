@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@t
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { SignIn } from "../src/accounts/SignIn";
 import { AccountDialog } from "../src/accounts/AccountDialog";
 import { createAccountApi, type Account } from "../src/api/accounts";
 import { ApiPayloadError, ApiResponseError } from "../src/api/client";
@@ -1060,6 +1061,92 @@ it.each(["accepted", "limited", "failed"] as const)("does not reopen People when
     session.mockRestore();
     vi.useRealTimers();
   }
+});
+
+describe("Resend actions stay with the pending request", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each(["Set up account", "Forgot password?"])("resends a code from %s without restarting sign-in", async page => {
+    const request = vi.fn(async () => {});
+    vi.spyOn(nativeSession, "useSignInOptions").mockReturnValue({
+      email: true, request, complete: vi.fn(), passkeyError: vi.fn(),
+      canUsePasskeys: false, local: null, passkeyNotice: null,
+    });
+    render(<SignIn productName="TerminalQ" accountError={vi.fn()} notice="" signIn={vi.fn()}
+      signInWithPasskey={vi.fn()} cancelPasskey={vi.fn()} />);
+    const button = (name: string) => screen.getByRole("button", { name });
+    fireEvent.click(button(page));
+    const username = screen.getByLabelText<HTMLInputElement>("Username");
+    fireEvent.change(username, { target: { value: "reader" } });
+    if (page === "Forgot password?") fireEvent.click(button("I have a code"));
+    const field = screen.getByLabelText("Verification code");
+    expect(request).not.toHaveBeenCalled();
+    fireEvent.click(button("Resend code"));
+    await screen.findByText(/Check your email for the latest code/);
+    expect(request).toHaveBeenCalledExactlyOnceWith("reader");
+    expect(screen.getByLabelText("Username")).toBe(username);
+    expect(username.value).toBe("reader");
+    expect(document.activeElement).toBe(field);
+  });
+
+  it.each(["identity", "address"])("repeats only the pending %s verification", async step => {
+    const identity = step === "identity";
+    const startEmail = vi.fn(async () => "accepted" as const);
+    const startVerification = vi.fn(async () => "accepted" as const);
+    vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+      ...createAccountApi(), startEmail, startVerification,
+      security: async () => ({ email_enabled: true, passkeys: [], passkey_site: "https",
+        verification: identity ? "email" : "confirmed", email: identity ? "reader@example.test" : null }),
+    });
+    render(<AccountDialog principal={{ display_name: "Reader", role: "member" }}
+      inbox={null} close={vi.fn()} signOut={vi.fn()} changePassword={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: identity ? "Change email" : "Add email" }));
+    if (!identity) {
+      fireEvent.change(screen.getByLabelText("Email address"), { target: { value: "reader@example.test" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send code" }));
+    }
+    const resend = await screen.findByRole("button", { name: "Resend code" });
+    await act(async () => { fireEvent.click(resend); });
+    expect(startEmail).toHaveBeenCalledTimes(identity ? 0 : 2);
+    expect(startVerification).toHaveBeenCalledTimes(identity ? 2 : 0);
+    if (!identity) expect(startEmail).toHaveBeenLastCalledWith({ email: "reader@example.test" });
+    expect(screen.getByLabelText("Verification code")).toBeTruthy();
+  });
+
+  it.each(["pending", "unverified", "disabled", "revoked", "mail off"])(
+    "offers a reminder only for an eligible room invitation (%s)", async state => {
+      const rooms = createStubRoomsClient();
+      const principal = "prn_reader";
+      const emailInvitation = vi.fn(async () => "accepted" as const);
+      vi.mocked(rooms.listMembers).mockResolvedValue({ room_id: ROOM_B.room_id, roster_revision: 1, members: [] });
+      vi.mocked(rooms.listInvitations).mockResolvedValue({ room_id: ROOM_B.room_id, invitations: [{
+        invitation_id: "inv_reader", invitation_code: "code_reader", room_id: ROOM_B.room_id, room_title: ROOM_B.title,
+        invitee_principal_id: principal, invitee_kind: "human", invitee_display_name: "Reader",
+        invited_by_principal_id: "prn_owner_human", room_role: "viewer", status: state === "revoked" ? "revoked" : "pending",
+        revision: 1, history_boundary: { mode: "future_only", visible_from_seq: 10, summary: "Future only" },
+        included_context_summary: "Future only", owner_confirmed_disclosure: false,
+        created_at: "2026-01-15T14:00:00Z", expires_at: "2026-01-16T14:00:00Z",
+      }] });
+      vi.spyOn(nativeSession, "useRequiredAccountApi").mockReturnValue({
+        ...createAccountApi(), rooms, emailInvitation,
+        accounts: async () => [{ principal_id: principal, username: "reader", display_name: "Reader",
+          role: "member", enabled: state !== "disabled", must_change: false, revision: 1 }],
+        mailDirectory: async () => ({ email_enabled: state !== "mail off", setup: [],
+          verified: state === "unverified" ? [] : [principal] }),
+      });
+      render(<AccountDialog principal={{ display_name: "Owner", role: "owner" }} access
+        initialRoom={ROOM_B.room_id} inbox={null} close={vi.fn()} signOut={vi.fn()} changePassword={vi.fn()} />);
+      await screen.findByRole("button", { name: state === "revoked" ? "Invite" : "Revoke" });
+      const resend = screen.queryByRole("button", { name: "Resend invitation" });
+      expect(emailInvitation).not.toHaveBeenCalled();
+      if (state === "pending") {
+        await act(async () => { fireEvent.click(resend!); });
+        expect(emailInvitation).toHaveBeenCalledExactlyOnceWith("inv_reader");
+      } else {
+        expect(resend).toBeNull();
+      }
+      expect(rooms.createInvitation).not.toHaveBeenCalled();
+    });
 });
 
 it.each(["accepted", "limited", "failed"] as const)("waits for setup resend and explains the %s outcome", async (outcome) => {

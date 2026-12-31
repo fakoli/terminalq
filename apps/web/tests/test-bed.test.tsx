@@ -1,5 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import preview from "../../../contracts/examples/test-bed-preview.json";
+import resetExample from "../../../contracts/examples/test-bed-reset.json";
 import { AccountDialog } from "../src/accounts/AccountDialog";
 import { createAccountApi } from "../src/api/accounts";
 import { ApiResponseError } from "../src/api/client";
@@ -7,7 +9,6 @@ import * as sessions from "../src/hooks/useNativeSession";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
-const preview = { rooms: 2, messages: 4, drafts: 1, members: 2, invitations: 3, busy: false, revision: "a".repeat(32) };
 const button = (name: string) => screen.getByRole("button", { name }) as HTMLButtonElement;
 
 async function openReset(overrides: Partial<ReturnType<typeof createAccountApi>> = {}, email = false) {
@@ -47,6 +48,36 @@ async function submit() {
   fireEvent.change(field, { target: { value: "RESET" } });
   fireEvent.click(button("Reset test bed"));
 }
+
+// scripts/check-reset-parity exercises the host command with these same examples.
+it.each([
+  ["desk", "Keep member logins", "All member logins will stay in place."],
+  ["owner_only", "Keep only my account", "Only your account will remain."],
+] as const)("previews and confirms the %s reset for exactly the selected scope", async (scope, label, effect) => {
+  const resetTestBed = vi.fn(async () => {});
+  await openReset({ resetTestBed });
+  const choice = await screen.findByLabelText<HTMLSelectElement>("After reset");
+  expect(choice.value).toBe("desk");
+  expect(Array.from(choice.options, option => option.value)).toEqual(["desk", "owner_only"]);
+  for (const [term, count] of [
+    ["Rooms", preview.rooms], ["Messages", preview.messages], ["Saved drafts", preview.drafts],
+    ["Room invitations", preview.invitations], ["Member accounts", preview.members],
+  ] as const) {
+    expect(screen.getByText(term, { selector: "dt" }).nextElementSibling?.textContent).toBe(String(count));
+  }
+  fireEvent.change(choice, { target: { value: scope } });
+  expect(choice.selectedOptions[0]?.textContent).toBe(label);
+  fireEvent.click(button("Continue"));
+  const field = await screen.findByLabelText<HTMLInputElement>("Type RESET to confirm");
+  expect(screen.getByText(text => text.includes(effect))).toBeTruthy();
+  fireEvent.change(field, { target: { value: "reset" } });
+  fireEvent.click(button("Reset test bed"));
+  expect(resetTestBed).not.toHaveBeenCalled();
+  fireEvent.change(field, { target: { value: resetExample.confirmation } });
+  fireEvent.click(button("Reset test bed"));
+  await screen.findByText("Reset requested");
+  expect(resetTestBed).toHaveBeenCalledExactlyOnceWith({ ...resetExample, scope }, expect.any(AbortSignal));
+});
 
 it("returns from Escape to Preview reset and cannot abandon or repeat a submitted reset", async () => {
   let finish!: () => void;
