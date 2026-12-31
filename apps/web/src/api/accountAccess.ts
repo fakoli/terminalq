@@ -100,8 +100,8 @@ export function accountAccessApi(send: Send) {
     const result = parse(await send(path, "POST", data, signal));
     if (!isRecord(result) || !hasExactKeys(result, ["ok"]) || result.ok !== true) throw new ApiPayloadError();
   }
-  async function deliver(path: string, data: unknown): Promise<Delivery> {
-    const result = parse(await send(path, "POST", data));
+  async function deliver(path: string, data: unknown, signal?: AbortSignal): Promise<Delivery> {
+    const result = parse(await send(path, "POST", data, signal));
     if (!isRecord(result) || !hasExactKeys(result, ["delivery"]) ||
         !(result.delivery === "accepted" || result.delivery === "failed" || result.delivery === "limited")) throw new ApiPayloadError();
     return result.delivery;
@@ -153,8 +153,8 @@ export function accountAccessApi(send: Send) {
     startEmail: (data: Data["EmailStart"]) => deliver("session/email/start", data),
     confirmEmail: (verification_code: string) => done("session/email/confirm", { verification_code }),
     removeEmail: (data: Data["EmailRemove"]) => done("session/email/remove", data),
-    startVerification: () => deliver("session/elevation/start", {}),
-    confirmVerification: (verification_code: string) => done("session/elevation/confirm", { verification_code }),
+    startVerification: (signal?: AbortSignal) => deliver("session/elevation/start", {}, signal),
+    confirmVerification: (verification_code: string, signal?: AbortSignal) => done("session/elevation/confirm", { verification_code }, signal),
     requestRecovery: (username: string) => done("session/recovery/request", { username }),
     completeRecovery: (data: Data["RecoveryComplete"]) => done("session/recovery/complete", data),
     inviteAccount: (data: Data["AccountInvite"]) => deliver("accounts/invite", data),

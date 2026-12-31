@@ -8,6 +8,7 @@ import type { AccessRequestList } from "../api/accountAccess";
 import { RoomInviteDialog, type InviteCreatePayload } from "../components/RoomInviteDialog";
 import { useAccountAdmin } from "../hooks/useAccountAdmin";
 import { EmailField, PasswordField } from "./Fields";
+import { useTestBedEntry, type TestBedEntry } from "../hooks/useTestBed";
 import { AccountSecurityPanel } from "./AccountSecurityPanel";
 
 type View = "People" | "Room access" | "My account";
@@ -37,6 +38,8 @@ interface AccountDialogProps {
 }
 
 function useAccountPanel(owner: boolean, { initialRoom, access }: AccountDialogProps) {
+  const [busy, setBusy] = useState(false);
+  const entry = useTestBedEntry(setBusy);
   const [view, setView] = useState<View>(owner ? access ? "Room access" : "People" : "My account");
   const [action, setAction] = useState<Action>();
   const admin = useAccountAdmin(owner && !action && view !== "My account", initialRoom, view === "Room access");
@@ -63,7 +66,7 @@ function useAccountPanel(owner: boolean, { initialRoom, access }: AccountDialogP
   function trackFocus(control: HTMLElement) {
     focusedControl.current = !action && (view === "People" || view === "Room access") ? { control, view } : null;
   }
-  return { view, setView, action, setAction, admin, titleId, trackFocus, selection, selectRequest };
+  return { view, setView, action, setAction, admin, titleId, trackFocus, selection, selectRequest, busy, setBusy, entry };
 }
 
 function useReviewReturn(titleId: string, selection: Review | undefined, people: boolean, ready: boolean) {
@@ -100,9 +103,8 @@ function useReviewReturn(titleId: string, selection: Review | undefined, people:
 export function AccountDialog(props: AccountDialogProps) {
   const { principal, changePassword } = props;
   const owner = principal.role === "owner";
-  const { view, setView, action, setAction, admin, titleId, trackFocus, selection, selectRequest } = useAccountPanel(owner, props);
+  const { view, setView, action, setAction, admin, titleId, trackFocus, selection, selectRequest, busy, setBusy, entry } = useAccountPanel(owner, props);
   const [person, setPerson] = useState<Person>();
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
@@ -176,7 +178,7 @@ export function AccountDialog(props: AccountDialogProps) {
     }
   }
 
-  return <AccountDialogView {...props} owner={owner} titleId={titleId}
+  return <AccountDialogView {...props} entry={entry} owner={owner} titleId={titleId}
     selection={selection} review={(entry) => { selectRequest(entry); show("Review request"); }}
     admin={admin} view={view} setView={setView} person={person} action={action} show={show} submit={submit}
     trackFocus={trackFocus} error={error} busy={busy} notice={notice} run={run} />;
@@ -187,7 +189,7 @@ function focusReviewError(alert: HTMLParagraphElement | null) {
   if (document.activeElement === document.body) alert?.focus();
 }
 
-function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, admin, view, setView, person, action,
+function AccountDialogView({ owner, entry, principal, inbox, close, signOut, titleId, admin, view, setView, person, action,
   show, submit, trackFocus, error, busy, notice, run, selection, review }: AccountDialogProps & {
     owner: boolean;
     titleId: string;
@@ -213,6 +215,7 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
     };
     selection?: Review;
     review: (entry: Review) => void;
+    entry: TestBedEntry;
     view: View;
     setView: (view: View) => void;
     person?: Person;
@@ -239,6 +242,7 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
   const tabs: View[] = ["People", "Room access", "My account"];
   function cancel() {
     if (busy) return;
+    if (entry.preview) return entry.close();
     if (selection?.declining) return review({ ...selection, declining: false });
     if (action) show();
     else close();
@@ -248,11 +252,11 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
       <div className="tq-modal account-dialog">
         <header>
           <h2 id={titleId}>{action ?? (owner ? "Workspace" : "My account")}</h2>
-          <button className="tq-icon-btn" disabled={busy} onClick={cancel} aria-label={action ? "Back" : "Close dialog"}>
+          <button className="tq-icon-btn" disabled={busy} onClick={cancel} aria-label={action || entry.preview ? "Back" : "Close dialog"}>
             <CloseIcon size={20} />
           </button>
         </header>
-        {owner && !action && <nav aria-label="Workspace settings">
+        {owner && !action && !entry.preview && <nav aria-label="Workspace settings">
           {tabs.map((tab) => {
             // People must still accept focus if the pending resend loses its row.
             const keepFocus = busy && tab === "People" && view === tab;
@@ -374,7 +378,7 @@ function AccountDialogView({ owner, principal, inbox, close, signOut, titleId, a
                 })}
               </>}
             </>
-          ) : <AccountSecurityPanel principal={principal} changePassword={() => show("Change password")} />}
+          ) : <AccountSecurityPanel entry={entry} principal={principal} changePassword={() => show("Change password")} />}
         </div>
         {!action && <footer>
           <span>{principal.display_name}</span>

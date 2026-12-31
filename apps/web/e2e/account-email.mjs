@@ -92,7 +92,7 @@ try {
     await previewOwner.keyboard.press("Enter");
     await expect(dialog(previewOwner).getByLabel("After reset")).toHaveValue("desk");
     await check(previewOwner, "reset-preview");
-    await click(previewOwner, "Cancel");
+    await previewOwner.keyboard.press("Escape");
     await expect(button(previewOwner, "Preview reset")).toBeFocused();
     await click(previewOwner, "Preview reset");
     await click(previewOwner, "Continue");

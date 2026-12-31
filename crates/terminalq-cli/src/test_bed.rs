@@ -66,6 +66,7 @@ struct Registration {
     room_id: String,
     creation_key: String,
     revision: i64,
+    last_sequence: i64,
     messages: Vec<String>,
 }
 type Registry = BTreeMap<String, Registration>;
@@ -174,12 +175,51 @@ pub(super) async fn run(command: &Command) -> Result<Value, AdminError> {
     Ok(json!({"changed":changed}))
 }
 
+// A registry and its store travel together. A missing entry must never make
+// an existing story look available or cause cleanup to skip an active room.
+async fn check_registry(pool: &SqlitePool, registry: &Registry) -> Result<(), AdminError> {
+    let mut active: Vec<String> = sqlx::query_scalar(
+        "SELECT room_id FROM room_settings AS r WHERE r.preset_id=?
+         AND NOT EXISTS(SELECT 1 FROM room_tombstones WHERE room_id=r.room_id AND purged_at IS NOT NULL)",
+    ).bind(SCRIPTED_DEMO_PRESET).fetch_all(pool).await.map_err(invalid)?;
+    for (story, entry) in registry {
+        if let Some(index) = active.iter().position(|room| room == &entry.room_id) {
+            active.swap_remove(index);
+            let created: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM idempotency_records WHERE room_id=? AND principal_id=?
+                   AND operation='roomsCreate' AND idempotency_key=?)",
+            )
+            .bind(&entry.room_id)
+            .bind(SEED_OWNER_PRINCIPAL_ID)
+            .bind(&entry.creation_key)
+            .fetch_one(pool)
+            .await
+            .map_err(invalid)?;
+            if !created || !entry.creation_key.starts_with(&format!("demo.{story}.")) {
+                return Err(invalid(()));
+            }
+        } else {
+            let purged: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM room_tombstones WHERE room_id=? AND purged_at IS NOT NULL)"
+            ).bind(&entry.room_id).fetch_one(pool).await.map_err(invalid)?;
+            if !purged {
+                return Err(invalid(()));
+            }
+        }
+    }
+    if !active.is_empty() {
+        return Err(invalid(()));
+    }
+    Ok(())
+}
+
 async fn prepare(
     pool: &SqlitePool,
     registry: &mut Registry,
     clean: bool,
     selection: &str,
 ) -> Result<Vec<&'static str>, AdminError> {
+    check_registry(pool, registry).await?;
     let mut changed = Vec::new();
     let now = current_utc_timestamp();
     for story in STORIES
@@ -301,15 +341,35 @@ async fn load_story(
             .map_err(invalid)?;
         messages.push(ContributionId::parse(message.contribution_id).map_err(invalid)?);
     }
-    let revision = sqlx::query_scalar("SELECT revision FROM room_mutation_heads WHERE room_id=?")
-        .bind(&room.room_id)
-        .fetch_one(pool)
-        .await
-        .map_err(invalid)?;
+    // Persisting an attributed post requires a contributing member. Once the
+    // scripted posts exist, the three authors only read this room. In
+    // particular, addressing them must not even queue a dispatch on restart.
+    let frozen = sqlx::query(
+        r#"UPDATE room_member_details SET room_role='viewer',
+             requested_capabilities_json='["room.read"]',effective_permissions_json='["room.read"]'
+           WHERE room_id=? AND room_role='member' AND status='active'
+             AND principal_id IN (SELECT principal_id FROM bots WHERE operator_principal_id=?)"#,
+    )
+    .bind(room_id.as_str())
+    .bind(SEED_OWNER_PRINCIPAL_ID)
+    .execute(pool)
+    .await
+    .map_err(invalid)?;
+    if frozen.rows_affected() != 3 {
+        return Err(invalid(()));
+    }
+    let (revision, last_sequence) = sqlx::query_as(
+        "SELECT revision,last_event_sequence FROM room_mutation_heads WHERE room_id=?",
+    )
+    .bind(&room.room_id)
+    .fetch_one(pool)
+    .await
+    .map_err(invalid)?;
     Ok(Registration {
         room_id: room.room_id,
         creation_key,
         revision,
+        last_sequence,
         messages: messages.iter().map(|id| id.as_str().to_owned()).collect(),
     })
 }
@@ -330,12 +390,7 @@ async fn clean_story(
     .fetch_all(pool)
     .await
     .map_err(invalid)?;
-    if rows.len() != 4
-        || rows != saved.messages
-        || !saved
-            .creation_key
-            .starts_with(&format!("demo.{}.", story.key))
-    {
+    if rows.len() != 4 || rows != saved.messages {
         return Err(protected());
     }
     // Move the retention deadline to the real cleanup time only after
@@ -344,10 +399,12 @@ async fn clean_story(
         "UPDATE room_settings SET expires_at = min(expires_at, ?)
          WHERE room_id=? AND room_kind='temporary' AND room_status='active'
            AND preset_id=? AND purpose=? AND policy_revision=0 AND roster_revision=0
-           AND EXISTS (SELECT 1 FROM rooms r JOIN idempotency_records i ON i.room_id=r.id
-               JOIN room_mutation_heads h ON h.room_id=r.id
-               WHERE r.id=? AND r.title=? AND r.owner_principal_id=? AND i.principal_id=r.owner_principal_id
-                 AND i.operation='roomsCreate' AND i.idempotency_key=? AND h.revision=?)
+           AND EXISTS (SELECT 1 FROM rooms r JOIN room_mutation_heads h ON h.room_id=r.id
+               WHERE r.id=? AND r.title=? AND r.owner_principal_id=?
+                 AND h.revision-? = h.last_event_sequence-?
+                 AND h.last_event_sequence-? = (SELECT count(*) FROM durable_events e
+                     WHERE e.room_id=r.id AND e.room_sequence>? AND e.room_sequence<=h.last_event_sequence
+                       AND e.event_type='read.state.updated' AND e.actor_principal_id=r.owner_principal_id))
            AND NOT EXISTS (SELECT 1 FROM room_drafts WHERE room_id=?)
            AND NOT EXISTS (SELECT 1 FROM room_pins WHERE room_id=?)
            AND NOT EXISTS (SELECT 1 FROM room_invitations WHERE room_id=?)
@@ -355,7 +412,7 @@ async fn clean_story(
            AND NOT EXISTS (SELECT 1 FROM bot_room_grants WHERE room_id=?)"
     ).bind(now).bind(id.as_str()).bind(SCRIPTED_DEMO_PRESET).bind(PURPOSE)
         .bind(id.as_str()).bind(story.title).bind(SEED_OWNER_PRINCIPAL_ID)
-        .bind(&saved.creation_key).bind(saved.revision)
+        .bind(saved.revision).bind(saved.last_sequence).bind(saved.last_sequence).bind(saved.last_sequence)
         .bind(id.as_str()).bind(id.as_str()).bind(id.as_str()).bind(id.as_str()).bind(id.as_str())
         .execute(pool).await.map_err(invalid)?;
     if eligible.rows_affected() != 1 {

@@ -239,3 +239,135 @@ async fn test_bed_rejects_workspace_paths_aliases_and_ambient_defaults() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(read_stage(&stage.0).is_err());
 }
+
+async fn story_room(pool: &SqlitePool) -> RoomId {
+    let id: String = sqlx::query_scalar(
+        "SELECT room_id FROM room_settings WHERE room_kind='temporary' AND room_status='active'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    RoomId::parse(id).unwrap()
+}
+
+#[tokio::test]
+async fn test_bed_only_read_progress_is_safe_to_clean() {
+    use terminalq_store::user_room_state::{
+        ReadingPositionPatch, UpdateReadStateCommand, UserRoomStateStore,
+    };
+    let stage = Stage::empty().await;
+    for complete_history in [true, false] {
+        stage.execute("load", "brief").await.unwrap();
+        let pool = stage.pool().await;
+        let room = story_room(&pool).await;
+        UserRoomStateStore::new(pool.clone())
+            .update_read_state(UpdateReadStateCommand {
+                room_id: room.clone(),
+                actor_principal_id: PrincipalId::parse(SEED_OWNER_PRINCIPAL_ID).unwrap(),
+                last_read_seq: 0,
+                reading_position: ReadingPositionPatch::Unchanged,
+                mark_all_read: true,
+                expected_revision: None,
+                now: current_utc_timestamp(),
+            })
+            .await
+            .unwrap();
+        if !complete_history {
+            let result = sqlx::query(
+                "DELETE FROM durable_events WHERE room_id=? AND event_type='read.state.updated'",
+            )
+            .bind(room.as_str())
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert_eq!(result.rows_affected(), 1);
+        }
+        close(pool).await;
+        let result = stage.execute("clean", "brief").await;
+        if complete_history {
+            assert_eq!(result.unwrap()["changed"], json!(["brief"]));
+        } else {
+            assert_eq!(result.unwrap_err().code, "demo_changed");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_bed_rejects_missing_or_unrelated_registration_before_writing() {
+    let stage = Stage::empty().await;
+    let empty = fs::read(stage.0.join("desk.sqlite3")).unwrap();
+    stage.execute("load", "all").await.unwrap();
+    let registration = stage.0.join(MANIFEST);
+    let manifest = fs::read(&registration).unwrap();
+    fs::remove_file(&registration).unwrap();
+    assert!(stage.execute("load", "all").await.is_err());
+    let pool = stage.pool().await;
+    assert_eq!(count(&pool, "SELECT count(*) FROM room_messages").await, 12);
+    close(pool).await;
+    fs::write(&registration, manifest).unwrap();
+    fs::set_permissions(&registration, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(stage.0.join("desk.sqlite3"), empty).unwrap();
+    assert!(stage.execute("load", "all").await.is_err());
+    assert!(stage.execute("clean", "all").await.is_err());
+}
+
+#[tokio::test]
+async fn test_bed_demo_authors_cannot_schedule_work_after_reopening() {
+    use terminalq_domain::addressing::{AddressingMode, AddressingSelection};
+    use terminalq_store::messages::{CreateMessageCommand, PreviewMessageCommand};
+    let stage = Stage::empty().await;
+    stage.execute("load", "brief").await.unwrap();
+    let pool = stage.pool().await;
+    let now = current_utc_timestamp();
+    ensure_live_starter_workspace(&pool, None, &now)
+        .await
+        .unwrap();
+    let room_id = story_room(&pool).await;
+    let owner = PrincipalId::parse(SEED_OWNER_PRINCIPAL_ID).unwrap();
+    let store = MessageStore::new(pool.clone());
+    let addressing = AddressingSelection {
+        mode: AddressingMode::ExplicitSelection,
+        selected_principal_ids: vec![speaker("atlas").unwrap()],
+        ..Default::default()
+    };
+    let body = "Which notice would settle this?".to_owned();
+    let preview = store
+        .preview_message(PreviewMessageCommand {
+            room_id: room_id.clone(),
+            actor_principal_id: owner.clone(),
+            body: body.clone(),
+            parent_contribution_id: None,
+            addressing: addressing.clone(),
+            active_display_filter_principal_ids: vec![],
+            now: now.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(preview.estimated_bot_runs, 0);
+    store
+        .create_message(CreateMessageCommand {
+            room_id,
+            actor_principal_id: owner,
+            body,
+            parent_contribution_id: None,
+            addressing,
+            starter_id: None,
+            expected_roster_revision: 0,
+            expected_policy_revision: 0,
+            idempotency_key: IdempotencyKey::parse("demo_followup").unwrap(),
+            now,
+        })
+        .await
+        .unwrap();
+    for table in ["room_turns", "room_bot_runs"] {
+        assert_eq!(
+            count(&pool, &format!("SELECT count(*) FROM {table}")).await,
+            0
+        );
+    }
+    close(pool).await;
+    assert_eq!(
+        stage.execute("clean", "brief").await.unwrap_err().code,
+        "demo_changed"
+    );
+}

@@ -33,13 +33,15 @@ the story catalog without opening a workspace.
 | `terminalq-demo clean all` | Remove intact demo rooms together. A protected room stops the whole change. Clean individual untouched stories instead. |
 
 Show the private room from the owner’s screen. Each room has four scripted
-posts, including a threaded counterpoint. Demo loading grants no access,
+posts, including a threaded counterpoint. The scripted authors are read-only.
+Read or mark posts as read without affecting cleanup. Demo loading grants no access,
 invites nobody and calls no model, data provider, mail service or trading
 service. Figures live only in the sample messages. There are no simulated
 trades, imported holdings or invented evidence links in personal research.
 
-Demo rooms use the normal 24-hour temporary room policy. A saved draft,
-conversation, invitation, pin or room edit can block early cleanup. **Expiry
+Demo rooms use the normal 24-hour temporary room policy. Saving a draft,
+posting, inviting someone, pinning a message or editing the room can block
+early cleanup. **Expiry
 still applies.** Save anything worth keeping in a permanent room before then.
 A room title alone never authorizes removal. If a story has already expired,
 let the normal purge finish before loading it again.
@@ -49,7 +51,7 @@ let the normal purge finish before loading it again.
 Open **My account → Preview reset** or run `terminalq-reset`. Review the
 counts first. This clears the desk for everyone, including rooms, messages,
 invitations, saved drafts, research, memories and customized bots. Each reset
-starts with Private Desk, General Assistant and the six starter bots.
+starts with Private Desk and General Assistant, one of six starter bots.
 
 | Choice | Command |
 | --- | --- |
@@ -62,7 +64,8 @@ connections and pending access requests. The browser checks your current
 password or verifies your identity by email. Type **RESET** only after
 checking whose accounts will remain. The host saves a verified private
 backup of persistent data before replacement. Temporary rooms are excluded.
-Everyone signs in again. Check the new desk before trying a second time.
+Everyone is signed out. Members who keep their logins need new room
+invitations. Check the new desk before trying a second time.
 
 ## Operator boundary
 

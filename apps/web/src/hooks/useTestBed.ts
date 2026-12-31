@@ -6,7 +6,41 @@ import { mailNotice } from "./useAccountAdmin";
 
 type Step = "preview" | "verify" | "confirm" | "scheduled" | "uncertain";
 
-export function useTestBed() {
+export interface TestBedEntry {
+  preview: boolean;
+  trigger: (element: HTMLButtonElement | null) => void;
+  open: () => void;
+  close: () => void;
+  setPending: (value: boolean) => void;
+}
+
+export function useTestBedEntry(setPending: (value: boolean) => void): TestBedEntry {
+  const [preview, setPreview] = useState(false);
+  const returnFocus = useRef(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (returnFocus.current && !preview) {
+      returnFocus.current = false;
+      trigger.current?.focus();
+    }
+  }, [preview]);
+  return {
+    preview, setPending,
+    trigger: (element: HTMLButtonElement | null) => { trigger.current = element; },
+    open: () => setPreview(true),
+    close: () => { returnFocus.current = true; setPreview(false); },
+  };
+}
+
+function resetError(reason: unknown, password = false) {
+  if (reason instanceof ApiResponseError && reason.status === 401) {
+    return password ? "Check your current password. If your session ended, sign in again." :
+      "Your identity could not be confirmed. Sign in again and preview the desk.";
+  }
+  return accountError(reason);
+}
+
+export function useTestBed(setPending: (value: boolean) => void) {
   const api = useRequiredAccountApi();
   const [step, setStep] = useState<Step>("preview");
   const [preview, setPreview] = useState<TestBedPreview>();
@@ -17,6 +51,24 @@ export function useTestBed() {
   const [request, refresh] = useState(0);
   const operation = useRef<AbortController | null>(null);
 
+  const [resent, setResent] = useState(0);
+  const form = useRef<HTMLElement>(null);
+  const heading = useRef<HTMLElement>(null);
+  const notice = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (error) notice.current?.focus();
+    else heading.current?.focus();
+  }, [step, error, request]);
+  useEffect(() => {
+    if (resent > 0) {
+      const field = form.current?.querySelector<HTMLInputElement>("[name=verification_code]");
+      if (field) {
+        field.value = "";
+        if (form.current?.contains(document.activeElement)) field.focus();
+      }
+    }
+  }, [resent]);
+
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
@@ -26,21 +78,23 @@ export function useTestBed() {
     setIdentity(undefined);
     setError("");
     setScope("desk");
+    setResent(0);
     setStep("preview");
     void Promise.all([api.testBedPreview(signal), api.security(signal)]).then(([desk, settings]) => {
       if (signal.aborted) return;
       if (!settings.test_bed) throw new Error();
       setPreview(desk);
       setIdentity(settings);
-    }).catch(() => {
-      if (!signal.aborted) setError("Couldn’t read the test bed. Check your connection and refresh the preview.");
+    }).catch((reason) => {
+      if (!signal.aborted) setError(reason instanceof ApiResponseError ? resetError(reason) :
+        "Couldn’t read the test bed. Check your connection and refresh the preview.");
     }).finally(() => {
       if (!signal.aborted) {
         operation.current = null;
         setBusy(false);
       }
     });
-    return () => { controller.abort(); operation.current?.abort(); };
+    return () => { controller.abort(); operation.current?.abort(); operation.current = null; };
   }, [api, request]);
 
   async function advance(fields: FormData, resend = false) {
@@ -49,7 +103,9 @@ export function useTestBed() {
     const { signal } = controller;
     operation.current = controller;
     setBusy(true);
+    setPending(true);
     setError("");
+    const timeout = window.setTimeout(() => controller.abort(), 30_000);
     try {
       if (step === "confirm") {
         if (fields.get("confirmation") !== "RESET") {
@@ -60,30 +116,33 @@ export function useTestBed() {
         await api.resetTestBed({ scope, revision: preview.revision, confirmation: "RESET", password }, signal);
         if (!signal.aborted) setStep("scheduled");
       } else if (step === "verify" && !resend) {
-        await api.confirmVerification(String(fields.get("verification_code") ?? ""));
+        await api.confirmVerification(String(fields.get("verification_code") ?? ""), signal);
         if (!signal.aborted) setStep("confirm");
       } else if (identity.verification === "email") {
-        const delivery = await api.startVerification();
+        const delivery = await api.startVerification(signal);
         if (signal.aborted) return;
         setStep("verify");
+        if (delivery === "accepted" && resend) setResent(value => value + 1);
         if (delivery !== "accepted") setError(mailNotice(delivery, "Verification email"));
       } else {
         setStep("confirm");
       }
     } catch (reason) {
-      if (signal.aborted) return;
+      if (operation.current !== controller) return;
       if (step === "confirm" && (!(reason instanceof ApiResponseError) || reason.status >= 500)) {
         setStep("uncertain");
       } else if (step === "confirm") {
         setPreview(undefined);
         setStep("preview");
         setError(reason instanceof ApiResponseError && reason.status === 409 ?
-          "The desk changed or this preview expired. Refresh the preview before you continue." : accountError(reason));
+          "The desk changed or this preview expired. Refresh the preview before you continue." : resetError(reason, identity.verification === "password"));
       } else {
-        setError(accountError(reason));
+        setError(resetError(reason));
       }
     } finally {
-      if (!signal.aborted) {
+      window.clearTimeout(timeout);
+      if (operation.current === controller) {
+        setPending(false);
         operation.current = null;
         setBusy(false);
       }
@@ -92,6 +151,10 @@ export function useTestBed() {
 
   return {
     step, preview, scope, identity, busy, error, setScope, advance,
+    resent,
+    formRef: (element: HTMLElement | null) => { form.current = element; },
+    headingRef: (element: HTMLElement | null) => { heading.current = element; },
+    noticeRef: (element: HTMLElement | null) => { notice.current = element; },
     refresh: () => refresh((value) => value + 1),
   };
 }
