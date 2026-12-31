@@ -1565,6 +1565,37 @@ async fn live_startup_wires_loopback_anvil_adapter_honestly_and_cancels_on_wall_
         Some("complete"),
         "live loopback Anvil turn must complete end-to-end: {settled}"
     );
+    // A live workspace badge alone cannot establish that this reply ran.
+    let reply = &settled["runs"][0];
+    let run_id = reply["run_id"].as_str().expect("committed run");
+    let contribution_id = reply["contribution_id"].as_str().expect("filed reply");
+    let (status, detail) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/v1/rooms/{room_id_str}/runs/{run_id}"),
+        Some(&cookie),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let run = &detail["run"];
+    assert_eq!(run["run_id"], run_id);
+    assert_eq!(run["turn_id"], turn_id);
+    assert_eq!(run["status"], "completed");
+    assert_eq!(run["execution_mode"], "live");
+    assert_eq!(run["actual_harness_id"], DEFAULT_LOCAL_ANVIL_HARNESS_ID);
+    let linked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM room_messages
+         WHERE room_id = ? AND contribution_id = ? AND bot_run_id = ? AND turn_id = ?",
+    )
+    .bind(&room_id_str)
+    .bind(contribution_id)
+    .bind(run_id)
+    .bind(&turn_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(linked, 1, "the saved reply must point to the completed run");
     let _ = stub_task.await;
     let observed_req = captured_live_body
         .lock()
