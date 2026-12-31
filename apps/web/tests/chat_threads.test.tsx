@@ -645,6 +645,31 @@ describe("Chronological chat stream & Slack-style collapsed specialist threads (
     expect(screen.getByText(reply.body).closest("article")?.dataset.replyLevel).toBe("1");
   });
 
+  it.each(["desktop", "mobile"] as const)("keeps scripted authorship visible in a live workspace on %s", viewport => {
+    const title = "Demo · Morning brief";
+    const dispatch: ThreadContribution = {
+      contribution_id: "ctb_example", room_id: ROOM_ID, order: 1, author: PARTICIPANTS_BY_ID.prn_mara!,
+      kind: "dispatch", title: "Demo · First read", summary: "", body: "Sample price movement",
+      status: "filed", revision: 1, created_at: "2026-12-22T22:41:09Z", evidence_ids: [],
+    };
+    const summary: ThreadContribution = {
+      ...dispatch, contribution_id: "ctb_summary", order: 2, author: PARTICIPANTS_BY_ID.prn_atlas!,
+      kind: "synthesis", title: "Demo · Desk brief", body: "Sample conclusion",
+    };
+    render(<RoomsWorkspaceLayout
+      rooms={[{ ...ROOMS_FIXTURE[0]!, title, room_kind: "temporary" }]}
+      activeRoomId={ROOM_ID} activeRoomTitle={title} activeRoomProfile="general" activeRoomMode="live"
+      members={MEMBERS_FIXTURE} evidence={[]} contributions={[dispatch, summary]} viewportMode={viewport} onSelectRoom={vi.fn()}
+    />);
+    expect(screen.getByText("Live")).toBeTruthy();
+    expect(screen.getAllByText(title).length).toBeGreaterThan(0);
+    for (const item of [dispatch, summary]) {
+      const article = screen.getByText(item.body).closest("article")!;
+      expect(within(article).getByRole("heading", { name: item.title })).toBeTruthy();
+      expect(within(article).queryByText(/live research|execution completed/i)).toBeNull();
+    }
+  });
+
   it("keeps @desk turns collapsed by default while running (live per-bot progress) and after completing (server parallel wall_time_ms & dissent badge)", () => {
     const runningTurn = buildRunningDeskTurn();
     const { rerender } = render(

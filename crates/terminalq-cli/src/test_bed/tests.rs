@@ -91,7 +91,24 @@ async fn test_bed_scenarios_are_scripted_threaded_searchable_and_reversible() {
         .unwrap();
     assert_eq!(rooms.len(), 4);
     assert_eq!(count(&pool,"SELECT count(*) FROM room_settings WHERE room_kind='temporary' AND backup_excluded=1 AND durable_memory_enabled=0 AND temporary_ttl_hours=24").await,3);
-    assert_eq!(count(&pool,"SELECT count(*) FROM room_messages WHERE title LIKE 'Demo · %' AND summary = '' AND length(body)>0").await,12);
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM rooms WHERE title LIKE 'Demo · %'"
+        )
+        .await,
+        3
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM room_messages WHERE title LIKE 'Demo · %'
+            AND summary = '' AND length(body)>0 AND turn_id IS NULL AND bot_run_id IS NULL"
+        )
+        .await,
+        12,
+        "a scripted result must keep its label and never claim an executed turn or run"
+    );
     assert_eq!(count(&pool,"SELECT count(*) FROM room_search_documents WHERE room_id IN (SELECT room_id FROM room_settings WHERE room_kind='temporary')").await,12);
     assert_eq!(count(&pool,"SELECT count(*) FROM room_messages WHERE parent_contribution_id IS NOT NULL AND stance='challenges'").await,3);
     assert_eq!(

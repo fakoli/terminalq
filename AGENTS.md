@@ -5,6 +5,16 @@ repository. Read this file, `README.md`, `DESIGN.md` (before changing UI), and
 the relevant PRDs in `prds/` before starting work. Live git and test state
 always win over static prose.
 
+For research results, managed resets and account email, read **Research origin**,
+**Managed test bed** and **Resend actions** in [DESIGN.md](DESIGN.md#components)
+before changing any surface, including the CLI. Keep these TerminalQ rules
+in one place. Run `npm --prefix apps/web test` and `sh scripts/check-test-bed`.
+For a managed reset, also run `scripts/check-reset-parity PATH` with the
+trusted controller source as PATH. This checks both choices with fictional
+counts and replaces the maintenance operation. For live execution records,
+run `cargo test --locked -p terminalq-api --test runtime_wiring_tdd` against
+its local test server.
+
 ## Mission and scope
 
 TerminalQ Standalone is a fresh, local-first application where **multiple bots
