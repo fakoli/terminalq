@@ -38,6 +38,7 @@ An operator enables local accounts for one workspace. People sign in directly, w
 - D004: Mirror Authelia’s device sign-in and short-lived confirmation patterns in the native directory. A passkey is an alternative sign-in method. Email provides confirmation and recovery. Neither changes room authorization. No SSO service, shared identity or passkey migration is required.
 - D005: Keep verification codes out of URLs. Only the latest issued code for an account and purpose is usable. Set a password before first sign-in and sign in again after recovery. A personal password change or recovery preserves registered passkeys. Owner resets clear the member’s email and keys. Disabling an account removes its keys. See [account access](../docs/account-access.md) for timing and delivery rules.
 - D006: Keep requests in the private directory for at most 30 days of review. Return the same receipt for new, pending and existing addresses while intake is available. A full queue (100 requests) or a server-wide limit of 12 submissions per minute takes precedence. Return the same busy response for all three groups at either limit. Consume a request and create the member together. Retry failed delivery through the existing setup resend action. Allow cross-origin browser access only for the credential-free submission on configured sites.
+- D007: Allow the existing owner to change their login and display name together with `tq admin rename-owner` in a local terminal. Require the current owner credentials, explicit home and mode, complete enrollment, exclusive workspace ownership and confirmation. Reserve each former username and advance the owner revision once in the same transaction. Keep principal IDs, member logins, room history and access, passwords, email verification and passkeys intact. Reconcile the public name on startup. This adds no HTTP operation or additional owner.
 
 ## Features
 
@@ -86,7 +87,7 @@ Author the initial private SQLite schema and exercise the actual DDL with Python
 **Acceptance criteria:**
 
 - When an owner or member is inserted, then enforce unique lower-case account names with the same 3-32 ASCII grammar, unique stable principal IDs (owner or prn_user_ followed by exactly 32 lowercase hex digits), trimmed nonempty display name up to 80 characters, nonempty password hash, boolean flags and positive revision.
-- When an account changes, then identities and usernames are immutable, revision advances exactly once and the owner can never be disabled, deleted, or assigned a temporary password. Explicitly test invalid inserts, stale writes, owner preservation and normal enable, disable and password-change updates. The test must resolve the schema path relative to the test file.
+- When an account changes, then principal IDs are immutable and only the offline owner transition in D007 can change a username, revision advances exactly once and the owner can never be disabled, deleted, or assigned a temporary password. Explicitly test invalid inserts, stale writes, owner preservation and normal enable, disable and password-change updates. The test must resolve the schema path relative to the test file.
 
 **Verification:**
 

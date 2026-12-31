@@ -70,6 +70,10 @@ runs use just the last command. Workspaces without accounts keep the launcher.
    the member’s recovery address. Enabling the member restores existing
    memberships. Changing your own password signs you out on every device.
 
+To change the owner's username and display name while keeping the same desk,
+[rename the owner locally](docs/account-access.md#rename-the-workspace-owner)
+with the workspace stopped.
+
 If the operator enables a public request form, the owner can
 [review requests in People](docs/account-access.md#review-sandbox-requests).
 Approval sends account setup instructions. Room invitations stay separate.

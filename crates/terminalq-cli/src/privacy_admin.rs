@@ -1,4 +1,4 @@
-//! Local administrative CLI (`tq admin migrate|backup|restore`) for schema
+//! Local administrative CLI (`tq admin rename-owner|migrate|backup|restore`) for owner names, schema
 //! migration, consistent encrypted backup (`XChaCha20Poly1305` + `HKDF-SHA256`),
 //! tamper verification, 14-day rolling retention pruning and fail-closed
 //! journal-reconciled restoration (`terminalq-04-memory-services:T411`).
@@ -25,7 +25,7 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use terminalq_api::config::Mode;
+use terminalq_api::config::{AppConfig, Mode};
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::policy::{PolicyMode, redact_diagnostic_text};
 use terminalq_runtime::credential_broker::{BrokerError, CredentialBroker, VaultRef};
@@ -48,6 +48,7 @@ pub const USAGE: &str = "\
 TerminalQ local administrative CLI
 
 Usage:
+  tq admin rename-owner --home PATH --mode synthetic|live
   tq admin migrate [--home PATH] [--mode synthetic|live] [--store PATH]
                    [--check-only] [--json]
   tq admin backup create [--home PATH] [--mode synthetic|live] [--store PATH]
@@ -67,6 +68,8 @@ Usage:
   tq admin --help
 
 Security notes:
+  - Stop the workspace before renaming its owner. The local terminal prompts
+    for the current login, new login, display name and current password.
   - Backup encryption uses XChaCha20Poly1305 AEAD with HKDF-SHA256 key derivation.
   - Supply key material via --key-vault-ref (CredentialBroker), --key-stdin, or
     --key-fd FD. Passing keys via CLI argv (--key/--passphrase/--secret) is forbidden.
@@ -103,6 +106,7 @@ pub enum BackupKeySource {
 /// Parsed `tq admin` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminCommand {
+    RenameOwner(AppConfig),
     Migrate(AdminMigrateArgs),
     BackupCreate(AdminBackupCreateArgs),
     BackupVerify(AdminBackupVerifyArgs),
@@ -113,6 +117,7 @@ pub enum AdminCommand {
 impl AdminCommand {
     pub const fn json(&self) -> bool {
         match self {
+            Self::RenameOwner(_) => false,
             Self::Migrate(args) => args.json,
             Self::BackupCreate(args) => args.json,
             Self::BackupVerify(args) => args.json,
@@ -203,6 +208,7 @@ pub struct AdminMigrateSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum AdminOutput {
+    RenameOwner,
     Migrate(AdminMigrateSummary),
     BackupCreate(EncryptedBackupReceipt),
     BackupVerify(EncryptedBackupVerificationReceipt),
@@ -317,19 +323,52 @@ pub fn parse_admin_args(args: &[String]) -> Result<AdminCommand, AdminError> {
     let Some(subcommand) = args.first().map(String::as_str) else {
         return Err(AdminError::usage(
             "missing_subcommand",
-            "missing admin subcommand; expected migrate, backup, or restore",
+            "missing admin subcommand. Expected rename-owner, migrate, backup, or restore",
         ));
     };
 
     match subcommand {
+        "rename-owner" => parse_rename_owner_args(&args[1..]).map(AdminCommand::RenameOwner),
         "migrate" => parse_migrate_args(&args[1..]).map(AdminCommand::Migrate),
         "backup" => parse_backup_args(&args[1..]),
         "restore" => parse_restore_args(&args[1..]).map(AdminCommand::Restore),
         other => Err(AdminError::usage(
             "unknown_subcommand",
-            format!("unknown admin subcommand {other:?}; expected migrate, backup, or restore"),
+            format!(
+                "unknown admin subcommand {other:?}. Expected rename-owner, migrate, backup, or restore"
+            ),
         )),
     }
+}
+
+fn parse_rename_owner_args(args: &[String]) -> Result<AppConfig, AdminError> {
+    let usage = || {
+        AdminError::usage(
+            "invalid_rename_options",
+            "Use tq admin rename-owner --home PATH --mode synthetic|live. Enter account details in the terminal.",
+        )
+    };
+    let mut home = None;
+    let mut mode = None;
+    let mut index = 0;
+    while index < args.len() {
+        let (flag, value) = take_flag_value(args, &mut index).map_err(|_| usage())?;
+        match flag {
+            "--home" if !value.starts_with("--") => {
+                set_once(&mut home, PathBuf::from(value), "--home")?
+            }
+            "--mode" => set_once(
+                &mut mode,
+                Mode::parse(&value).map_err(|_| usage())?,
+                "--mode",
+            )?,
+            _ => return Err(usage()),
+        }
+    }
+    Ok(AppConfig::new(
+        home.ok_or_else(usage)?,
+        mode.ok_or_else(usage)?,
+    ))
 }
 
 fn parse_migrate_args(args: &[String]) -> Result<AdminMigrateArgs, AdminError> {
@@ -718,6 +757,10 @@ pub async fn execute_admin_with_broker(
     extra_canary_markers: &[String],
 ) -> Result<AdminOutput, AdminError> {
     match cmd {
+        AdminCommand::RenameOwner(config) => setup::rename_owner(config)
+            .await
+            .map(|()| AdminOutput::RenameOwner)
+            .map_err(|message| AdminError::runtime("owner_rename_failed", message)),
         AdminCommand::Migrate(args) => execute_migrate(args).await.map(AdminOutput::Migrate),
         AdminCommand::BackupCreate(args) => {
             execute_backup_create(args, broker_override, extra_canary_markers)
@@ -1055,6 +1098,7 @@ pub fn read_key_from_fd(fd: u32) -> Result<BackupMasterKey, AdminError> {
 /// Renders a credential-free human summary for `tq admin` output.
 pub fn format_output_human(output: &AdminOutput) -> String {
     match output {
+        AdminOutput::RenameOwner => "Owner renamed. Start the workspace and sign in with your new username and existing password.".to_owned(),
         AdminOutput::Migrate(summary) => format!(
             "admin migrate complete: mode={} check_only={} from_v{} to_v{} target_v{} compatible={} applied={:?} owners={}",
             summary.mode,
