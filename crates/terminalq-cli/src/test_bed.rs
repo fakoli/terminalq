@@ -156,8 +156,15 @@ pub(super) async fn run(command: &Command) -> Result<Value, AdminError> {
         .await;
     pool.close().await;
     let changed = result?;
-    if checkpoint.map_err(invalid)? != (0, 0, 0) {
+    let (busy, frames, written) = checkpoint.map_err(invalid)?;
+    if busy != 0 || frames < 0 || frames != written {
         return Err(invalid(()));
+    }
+    // Publishing just the database must not leave any pending WAL data behind.
+    match directory.join("desk.sqlite3-wal").symlink_metadata() {
+        Ok(file) if file.is_file() && file.len() == 0 => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err(invalid(())),
     }
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -177,12 +184,13 @@ pub(super) async fn run(command: &Command) -> Result<Value, AdminError> {
 
 // A registry and its store travel together. A missing entry must never make
 // an existing story look available or cause cleanup to skip an active room.
-async fn check_registry(pool: &SqlitePool, registry: &Registry) -> Result<(), AdminError> {
+async fn check_registry(pool: &SqlitePool, registry: &mut Registry) -> Result<(), AdminError> {
     let mut active: Vec<String> = sqlx::query_scalar(
         "SELECT room_id FROM room_settings AS r WHERE r.preset_id=?
          AND NOT EXISTS(SELECT 1 FROM room_tombstones WHERE room_id=r.room_id AND purged_at IS NOT NULL)",
     ).bind(SCRIPTED_DEMO_PRESET).fetch_all(pool).await.map_err(invalid)?;
-    for (story, entry) in registry {
+    let mut expired = Vec::new();
+    for (story, entry) in registry.iter() {
         if let Some(index) = active.iter().position(|room| room == &entry.room_id) {
             active.swap_remove(index);
             let created: bool = sqlx::query_scalar(
@@ -205,10 +213,14 @@ async fn check_registry(pool: &SqlitePool, registry: &Registry) -> Result<(), Ad
             if !purged {
                 return Err(invalid(()));
             }
+            expired.push(story.clone());
         }
     }
     if !active.is_empty() {
         return Err(invalid(()));
+    }
+    for story in expired {
+        registry.remove(&story);
     }
     Ok(())
 }
@@ -222,26 +234,29 @@ async fn prepare(
     check_registry(pool, registry).await?;
     let mut changed = Vec::new();
     let now = current_utc_timestamp();
-    for story in STORIES
+    let selected = STORIES
         .iter()
-        .filter(|s| selection == "all" || s.key == selection)
-    {
-        if let Some(existing) = registry.get(story.key) {
-            let purged: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM room_tombstones WHERE room_id=? AND purged_at IS NOT NULL)")
-                .bind(&existing.room_id).fetch_one(pool).await.map_err(invalid)?;
-            if !purged {
-                if !clean {
-                    continue;
-                }
-                clean_story(pool, story, existing, &now).await?;
+        .filter(|story| selection == "all" || story.key == selection);
+    if clean {
+        // A protected story blocks the whole selection, regardless of order.
+        let mut rooms = Vec::new();
+        for story in selected {
+            if let Some(saved) = registry.get(story.key) {
+                rooms.push((story.key, verify_cleanup(pool, story, saved).await?));
+            }
+        }
+        for (key, id) in rooms {
+            clean_story(pool, &id, &now).await?;
+            registry.remove(key);
+            changed.push(key);
+        }
+    } else {
+        for story in selected {
+            if !registry.contains_key(story.key) {
+                let record = load_story(pool, story, &now).await?;
+                registry.insert(story.key.to_owned(), record);
                 changed.push(story.key);
             }
-            registry.remove(story.key);
-        }
-        if !clean {
-            let record = load_story(pool, story, &now).await?;
-            registry.insert(story.key.to_owned(), record);
-            changed.push(story.key);
         }
     }
     Ok(changed)
@@ -376,12 +391,11 @@ async fn load_story(
 
 // Work only on the disposable copy. Even a title match, by itself, is never
 // authority to remove a room. Reading the room does not prevent cleanup.
-async fn clean_story(
+async fn verify_cleanup(
     pool: &SqlitePool,
     story: &Story,
     saved: &Registration,
-    now: &str,
-) -> Result<(), AdminError> {
+) -> Result<RoomId, AdminError> {
     let id = RoomId::parse(&saved.room_id).map_err(invalid)?;
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT contribution_id FROM room_messages WHERE room_id=? ORDER BY message_order",
@@ -393,10 +407,8 @@ async fn clean_story(
     if rows.len() != 4 || rows != saved.messages {
         return Err(protected());
     }
-    // Move the retention deadline to the real cleanup time only after
-    // checking the creation receipt, room, roster, history and private drafts.
-    let eligible = sqlx::query(
-        "UPDATE room_settings SET expires_at = min(expires_at, ?)
+    let eligible: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM room_settings
          WHERE room_id=? AND room_kind='temporary' AND room_status='active'
            AND preset_id=? AND purpose=? AND policy_revision=0 AND roster_revision=0
            AND EXISTS (SELECT 1 FROM rooms r JOIN room_mutation_heads h ON h.room_id=r.id
@@ -409,17 +421,30 @@ async fn clean_story(
            AND NOT EXISTS (SELECT 1 FROM room_pins WHERE room_id=?)
            AND NOT EXISTS (SELECT 1 FROM room_invitations WHERE room_id=?)
            AND NOT EXISTS (SELECT 1 FROM room_turns WHERE room_id=?)
-           AND NOT EXISTS (SELECT 1 FROM bot_room_grants WHERE room_id=?)"
-    ).bind(now).bind(id.as_str()).bind(SCRIPTED_DEMO_PRESET).bind(PURPOSE)
+           AND NOT EXISTS (SELECT 1 FROM bot_room_grants WHERE room_id=?))"
+    ).bind(id.as_str()).bind(SCRIPTED_DEMO_PRESET).bind(PURPOSE)
         .bind(id.as_str()).bind(story.title).bind(SEED_OWNER_PRINCIPAL_ID)
         .bind(saved.revision).bind(saved.last_sequence).bind(saved.last_sequence).bind(saved.last_sequence)
         .bind(id.as_str()).bind(id.as_str()).bind(id.as_str()).bind(id.as_str()).bind(id.as_str())
+        .fetch_one(pool).await.map_err(invalid)?;
+    if !eligible {
+        return Err(protected());
+    }
+    Ok(id)
+}
+
+async fn clean_story(pool: &SqlitePool, id: &RoomId, now: &str) -> Result<(), AdminError> {
+    // Advance the retention deadline only for previously verified rooms on
+    // the locked disposable copy. A failed stage is never published.
+    let updated=sqlx::query("UPDATE room_settings SET expires_at=min(expires_at,?)
+                              WHERE room_id=? AND room_kind='temporary' AND room_status='active' AND preset_id=?")
+        .bind(now).bind(id.as_str()).bind(SCRIPTED_DEMO_PRESET)
         .execute(pool).await.map_err(invalid)?;
-    if eligible.rows_affected() != 1 {
+    if updated.rows_affected() != 1 {
         return Err(protected());
     }
     let report = RoomLifecycleStore::new(pool.clone())
-        .expire_temporary_room(&id, now, Some("demo_cleanup"))
+        .expire_temporary_room(id, now, Some("demo_cleanup"))
         .await
         .map_err(invalid)?;
     if report.purged_message_count != 4 {

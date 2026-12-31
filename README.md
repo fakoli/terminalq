@@ -125,9 +125,10 @@ for an online lookup. A configured integration can still be unavailable.
 
 ### Show a research desk
 
-On a managed test bed, run `terminalq-demo` to preview three fictional
-research stories. [Give a short tour or reset the desk](docs/test-bed.md).
-Ordinary workspaces keep the same startup behavior.
+Run `tq admin demo catalog` to see three fictional research stories.
+The [demo guide](docs/test-bed.md) covers the offline staging commands
+and the optional host controller. Only a separately managed installation
+provides shortcuts for loading rooms and resetting the desk.
 
 ## Commands
 

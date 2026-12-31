@@ -371,3 +371,33 @@ async fn test_bed_demo_authors_cannot_schedule_work_after_reopening() {
         "demo_changed"
     );
 }
+
+#[tokio::test]
+async fn test_bed_cleanup_all_checks_the_last_room_before_cleaning_the_first() {
+    let stage = Stage::empty().await;
+    stage.execute("load", "all").await.unwrap();
+    let pool = stage.pool().await;
+    sqlx::query(
+        "INSERT INTO room_drafts(room_id,principal_id,body,addressing_json,updated_at)
+        SELECT id,?,'Keep this draft','{}',? FROM rooms WHERE title=?",
+    )
+    .bind(SEED_OWNER_PRINCIPAL_ID)
+    .bind(current_utc_timestamp())
+    .bind(STORIES.last().unwrap().title)
+    .execute(&pool)
+    .await
+    .unwrap();
+    close(pool).await;
+    assert_eq!(
+        stage.execute("clean", "all").await.unwrap_err().code,
+        "demo_changed"
+    );
+    let pool = stage.pool().await;
+    assert_eq!(count(&pool, "SELECT count(*) FROM room_messages").await, 12);
+    assert_eq!(count(&pool, "SELECT count(*) FROM room_drafts").await, 1);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM room_tombstones").await,
+        0
+    );
+    close(pool).await;
+}

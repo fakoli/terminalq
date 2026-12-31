@@ -36,7 +36,7 @@ function TestBedView({ controls, close, submit, resend }: {
     error: string;
     setScope: (scope: Scope) => void;
     refresh: () => void;
-    resent: number;
+    resent: boolean;
     formRef: (element: HTMLElement | null) => void;
   };
 }) {
@@ -76,7 +76,7 @@ function TestBedView({ controls, close, submit, resend }: {
       </>}
       {step === "verify" && <>
         <p>Enter the five-minute code for {identity?.email}.</p>
-        {resent > 0 && !error && <p key={resent} role="status">Check your inbox for the new code. The previous code has expired.</p>}
+        {resent && !error && <p role="status">Check your inbox for the new code. The previous code has expired.</p>}
         <CodeField label="Verification code" />
       </>}
       {step === "confirm" && <>

@@ -26,11 +26,18 @@ async function openReset(overrides: Partial<ReturnType<typeof createAccountApi>>
   vi.spyOn(sessions, "useRequiredAccountApi").mockReturnValue(api);
   const close = vi.fn();
   const signOut = vi.fn();
-  render(<AccountDialog principal={{ display_name: "Presenter", role: "owner" }}
-    inbox={null} close={close} signOut={signOut} changePassword={vi.fn()} />);
+  function dialog() {
+    return <AccountDialog principal={{ display_name: "Presenter", role: "owner" }}
+      inbox={null} close={close} signOut={signOut} changePassword={vi.fn()} />;
+  }
+  const view = render(dialog());
   fireEvent.click(button("My account"));
   fireEvent.click(await screen.findByRole("button", { name: "Preview reset" }));
-  return { close, signOut };
+  function reconnect() {
+    vi.mocked(sessions.useRequiredAccountApi).mockReturnValue({ ...api });
+    view.rerender(dialog());
+  }
+  return { close, signOut, reconnect };
 }
 
 async function submit() {
@@ -97,7 +104,6 @@ it.each([[401, "Sign in again"], [409, "desk changed"], [503, "may already be un
     expect(resetTestBed).toHaveBeenCalledTimes(1);
   });
 
-
 it("holds the dialog through code delivery and restores Cancel afterward", async () => {
   let finish!: () => void;
   const startVerification = () => new Promise<"accepted">(resolve => { finish = () => resolve("accepted"); });
@@ -109,5 +115,41 @@ it("holds the dialog through code delivery and restores Cancel afterward", async
   await act(async () => finish());
   expect(button("Cancel").disabled).toBe(false);
   fireEvent.click(button("Cancel"));
+  expect(document.activeElement).toBe(button("Preview reset"));
+});
+
+it.each(["limited", "failed"] as const)("handles %s verification delivery followed by a successful retry", async (result) => {
+  const startVerification = vi.fn(async () => "accepted" as "accepted" | "limited" | "failed")
+    .mockResolvedValueOnce("accepted").mockResolvedValueOnce(result);
+  await openReset({ startVerification }, true);
+  fireEvent.click(await screen.findByRole("button", { name: "Send verification code" }));
+  const field = await screen.findByLabelText("Verification code") as HTMLInputElement;
+  fireEvent.change(field, { target: { value: "old" } });
+  button("Resend code").focus();
+  fireEvent.click(button("Resend code"));
+  const failure = await screen.findByRole("alert");
+  expect(failure.textContent).toContain(result === "limited" ? "limit reached" : "Check your inbox");
+  expect(field.value).toBe(result === "limited" ? "old" : "");
+  expect(document.activeElement).toBe(failure);
+  button("Resend code").focus();
+  fireEvent.click(button("Resend code"));
+  await screen.findByText(/Check your inbox for the new code/);
+  expect(field.value).toBe("");
+  expect(document.activeElement).toBe(field);
+  expect(startVerification).toHaveBeenCalledTimes(3);
+});
+
+it("unlocks the dialog when reconnecting during code delivery and ignores late delivery", async () => {
+  let finish!: () => void;
+  const startVerification = () => new Promise<"accepted">(resolve => { finish = () => resolve("accepted"); });
+  const { reconnect } = await openReset({ startVerification }, true);
+  fireEvent.click(await screen.findByRole("button", { name: "Send verification code" }));
+  expect(button("Back").disabled).toBe(true);
+  reconnect();
+  await screen.findByRole("button", { name: "Send verification code" });
+  expect(button("Back").disabled).toBe(false);
+  await act(async () => finish());
+  expect(screen.queryByLabelText("Verification code")).toBeNull();
+  fireEvent.click(button("Back"));
   expect(document.activeElement).toBe(button("Preview reset"));
 });

@@ -51,20 +51,22 @@ export function useTestBed(setPending: (value: boolean) => void) {
   const [request, refresh] = useState(0);
   const operation = useRef<AbortController | null>(null);
 
-  const [resent, setResent] = useState(0);
+  const [resent, setResent] = useState<"idle" | "accepted" | "failed">("idle");
   const form = useRef<HTMLElement>(null);
   const heading = useRef<HTMLElement>(null);
   const notice = useRef<HTMLElement>(null);
   useEffect(() => {
-    if (error) notice.current?.focus();
-    else heading.current?.focus();
-  }, [step, error, request]);
+    heading.current?.focus();
+  }, [step, request]);
   useEffect(() => {
-    if (resent > 0) {
+    if (error) notice.current?.focus();
+  }, [error]);
+  useEffect(() => {
+    if (resent !== "idle") {
       const field = form.current?.querySelector<HTMLInputElement>("[name=verification_code]");
       if (field) {
         field.value = "";
-        if (form.current?.contains(document.activeElement)) field.focus();
+        if (resent === "accepted" && form.current?.contains(document.activeElement)) field.focus();
       }
     }
   }, [resent]);
@@ -78,7 +80,7 @@ export function useTestBed(setPending: (value: boolean) => void) {
     setIdentity(undefined);
     setError("");
     setScope("desk");
-    setResent(0);
+    setResent("idle");
     setStep("preview");
     void Promise.all([api.testBedPreview(signal), api.security(signal)]).then(([desk, settings]) => {
       if (signal.aborted) return;
@@ -94,8 +96,15 @@ export function useTestBed(setPending: (value: boolean) => void) {
         setBusy(false);
       }
     });
-    return () => { controller.abort(); operation.current?.abort(); operation.current = null; };
-  }, [api, request]);
+    return () => {
+      // A replaced connection can leave the parent dialog mounted.
+      // Release its lock here because the old response will be ignored.
+      const active = operation.current;
+      operation.current = null;
+      active?.abort();
+      if (active && active !== controller) setPending(false);
+    };
+  }, [api, request, setPending]);
 
   async function advance(fields: FormData, resend = false) {
     if (operation.current || !identity || !preview || preview.busy || step === "scheduled" || step === "uncertain") return;
@@ -104,6 +113,7 @@ export function useTestBed(setPending: (value: boolean) => void) {
     operation.current = controller;
     setBusy(true);
     setPending(true);
+    setResent("idle");
     setError("");
     const timeout = window.setTimeout(() => controller.abort(), 30_000);
     try {
@@ -122,8 +132,11 @@ export function useTestBed(setPending: (value: boolean) => void) {
         const delivery = await api.startVerification(signal);
         if (signal.aborted) return;
         setStep("verify");
-        if (delivery === "accepted" && resend) setResent(value => value + 1);
-        if (delivery !== "accepted") setError(mailNotice(delivery, "Verification email"));
+        if (resend && delivery !== "limited") setResent(delivery);
+        if (delivery === "limited") setError(mailNotice(delivery, "Verification email"));
+        if (delivery === "failed") {
+          setError("We couldn’t confirm delivery. Check your inbox for the newest code before requesting another.");
+        }
       } else {
         setStep("confirm");
       }
@@ -151,7 +164,7 @@ export function useTestBed(setPending: (value: boolean) => void) {
 
   return {
     step, preview, scope, identity, busy, error, setScope, advance,
-    resent,
+    resent: resent === "accepted",
     formRef: (element: HTMLElement | null) => { form.current = element; },
     headingRef: (element: HTMLElement | null) => { heading.current = element; },
     noticeRef: (element: HTMLElement | null) => { notice.current = element; },
