@@ -55,9 +55,14 @@ impl Accounts {
         display_name: &str,
         password: String,
     ) -> Result<(), &'static str> {
-        const DENIED: &str = "Check the current owner's username and password.";
+        const DENIED: &str = "Check the current owner's sign-in details.";
         const TAKEN: &str = "That username is in use or retired. Choose another username.";
         let current = normalize_username(current_username).ok_or(DENIED)?;
+        // Rust's trim excludes the byte order mark. The browser trims it
+        // and rejects the entire account list if a name becomes blank.
+        if display_name.trim_matches('\u{feff}') != display_name {
+            return Err("Remove leading or trailing spaces from the display name.");
+        }
         let next = valid_fields(next_username, display_name)?;
         if next == current {
             return Err("Choose a different username.");
@@ -324,16 +329,18 @@ mod tests {
         .execute(&mut db)
         .await
         .unwrap();
-        assert!(
-            Accounts::rename_owner(
-                &w.config,
-                "founder",
-                "changed",
-                "Name",
-                random_token(24).unwrap()
-            )
-            .await
-            .is_err()
+        let denied = Accounts::rename_owner(
+            &w.config,
+            "founder",
+            "changed",
+            "Name",
+            random_token(24).unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            terminalq_domain::policy::redact_diagnostic_text(denied),
+            "Check the current owner's sign-in details."
         );
         for (current, next, name) in [
             ("reader", "changed", "Name"),
@@ -353,6 +360,30 @@ mod tests {
             && p.enabled));
         assert!(records.iter().any(|p| p.username == "reader" && !p.enabled));
         w.rename("founder", "changed", "Name").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn browser_whitespace_never_retires_the_current_login() {
+        let w = Workspace::new().await;
+        for name in [
+            "\u{feff}",
+            "\u{feff} \u{feff}",
+            "\u{feff}Name",
+            "Name\u{feff}",
+        ] {
+            assert!(w.rename("founder", "changed", name).await.is_err());
+        }
+        let mut db = w.directory().await;
+        let owner = list(&mut db).await.unwrap().remove(0);
+        assert_eq!(
+            (
+                owner.username.as_str(),
+                owner.display_name.as_str(),
+                owner.revision
+            ),
+            ("founder", "Original", 1)
+        );
+        w.rename("founder", "changed", "Zoë").await.unwrap();
     }
 
     #[tokio::test]

@@ -40,9 +40,12 @@ username is unavailable. Canceling leaves the account unchanged.
 Start the workspace again. Use the new username with the same password.
 The same person still owns the private desk, rooms and history. Members,
 invitations, recovery email and registered passkeys stay in place. A device
-may still show the label it saved at registration. Use the new username for
-password recovery. To add an address, open **My account** and choose
-**Add email**. Confirm it in the browser that requested the code.
+may still show the label it saved at registration. Historical messages
+keep their original text.
+
+In a workspace with email enabled, use the new username for password
+recovery. To add an address, open **My account** and choose **Add email**.
+Confirm it in the browser that requested the code.
 
 The old login stays reserved in the private account directory. There is no
 alias or second administrator. This command cannot reset a password or
