@@ -561,7 +561,7 @@ export function RoomCreateDialog({
       setAcknowledgeTemporary(false);
       titleInputRef.current?.focus();
     }
-  }, [deskChiefOptions, mode, open, promotionTargetRoomId]);
+  }, [mode, open, promotionTargetRoomId]);
 
   const handleRoomKindChange = (nextKind: RoomCreateKind) => {
     setRoomKind(nextKind);

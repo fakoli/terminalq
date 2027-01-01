@@ -1700,10 +1700,13 @@ export function useRoomComposerController({
   const [selectedBotIds, setSelectedBotIds] = useState<readonly string[]>([]);
   const [humansOnly, setHumansOnly] = useState<boolean>(false);
 
+  const voiceStatusRef = useRef<"idle" | "recording" | "tidying">("idle");
+  const cancelVoiceRef = useRef<(() => void) | null>(null);
   const prevRoomIdRef = useRef<string>(roomId);
   useEffect(() => {
     if (prevRoomIdRef.current !== roomId) {
       prevRoomIdRef.current = roomId;
+      cancelVoiceRef.current?.();
       if (!isControlled) {
         setUncontrolledDraft("");
       }
@@ -1829,7 +1832,7 @@ export function useRoomComposerController({
   }, []);
 
   const submitCurrentDraft = useCallback(async () => {
-    if (disabled || isReadOnlyRoom || !previewState.canSend) {
+    if (disabled || isReadOnlyRoom || !previewState.canSend || voiceStatusRef.current !== "idle") {
       return;
     }
     const capturedRoomId = currentRoomIdRef.current;
@@ -1896,6 +1899,8 @@ export function useRoomComposerController({
       });
     },
   });
+  voiceStatusRef.current = voice.status;
+  cancelVoiceRef.current = voice.cancelRecording;
 
   return {
     textareaId: `${instanceId}-composer-input`,

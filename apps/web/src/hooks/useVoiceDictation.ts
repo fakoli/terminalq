@@ -32,6 +32,7 @@ export interface VoiceDictationController {
   readonly error: string | null;
   readonly toggleRecording: () => void;
   readonly stopRecording: () => void;
+  readonly cancelRecording: () => void;
   readonly dismissFeedback: () => void;
 }
 
@@ -88,6 +89,7 @@ export function useVoiceDictation({
   const elapsedTimerRef = useRef<number | null>(null);
   const maxDurationTimerRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const startingRef = useRef(false);
   const previewInFlightRef = useRef(false);
   const previewAbortRef = useRef<AbortController | null>(null);
   const finalAbortRef = useRef<AbortController | null>(null);
@@ -173,7 +175,21 @@ export function useVoiceDictation({
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
     }
+    startingRef.current = false;
   }, []);
+
+  const cancelRecording = useCallback(() => {
+    finalAbortRef.current?.abort();
+    finalAbortRef.current = null;
+    cleanupAudioGraph();
+    chunksRef.current = [];
+    spanRef.current = null;
+    setStatus("idle");
+    setLiveTranscript("");
+    setElapsedSeconds(0);
+    setError(null);
+    setNotice(null);
+  }, [cleanupAudioGraph]);
 
   const flashNotice = useCallback((message: string) => {
     if (!mountedRef.current) return;
@@ -251,7 +267,7 @@ export function useVoiceDictation({
         setError(msg);
       })
       .finally(() => {
-        if (mountedRef.current) {
+        if (mountedRef.current && finalAbortRef.current === ac) {
           setStatus("idle");
           setElapsedSeconds(0);
           spanRef.current = null;
@@ -261,13 +277,15 @@ export function useVoiceDictation({
   }, [baseUrl, cleanupAudioGraph, encodeCurrentAudio, flashNotice]);
 
   const startRecording = useCallback(async () => {
-    if (disabled || statusRef.current !== "idle") {
+    if (disabled || startingRef.current || statusRef.current !== "idle") {
       return;
     }
+    startingRef.current = true;
     setError(null);
     setNotice(null);
 
     if (configured === false) {
+      startingRef.current = false;
       setError("Anvil Voice is unavailable in synthetic mode or not configured on this host.");
       return;
     }
@@ -276,6 +294,7 @@ export function useVoiceDictation({
       !navigator.mediaDevices ||
       typeof navigator.mediaDevices.getUserMedia !== "function"
     ) {
+      startingRef.current = false;
       setError("Microphone recording is not available in this browser context (HTTPS required).");
       return;
     }
@@ -291,7 +310,7 @@ export function useVoiceDictation({
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (!mountedRef.current) {
+      if (!mountedRef.current || !startingRef.current) {
         stream.getTracks().forEach((track) => track.stop());
         return;
       }
@@ -299,6 +318,7 @@ export function useVoiceDictation({
         window.AudioContext ||
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtxCtor) {
+        startingRef.current = false;
         stream.getTracks().forEach((track) => track.stop());
         setError("Web Audio API is unavailable in this browser.");
         return;
@@ -308,6 +328,12 @@ export function useVoiceDictation({
       if (audioCtx.state === "suspended") {
         await audioCtx.resume();
       }
+      if (!mountedRef.current || !startingRef.current) {
+        void audioCtx.close().catch(() => {});
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      startingRef.current = false;
       const source = audioCtx.createMediaStreamSource(stream);
       const processor = audioCtx.createScriptProcessor(4096, 1, 1);
 
@@ -416,6 +442,7 @@ export function useVoiceDictation({
     error,
     toggleRecording,
     stopRecording,
+    cancelRecording,
     dismissFeedback,
   };
 }
