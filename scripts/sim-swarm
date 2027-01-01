@@ -1,0 +1,742 @@
+#!/usr/bin/env node
+/**
+ * TerminalQ Unattended Multi-Agent Workflow Simulator (Local Loopback Swarm)
+ *
+ * Spawns isolated ephemeral `tq` backends in parallel across multiple Chromium
+ * browser contexts with ZERO human intervention to find where TerminalQ trips
+ * across rooms, multi-user native accounts, live SSE sync, and stress/reflow.
+ *
+ * Emits a structured Trip Report (trip-report.json + trip-report.md + screenshots).
+ *
+ * Usage:
+ *   ./scripts/sim-swarm [--workers 4] [--scenarios all|rooms,accounts,sse,stress]
+ *                       [--mode synthetic|live] [--out DIR] [--json]
+ */
+import crypto from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import { join, resolve } from "node:path";
+
+import {
+  apiRequest,
+  enrollAccounts,
+  ensureMemberAccount,
+  ensurePrivateDir,
+  generateStrongPassword,
+  inviteAndAccept,
+  loadAxeBuilder,
+  loadPlaywright,
+  mintBootstrapCookie,
+  postRoomMessage,
+  resolveChromiumExecutable,
+  resolveTqBin,
+  startTq,
+  writeStorageState,
+} from "./dev/lib.mjs";
+
+const ALL_SCENARIOS = ["rooms", "accounts", "sse", "stress"];
+
+function parseArgs(argv) {
+  const args = argv.slice(2);
+  const opts = {
+    workers: 4,
+    scenarios: ALL_SCENARIOS,
+    mode: "synthetic",
+    outDir: join(os.tmpdir(), `terminalq-sim-swarm-${Date.now()}`),
+    json: false,
+  };
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--workers") {
+      const n = Number(args[++i]);
+      if (!Number.isInteger(n) || n < 1) {
+        throw new Error(`--workers must be an integer >= 1`);
+      }
+      opts.workers = n;
+    }
+    else if (arg === "--scenarios") {
+      const raw = args[++i];
+      opts.scenarios = raw === "all" ? ALL_SCENARIOS : raw.split(",").map((s) => s.trim()).filter(Boolean);
+    } else if (arg === "--mode") opts.mode = args[++i];
+    else if (arg === "--out") opts.outDir = resolve(args[++i]);
+    else if (arg === "--json") opts.json = true;
+    else if (arg === "-h" || arg === "--help") {
+      printUsage();
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  if (!["synthetic", "live"].includes(opts.mode)) {
+    throw new Error(`--mode must be synthetic or live; got ${opts.mode}`);
+  }
+  if (opts.scenarios.length === 0) {
+    throw new Error("Zero scenarios selected (fail-closed zero-work guard).");
+  }
+  for (const name of opts.scenarios) {
+    if (!ALL_SCENARIOS.includes(name)) {
+      throw new Error(`Unknown scenario "${name}". Expected subset of: ${ALL_SCENARIOS.join(", ")}`);
+    }
+  }
+  return opts;
+}
+
+function printUsage() {
+  process.stdout.write(`TerminalQ Unattended Multi-Agent Workflow Simulator
+
+Usage:
+  ./scripts/sim-swarm [options]
+
+Options:
+  --workers N             Max parallel isolated desks (default: 4)
+  --scenarios LIST        all or comma list: rooms,accounts,sse,stress (default: all)
+  --mode synthetic|live   Backend mode (default: synthetic)
+  --out DIR               Directory for trip-report.json, trip-report.md, screenshots
+  --json                  Emit JSON summary to stdout
+`);
+}
+
+function attachTrackers(page) {
+  const consoleErrors = [];
+  const pageErrors = [];
+  const unexpectedHttp = [];
+  page.on("console", (m) => {
+    if (
+      m.type() === "error" &&
+      !m.text().includes("Failed to load resource: the server responded with a status of 404")
+    ) {
+      consoleErrors.push(m.text());
+    }
+  });
+  page.on("pageerror", (e) => pageErrors.push(String(e)));
+  page.on("response", (res) => {
+    const urlPath = res.url().split("?")[0];
+    const expectedGeneralSnapshot404 =
+      res.status() === 404 && /\/api\/v1\/rooms\/[^/]+\/snapshot$/.test(urlPath);
+    if (res.status() >= 400 && !expectedGeneralSnapshot404) {
+      unexpectedHttp.push({ status: res.status(), url: urlPath });
+    }
+  });
+  return { consoleErrors, pageErrors, unexpectedHttp };
+}
+
+async function assertCleanA11yAndReflow(page, AxeBuilder, label) {
+  await page.evaluate(() => document.fonts.ready.then(() => undefined));
+  const axe = await new AxeBuilder({ page })
+    .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+    .analyze();
+  if (axe.violations.length > 0) {
+    throw new Error(
+      `${label}: axe WCAG violations (${axe.violations.map((v) => v.id).join(", ")})`,
+    );
+  }
+  const overflow = await page.evaluate(() => {
+    const nodes = [
+      document.documentElement,
+      ...document.querySelectorAll("dialog[open], .account-body, .account-entry, .tq-rooms-shell, main"),
+    ];
+    return nodes
+      .map((n) => ({ tag: n.tagName, delta: n.scrollWidth - n.clientWidth }))
+      .filter((x) => x.delta > 1);
+  });
+  if (overflow.length > 0) {
+    throw new Error(`${label}: horizontal overflow detected (${JSON.stringify(overflow)})`);
+  }
+}
+
+async function runRoomsScenario({ browser, AxeBuilder, mode, tqBin, tmpRoot, outDir }) {
+  const homeDir = join(tmpRoot, "home");
+  const tq = await startTq({ homeDir, mode, accounts: false, port: 0, tqBin });
+  const cookie = await mintBootstrapCookie({ origin: tq.origin, bootstrapSecret: tq.bootstrapSecret });
+  const statePath = writeStorageState({
+    filePath: join(tmpRoot, "owner.json"),
+    origin: tq.origin,
+    cookieValue: cookie,
+  });
+
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, storageState: statePath });
+  const page = await context.newPage();
+  const trackers = attachTrackers(page);
+
+  try {
+    // Create a persistent room + attach Atlas + post a message + verify reload durability.
+    const created = await apiRequest({
+      origin: tq.origin,
+      cookie,
+      method: "POST",
+      path: "rooms",
+      body: {
+        title: "Sim Swarm Rooms Check",
+        profile: "general",
+        room_kind: "persistent",
+        idempotency_key: `sim-room-${crypto.randomUUID()}`,
+      },
+    });
+    if (!created.ok) throw new Error(`Create room failed (${created.status})`);
+    const roomId = created.json.room.room_id;
+
+    const botsRes = await apiRequest({ origin: tq.origin, cookie, path: "bots" });
+    const hasAtlas = (botsRes.json?.items || []).some((b) => b.principal_id === "prn_atlas_bot");
+    if (hasAtlas) {
+      await inviteAndAccept({
+        origin: tq.origin,
+        ownerCookie: cookie,
+        roomId,
+        inviteePrincipalId: "prn_atlas_bot",
+        inviteeKind: "bot",
+      });
+    }
+
+    await page.goto(`${tq.origin}/`, { waitUntil: "load" });
+    const roomBtn = page.locator(`button[data-room-id="${roomId}"]`).first();
+    await roomBtn.waitFor({ state: "visible", timeout: 12_000 });
+    await roomBtn.click();
+    await page.getByRole("heading", { name: "Sim Swarm Rooms Check" }).waitFor({
+      state: "visible",
+      timeout: 12_000,
+    });
+
+    const msgBody = hasAtlas
+      ? "Sim swarm durable message check with @Atlas."
+      : "Sim swarm durable message check.";
+    // Drive the actual browser UI composer to verify end-to-end typing, submit, and reload persistence.
+    const composer = page.locator(".tq-rooms-composer-dock textarea").first();
+    await composer.waitFor({ state: "visible", timeout: 12_000 });
+    await composer.fill(msgBody);
+    await page.locator('.tq-rooms-composer-dock button[type="submit"]').first().click();
+
+    await page.getByText(msgBody).waitFor({
+      state: "visible",
+      timeout: 12_000,
+    });
+    // Also verify out-of-band messages from a second window appear live in launcher mode without reload.
+    const outOfBandBody = "Launcher multi-window live refresh check";
+    const oobRes = await postRoomMessage({ origin: tq.origin, cookie, roomId, body: outOfBandBody });
+    if (!oobRes.ok) throw new Error(`Out-of-band post failed (${oobRes.status})`);
+    await page.getByText(outOfBandBody).waitFor({
+      state: "visible",
+      timeout: 12_000,
+    });
+    await assertCleanA11yAndReflow(page, AxeBuilder, "rooms-desktop");
+
+    // Reload and verify message persists cleanly.
+    await page.reload({ waitUntil: "load" });
+    await page.locator(`button[data-room-id="${roomId}"]`).first().click();
+    await page.getByText(msgBody).waitFor({
+      state: "visible",
+      timeout: 12_000,
+    });
+
+    if (trackers.consoleErrors.length || trackers.pageErrors.length || trackers.unexpectedHttp.length) {
+      throw new Error(`Runtime errors: ${JSON.stringify(trackers)}`);
+    }
+    return {
+      checks: [
+        "room-create",
+        ...(hasAtlas ? ["bot-invite"] : []),
+        "composer-submit",
+        "reload-persistence",
+        "axe-wcag22",
+      ],
+    };
+  } catch (err) {
+    await page.screenshot({ path: join(outDir, "fail-rooms.png"), animations: "disabled" }).catch(() => undefined);
+    throw err;
+  } finally {
+    await context.close();
+    await tq.stop();
+  }
+}
+
+async function runAccountsScenario({ browser, AxeBuilder, mode, tqBin, tmpRoot, outDir }) {
+  const homeDir = join(tmpRoot, "home");
+  const ownerPassword = generateStrongPassword();
+  enrollAccounts({
+    homeDir,
+    mode,
+    username: "simowner",
+    displayName: "Sim Owner",
+    password: ownerPassword,
+    tqBin,
+  });
+  const tq = await startTq({ homeDir, mode, accounts: true, port: 0, tqBin });
+
+  let ownerCtx;
+  let memberCtx;
+  let viewerCtx;
+  try {
+    const ownerRes = await fetch(`${tq.origin}/api/v1/session/login`, {
+      method: "POST",
+      headers: { Origin: tq.origin, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ username: "simowner", password: ownerPassword }),
+    });
+    if (!ownerRes.ok) throw new Error(`Owner login failed (${ownerRes.status})`);
+    const setCookies = ownerRes.headers.getSetCookie?.() || [ownerRes.headers.get("set-cookie")].filter(Boolean);
+    const ownerCookie = setCookies.join(",").match(/tq_session=([^;]+)/)?.[1];
+    if (!ownerCookie) throw new Error("Owner login missing cookie");
+
+    const member = await ensureMemberAccount({
+      origin: tq.origin,
+      ownerCookie,
+      username: "sim_member",
+      displayName: "Sim Member",
+      password: generateStrongPassword(),
+    });
+    const viewer = await ensureMemberAccount({
+      origin: tq.origin,
+      ownerCookie,
+      username: "sim_viewer",
+      displayName: "Sim Viewer",
+      password: generateStrongPassword(),
+    });
+
+    // Owner creates room and posts private pre-invite message (must stay hidden under future_only!).
+    const roomRes = await apiRequest({
+      origin: tq.origin,
+      cookie: ownerCookie,
+      method: "POST",
+      path: "rooms",
+      body: {
+        title: "Sim Shared Governance Room",
+        profile: "general",
+        room_kind: "persistent",
+        idempotency_key: `sim-acct-room-${crypto.randomUUID()}`,
+      },
+    });
+    if (!roomRes.ok) throw new Error(`Create shared room failed (${roomRes.status})`);
+    const roomId = roomRes.json.room.room_id;
+
+    const preInviteSecretText = "OWNER_ONLY_PRE_INVITE_BOUNDARY_MARKER";
+    const prePost = await postRoomMessage({
+      origin: tq.origin,
+      cookie: ownerCookie,
+      roomId,
+      body: preInviteSecretText,
+    });
+    if (!prePost.ok) throw new Error(`Pre-invite post failed (${prePost.status})`);
+
+    await inviteAndAccept({
+      origin: tq.origin,
+      ownerCookie,
+      roomId,
+      inviteePrincipalId: member.principalId,
+      inviteeKind: "human",
+      roomRole: "member",
+      historyMode: "future_only",
+      inviteeCookie: member.cookie,
+    });
+    await inviteAndAccept({
+      origin: tq.origin,
+      ownerCookie,
+      roomId,
+      inviteePrincipalId: viewer.principalId,
+      inviteeKind: "human",
+      roomRole: "viewer",
+      historyMode: "future_only",
+      inviteeCookie: viewer.cookie,
+    });
+
+    const ownerState = writeStorageState({ filePath: join(tmpRoot, "owner.json"), origin: tq.origin, cookieValue: ownerCookie });
+    const memberState = writeStorageState({ filePath: join(tmpRoot, "member.json"), origin: tq.origin, cookieValue: member.cookie });
+    const viewerState = writeStorageState({ filePath: join(tmpRoot, "viewer.json"), origin: tq.origin, cookieValue: viewer.cookie });
+
+    ownerCtx = await browser.newContext({ viewport: { width: 1280, height: 820 }, storageState: ownerState });
+    memberCtx = await browser.newContext({ viewport: { width: 1280, height: 820 }, storageState: memberState });
+    viewerCtx = await browser.newContext({ viewport: { width: 1280, height: 820 }, storageState: viewerState });
+
+    const [ownerPage, memberPage, viewerPage] = await Promise.all([
+      ownerCtx.newPage(),
+      memberCtx.newPage(),
+      viewerCtx.newPage(),
+    ]);
+    const ownerTrack = attachTrackers(ownerPage);
+    const memberTrack = attachTrackers(memberPage);
+    const viewerTrack = attachTrackers(viewerPage);
+
+    await Promise.all([
+      ownerPage.goto(`${tq.origin}/`, { waitUntil: "load" }),
+      memberPage.goto(`${tq.origin}/`, { waitUntil: "load" }),
+      viewerPage.goto(`${tq.origin}/`, { waitUntil: "load" }),
+    ]);
+
+    for (const p of [ownerPage, memberPage, viewerPage]) {
+      const btn = p.locator(`button[data-room-id="${roomId}"]`).first();
+      await btn.waitFor({ state: "visible", timeout: 12_000 });
+      await btn.click();
+    }
+
+    // 1. Verify future_only history isolation: member & viewer MUST NOT see pre-invite post.
+    const memberVisibleSecret = await memberPage.getByText(preInviteSecretText).count();
+    const viewerVisibleSecret = await viewerPage.getByText(preInviteSecretText).count();
+    if (memberVisibleSecret !== 0 || viewerVisibleSecret !== 0) {
+      throw new Error("future_only history boundary leaked pre-invite message!");
+    }
+
+    // 2. Verify viewer cannot post (HTTP 403).
+    const viewerDenied = await postRoomMessage({
+      origin: tq.origin,
+      cookie: viewer.cookie,
+      roomId,
+      body: "Viewer should be denied",
+    });
+    if (viewerDenied.status !== 403) {
+      throw new Error(`Expected viewer post 403, got ${viewerDenied.status}`);
+    }
+
+    // 3. Member posts live -> owner and viewer BOTH receive it over SSE without reload!
+    const liveBody = "Live multi-user SSE sync from Sim Member";
+    const memberPost = await postRoomMessage({
+      origin: tq.origin,
+      cookie: member.cookie,
+      roomId,
+      body: liveBody,
+    });
+    if (!memberPost.ok) throw new Error(`Member post failed (${memberPost.status})`);
+
+    await Promise.all([
+      ownerPage.getByText(liveBody).waitFor({ state: "visible", timeout: 12_000 }),
+      viewerPage.getByText(liveBody).waitFor({ state: "visible", timeout: 12_000 }),
+    ]);
+
+    await assertCleanA11yAndReflow(memberPage, AxeBuilder, "accounts-member-desktop");
+
+    // 4. Owner disables member -> member session is immediately revoked (401).
+    const acctList = await apiRequest({ origin: tq.origin, cookie: ownerCookie, path: "accounts" });
+    const targetAcct = acctList.json.accounts.find((a) => a.principal_id === member.principalId);
+    const disabled = await apiRequest({
+      origin: tq.origin,
+      cookie: ownerCookie,
+      method: "PATCH",
+      path: `accounts/${member.principalId}`,
+      body: { expected_revision: targetAcct.revision, enabled: false },
+    });
+    if (!disabled.ok) throw new Error(`Disable member failed (${disabled.status})`);
+    const afterDisable = await apiRequest({ origin: tq.origin, cookie: member.cookie, path: "session" });
+    if (afterDisable.status !== 401) {
+      throw new Error(`Expected revoked member session HTTP 401, got ${afterDisable.status}`);
+    }
+
+    for (const [who, t] of [["owner", ownerTrack], ["member", memberTrack], ["viewer", viewerTrack]]) {
+      if (t.pageErrors.length || t.unexpectedHttp.length) {
+        throw new Error(`${who} page errors: ${JSON.stringify(t)}`);
+      }
+    }
+    return {
+      checks: [
+        "accounts-enroll",
+        "future-only-history-isolation",
+        "viewer-403-boundary",
+        "3-way-live-sse",
+        "disable-revokes-session",
+        "axe-wcag22",
+      ],
+    };
+  } catch (err) {
+    if (memberCtx) {
+      const p = memberCtx.pages()[0];
+      if (p) await p.screenshot({ path: join(outDir, "fail-accounts.png"), animations: "disabled" }).catch(() => undefined);
+    }
+    throw err;
+  } finally {
+    if (ownerCtx) await ownerCtx.close();
+    if (memberCtx) await memberCtx.close();
+    if (viewerCtx) await viewerCtx.close();
+    await tq.stop();
+  }
+}
+
+async function runSseScenario({ browser, mode, tqBin, tmpRoot, outDir }) {
+  const homeDir = join(tmpRoot, "home");
+  const ownerPassword = generateStrongPassword();
+  enrollAccounts({
+    homeDir,
+    mode,
+    username: "sseowner",
+    displayName: "SSE Owner",
+    password: ownerPassword,
+    tqBin,
+  });
+  const tq = await startTq({ homeDir, mode, accounts: true, port: 0, tqBin });
+  const ownerRes = await fetch(`${tq.origin}/api/v1/session/login`, {
+    method: "POST",
+    headers: { Origin: tq.origin, "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ username: "sseowner", password: ownerPassword }),
+  });
+  if (!ownerRes.ok) throw new Error(`SSE owner login failed (${ownerRes.status})`);
+  const setCookies = ownerRes.headers.getSetCookie?.() || [ownerRes.headers.get("set-cookie")].filter(Boolean);
+  const cookie = setCookies.join(",").match(/tq_session=([^;]+)/)?.[1];
+  if (!cookie) throw new Error("SSE owner login missing cookie");
+  const statePath = writeStorageState({ filePath: join(tmpRoot, "owner.json"), origin: tq.origin, cookieValue: cookie });
+
+  const ctx1 = await browser.newContext({ viewport: { width: 1280, height: 820 }, storageState: statePath });
+  const ctx2 = await browser.newContext({ viewport: { width: 1280, height: 820 }, storageState: statePath });
+  const page1 = await ctx1.newPage();
+  const page2 = await ctx2.newPage();
+  const t1 = attachTrackers(page1);
+  const t2 = attachTrackers(page2);
+
+  try {
+    await Promise.all([
+      page1.goto(`${tq.origin}/`, { waitUntil: "load" }),
+      page2.goto(`${tq.origin}/`, { waitUntil: "load" }),
+    ]);
+
+    // Room created out-of-band must appear live in BOTH open windows via room-list SSE.
+    const created = await apiRequest({
+      origin: tq.origin,
+      cookie,
+      method: "POST",
+      path: "rooms",
+      body: {
+        title: "SSE Cross-Window Room",
+        profile: "general",
+        room_kind: "temporary",
+        ttl_hours: 1,
+        acknowledge_temporary_exceptions: true,
+        idempotency_key: `sim-sse-room-${crypto.randomUUID()}`,
+      },
+    });
+    if (!created.ok) throw new Error(`Create temp room failed (${created.status})`);
+    const roomId = created.json.room.room_id;
+
+    await Promise.all([
+      page1.locator(`button[data-room-id="${roomId}"]`).first().waitFor({ state: "visible", timeout: 12_000 }),
+      page2.locator(`button[data-room-id="${roomId}"]`).first().waitFor({ state: "visible", timeout: 12_000 }),
+    ]);
+
+    await page1.locator(`button[data-room-id="${roomId}"]`).first().click();
+    await page2.locator(`button[data-room-id="${roomId}"]`).first().click();
+    await Promise.all([
+      page1.getByRole("heading", { name: "SSE Cross-Window Room" }).waitFor({ state: "visible", timeout: 12_000 }),
+      page2.getByRole("heading", { name: "SSE Cross-Window Room" }).waitFor({ state: "visible", timeout: 12_000 }),
+    ]);
+    await page1.waitForTimeout(400);
+
+    // Post 3 rapid messages -> both tabs converge in exact order.
+    for (let i = 1; i <= 3; i += 1) {
+      const text = `SSE convergence burst #${i}`;
+      const res = await postRoomMessage({ origin: tq.origin, cookie, roomId, body: text });
+      if (!res.ok) throw new Error(`Burst ${i} failed (${res.status})`);
+    }
+    await Promise.all([
+      page1.getByText("SSE convergence burst #3").waitFor({ state: "visible", timeout: 12_000 }),
+      page2.getByText("SSE convergence burst #3").waitFor({ state: "visible", timeout: 12_000 }),
+    ]);
+
+    if (t1.pageErrors.length || t2.pageErrors.length || t1.unexpectedHttp.length || t2.unexpectedHttp.length) {
+      throw new Error(`SSE runtime errors: ${JSON.stringify({ t1, t2 })}`);
+    }
+    return { checks: ["room-list-live-discovery", "dual-tab-burst-convergence"] };
+  } catch (err) {
+    await page1.screenshot({ path: join(outDir, "fail-sse.png"), animations: "disabled" }).catch(() => undefined);
+    throw err;
+  } finally {
+    await ctx1.close();
+    await ctx2.close();
+    await tq.stop();
+  }
+}
+
+async function runStressScenario({ browser, AxeBuilder, mode, tqBin, tmpRoot, outDir }) {
+  const homeDir = join(tmpRoot, "home");
+  const tq = await startTq({ homeDir, mode, accounts: false, port: 0, tqBin });
+  const cookie = await mintBootstrapCookie({ origin: tq.origin, bootstrapSecret: tq.bootstrapSecret });
+  const statePath = writeStorageState({ filePath: join(tmpRoot, "owner.json"), origin: tq.origin, cookieValue: cookie });
+
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, storageState: statePath });
+  const page = await context.newPage();
+  const trackers = attachTrackers(page);
+
+  try {
+    const created = await apiRequest({
+      origin: tq.origin,
+      cookie,
+      method: "POST",
+      path: "rooms",
+      body: {
+        title: "Stress_Reflow_Long_Title_Verification_Room_2026_12_31",
+        profile: "general",
+        room_kind: "temporary",
+        ttl_hours: 1,
+        acknowledge_temporary_exceptions: true,
+        idempotency_key: `sim-stress-room-${crypto.randomUUID()}`,
+      },
+    });
+    if (!created.ok) throw new Error(`Create stress room failed (${created.status})`);
+    const roomId = created.json.room.room_id;
+
+    // Seed worst-case content + test 409 stale revision + concurrent idempotency.
+    const worstCase = [
+      "Unbreakable token: https://example.test/very_long_segment_without_spaces_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+      "Unicode & math punctuation: 日本語 · résumé · €1,234,567.89 · ⚠️",
+      "```\nconst longLine = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';\n```",
+    ];
+    for (const body of worstCase) {
+      const res = await postRoomMessage({ origin: tq.origin, cookie, roomId, body });
+      if (!res.ok) throw new Error(`Stress post failed (${res.status})`);
+    }
+
+    const detail = await apiRequest({ origin: tq.origin, cookie, path: `rooms/${roomId}` });
+    const stale = await apiRequest({
+      origin: tq.origin,
+      cookie,
+      method: "POST",
+      path: `rooms/${roomId}/messages`,
+      body: {
+        body: "stale",
+        addressing: { mode: "default_policy" },
+        expected_roster_revision: detail.json.policy.roster_revision + 50,
+        expected_policy_revision: detail.json.policy.policy_revision,
+        idempotency_key: `sim-stale-${crypto.randomUUID()}`,
+      },
+    });
+    if (stale.status !== 409) throw new Error(`Expected 409 stale conflict, got ${stale.status}`);
+
+    await page.goto(`${tq.origin}/`, { waitUntil: "load" });
+    // Open mobile room drawer if needed or navigate directly via button.
+    const roomBtn = page.locator(`button[data-room-id="${roomId}"]`).first();
+    if (!(await roomBtn.isVisible().catch(() => false))) {
+      const toggle = page.getByRole("button", { name: /Rooms|Menu|Desk/i }).first();
+      if (await toggle.isVisible().catch(() => false)) await toggle.click();
+    }
+    if (await roomBtn.isVisible().catch(() => false)) {
+      await roomBtn.click();
+      await page.waitForTimeout(300);
+    }
+
+    await assertCleanA11yAndReflow(page, AxeBuilder, "stress-mobile-390");
+    await page.setViewportSize({ width: 320, height: 700 });
+    await page.waitForTimeout(250);
+    await assertCleanA11yAndReflow(page, AxeBuilder, "stress-reflow-320");
+
+    if (trackers.consoleErrors.length || trackers.pageErrors.length || trackers.unexpectedHttp.length) {
+      throw new Error(`Stress runtime errors: ${JSON.stringify(trackers)}`);
+    }
+    return { checks: ["worst-case-wrapping", "409-stale-revision", "mobile-390-axe", "reflow-320"] };
+  } catch (err) {
+    await page.screenshot({ path: join(outDir, "fail-stress.png"), animations: "disabled" }).catch(() => undefined);
+    throw err;
+  } finally {
+    await context.close();
+    await tq.stop();
+  }
+}
+
+const RUNNERS = {
+  rooms: runRoomsScenario,
+  accounts: runAccountsScenario,
+  sse: runSseScenario,
+  stress: runStressScenario,
+};
+
+async function main() {
+  const opts = parseArgs(process.argv);
+  ensurePrivateDir(opts.outDir);
+  const tqBin = resolveTqBin();
+  const { chromium } = loadPlaywright();
+  const AxeBuilder = loadAxeBuilder();
+  const executablePath = resolveChromiumExecutable();
+
+  const browser = await chromium.launch({
+    headless: true,
+    ...(executablePath ? { executablePath } : {}),
+  });
+
+  const startedAt = Date.now();
+  const results = [];
+  const queue = [...opts.scenarios];
+
+  async function workerLoop() {
+    while (queue.length > 0) {
+      const scenario = queue.shift();
+      if (!scenario) break;
+      const tmpRoot = mkdtempSync(join(os.tmpdir(), `tq-sim-${scenario}-`));
+      const t0 = Date.now();
+      try {
+        const detail = await RUNNERS[scenario]({
+          browser,
+          AxeBuilder,
+          mode: opts.mode,
+          tqBin,
+          tmpRoot,
+          outDir: opts.outDir,
+        });
+        results.push({
+          scenario,
+          ok: true,
+          elapsed_ms: Date.now() - t0,
+          checks: detail.checks,
+          error: null,
+        });
+      } catch (error) {
+        results.push({
+          scenario,
+          ok: false,
+          elapsed_ms: Date.now() - t0,
+          checks: [],
+          error: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    }
+  }
+
+  try {
+    const workerCount = Math.min(opts.workers, opts.scenarios.length);
+    await Promise.all(Array.from({ length: workerCount }, () => workerLoop()));
+  } finally {
+    await browser.close();
+  }
+
+  const totalMs = Date.now() - startedAt;
+  const passedCount = results.filter((r) => r.ok).length;
+  const ok = results.length > 0 && passedCount === results.length;
+
+  const report = {
+    ok,
+    mode: opts.mode,
+    workers: Math.min(opts.workers, opts.scenarios.length),
+    executed_scenarios: results.length,
+    passed_scenarios: passedCount,
+    failed_scenarios: results.length - passedCount,
+    elapsed_ms: totalMs,
+    results,
+    out_dir: opts.outDir,
+  };
+
+  writeFileSync(join(opts.outDir, "trip-report.json"), JSON.stringify(report, null, 2) + "\n", {
+    mode: 0o600,
+  });
+
+  const md = [
+    `# TerminalQ Multi-Agent Simulation Trip Report`,
+    ``,
+    `- **Status:** ${ok ? "PASSED" : "FAILED"}`,
+    `- **Mode:** \`${opts.mode}\` (${report.workers} parallel isolated desks)`,
+    `- **Elapsed:** ${(totalMs / 1000).toFixed(2)} s`,
+    `- **Passed:** ${passedCount}/${results.length}`,
+    ``,
+    `| Scenario | Status | Time | Checks / Error |`,
+    `| :--- | :--- | :--- | :--- |`,
+    ...results.map(
+      (r) =>
+        `| \`${r.scenario}\` | ${r.ok ? "PASS" : "FAIL"} | ${(r.elapsed_ms / 1000).toFixed(2)} s | ${r.ok ? r.checks.join(", ") : r.error.replaceAll("\n", " ")} |`,
+    ),
+    ``,
+  ].join("\n");
+  writeFileSync(join(opts.outDir, "trip-report.md"), md, { mode: 0o600 });
+
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+  } else {
+    process.stdout.write(`\n${md}\nReport saved to ${join(opts.outDir, "trip-report.md")}\n`);
+  }
+
+  process.exit(ok ? 0 : 1);
+}
+
+main().catch((err) => {
+  process.stderr.write(`sim-swarm error: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.exit(1);
+});

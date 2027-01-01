@@ -1,0 +1,480 @@
+#!/usr/bin/env node
+/**
+ * TerminalQ Unattended Test-Bed Session Broker & Multi-Agent E2E Runner
+ *
+ * Designed for zero-human-in-the-loop automated UX testing against a deployed
+ * --accounts workspace (e.g. https://test.terminalq.dev) without weakening
+ * native account security or putting credentials into Git, URLs, logs, or traces.
+ *
+ * Commands:
+ *   ./scripts/test-bed-e2e init-config [--path ~/.config/terminalq/test-bed-auth.json]
+ *   ./scripts/test-bed-e2e broker [--config PATH] [--agents 2] [--out-dir DIR] [--json]
+ *   ./scripts/test-bed-e2e check [--config PATH] [--agents 2] [--out DIR] [--json]
+ *   ./scripts/test-bed-e2e self-test [--agents 2] [--out DIR] [--json]
+ *       (offline end-to-end verification against an ephemeral local --accounts tq desk)
+ */
+import crypto from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import { join, resolve } from "node:path";
+
+import {
+  apiRequest,
+  assertOutsideRepo,
+  assertPrivateFilePermissions,
+  assertTargetOrigin,
+  enrollAccounts,
+  ensureMemberAccount,
+  ensurePrivateDir,
+  generateStrongPassword,
+  inviteAndAccept,
+  loadAxeBuilder,
+  loadPlaywright,
+  loginNativeSession,
+  postRoomMessage,
+  resolveChromiumExecutable,
+  resolveTqBin,
+  startTq,
+  writePrivateFile,
+  writeStorageState,
+} from "./dev/lib.mjs";
+
+const DEFAULT_CONFIG_PATH = join(os.homedir(), ".config/terminalq/test-bed-auth.json");
+
+function parseArgs(argv) {
+  const args = argv.slice(2);
+  const command = args.shift();
+  if (!command || command === "-h" || command === "--help") {
+    printUsage();
+    process.exit(0);
+  }
+  const opts = {
+    command,
+    configPath: DEFAULT_CONFIG_PATH,
+    agents: 2,
+    outDir: join(os.tmpdir(), `terminalq-test-bed-e2e-${Date.now()}`),
+    json: false,
+  };
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--config" || arg === "--path") opts.configPath = resolve(args[++i]);
+    else if (arg === "--agents") {
+      const n = Number(args[++i]);
+      if (!Number.isInteger(n) || n < 1 || n > 8) {
+        throw new Error(`--agents must be an integer between 1 and 8`);
+      }
+      opts.agents = n;
+    }
+    else if (arg === "--out" || arg === "--out-dir") opts.outDir = resolve(args[++i]);
+    else if (arg === "--json") opts.json = true;
+    else if (arg === "-h" || arg === "--help") {
+      printUsage();
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  return opts;
+}
+
+function printUsage() {
+  process.stdout.write(`TerminalQ Unattended Test-Bed Broker & Multi-Agent Runner
+
+Usage:
+  ./scripts/test-bed-e2e init-config [--path ~/.config/terminalq/test-bed-auth.json]
+  ./scripts/test-bed-e2e broker [--config PATH] [--agents 2] [--out-dir DIR] [--json]
+  ./scripts/test-bed-e2e check [--config PATH] [--agents 2] [--out DIR] [--json]
+  ./scripts/test-bed-e2e self-test [--agents 2] [--out DIR] [--json]
+
+Security rules:
+  - Config file MUST live outside this git checkout and have mode 0600.
+  - Credentials and cookies are never printed to stdout/stderr or stored in traces.
+  - Automated checks create a 24h temporary room and never modify persistent rooms
+    (Morning brief, Earnings quality, Shared risk, or Demo rooms).
+`);
+}
+
+function initConfig(configPath) {
+  assertOutsideRepo(configPath);
+  if (existsSync(configPath)) {
+    throw new Error(`Config already exists at ${configPath}. Edit it directly or choose a different --path.`);
+  }
+  const template = {
+    origin: "https://test.terminalq.dev",
+    owner: {
+      username: "REPLACE_WITH_OWNER_USERNAME",
+      password: "REPLACE_WITH_OWNER_PASSWORD_MIN_15_CHARS",
+    },
+    agent_prefix: "qa_agent",
+    agent_password_seed: generateStrongPassword(),
+  };
+  writePrivateFile(configPath, JSON.stringify(template, null, 2) + "\n");
+  process.stdout.write(
+    `Created 0600 template at ${configPath}.\n` +
+      `Fill in owner.username and owner.password (never commit or paste into chat), then run:\n` +
+      `  ./scripts/test-bed-e2e check --config "${configPath}"\n`,
+  );
+}
+
+function loadBrokerConfig(configPath) {
+  assertOutsideRepo(configPath);
+  if (!existsSync(configPath)) {
+    throw new Error(
+      `Config file not found at ${configPath}. Create one with:\n  ./scripts/test-bed-e2e init-config`,
+    );
+  }
+  assertPrivateFilePermissions(configPath);
+  const cfg = JSON.parse(readFileSync(configPath, "utf8"));
+  const origin = assertTargetOrigin(cfg.origin || "", "config.origin");
+  if (!cfg.owner?.username || !cfg.owner?.password || cfg.owner.password.startsWith("REPLACE_WITH_")) {
+    throw new Error(`Incomplete owner credentials in ${configPath}.`);
+  }
+  const prefix = cfg.agent_prefix || "qa_agent";
+  if (!/^[a-zA-Z][a-zA-Z0-9_-]{1,20}$/.test(prefix)) {
+    throw new Error(`Invalid agent_prefix "${prefix}"`);
+  }
+  const seed = cfg.agent_password_seed;
+  if (!seed || typeof seed !== "string" || seed.length < 15) {
+    throw new Error(`config.agent_password_seed must be at least 15 characters`);
+  }
+  return { origin, owner: cfg.owner, prefix, seed };
+}
+
+function deriveAgentPassword(seed, username) {
+  const digest = crypto.createHmac("sha256", seed).update(username).digest("base64url");
+  return `tq-${digest.slice(0, 28)}`;
+}
+
+async function mintBrokerSessions({ origin, owner, prefix, seed, agentCount, stateDir }) {
+  ensurePrivateDir(stateDir);
+  const ownerLogin = await loginNativeSession({
+    origin,
+    username: owner.username,
+    password: owner.password,
+  });
+  if (!ownerLogin.cookie) {
+    throw new Error("Owner login did not return a session cookie (check must_change / credentials).");
+  }
+
+  const sessions = {
+    owner: {
+      username: owner.username,
+      principal_id: "prn_owner_human",
+      role: "owner",
+      cookie: ownerLogin.cookie,
+      storage_state: writeStorageState({
+        filePath: join(stateDir, "owner.json"),
+        origin,
+        cookieValue: ownerLogin.cookie,
+      }),
+    },
+    agents: [],
+  };
+
+  for (let i = 1; i <= agentCount; i += 1) {
+    const suffix = String(i).padStart(2, "0");
+    const username = `${prefix}_${suffix}`;
+    const displayName = `QA Agent ${suffix}`;
+    const password = deriveAgentPassword(seed, username);
+    const member = await ensureMemberAccount({
+      origin,
+      ownerCookie: ownerLogin.cookie,
+      username,
+      displayName,
+      password,
+    });
+    sessions.agents.push({
+      username,
+      display_name: displayName,
+      principal_id: member.principalId,
+      role: i === agentCount && agentCount >= 2 ? "viewer" : "member",
+      cookie: member.cookie,
+      storage_state: writeStorageState({
+        filePath: join(stateDir, `${username}.json`),
+        origin,
+        cookieValue: member.cookie,
+      }),
+    });
+  }
+  return sessions;
+}
+
+async function runMultiAgentCheck({ origin, sessions, outDir }) {
+  ensurePrivateDir(outDir);
+  const { chromium } = loadPlaywright();
+  const AxeBuilder = loadAxeBuilder();
+  const executablePath = resolveChromiumExecutable();
+
+  // Always isolate automated checks in a fresh temporary room (never touch persistent rooms).
+  const created = await apiRequest({
+    origin,
+    cookie: sessions.owner.cookie,
+    method: "POST",
+    path: "rooms",
+    body: {
+      title: `Automated QA Check · ${new Date().toISOString().slice(0, 19)}Z`,
+      purpose: "Ephemeral 1h temporary room for unattended multi-agent UX verification.",
+      profile: "general",
+      room_kind: "temporary",
+      ttl_hours: 1,
+      acknowledge_temporary_exceptions: true,
+      idempotency_key: `tb-e2e-room-${crypto.randomUUID()}`,
+    },
+  });
+  if (!created.ok) {
+    throw new Error(`Failed creating temporary QA room (HTTP ${created.status}): ${created.text}`);
+  }
+  const roomId = created.json.room.room_id;
+
+  for (const agent of sessions.agents) {
+    await inviteAndAccept({
+      origin,
+      ownerCookie: sessions.owner.cookie,
+      roomId,
+      inviteePrincipalId: agent.principal_id,
+      inviteeKind: "human",
+      roomRole: agent.role,
+      historyMode: "future_only",
+      inviteeCookie: agent.cookie,
+    });
+  }
+
+  const browser = await chromium.launch({
+    headless: true,
+    ...(executablePath ? { executablePath } : {}),
+  });
+
+  const contexts = [];
+  const checks = [];
+  try {
+    const personas = [sessions.owner, ...sessions.agents];
+    const pages = [];
+    for (const p of personas) {
+      const ctx = await browser.newContext({
+        viewport: { width: 1440, height: 900 },
+        storageState: p.storage_state,
+      });
+      contexts.push(ctx);
+      const page = await ctx.newPage();
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(String(e)));
+      page.on("console", (m) => {
+        if (
+          m.type() === "error" &&
+          !m.text().includes("Failed to load resource: the server responded with a status of 404")
+        ) {
+          errors.push(m.text());
+        }
+      });
+      page.on("response", (r) => {
+        const urlPath = r.url().split("?")[0];
+        const expectedGeneralSnapshot404 =
+          r.status() === 404 && /\/api\/v1\/rooms\/[^/]+\/snapshot$/.test(urlPath);
+        if (r.status() >= 400 && !expectedGeneralSnapshot404) {
+          errors.push(`HTTP ${r.status()} ${urlPath}`);
+        }
+      });
+      await page.goto(`${origin}/`, { waitUntil: "load", timeout: 25_000 });
+      const signInVisible = await page
+        .getByRole("heading", { name: "Sign in", exact: true })
+        .isVisible()
+        .catch(() => false);
+      if (signInVisible) {
+        throw new Error(`${p.username} landed on Sign in screen despite brokered storageState.`);
+      }
+      const btn = page.locator(`button[data-room-id="${roomId}"]`).first();
+      await btn.waitFor({ state: "visible", timeout: 15_000 });
+      await btn.click();
+      pages.push({ persona: p, page, errors });
+    }
+
+    // Member agent posts -> owner & all other agents receive live via SSE.
+    const poster = sessions.agents.find((a) => a.role === "member") || sessions.owner;
+    const marker = `Unattended QA multi-agent SSE check (${crypto.randomBytes(4).toString("hex")})`;
+    const postRes = await postRoomMessage({
+      origin,
+      cookie: poster.cookie,
+      roomId,
+      body: marker,
+    });
+    if (!postRes.ok) {
+      throw new Error(`Member post failed (HTTP ${postRes.status}): ${postRes.text}`);
+    }
+    await Promise.all(
+      pages.map(({ page }) => page.getByText(marker).waitFor({ state: "visible", timeout: 15_000 })),
+    );
+    checks.push("multi-agent-live-sse");
+
+    // Viewer agent (if present) must be rejected on POST with 403.
+    const viewer = sessions.agents.find((a) => a.role === "viewer");
+    if (viewer) {
+      const denied = await postRoomMessage({
+        origin,
+        cookie: viewer.cookie,
+        roomId,
+        body: "Expected 403 viewer probe",
+      });
+      if (denied.status !== 403) {
+        throw new Error(`Expected viewer 403, got HTTP ${denied.status}`);
+      }
+      checks.push("viewer-403-enforced");
+    }
+
+    // Run WCAG 2.2 axe + overflow + screenshots on owner desktop & mobile.
+    const ownerPage = pages[0].page;
+    for (const vp of [
+      { name: "desktop-1440x900", width: 1440, height: 900 },
+      { name: "mobile-390x844", width: 390, height: 844 },
+    ]) {
+      await ownerPage.setViewportSize({ width: vp.width, height: vp.height });
+      await ownerPage.waitForTimeout(250);
+      await ownerPage.evaluate(() => document.fonts.ready.then(() => undefined));
+      const axe = await new AxeBuilder({ page: ownerPage })
+        .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+        .analyze();
+      if (axe.violations.length > 0) {
+        throw new Error(`Axe violations on ${vp.name}: ${axe.violations.map((v) => v.id).join(", ")}`);
+      }
+      await ownerPage.screenshot({
+        path: join(outDir, `test-bed-${vp.name}.png`),
+        animations: "disabled",
+      });
+    }
+    checks.push("axe-wcag22-desktop-mobile");
+
+    for (const { persona, errors } of pages) {
+      if (errors.length > 0) {
+        throw new Error(`Browser errors for ${persona.username}: ${JSON.stringify(errors)}`);
+      }
+    }
+    checks.push("zero-browser-errors");
+  } finally {
+    for (const ctx of contexts) await ctx.close().catch(() => undefined);
+    await browser.close();
+  }
+
+  return {
+    ok: true,
+    origin,
+    temporary_room_id: roomId,
+    personas_tested: [sessions.owner.username, ...sessions.agents.map((a) => `${a.username}(${a.role})`)],
+    checks,
+    out_dir: outDir,
+  };
+}
+
+async function runSelfTest(opts) {
+  const tmpRoot = mkdtempSync(join(os.tmpdir(), "tq-test-bed-selftest-"));
+  const homeDir = join(tmpRoot, "home");
+  const stateDir = join(tmpRoot, "states");
+  const ownerPassword = generateStrongPassword();
+  const tqBin = resolveTqBin();
+  enrollAccounts({
+    homeDir,
+    mode: "synthetic",
+    username: "tbowner",
+    displayName: "Test Bed Owner",
+    password: ownerPassword,
+    tqBin,
+  });
+  const tq = await startTq({ homeDir, mode: "synthetic", accounts: true, port: 0, tqBin });
+  try {
+    const sessions = await mintBrokerSessions({
+      origin: tq.origin,
+      owner: { username: "tbowner", password: ownerPassword },
+      prefix: "qa_agent",
+      seed: generateStrongPassword(),
+      agentCount: opts.agents,
+      stateDir,
+    });
+    const report = await runMultiAgentCheck({
+      origin: tq.origin,
+      sessions,
+      outDir: opts.outDir,
+    });
+    return { ...report, self_test: true };
+  } finally {
+    await tq.stop();
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const opts = parseArgs(process.argv);
+
+  if (opts.command === "init-config") {
+    initConfig(opts.configPath);
+    return;
+  }
+
+  if (opts.command === "self-test") {
+    const report = await runSelfTest(opts);
+    writeFileSync(join(opts.outDir, "report.json"), JSON.stringify(report, null, 2) + "\n", {
+      mode: 0o600,
+    });
+    if (opts.json) process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+    else process.stdout.write(`test-bed-e2e self-test PASSED: ${JSON.stringify(report)}\n`);
+    return;
+  }
+
+  const cfg = loadBrokerConfig(opts.configPath);
+
+  if (opts.command === "broker") {
+    assertOutsideRepo(opts.outDir);
+    const sessions = await mintBrokerSessions({
+      origin: cfg.origin,
+      owner: cfg.owner,
+      prefix: cfg.prefix,
+      seed: cfg.seed,
+      agentCount: opts.agents,
+      stateDir: opts.outDir,
+    });
+    // Strip raw cookie values from stdout summary — expose only 0600 file paths.
+    const safeOut = {
+      origin: cfg.origin,
+      owner: { username: sessions.owner.username, storage_state: sessions.owner.storage_state },
+      agents: sessions.agents.map((a) => ({
+        username: a.username,
+        role: a.role,
+        storage_state: a.storage_state,
+      })),
+    };
+    process.stdout.write(JSON.stringify(safeOut, null, 2) + "\n");
+    return;
+  }
+
+  if (opts.command === "check") {
+    const stateDir = mkdtempSync(join(os.tmpdir(), "tq-broker-states-"));
+    try {
+      const sessions = await mintBrokerSessions({
+        origin: cfg.origin,
+        owner: cfg.owner,
+        prefix: cfg.prefix,
+        seed: cfg.seed,
+        agentCount: opts.agents,
+        stateDir,
+      });
+      const report = await runMultiAgentCheck({
+        origin: cfg.origin,
+        sessions,
+        outDir: opts.outDir,
+      });
+      writeFileSync(join(opts.outDir, "report.json"), JSON.stringify(report, null, 2) + "\n", {
+        mode: 0o600,
+      });
+      if (opts.json) process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+      else process.stdout.write(`test-bed-e2e check PASSED: ${JSON.stringify(report)}\n`);
+    } finally {
+      // Always clean up ephemeral storageStates after check completes.
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+    return;
+  }
+
+  throw new Error(`Unknown command: ${opts.command}`);
+}
+
+main().catch((err) => {
+  process.stderr.write(`test-bed-e2e error: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.exit(1);
+});

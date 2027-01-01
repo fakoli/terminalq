@@ -1,0 +1,899 @@
+#!/usr/bin/env node
+/**
+ * TerminalQ Fast Dev Workbench
+ *
+ * Keeps a persistent local `tq` backend running alongside Vite HMR (`<200ms` UI
+ * hot reload with zero Rust rebuilds) and optional `website/public` static preview.
+ * Auto-mints authenticated 0600 Playwright storageStates (owner + optional
+ * mock-colleague and mock-viewer accounts in --accounts mode) with zero frontpage
+ * login friction.
+ *
+ * Usage:
+ *   ./scripts/dev-workbench start [--mode synthetic|live] [--accounts] [--with-website]
+ *                                 [--port 5173] [--api-port 0] [--website-port 8080]
+ *                                 [--home PATH] [--state-dir PATH] [--background]
+ *   ./scripts/dev-workbench status [--state-dir PATH] [--json]
+ *   ./scripts/dev-workbench stop [--state-dir PATH]
+ */
+import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import {
+  appendFileSync,
+  existsSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
+
+import {
+  REPO_ROOT,
+  WEB_ROOT,
+  WEBSITE_PUBLIC_DIR,
+  apiRequest,
+  assertLoopbackOrigin,
+  assertOutsideRepo,
+  assertPrivateFilePermissions,
+  defaultStateDir,
+  enrollAccounts,
+  ensureMemberAccount,
+  ensurePrivateDir,
+  generateStrongPassword,
+  inviteAndAccept,
+  loadActiveWorkbenchState,
+  loginNativeSession,
+  mintBootstrapCookie,
+  readCookieFromStorageState,
+  resolveTqBin,
+  startTq,
+  writePrivateFile,
+  writeStorageState,
+} from "./dev/lib.mjs";
+
+function parseArgs(argv) {
+  const args = argv.slice(2);
+  let command = "start";
+  if (args[0] && !args[0].startsWith("-")) {
+    command = args.shift();
+  }
+  const opts = {
+    command,
+    researchCase: null,
+    mode: "synthetic",
+    modelId: "llm.primary",
+    accounts: false,
+    withWebsite: false,
+    port: 5173,
+    apiPort: 0,
+    websitePort: 8080,
+    tailscale: false,
+    tailscalePort: 7314,
+    tailscaleWebsitePort: 7315,
+    allowedOrigin: null,
+    secContact: process.env.TERMINALQ_SEC_CONTACT || "",
+    preview: false,
+    inviteMocks: false,
+    home: null,
+    stateDir: defaultStateDir(),
+    background: false,
+    json: false,
+  };
+  if (command === "research" && args[0] && !args[0].startsWith("-")) {
+    opts.researchCase = args.shift();
+  }
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--mode") opts.mode = args[++i];
+    else if (arg === "--model-id") opts.modelId = args[++i];
+    else if (arg === "--accounts") opts.accounts = true;
+    else if (arg === "--with-website") opts.withWebsite = true;
+    else if (arg === "--port") opts.port = Number(args[++i]);
+    else if (arg === "--api-port") opts.apiPort = Number(args[++i]);
+    else if (arg === "--website-port") opts.websitePort = Number(args[++i]);
+    else if (arg === "--tailscale") opts.tailscale = true;
+    else if (arg === "--tailscale-port") opts.tailscalePort = Number(args[++i]);
+    else if (arg === "--tailscale-website-port") opts.tailscaleWebsitePort = Number(args[++i]);
+    else if (arg === "--allowed-origin") opts.allowedOrigin = args[++i];
+    else if (arg === "--sec-contact") opts.secContact = args[++i];
+    else if (arg === "--preview") opts.preview = true;
+    else if (arg === "--invite-mocks") opts.inviteMocks = true;
+    else if (arg === "--home") opts.home = resolve(args[++i]);
+    else if (arg === "--state-dir") opts.stateDir = resolve(args[++i]);
+    else if (arg === "--background") opts.background = true;
+    else if (arg === "--json") opts.json = true;
+    else if (arg === "-h" || arg === "--help") {
+      printUsage();
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  if (!["start", "status", "stop", "research"].includes(opts.command)) {
+    throw new Error(`Unknown command: ${opts.command}`);
+  }
+  if (!["synthetic", "live"].includes(opts.mode)) {
+    throw new Error(`--mode must be synthetic or live; got ${opts.mode}`);
+  }
+  return opts;
+}
+
+function printUsage() {
+  process.stdout.write(`TerminalQ Fast Dev Workbench
+
+Usage:
+  ./scripts/dev-workbench start [options]
+  ./scripts/dev-workbench research <brief|earnings|risk|all> [--sec-contact EMAIL] [--preview] [--invite-mocks]
+  ./scripts/dev-workbench status [--state-dir PATH] [--json]
+  ./scripts/dev-workbench stop [--state-dir PATH]
+
+Options:
+  --mode synthetic|live   Backend mode (default: synthetic)
+  --model-id ALIAS        Live router model alias in live/config.toml (default: llm.primary)
+  --accounts              Enroll native accounts + seed alex_mock (member) & sam_viewer (viewer)
+  --with-website          Also serve website/public/ on 127.0.0.1:--website-port
+  --port N                Vite HMR port (default: 5173)
+  --api-port N            tq API port (default: 0 = ephemeral)
+  --website-port N        Static website port when --with-website is set (default: 8080)
+  --tailscale             Publish tailnet-only HTTPS via \`tailscale serve\` (auto-discovers MagicDNS)
+  --tailscale-port N      Tailscale HTTPS port for app (default: 7314; fails closed if port in use)
+  --tailscale-website-port N  Tailscale HTTPS port for website when --with-website is set (default: 7315)
+  --allowed-origin URL    Explicit HTTPS origin to allow on tq + Vite without calling tailscale serve
+  --home PATH             Persistent tq workspace home (default: ephemeral inside state-dir)
+  --state-dir PATH        Private 0700 state directory (default: /tmp/terminalq-workbench-<uid>)
+  --background            Detach and return once all servers are healthy
+  --json                  Machine-readable status output
+`);
+}
+
+function isPidAlive(pid) {
+  if (!pid || !Number.isInteger(pid)) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForHttp(url, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(url, { redirect: "manual" });
+      if (res.status >= 200 && res.status < 300) {
+        return;
+      }
+    } catch {
+      // Retry until ready.
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`Timed out waiting for HTTP readiness at ${url}`);
+}
+
+function isExpectedWorkbenchPid(pid) {
+  if (!isPidAlive(pid)) return false;
+  try {
+    const cmdlinePath = `/proc/${pid}/cmdline`;
+    if (!existsSync(cmdlinePath)) return true;
+    const cmdline = readFileSync(cmdlinePath, "utf8");
+    return /tq|vite|node|python3|dev-workbench/.test(cmdline);
+  } catch {
+    return false;
+  }
+}
+
+function resolveTailscaleDnsName() {
+  const res = spawnSync("tailscale", ["status", "--self", "--json"], { encoding: "utf8" });
+  if (res.status !== 0) {
+    throw new Error(`tailscale status failed: ${(res.stderr || "").trim()}`);
+  }
+  const parsed = JSON.parse(res.stdout);
+  if (parsed.BackendState !== "Running") {
+    throw new Error(`Tailscale is not running (BackendState=${parsed.BackendState})`);
+  }
+  const dns = parsed.Self?.DNSName?.replace(/\.$/, "");
+  if (!dns) {
+    throw new Error("Could not determine Tailscale MagicDNS name from `tailscale status --self --json`.");
+  }
+  return dns;
+}
+
+function getTailscaleServeStatus() {
+  const res = spawnSync("tailscale", ["serve", "status", "--json"], { encoding: "utf8" });
+  if (res.status !== 0) {
+    throw new Error(`tailscale serve status failed: ${(res.stderr || "").trim()}`);
+  }
+  return JSON.parse(res.stdout || "{}");
+}
+
+function enableTailscaleServePort(httpsPort, localTarget) {
+  const status = getTailscaleServeStatus();
+  const existingTcp = status.TCP?.[String(httpsPort)];
+  const existingWebKey = Object.keys(status.Web || {}).find((k) => k.endsWith(`:${httpsPort}`));
+  const existingProxy = existingWebKey ? status.Web?.[existingWebKey]?.Handlers?.["/"]?.Proxy : null;
+  if (existingProxy === localTarget) {
+    return { reusedExisting: true };
+  }
+  if (existingTcp || existingWebKey) {
+    throw new Error(
+      `Refusing to overwrite existing Tailscale serve route on HTTPS port ${httpsPort} (currently mapped to ${existingProxy || "another service"}). Choose a different --tailscale-port.`,
+    );
+  }
+  const res = spawnSync(
+    "tailscale",
+    ["serve", "--bg", `--https=${httpsPort}`, localTarget],
+    { encoding: "utf8" },
+  );
+  if (res.status !== 0) {
+    const errText = (res.stderr || res.stdout || "").trim();
+    throw new Error(
+      `tailscale serve --bg --https=${httpsPort} ${localTarget} failed: ${errText}\n` +
+        `One-time host setup (if serve config has root-owned routes): sudo tailscale serve --bg --https=${httpsPort} ${localTarget}`,
+    );
+  }
+  return { reusedExisting: false };
+}
+
+function disableTailscaleServePort(httpsPort) {
+  spawnSync("tailscale", ["serve", `--https=${httpsPort}`, "off"], { encoding: "utf8" });
+}
+
+function startVite({ apiOrigin, port, accounts, allowedOrigin, logFile }) {
+  const viteBin = join(WEB_ROOT, "node_modules/.bin", process.platform === "win32" ? "vite.cmd" : "vite");
+  const configPath = join(REPO_ROOT, "scripts/dev/vite.workbench.config.mjs");
+  const fd = openSync(logFile, "a", 0o600);
+  const child = spawn(viteBin, ["--config", configPath], {
+    cwd: WEB_ROOT,
+    env: {
+      ...process.env,
+      TERMINALQ_DEV_API_TARGET: apiOrigin,
+      TERMINALQ_DEV_WEB_PORT: String(port),
+      TERMINALQ_DEV_ACCOUNTS: accounts ? "1" : "0",
+      ...(allowedOrigin ? { TERMINALQ_DEV_ALLOWED_ORIGIN: allowedOrigin } : {}),
+    },
+    stdio: ["ignore", fd, fd],
+    shell: process.platform === "win32",
+  });
+  return {
+    pid: child.pid,
+    child,
+    stop: async () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      child.kill("SIGTERM");
+      await Promise.race([
+        new Promise((r) => child.once("exit", r)),
+        new Promise((r) => setTimeout(r, 3_000)),
+      ]);
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+    },
+  };
+}
+
+function startWebsiteServer({ port, logFile }) {
+  const fd = openSync(logFile, "a", 0o600);
+  const child = spawn(
+    "python3",
+    ["-m", "http.server", String(port), "--bind", "127.0.0.1", "--directory", WEBSITE_PUBLIC_DIR],
+    {
+      cwd: REPO_ROOT,
+      stdio: ["ignore", fd, fd],
+    },
+  );
+  return {
+    pid: child.pid,
+    child,
+    stop: async () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      child.kill("SIGTERM");
+      await Promise.race([
+        new Promise((r) => child.once("exit", r)),
+        new Promise((r) => setTimeout(r, 3_000)),
+      ]);
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+    },
+  };
+}
+
+async function stopWorkbench(stateDir) {
+  const state = loadActiveWorkbenchState(stateDir);
+  if (!state) {
+    process.stdout.write("No active dev-workbench state found.\n");
+    return;
+  }
+  const pids = [state.pids?.workbench, state.pids?.vite, state.pids?.tq, state.pids?.website]
+    .filter((pid) => Number.isInteger(pid) && pid !== process.pid);
+  for (const pid of pids) {
+    if (isExpectedWorkbenchPid(pid)) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+        // Ignore already-exited processes.
+      }
+    }
+  }
+  await new Promise((r) => setTimeout(r, 400));
+  for (const pid of pids) {
+    if (isExpectedWorkbenchPid(pid)) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Ignore.
+      }
+    }
+  }
+  // Clean Tailscale serve routes owned by this workbench (never touch other routes).
+  for (const tsPort of state.tailscale_ports || []) {
+    disableTailscaleServePort(tsPort);
+  }
+  // Clean ephemeral storageStates, dev logins & state file
+  for (const file of Object.values(state.storage_states || {})) {
+    try {
+      if (file && existsSync(file)) unlinkSync(file);
+    } catch {
+      // Ignore.
+    }
+  }
+  if (state.dev_logins_file && existsSync(state.dev_logins_file)) {
+    try {
+      unlinkSync(state.dev_logins_file);
+    } catch {
+      // Ignore.
+    }
+  }
+  const statePath = join(stateDir, "state.json");
+  if (existsSync(statePath)) unlinkSync(statePath);
+  process.stdout.write("Stopped dev-workbench and removed ephemeral session states.\n");
+}
+
+function showStatus(stateDir, asJson) {
+  const state = loadActiveWorkbenchState(stateDir);
+  if (!state) {
+    if (asJson) {
+      process.stdout.write(JSON.stringify({ running: false }, null, 2) + "\n");
+    } else {
+      process.stdout.write("dev-workbench: not running\n");
+    }
+    process.exit(1);
+  }
+  const alive = {
+    tq: isPidAlive(state.pids?.tq),
+    vite: isPidAlive(state.pids?.vite),
+    website: state.website_origin ? isPidAlive(state.pids?.website) : null,
+  };
+  const running = alive.tq && alive.vite && (alive.website !== false);
+  const summary = { running, ...state, alive };
+  if (asJson) {
+    process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
+  } else {
+    process.stdout.write(
+      `dev-workbench: ${running ? "running" : "degraded"}\n` +
+        `  App (Vite HMR):  ${state.web_origin}\n` +
+        (state.tailscale_app_origin ? `  Tailscale App:   ${state.tailscale_app_origin} (tailnet only)\n` : "") +
+        `  API (tq ${state.mode}): ${state.api_origin}\n` +
+        (state.website_origin ? `  Website:         ${state.website_origin}\n` : "") +
+        (state.tailscale_website_origin ? `  Tailscale Site:  ${state.tailscale_website_origin} (tailnet only)\n` : "") +
+        `  Accounts mode:   ${state.accounts ? "enabled (owner, alex_mock, sam_viewer)" : "disabled (launcher bootstrap)"}\n` +
+        `  Default room:    ${state.default_room_id}\n` +
+        (state.dev_logins_file ? `  Dev logins 0600: ${state.dev_logins_file}\n` : "") +
+        `  Storage states:  ${Object.entries(state.storage_states).map(([k, v]) => `${k}=${v}`).join(", ")}\n`,
+    );
+  }
+  process.exit(running ? 0 : 1);
+}
+
+async function runStart(opts) {
+  assertOutsideRepo(opts.stateDir);
+  if (opts.home) {
+    assertOutsideRepo(opts.home);
+  }
+  ensurePrivateDir(opts.stateDir);
+  const existing = loadActiveWorkbenchState(opts.stateDir);
+  const anyAlive =
+    existing &&
+    (isPidAlive(existing.pids?.workbench) ||
+      isPidAlive(existing.pids?.tq) ||
+      isPidAlive(existing.pids?.vite) ||
+      isPidAlive(existing.pids?.website));
+  if (anyAlive) {
+    throw new Error(
+      `dev-workbench still has active process(es) for ${existing.web_origin}. Run ./scripts/dev-workbench stop first.`,
+    );
+  }
+
+  if (opts.background) {
+    const childArgs = process.argv.slice(2).filter((a) => a !== "--background");
+    const logPath = join(opts.stateDir, "workbench.log");
+    const fd = openSync(logPath, "a", 0o600);
+    const detached = spawn(process.execPath, [process.argv[1], ...childArgs], {
+      cwd: REPO_ROOT,
+      detached: true,
+      stdio: ["ignore", fd, fd],
+    });
+    detached.unref();
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      const state = loadActiveWorkbenchState(opts.stateDir);
+      if (state && isPidAlive(state.pids?.tq) && isPidAlive(state.pids?.vite)) {
+        showStatus(opts.stateDir, opts.json);
+        return;
+      }
+      if (!isPidAlive(detached.pid)) {
+        const { readFileSync } = await import("node:fs");
+        const tail = existsSync(logPath) ? readFileSync(logPath, "utf8").slice(-1500) : "";
+        throw new Error(`Background dev-workbench exited early.\n${tail}`);
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    throw new Error(`Timed out waiting for background dev-workbench. Check ${logPath}`);
+  }
+
+  const tqBin = resolveTqBin();
+  if (opts.mode === "live") {
+    if (process.env.TERMINALQ_LIVE_OPT_IN !== "1") {
+      throw new Error("Live mode requires TERMINALQ_LIVE_OPT_IN=1 and an explicit local TERMINALQ_LIVE_ENDPOINT.");
+    }
+    assertLoopbackOrigin(process.env.TERMINALQ_LIVE_ENDPOINT || "", "TERMINALQ_LIVE_ENDPOINT");
+    if (process.env.TERMINALQ_LIVE_ROUTER_KEY_FILE) {
+      assertPrivateFilePermissions(process.env.TERMINALQ_LIVE_ROUTER_KEY_FILE);
+    }
+  }
+  const ephemeralHome = !opts.home;
+  const homeDir = opts.home || join(opts.stateDir, "home");
+  if (ephemeralHome && existsSync(homeDir)) {
+    rmSync(homeDir, { recursive: true, force: true });
+  }
+  ensurePrivateDir(homeDir);
+  const storageDir = ensurePrivateDir(join(opts.stateDir, "sessions"));
+
+  let ownerPassword = null;
+  if (opts.accounts && !existsSync(join(homeDir, `${opts.mode}.accounts-required`))) {
+    ownerPassword = generateStrongPassword();
+    enrollAccounts({
+      homeDir,
+      mode: opts.mode,
+      username: "devowner",
+      displayName: "Dev Owner",
+      password: ownerPassword,
+      tqBin,
+    });
+  } else if (opts.accounts) {
+    throw new Error(
+      `Workspace ${homeDir} is already enrolled with --accounts. Pass a fresh --home or omit --home for an ephemeral dev workbench.`,
+    );
+  } else if (opts.mode === "live") {
+    const setupRes = spawnSync(tqBin, ["setup", "--home", homeDir, "--mode", "live"], {
+      encoding: "utf8",
+    });
+    if (setupRes.status !== 0) {
+      throw new Error(`tq setup --mode live failed: ${(setupRes.stderr || "").trim()}`);
+    }
+  }
+
+  if (opts.mode === "live") {
+    const liveConfigPath = join(homeDir, "live/config.toml");
+    if (existsSync(liveConfigPath)) {
+      const currentCfg = readFileSync(liveConfigPath, "utf8");
+      const lines = currentCfg.split(/\r?\n/);
+      let inLive = false;
+      let liveHeaderIdx = -1;
+      let modelIdx = -1;
+      for (let idx = 0; idx < lines.length; idx += 1) {
+        const trimmed = lines[idx].trim();
+        if (/^\[[^\]]+\]$/.test(trimmed)) {
+          inLive = trimmed === "[live]";
+          if (inLive) liveHeaderIdx = idx;
+        } else if (inLive && /^model_id\s*=/.test(trimmed)) {
+          modelIdx = idx;
+          break;
+        }
+      }
+      if (modelIdx >= 0) {
+        lines[modelIdx] = `model_id = "${opts.modelId}"`;
+        writePrivateFile(liveConfigPath, lines.join("\n"));
+      } else if (liveHeaderIdx >= 0) {
+        lines.splice(liveHeaderIdx + 1, 0, `model_id = "${opts.modelId}"`);
+        writePrivateFile(liveConfigPath, lines.join("\n"));
+      } else {
+        appendFileSync(liveConfigPath, `\n[live]\nmodel_id = "${opts.modelId}"\n`, "utf8");
+      }
+    }
+  }
+
+  let tailscaleDns = null;
+  let tailscaleAppOrigin = null;
+  let tailscaleWebsiteOrigin = null;
+  const tailscalePorts = [];
+  if (opts.tailscale) {
+    tailscaleDns = resolveTailscaleDnsName();
+    tailscaleAppOrigin =
+      opts.tailscalePort === 443
+        ? `https://${tailscaleDns}`
+        : `https://${tailscaleDns}:${opts.tailscalePort}`;
+    if (opts.withWebsite) {
+      tailscaleWebsiteOrigin =
+        opts.tailscaleWebsitePort === 443
+          ? `https://${tailscaleDns}`
+          : `https://${tailscaleDns}:${opts.tailscaleWebsitePort}`;
+    }
+  }
+  const effectiveAllowedOrigin = opts.allowedOrigin || tailscaleAppOrigin;
+
+  const tq = await startTq({
+    homeDir,
+    mode: opts.mode,
+    accounts: opts.accounts,
+    port: opts.apiPort,
+    allowedOrigin: effectiveAllowedOrigin,
+    tqBin,
+  });
+
+  const webOrigin = `http://127.0.0.1:${opts.port}`;
+  const vite = startVite({
+    apiOrigin: tq.origin,
+    port: opts.port,
+    accounts: opts.accounts,
+    allowedOrigin: effectiveAllowedOrigin,
+    logFile: join(opts.stateDir, "vite.log"),
+  });
+
+  let website = null;
+  const websiteOrigin = opts.withWebsite ? `http://127.0.0.1:${opts.websitePort}` : null;
+  if (opts.withWebsite) {
+    website = startWebsiteServer({
+      port: opts.websitePort,
+      logFile: join(opts.stateDir, "website.log"),
+    });
+  }
+
+  const devLoginsFile = opts.accounts ? join(opts.stateDir, "dev-logins.json") : null;
+
+  const cleanup = async () => {
+    for (const tsPort of tailscalePorts) {
+      disableTailscaleServePort(tsPort);
+    }
+    await vite.stop();
+    if (website) await website.stop();
+    await tq.stop();
+    try {
+      rmSync(storageDir, { recursive: true, force: true });
+      if (devLoginsFile && existsSync(devLoginsFile)) unlinkSync(devLoginsFile);
+      const statePath = join(opts.stateDir, "state.json");
+      if (existsSync(statePath)) unlinkSync(statePath);
+    } catch {
+      // Ignore cleanup errors.
+    }
+  };
+
+  process.on("SIGINT", async () => {
+    await cleanup();
+    process.exit(0);
+  });
+  process.on("SIGTERM", async () => {
+    await cleanup();
+    process.exit(0);
+  });
+
+  try {
+    await waitForHttp(`${webOrigin}/api/v1/health`);
+    if (websiteOrigin) {
+      await waitForHttp(`${websiteOrigin}/`);
+    }
+
+    const storageStates = {};
+    const principals = {};
+    let defaultRoomId = "room_night_wire";
+
+    if (!opts.accounts) {
+      // Exchange one-time bootstrap through Vite proxy so cookie origin matches webOrigin.
+      const ownerCookie = await mintBootstrapCookie({
+        origin: webOrigin,
+        bootstrapSecret: tq.bootstrapSecret,
+      });
+      storageStates.owner = writeStorageState({
+        filePath: join(storageDir, "owner.json"),
+        origin: webOrigin,
+        cookieValue: ownerCookie,
+      });
+      const session = await apiRequest({ origin: webOrigin, cookie: ownerCookie, path: "session" });
+      principals.owner = session.json?.principal_id || "prn_owner_human";
+    } else {
+      const ownerLogin = await loginNativeSession({
+        origin: webOrigin,
+        username: "devowner",
+        password: ownerPassword,
+      });
+      if (!ownerLogin.cookie) {
+        throw new Error("Dev owner login did not return a session cookie");
+      }
+      storageStates.owner = writeStorageState({
+        filePath: join(storageDir, "owner.json"),
+        origin: webOrigin,
+        cookieValue: ownerLogin.cookie,
+      });
+      principals.owner = "prn_owner_human";
+
+      const alexPassword = generateStrongPassword();
+      const alex = await ensureMemberAccount({
+        origin: webOrigin,
+        ownerCookie: ownerLogin.cookie,
+        username: "alex_mock",
+        displayName: "Alex (Mock Member)",
+        password: alexPassword,
+      });
+      storageStates.alex_mock = writeStorageState({
+        filePath: join(storageDir, "alex_mock.json"),
+        origin: webOrigin,
+        cookieValue: alex.cookie,
+      });
+      principals.alex_mock = alex.principalId;
+
+      const samPassword = generateStrongPassword();
+      const sam = await ensureMemberAccount({
+        origin: webOrigin,
+        ownerCookie: ownerLogin.cookie,
+        username: "sam_viewer",
+        displayName: "Sam (Mock Viewer)",
+        password: samPassword,
+      });
+      storageStates.sam_viewer = writeStorageState({
+        filePath: join(storageDir, "sam_viewer.json"),
+        origin: webOrigin,
+        cookieValue: sam.cookie,
+      });
+      principals.sam_viewer = sam.principalId;
+
+      // Save ephemeral dev logins ONLY in a private 0600 file in state-dir (deleted on stop)
+      // so the operator can sign in from another Tailscale device without ever logging passwords.
+      writePrivateFile(
+        devLoginsFile,
+        JSON.stringify(
+          {
+            note: "Ephemeral synthetic dev-workbench logins (deleted on dev-workbench stop). Never commit.",
+            origin: tailscaleAppOrigin || webOrigin,
+            accounts: {
+              owner: { username: "devowner", password: ownerPassword, role: "owner" },
+              alex_mock: { username: "alex_mock", password: alexPassword, role: "member" },
+              sam_viewer: { username: "sam_viewer", password: samPassword, role: "viewer" },
+            },
+          },
+          null,
+          2,
+        ) + "\n",
+      );
+
+      // Provision a ready-to-use collaborative Dev Lounge room with bots + mock counterparts.
+      const roomRes = await apiRequest({
+        origin: webOrigin,
+        cookie: ownerLogin.cookie,
+        method: "POST",
+        path: "rooms",
+        body: {
+          title: "Dev Lounge",
+          purpose: "Interactive development room with live mock participants and bots.",
+          profile: "general",
+          room_kind: "persistent",
+          idempotency_key: `dev-lounge-${crypto.randomUUID()}`,
+        },
+      });
+      if (!roomRes.ok) {
+        throw new Error(`Failed creating Dev Lounge (HTTP ${roomRes.status}): ${roomRes.text}`);
+      }
+      defaultRoomId = roomRes.json.room.room_id;
+
+      const botsRes = await apiRequest({ origin: webOrigin, cookie: ownerLogin.cookie, path: "bots" });
+      const availableBots = new Set(
+        (botsRes.json?.items || []).map((b) => b.principal_id).filter(Boolean),
+      );
+      for (const bot of ["prn_atlas_bot", "prn_mara_bot", "prn_ledger_bot"]) {
+        if (availableBots.has(bot)) {
+          await inviteAndAccept({
+            origin: webOrigin,
+            ownerCookie: ownerLogin.cookie,
+            roomId: defaultRoomId,
+            inviteePrincipalId: bot,
+            inviteeKind: "bot",
+            roomRole: "member",
+          });
+        }
+      }
+      await inviteAndAccept({
+        origin: webOrigin,
+        ownerCookie: ownerLogin.cookie,
+        roomId: defaultRoomId,
+        inviteePrincipalId: alex.principalId,
+        inviteeKind: "human",
+        roomRole: "member",
+        inviteeCookie: alex.cookie,
+      });
+      await inviteAndAccept({
+        origin: webOrigin,
+        ownerCookie: ownerLogin.cookie,
+        roomId: defaultRoomId,
+        inviteePrincipalId: sam.principalId,
+        inviteeKind: "human",
+        roomRole: "viewer",
+        inviteeCookie: sam.cookie,
+      });
+    }
+
+    if (opts.tailscale) {
+      const appTs = enableTailscaleServePort(opts.tailscalePort, webOrigin);
+      if (!appTs.reusedExisting) tailscalePorts.push(opts.tailscalePort);
+      if (opts.withWebsite && websiteOrigin) {
+        const siteTs = enableTailscaleServePort(opts.tailscaleWebsitePort, websiteOrigin);
+        if (!siteTs.reusedExisting) tailscalePorts.push(opts.tailscaleWebsitePort);
+      }
+    }
+
+    const state = {
+      started_at: new Date().toISOString(),
+      mode: opts.mode,
+      accounts: opts.accounts,
+      web_origin: webOrigin,
+      api_origin: tq.origin,
+      website_origin: websiteOrigin,
+      tailscale_app_origin: tailscaleAppOrigin,
+      tailscale_website_origin: tailscaleWebsiteOrigin,
+      tailscale_ports: tailscalePorts,
+      dev_logins_file: devLoginsFile,
+      home_dir: homeDir,
+      default_room_id: defaultRoomId,
+      principals,
+      storage_states: storageStates,
+      pids: {
+        workbench: process.pid,
+        tq: tq.pid,
+        vite: vite.pid,
+        website: website ? website.pid : null,
+      },
+    };
+    writePrivateFile(join(opts.stateDir, "state.json"), JSON.stringify(state, null, 2) + "\n");
+
+    if (opts.json) {
+      process.stdout.write(JSON.stringify(state, null, 2) + "\n");
+    } else {
+      process.stdout.write(
+        `\nTerminalQ Dev Workbench ready:\n` +
+          `  App (Vite HMR):  ${webOrigin}\n` +
+          (tailscaleAppOrigin ? `  Tailscale App:   ${tailscaleAppOrigin} (tailnet only)\n` : "") +
+          `  API (tq ${opts.mode}): ${tq.origin}\n` +
+          (websiteOrigin ? `  Website:         ${websiteOrigin}\n` : "") +
+          (tailscaleWebsiteOrigin ? `  Tailscale Site:  ${tailscaleWebsiteOrigin} (tailnet only)\n` : "") +
+          `  Accounts:        ${opts.accounts ? "enabled (owner, alex_mock, sam_viewer)" : "launcher bootstrap (owner)"}\n` +
+          `  Default room:    ${defaultRoomId}\n` +
+          (devLoginsFile ? `  Dev logins 0600: ${devLoginsFile}\n` : "") +
+          `  Verify UI:       ./scripts/ux-verify\n` +
+          (opts.accounts
+            ? `  Live mock user:  ./scripts/mock-user scenario collab --room ${defaultRoomId}\n`
+            : "") +
+          `  Stop workbench:  ./scripts/dev-workbench stop\n\n`,
+      );
+    }
+
+    // Keep process alive until terminated.
+    await new Promise(() => {});
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
+
+async function runResearch(opts) {
+  const targetCase = opts.researchCase || "all";
+  if (!["brief", "earnings", "risk", "all"].includes(targetCase)) {
+    throw new Error(`research case must be brief, earnings, risk, or all; got: ${targetCase}`);
+  }
+  if (opts.preview) {
+    const preview = spawnSync("python3", ["-B", join(REPO_ROOT, "scripts/research"), targetCase], {
+      encoding: "utf8",
+    });
+    if (preview.status !== 0) {
+      throw new Error((preview.stderr || preview.stdout || "preview failed").trim());
+    }
+    process.stdout.write(preview.stdout);
+    return;
+  }
+
+  const state = loadActiveWorkbenchState(opts.stateDir);
+  if (!state || !isPidAlive(state.pids?.tq) || !isPidAlive(state.pids?.vite)) {
+    throw new Error("No active dev-workbench found. Start with: ./scripts/dev-workbench start --mode live --accounts --tailscale --background");
+  }
+  if (state.mode !== "live") {
+    throw new Error(
+      `Active dev-workbench is running in mode=${state.mode}. Restart in live mode first (TERMINALQ_LIVE_OPT_IN=1 TERMINALQ_LIVE_ENDPOINT=http://127.0.0.1:<port> ./scripts/dev-workbench start --mode live --accounts --tailscale --background).`,
+    );
+  }
+  if (!/^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]+$/.test(opts.secContact)) {
+    throw new Error("Pass --sec-contact EMAIL or set TERMINALQ_SEC_CONTACT to a public email address for SEC EDGAR requests.");
+  }
+
+  const ownerCookie = readCookieFromStorageState(state.storage_states.owner);
+  const origin = state.web_origin;
+  const health = await apiRequest({ origin, cookie: ownerCookie, path: "health" });
+  if (!health.ok || health.json?.mode !== "live" || health.json?.synthetic) {
+    throw new Error(`Live desk health check failed (${health.status}): ${health.text}`);
+  }
+
+  // Collect dated public evidence via scripts/research_data.py (same exact logic as scripts/research).
+  const collected = spawnSync(
+    "python3",
+    [
+      "-B",
+      "-c",
+      'import json, sys; sys.path.insert(0, sys.argv[1]); from research_data import collect; print(json.dumps(collect(sys.argv[2], sys.argv[3])))',
+      join(REPO_ROOT, "scripts"),
+      targetCase,
+      opts.secContact,
+    ],
+    { encoding: "utf8", timeout: 60_000 },
+  );
+  if (collected.status !== 0) {
+    throw new Error(`Public evidence collection failed: ${(collected.stderr || collected.stdout || "").trim()}`);
+  }
+  const scenarios = JSON.parse(collected.stdout);
+  const { runScenario } = await import(join(REPO_ROOT, "apps/web/e2e/research-room.mjs"));
+
+  async function api(path, data, method = data ? "POST" : "GET") {
+    const res = await apiRequest({ origin, cookie: ownerCookie, method, path, body: data });
+    if (!res.ok) {
+      throw new Error(`${method} ${path} returned HTTP ${res.status}: ${res.text}`);
+    }
+    return res.json;
+  }
+
+  // Disable external tools/internet for the participating analysts in this ephemeral dev workbench.
+  const analysts = new Set(scenarios.flatMap((s) => s.questions.map(([bot]) => bot)));
+  for (const bot of analysts) {
+    await api(
+      `bots/bot_${bot}/loadout`,
+      { internet_enabled: false, mcp_ids: [], tool_ids: [], plugin_ids: [], skill_ids: [] },
+      "PUT",
+    );
+  }
+
+  const reports = [];
+  for (const scenario of scenarios) {
+    const report = await runScenario(api, scenario);
+    if (opts.inviteMocks && state.accounts && state.principals?.alex_mock) {
+      const alexCookie = readCookieFromStorageState(state.storage_states.alex_mock);
+      await inviteAndAccept({
+        origin,
+        ownerCookie,
+        roomId: report.room,
+        inviteePrincipalId: state.principals.alex_mock,
+        inviteeKind: "human",
+        roomRole: "member",
+        historyMode: "explicit_range",
+        inviteeCookie: alexCookie,
+      }).catch(() => undefined);
+    }
+    reports.push(report);
+  }
+
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(reports, null, 2) + "\n");
+  } else {
+    for (const r of reports) {
+      const atlas = r.replies[r.replies.length - 1];
+      process.stdout.write(`\n✓ ${r.title} (${r.room})\n  Evidence: ${r.evidence}\n  Atlas:    ${atlas.reply}\n`);
+    }
+    process.stdout.write(`\nOpen ${state.tailscale_app_origin || state.web_origin} — rooms are live in the left rail!\n`);
+  }
+}
+
+const opts = parseArgs(process.argv);
+if (opts.command === "stop") {
+  await stopWorkbench(opts.stateDir);
+} else if (opts.command === "status") {
+  showStatus(opts.stateDir, opts.json);
+} else if (opts.command === "research") {
+  await runResearch(opts);
+} else {
+  await runStart(opts);
+}

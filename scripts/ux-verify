@@ -1,0 +1,412 @@
+#!/usr/bin/env node
+/**
+ * TerminalQ Pre-Flight Visual & Functional UX Verifier
+ *
+ * Runs fast, fail-closed browser verification against:
+ *   1. An active local dev-workbench (auto-discovered, zero login friction),
+ *   2. Any explicit --url + --storage-state (including https://test.terminalq.dev), or
+ *   3. The static public marketing site (--website, runs scripts/check-website + browser checks).
+ *
+ * Verifies:
+ *   - Zero console.error / uncaught pageerror
+ *   - Zero unexpected >= 400 HTTP responses on /api/v1 (or static assets)
+ *   - Zero WCAG 2.0/2.1/2.2 A/AA axe-core violations
+ *   - Zero horizontal overflow at all viewports + 320px reflow check
+ *   - No populated password/OTP fields captured in screenshots
+ *   - Saves desktop/tablet/mobile PNG screenshots for agent multimodal inspection
+ */
+import { spawnSync } from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import { join, resolve } from "node:path";
+
+import {
+  REPO_ROOT,
+  assertPrivateFilePermissions,
+  assertTargetOrigin,
+  defaultStateDir,
+  ensurePrivateDir,
+  loadActiveWorkbenchState,
+  loadAxeBuilder,
+  loadPlaywright,
+  resolveChromiumExecutable,
+  resolveWebKitAvailability,
+} from "./dev/lib.mjs";
+import { runMobileWebKitJourney } from "./dev/mobile-webkit-journey.mjs";
+
+const DEFAULT_VIEWPORTS = ["1440x900", "960x720", "390x844"];
+
+function parseArgs(argv) {
+  const args = argv.slice(2);
+  const opts = {
+    url: null,
+    storageState: null,
+    asPersona: "owner",
+    roomId: null,
+    viewports: DEFAULT_VIEWPORTS,
+    checkReflow320: true,
+    website: false,
+    outDir: join(os.tmpdir(), `terminalq-ux-verify-${Date.now()}`),
+    stateDir: defaultStateDir(),
+    json: false,
+    noAxe: false,
+    webkitMobile: "auto",
+  };
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--url") opts.url = args[++i];
+    else if (arg === "--storage-state") opts.storageState = resolve(args[++i]);
+    else if (arg === "--as") opts.asPersona = args[++i];
+    else if (arg === "--room") opts.roomId = args[++i];
+    else if (arg === "--viewports") {
+      opts.viewports = args[++i].split(",").map((s) => s.trim()).filter(Boolean);
+    } else if (arg === "--no-reflow-320") opts.checkReflow320 = false;
+    else if (arg === "--website") opts.website = true;
+    else if (arg === "--out") opts.outDir = resolve(args[++i]);
+    else if (arg === "--state-dir") opts.stateDir = resolve(args[++i]);
+    else if (arg === "--json") opts.json = true;
+    else if (arg === "--no-axe") opts.noAxe = true;
+    else if (arg === "--webkit-mobile") opts.webkitMobile = "require";
+    else if (arg === "--no-webkit-mobile") opts.webkitMobile = "off";
+    else if (arg === "-h" || arg === "--help") {
+      printUsage();
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  return opts;
+}
+
+function printUsage() {
+  process.stdout.write(`TerminalQ Visual & Functional Pre-Flight Verifier
+
+Usage:
+  ./scripts/ux-verify [options]
+
+Options:
+  --url ORIGIN            Target origin (auto-discovers running dev-workbench if omitted)
+  --storage-state PATH    0600 Playwright storageState JSON (auto-discovered from dev-workbench)
+  --as PERSONA            Workbench persona: owner, alex_mock, sam_viewer (default: owner)
+  --room ROOM_ID          Click and verify a specific room in the left rail
+  --viewports LIST        Comma-separated WxH list (default: 1440x900,960x720,390x844)
+  --no-reflow-320         Skip extra 320px reflow check
+  --webkit-mobile         Require interactive WebKit mobile touch journey gate (fail closed if missing)
+  --no-webkit-mobile      Skip interactive WebKit mobile touch journey gate
+  --website               Verify website/public/ (runs scripts/check-website + browser audit)
+  --out DIR               Output directory for screenshots and report.json
+  --state-dir PATH        dev-workbench state directory
+  --json                  Output structured JSON report
+`);
+}
+
+function parseViewport(spec) {
+  const m = spec.match(/^(\d+)x(\d+)$/);
+  if (!m) {
+    throw new Error(`Invalid viewport "${spec}"; expected WxH like 1440x900`);
+  }
+  return { name: spec, width: Number(m[1]), height: Number(m[2]) };
+}
+
+async function main() {
+  const opts = parseArgs(process.argv);
+  ensurePrivateDir(opts.outDir);
+
+  const workbench = loadActiveWorkbenchState(opts.stateDir);
+  let targetUrl = opts.url;
+  let storageState = opts.storageState;
+
+  if (opts.website) {
+    // Run the 28ms offline website contract check first.
+    const siteCheck = spawnSync("python3", [join(REPO_ROOT, "scripts/check-website")], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    });
+    if (siteCheck.status !== 0) {
+      throw new Error(
+        `scripts/check-website failed:\n${siteCheck.stdout || ""}${siteCheck.stderr || ""}`,
+      );
+    }
+    if (!targetUrl) {
+      if (workbench?.website_origin) {
+        targetUrl = workbench.website_origin;
+      } else {
+        throw new Error(
+          "No website server URL provided. Either pass --url http://127.0.0.1:8080 or start ./scripts/dev-workbench --with-website.",
+        );
+      }
+    }
+  } else {
+    if (!targetUrl) {
+      if (!workbench?.web_origin) {
+        throw new Error(
+          "No target URL and no running dev-workbench found. Start ./scripts/dev-workbench or pass --url and --storage-state.",
+        );
+      }
+      targetUrl = workbench.web_origin;
+    }
+    if (!storageState && workbench?.storage_states?.[opts.asPersona]) {
+      storageState = workbench.storage_states[opts.asPersona];
+    }
+  }
+
+  const parsedTarget = new URL(targetUrl);
+  assertTargetOrigin(parsedTarget.origin, "--url");
+  if (storageState) {
+    if (!existsSync(storageState)) {
+      throw new Error(`storageState file not found: ${storageState}`);
+    }
+    assertPrivateFilePermissions(storageState);
+  }
+
+  const viewports = opts.viewports.map(parseViewport);
+  if (viewports.length === 0) {
+    throw new Error("At least one viewport is required (fail-closed zero-work guard).");
+  }
+
+  const { chromium } = loadPlaywright();
+  const AxeBuilder = loadAxeBuilder();
+  const executablePath = resolveChromiumExecutable();
+  const browser = await chromium.launch({
+    headless: true,
+    ...(executablePath ? { executablePath } : {}),
+  });
+
+  const consoleErrors = [];
+  const pageErrors = [];
+  const httpErrors = [];
+  const warnings = [];
+  const checks = [];
+  let passed = true;
+
+  try {
+    const context = await browser.newContext({
+      viewport: { width: viewports[0].width, height: viewports[0].height },
+      ...(storageState ? { storageState } : {}),
+    });
+
+    const page = await context.newPage();
+    page.on("console", (msg) => {
+      if (
+        msg.type() === "error" &&
+        !msg.text().includes("Failed to load resource: the server responded with a status of 404")
+      ) {
+        consoleErrors.push(msg.text());
+      }
+    });
+    page.on("pageerror", (err) => {
+      pageErrors.push(String(err));
+    });
+    page.on("response", (res) => {
+      const status = res.status();
+      const urlPath = res.url().split("?")[0];
+      const expectedGeneralSnapshot404 =
+        status === 404 && /\/api\/v1\/rooms\/[^/]+\/snapshot$/.test(urlPath);
+      if (status >= 400 && !expectedGeneralSnapshot404) {
+        httpErrors.push({ status, url: urlPath });
+      }
+    });
+
+    await page.goto(targetUrl, { waitUntil: "load", timeout: 20_000 });
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
+
+    if (!opts.website) {
+      // Wait for authenticated workspace shell to mount (fail closed if stuck at Sign in).
+      const signInHeading = page.getByRole("heading", { name: "Sign in", exact: true });
+      const roomShell = page.locator("main#night-wire-main, .tq-rooms-shell, [data-testid='rail-new-room-button']").first();
+      await Promise.race([
+        roomShell.waitFor({ state: "visible", timeout: 15_000 }),
+        signInHeading.waitFor({ state: "visible", timeout: 15_000 }),
+      ]).catch(() => undefined);
+
+      if (await signInHeading.isVisible().catch(() => false)) {
+        throw new Error(
+          `Landed on Sign in screen at ${targetUrl}. Pass a valid --storage-state or refresh dev-workbench.`,
+        );
+      }
+
+      if (opts.roomId) {
+        const roomBtn = page.locator(`button[data-room-id="${opts.roomId}"]`).first();
+        await roomBtn.waitFor({ state: "visible", timeout: 10_000 }).catch(() => {
+          throw new Error(`Requested --room ${opts.roomId} is not visible in the room list.`);
+        });
+        await roomBtn.click();
+        await page.waitForTimeout(500);
+      }
+    }
+
+    const inspectList = [...viewports];
+    if (opts.checkReflow320 && !inspectList.some((v) => v.width === 320)) {
+      inspectList.push({ name: "320x700-reflow", width: 320, height: 700, reflowOnly: true });
+    }
+
+    for (const vp of inspectList) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await page.waitForTimeout(250);
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+
+      // Guard: never screenshot populated password or OTP inputs.
+      const sensitiveFilled = await page
+        .locator('input[type="password"], input[autocomplete$="-password"], input[autocomplete="one-time-code"]')
+        .evaluateAll((nodes) =>
+          nodes.some((n) => n instanceof HTMLInputElement && n.value.length > 0),
+        );
+      if (sensitiveFilled) {
+        throw new Error("Refusing screenshot: a password or one-time-code input is populated.");
+      }
+
+      const overflow = await page.evaluate(() => {
+        const nodes = [
+          document.documentElement,
+          ...document.querySelectorAll("dialog[open], .account-body, .account-entry, .tq-rooms-shell, main"),
+        ];
+        const offenders = [];
+        for (const node of nodes) {
+          const delta = node.scrollWidth - node.clientWidth;
+          if (delta > 1) {
+            offenders.push({
+              tag: node.tagName.toLowerCase(),
+              className: typeof node.className === "string" ? node.className : "",
+              scrollWidth: node.scrollWidth,
+              clientWidth: node.clientWidth,
+              overflowPx: delta,
+            });
+          }
+        }
+        return offenders;
+      });
+
+      const brokenImages = await page.evaluate(() =>
+        Array.from(document.querySelectorAll("img"))
+          .filter((img) => !img.complete || img.naturalWidth === 0)
+          .map((img) => img.getAttribute("src") || "<img without src>"),
+      );
+
+      let axeViolations = [];
+      if (!opts.noAxe && !vp.reflowOnly) {
+        const results = await new AxeBuilder({ page })
+          .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+          .analyze();
+        axeViolations = results.violations.map((v) => ({
+          id: v.id,
+          impact: v.impact,
+          help: v.help,
+          nodes: v.nodes.map((n) => n.target),
+        }));
+      }
+
+      let screenshotPath = null;
+      if (!vp.reflowOnly) {
+        const prefix = opts.website ? "website" : opts.asPersona;
+        screenshotPath = join(opts.outDir, `${prefix}-${vp.name}.png`);
+        await page.screenshot({ path: screenshotPath, animations: "disabled" });
+      }
+
+      const vpOk = overflow.length === 0 && brokenImages.length === 0 && axeViolations.length === 0;
+      if (!vpOk) passed = false;
+
+      checks.push({
+        viewport: vp.name,
+        ok: vpOk,
+        overflow,
+        broken_images: brokenImages,
+        axe_violations: axeViolations,
+        screenshot: screenshotPath,
+      });
+    }
+
+    await context.close();
+  } finally {
+    await browser.close();
+  }
+
+  let webkitMobileReport = null;
+  if (!opts.website && opts.webkitMobile !== "off") {
+    const webkitAvail = resolveWebKitAvailability();
+    if (webkitAvail.available) {
+      webkitMobileReport = await runMobileWebKitJourney({
+        targetUrl,
+        storageState,
+        outDir: opts.outDir,
+      });
+      if (!webkitMobileReport.ok) {
+        passed = false;
+      }
+    } else if (opts.webkitMobile === "require") {
+      throw new Error(
+        "WebKit mobile journey gate was required (--webkit-mobile), but Playwright WebKit is not installed. Run: npx --prefix apps/web playwright install webkit",
+      );
+    } else {
+      warnings.push(
+        "Skipped interactive WebKit mobile touch journey because Playwright WebKit is not installed.",
+      );
+    }
+  }
+
+  if (checks.length === 0 || consoleErrors.length > 0 || pageErrors.length > 0 || httpErrors.length > 0) {
+    passed = false;
+  }
+
+  const report = {
+    ok: passed,
+    target_url: targetUrl,
+    mode: opts.website ? "website" : "app",
+    persona: opts.website ? null : opts.asPersona,
+    room_id: opts.roomId,
+    checked_viewports: checks.length,
+    console_errors: consoleErrors,
+    page_errors: pageErrors,
+    http_errors: httpErrors,
+    warnings,
+    checks,
+    webkit_mobile: webkitMobileReport,
+    out_dir: opts.outDir,
+  };
+
+  writeFileSync(join(opts.outDir, "report.json"), JSON.stringify(report, null, 2) + "\n", {
+    mode: 0o600,
+  });
+
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+  } else {
+    process.stdout.write(
+      `\nUX Pre-Flight ${passed ? "PASSED" : "FAILED"} (${targetUrl})\n` +
+        `  Viewports checked: ${checks.length}\n` +
+        `  Console errors:    ${consoleErrors.length}\n` +
+        `  Page errors:       ${pageErrors.length}\n` +
+        `  HTTP >=400 errors: ${httpErrors.length}\n`,
+    );
+    for (const c of checks) {
+      process.stdout.write(
+        `  [${c.ok ? "PASS" : "FAIL"}] ${c.viewport} — overflow=${c.overflow.length} broken_imgs=${c.broken_images.length} axe=${c.axe_violations.length}` +
+          (c.screenshot ? ` screenshot=${c.screenshot}` : "") +
+          `\n`,
+      );
+    }
+    if (webkitMobileReport) {
+      process.stdout.write(
+        `  [${webkitMobileReport.ok ? "PASS" : "FAIL"}] webkit-mobile (${webkitMobileReport.viewport}) — steps=${webkitMobileReport.steps_run} console=${webkitMobileReport.console_errors.length} http=${webkitMobileReport.http_errors.length}\n`,
+      );
+      for (const step of webkitMobileReport.steps) {
+        if (!step.ok) {
+          process.stdout.write(`    [FAIL] ${step.name}: ${step.error}\n`);
+        }
+      }
+    }
+    if (warnings.length) {
+      for (const w of warnings) process.stdout.write(`  [WARN] ${w}\n`);
+    }
+    if (consoleErrors.length) process.stdout.write(`  Console: ${JSON.stringify(consoleErrors)}\n`);
+    if (pageErrors.length) process.stdout.write(`  PageErrors: ${JSON.stringify(pageErrors)}\n`);
+    if (httpErrors.length) process.stdout.write(`  HTTPErrors: ${JSON.stringify(httpErrors)}\n`);
+    process.stdout.write(`  Report: ${join(opts.outDir, "report.json")}\n`);
+  }
+
+  process.exit(passed ? 0 : 1);
+}
+
+main().catch((err) => {
+  process.stderr.write(`ux-verify error: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.exit(1);
+});

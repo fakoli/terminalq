@@ -116,6 +116,17 @@ class PublicResearch(unittest.TestCase):
         charts["AMD"]["chart"]["result"][0]["meta"]["currentTradingPeriod"]["regular"]["end"] += 10
         with self.assertRaises(RuntimeError):
             data.risk(issuers, charts, NOW)
+        # Yahoo Finance can leave the completed daily candle's close null while reporting
+        # the verified session close in meta.regularMarketPrice at regularMarketTime == regular.end.
+        charts_null = {s: prices(s) for s in data.ISSUERS}
+        for sym in data.ISSUERS:
+            entry = charts_null[sym]["chart"]["result"][0]
+            entry["indicators"]["quote"][0]["close"] = [None]
+            entry["meta"]["regularMarketPrice"] = 100
+        self.assertIn("Scenario loss $1,300.00 (1.30%)", data.risk(issuers, charts_null, NOW))
+        charts_null["AMD"]["chart"]["result"][0]["meta"].pop("regularMarketPrice")
+        with self.assertRaises(RuntimeError):
+            data.risk(issuers, charts_null, NOW)
 
     def test_verify_requires_matching_completed_live_run(self):
         verify = runpy.run_path(str(SCRIPT))["verify_results"]
