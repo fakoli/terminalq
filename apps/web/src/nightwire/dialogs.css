@@ -171,7 +171,7 @@
   min-height: 0;
 }
 .tq-rpg-character-card, .tq-rpg-tab-body { overflow-y: auto; padding: var(--dialog-gap); scroll-padding-block: 12px; }
-.tq-rpg-character-card { background: var(--nw-profile-bg); border-right: 1px solid var(--nw-hairline); padding-inline: 24px; }
+.tq-rpg-character-card { background: var(--nw-profile-bg); border-inline-end: 1px solid var(--nw-hairline); padding-inline: 24px; }
 .tq-rpg-portrait-frame { display: flex; align-items: center; gap: 16px; }
 .tq-rpg-char-name { display: block; font-size: 20px; letter-spacing: -0.02em; }
 .tq-rpg-char-role, .tq-rpg-version-pill, .tq-rpg-muted { color: var(--nw-dim); font-size: var(--nw-size-note); }
@@ -203,7 +203,7 @@
   font-size: var(--nw-size-label);
   color: var(--nw-copy);
 }
-.tq-rpg-stat-meter > span:last-child { text-align: right; font-weight: 700; }
+.tq-rpg-stat-meter > span:last-child { text-align: end; font-weight: 700; }
 .tq-rpg-stat-track { height: 4px; background: var(--nw-hairline); }
 .tq-rpg-stat-fill { height: 100%; background: var(--nw-dim); }
 .tq-rpg-status-chip { color: var(--nw-copy); font-size: var(--nw-size-note); display: flex; align-items: center; gap: 10px; min-height: 28px; }
@@ -277,7 +277,7 @@
   font-size: var(--nw-size-note);
 }
 .tq-rpg-sheet-modal summary:hover { text-decoration: underline; }
-.tq-plugin-domains { margin-left: auto; }
+.tq-plugin-domains { margin-inline-start: auto; }
 .tq-plugin-domains[open], .tq-catalog-delete[open] { flex-basis: 100%; overflow-wrap: anywhere; }
 .tq-catalog-delete :is(summary, .tq-button) { color: var(--nw-dissent-red); }
 .tq-catalog-delete .tq-button { border: 1px solid currentColor; margin-top: 8px; }
@@ -425,7 +425,7 @@
 [data-direction="up"] .tq-candle { fill: var(--nw-canvas); }
 .tq-price-line, .tq-price-point { color: var(--nw-accent); stroke-width: 2; fill: none; stroke-linejoin: round; }
 .tq-price-point { stroke-width: 7; stroke-linecap: round; }
-.tq-chart-scale { display: grid; grid-template-rows: 38% 38% 1fr auto; text-align: right; line-height: 1; }
+.tq-chart-scale { display: grid; grid-template-rows: 38% 38% 1fr auto; text-align: end; line-height: 1; }
 .tq-chart-dates { margin-block: 4px; }
 .tq-market-series input[type="range"] { width: 100%; height: 32px; margin: 0; accent-color: var(--nw-accent); }
 @media (max-width: 580px) {

@@ -148,14 +148,17 @@ function format(nodes: Token[], depth = 0): ReactNode {
         </span>
       );
       case "table": return (
-        <div key={i} className="tq-message-table" tabIndex={0} role="region" aria-label="Message table">
-          <table>
-            <thead><tr>{part.header.map((cell, column) =>
-              <th key={column} scope="col">{children(cell.tokens)}</th>)}</tr></thead>
-            <tbody>{part.rows.map((row, index) =>
-              <tr key={index}>{row.map((cell, column) =>
-                <td key={column}>{children(cell.tokens)}</td>)}</tr>)}</tbody>
-          </table>
+        <div key={i} className="tq-message-table-wrap">
+          <div className="tq-message-table" tabIndex={0} role="region" aria-label="Message table">
+            <table>
+              <thead><tr>{part.header.map((cell, column) =>
+                <th key={column} scope="col">{children(cell.tokens)}</th>)}</tr></thead>
+              <tbody>{part.rows.map((row, index) =>
+                <tr key={index}>{row.map((cell, column) =>
+                  <td key={column}>{children(cell.tokens)}</td>)}</tr>)}</tbody>
+            </table>
+          </div>
+          <span className="tq-message-table-cue" aria-hidden="true">Scroll table horizontally if columns extend past the edge</span>
         </div>
       );
       case "link": {

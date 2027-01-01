@@ -237,6 +237,16 @@ export function PanelRightIcon({ size = 14, className, style }: IconProps) {
   );
 }
 
+/** Left rooms/bots rail panel toggle icon. */
+export function PanelLeftIcon({ size = 14, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
+      <path d="M6 2.5V13.5" />
+    </svg>
+  );
+}
+
 /** Shield icon for privacy controls. */
 export function ShieldIcon({ size = 14, className, style }: IconProps) {
   return (

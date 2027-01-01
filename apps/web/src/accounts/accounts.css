@@ -35,7 +35,7 @@
   outline-offset: 2px;
 }
 .password-entry { position: relative; }
-.account-entry .password-entry input, .tq-modal .password-entry input[name] { padding-right: 68px; }
+.account-entry .password-entry input, .tq-modal .password-entry input[name] { padding-inline-end: 68px; }
 .password-entry button, .account-actions button, button.account-action, button.account-primary, .account-dialog nav button {
   color: var(--nw-accent);
   background: transparent;
@@ -46,7 +46,7 @@
   min-height: 38px;
   padding: 7px 8px;
 }
-.password-entry button { position: absolute; top: 50%; transform: translateY(-50%); right: 4px; }
+.password-entry button { position: absolute; top: 50%; transform: translateY(-50%); inset-inline-end: 4px; }
 .password-entry button:hover, .account-action:hover { background: var(--nw-hover-bg); }
 button.account-primary { background: var(--nw-accent); color: white; padding: 10px 18px; min-height: 42px; }
 button.account-primary:hover { background: var(--nw-accent-hover); }

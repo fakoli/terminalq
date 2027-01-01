@@ -662,8 +662,8 @@ describe("Night Wire keyboard navigation, focus preservation, reduced motion and
     // Focus indicators, forced colors, sticky scroll padding, 24px minimum target sizes, and 320px reflow
     expect(globalCss).toContain(":focus-visible");
     expect(globalCss).toContain("@media (forced-colors: active)");
-    expect(globalCss).toContain("scroll-padding-bottom: 140px;");
-    expect(globalCss).toContain("scroll-padding-bottom: 200px;");
+    expect(globalCss).toContain("scroll-padding-block-end: 140px;");
+    expect(globalCss).toContain("scroll-padding-block-end: 200px;");
     expect(globalCss).toContain("min-height: var(--nw-touch-min);");
     expect(globalCss).toContain("@media (max-width: 880px)");
     expect(globalCss).toContain("@media (max-width: 560px)");

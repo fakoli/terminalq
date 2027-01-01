@@ -121,7 +121,7 @@
   font-family: var(--nw-font-ui);
   font-size: var(--nw-size-data);
   line-height: 1.4;
-  max-width: min(420px, calc(100vw - 36px));
+  max-width: min(420px, calc(100% - 36px));
   overflow-wrap: anywhere;
 }
 
@@ -249,7 +249,7 @@
   width: 3px;
   height: 10px;
   border-radius: 1px;
-  margin-right: 6px;
+  margin-inline-end: 6px;
 }
 [data-mode="live"] .nightwire-badge { color: var(--nw-positive-green); font-weight: 700; }
 [data-mode="live"] .nightwire-badge::before { background: currentColor; }
@@ -291,14 +291,14 @@
   background: var(--nw-panel-bg);
   overflow-y: auto;
   padding: 0 20px 14px;
-  border-left: 1px solid var(--nw-hairline);
+  border-inline-start: 1px solid var(--nw-hairline);
 }
 .nightwire-wire-scroll {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   padding: 26px var(--nw-gutter) 12px;
-  scroll-padding-top: 12px;
+  scroll-padding-block-start: 12px;
 }
 .nightwire-wire-scroll > :not(.nightwire-sr-only),
 .nightwire-ask-zone > :not(.nightwire-mention-popover,.nightwire-ask-hint) {
