@@ -582,7 +582,7 @@ export async function inviteAndAccept({
     invitee_kind: inviteeKind,
     room_role: roomRole,
     history_mode: historyMode,
-    history_visible_from_seq: null,
+    history_visible_from_seq: historyMode === "explicit_range" ? 0 : null,
     expected_roster_revision: detail.json.policy.roster_revision,
     idempotency_key: `dev-inv-${crypto.randomUUID()}`,
     ...(inviteeKind === "bot" ? { confirm_bot_disclosure: true } : {}),

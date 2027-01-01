@@ -18,6 +18,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   openSync,
@@ -32,6 +33,8 @@ import {
   WEB_ROOT,
   WEBSITE_PUBLIC_DIR,
   apiRequest,
+  assertLoopbackOrigin,
+  assertPrivateFilePermissions,
   defaultStateDir,
   enrollAccounts,
   ensureMemberAccount,
@@ -41,6 +44,7 @@ import {
   loadActiveWorkbenchState,
   loginNativeSession,
   mintBootstrapCookie,
+  readCookieFromStorageState,
   resolveTqBin,
   startTq,
   writePrivateFile,
@@ -55,7 +59,9 @@ function parseArgs(argv) {
   }
   const opts = {
     command,
+    researchCase: null,
     mode: "synthetic",
+    modelId: "llm.primary",
     accounts: false,
     withWebsite: false,
     port: 5173,
@@ -65,14 +71,21 @@ function parseArgs(argv) {
     tailscalePort: 7314,
     tailscaleWebsitePort: 7315,
     allowedOrigin: null,
+    secContact: process.env.TERMINALQ_SEC_CONTACT || "",
+    preview: false,
+    inviteMocks: false,
     home: null,
     stateDir: defaultStateDir(),
     background: false,
     json: false,
   };
+  if (command === "research" && args[0] && !args[0].startsWith("-")) {
+    opts.researchCase = args.shift();
+  }
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === "--mode") opts.mode = args[++i];
+    else if (arg === "--model-id") opts.modelId = args[++i];
     else if (arg === "--accounts") opts.accounts = true;
     else if (arg === "--with-website") opts.withWebsite = true;
     else if (arg === "--port") opts.port = Number(args[++i]);
@@ -82,6 +95,9 @@ function parseArgs(argv) {
     else if (arg === "--tailscale-port") opts.tailscalePort = Number(args[++i]);
     else if (arg === "--tailscale-website-port") opts.tailscaleWebsitePort = Number(args[++i]);
     else if (arg === "--allowed-origin") opts.allowedOrigin = args[++i];
+    else if (arg === "--sec-contact") opts.secContact = args[++i];
+    else if (arg === "--preview") opts.preview = true;
+    else if (arg === "--invite-mocks") opts.inviteMocks = true;
     else if (arg === "--home") opts.home = resolve(args[++i]);
     else if (arg === "--state-dir") opts.stateDir = resolve(args[++i]);
     else if (arg === "--background") opts.background = true;
@@ -93,7 +109,7 @@ function parseArgs(argv) {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
-  if (!["start", "status", "stop"].includes(opts.command)) {
+  if (!["start", "status", "stop", "research"].includes(opts.command)) {
     throw new Error(`Unknown command: ${opts.command}`);
   }
   if (!["synthetic", "live"].includes(opts.mode)) {
@@ -107,11 +123,13 @@ function printUsage() {
 
 Usage:
   ./scripts/dev-workbench start [options]
+  ./scripts/dev-workbench research <brief|earnings|risk|all> [--sec-contact EMAIL] [--preview] [--invite-mocks]
   ./scripts/dev-workbench status [--state-dir PATH] [--json]
   ./scripts/dev-workbench stop [--state-dir PATH]
 
 Options:
   --mode synthetic|live   Backend mode (default: synthetic)
+  --model-id ALIAS        Live router model alias in live/config.toml (default: llm.primary)
   --accounts              Enroll native accounts + seed alex_mock (member) & sam_viewer (viewer)
   --with-website          Also serve website/public/ on 127.0.0.1:--website-port
   --port N                Vite HMR port (default: 5173)
@@ -394,6 +412,15 @@ async function runStart(opts) {
   }
 
   const tqBin = resolveTqBin();
+  if (opts.mode === "live") {
+    if (process.env.TERMINALQ_LIVE_OPT_IN !== "1") {
+      throw new Error("Live mode requires TERMINALQ_LIVE_OPT_IN=1 and an explicit local TERMINALQ_LIVE_ENDPOINT.");
+    }
+    assertLoopbackOrigin(process.env.TERMINALQ_LIVE_ENDPOINT || "", "TERMINALQ_LIVE_ENDPOINT");
+    if (process.env.TERMINALQ_LIVE_ROUTER_KEY_FILE) {
+      assertPrivateFilePermissions(process.env.TERMINALQ_LIVE_ROUTER_KEY_FILE);
+    }
+  }
   const ephemeralHome = !opts.home;
   const homeDir = opts.home || join(opts.stateDir, "home");
   if (ephemeralHome && existsSync(homeDir)) {
@@ -417,6 +444,24 @@ async function runStart(opts) {
     throw new Error(
       `Workspace ${homeDir} is already enrolled with --accounts. Pass a fresh --home or omit --home for an ephemeral dev workbench.`,
     );
+  } else if (opts.mode === "live") {
+    const setupRes = spawnSync(tqBin, ["setup", "--home", homeDir, "--mode", "live"], {
+      encoding: "utf8",
+    });
+    if (setupRes.status !== 0) {
+      throw new Error(`tq setup --mode live failed: ${(setupRes.stderr || "").trim()}`);
+    }
+  }
+
+  if (opts.mode === "live") {
+    const liveConfigPath = join(homeDir, "live/config.toml");
+    if (existsSync(liveConfigPath)) {
+      const { readFileSync } = await import("node:fs");
+      const currentCfg = readFileSync(liveConfigPath, "utf8");
+      if (!currentCfg.includes("model_id")) {
+        appendFileSync(liveConfigPath, `\n[live]\nmodel_id = "${opts.modelId}"\n`, "utf8");
+      }
+    }
   }
 
   let tailscaleDns = null;
@@ -698,11 +743,116 @@ async function runStart(opts) {
   }
 }
 
+async function runResearch(opts) {
+  const targetCase = opts.researchCase || "all";
+  if (!["brief", "earnings", "risk", "all"].includes(targetCase)) {
+    throw new Error(`research case must be brief, earnings, risk, or all; got: ${targetCase}`);
+  }
+  if (opts.preview) {
+    const preview = spawnSync("python3", ["-B", join(REPO_ROOT, "scripts/research"), targetCase], {
+      encoding: "utf8",
+    });
+    if (preview.status !== 0) {
+      throw new Error((preview.stderr || preview.stdout || "preview failed").trim());
+    }
+    process.stdout.write(preview.stdout);
+    return;
+  }
+
+  const state = loadActiveWorkbenchState(opts.stateDir);
+  if (!state || !isPidAlive(state.pids?.tq) || !isPidAlive(state.pids?.vite)) {
+    throw new Error("No active dev-workbench found. Start with: ./scripts/dev-workbench start --mode live --accounts --tailscale --background");
+  }
+  if (state.mode !== "live") {
+    throw new Error(
+      `Active dev-workbench is running in mode=${state.mode}. Restart in live mode first (TERMINALQ_LIVE_OPT_IN=1 TERMINALQ_LIVE_ENDPOINT=http://127.0.0.1:<port> ./scripts/dev-workbench start --mode live --accounts --tailscale --background).`,
+    );
+  }
+  if (!/^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]+$/.test(opts.secContact)) {
+    throw new Error("Pass --sec-contact EMAIL or set TERMINALQ_SEC_CONTACT to a public email address for SEC EDGAR requests.");
+  }
+
+  const ownerCookie = readCookieFromStorageState(state.storage_states.owner);
+  const origin = state.web_origin;
+  const health = await apiRequest({ origin, cookie: ownerCookie, path: "health" });
+  if (!health.ok || health.json?.mode !== "live" || health.json?.synthetic) {
+    throw new Error(`Live desk health check failed (${health.status}): ${health.text}`);
+  }
+
+  // Collect dated public evidence via scripts/research_data.py (same exact logic as scripts/research).
+  const collected = spawnSync(
+    "python3",
+    [
+      "-B",
+      "-c",
+      'import json, sys; sys.path.insert(0, sys.argv[1]); from research_data import collect; print(json.dumps(collect(sys.argv[2], sys.argv[3])))',
+      join(REPO_ROOT, "scripts"),
+      targetCase,
+      opts.secContact,
+    ],
+    { encoding: "utf8", timeout: 60_000 },
+  );
+  if (collected.status !== 0) {
+    throw new Error(`Public evidence collection failed: ${(collected.stderr || collected.stdout || "").trim()}`);
+  }
+  const scenarios = JSON.parse(collected.stdout);
+  const { runScenario } = await import(join(REPO_ROOT, "apps/web/e2e/research-room.mjs"));
+
+  async function api(path, data, method = data ? "POST" : "GET") {
+    const res = await apiRequest({ origin, cookie: ownerCookie, method, path, body: data });
+    if (!res.ok) {
+      throw new Error(`${method} ${path} returned HTTP ${res.status}: ${res.text}`);
+    }
+    return res.json;
+  }
+
+  // Disable external tools/internet for the participating analysts in this ephemeral dev workbench.
+  const analysts = new Set(scenarios.flatMap((s) => s.questions.map(([bot]) => bot)));
+  for (const bot of analysts) {
+    await api(
+      `bots/bot_${bot}/loadout`,
+      { internet_enabled: false, mcp_ids: [], tool_ids: [], plugin_ids: [], skill_ids: [] },
+      "PUT",
+    );
+  }
+
+  const reports = [];
+  for (const scenario of scenarios) {
+    const report = await runScenario(api, scenario);
+    if (opts.inviteMocks && state.accounts && state.principals?.alex_mock) {
+      const alexCookie = readCookieFromStorageState(state.storage_states.alex_mock);
+      await inviteAndAccept({
+        origin,
+        ownerCookie,
+        roomId: report.room,
+        inviteePrincipalId: state.principals.alex_mock,
+        inviteeKind: "human",
+        roomRole: "member",
+        historyMode: "explicit_range",
+        inviteeCookie: alexCookie,
+      }).catch(() => undefined);
+    }
+    reports.push(report);
+  }
+
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(reports, null, 2) + "\n");
+  } else {
+    for (const r of reports) {
+      const atlas = r.replies[r.replies.length - 1];
+      process.stdout.write(`\n✓ ${r.title} (${r.room})\n  Evidence: ${r.evidence}\n  Atlas:    ${atlas.reply}\n`);
+    }
+    process.stdout.write(`\nOpen ${state.tailscale_app_origin || state.web_origin} — rooms are live in the left rail!\n`);
+  }
+}
+
 const opts = parseArgs(process.argv);
 if (opts.command === "stop") {
   await stopWorkbench(opts.stateDir);
 } else if (opts.command === "status") {
   showStatus(opts.stateDir, opts.json);
+} else if (opts.command === "research") {
+  await runResearch(opts);
 } else {
   await runStart(opts);
 }
