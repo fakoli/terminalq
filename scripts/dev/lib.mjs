@@ -14,13 +14,15 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
+  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -59,8 +61,7 @@ export function writePrivateFile(filePath, content) {
   writeFileSync(tmpPath, content, { mode: 0o600, encoding: "utf8" });
   chmodSync(tmpPath, 0o600);
   // Atomic replace via rename
-  const fs = webRequire("node:fs");
-  fs.renameSync(tmpPath, filePath);
+  renameSync(tmpPath, filePath);
   return filePath;
 }
 
@@ -76,12 +77,26 @@ export function assertPrivateFilePermissions(filePath) {
   }
 }
 
+function resolveRealPathWithMissingTail(filePath) {
+  let current = resolve(filePath);
+  const tail = [];
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) break;
+    tail.unshift(current.slice(parent.length).replace(/^\/+/, ""));
+    current = parent;
+  }
+  const baseReal = existsSync(current) ? realpathSync(current) : current;
+  return tail.length > 0 ? join(baseReal, ...tail) : baseReal;
+}
+
 export function assertOutsideRepo(filePath) {
-  const abs = resolve(filePath);
-  const rel = resolve(REPO_ROOT);
-  if (abs === rel || abs.startsWith(rel + "/")) {
+  const targetReal = resolveRealPathWithMissingTail(filePath);
+  const repoReal = realpathSync(REPO_ROOT);
+  const rel = relative(repoReal, targetReal);
+  if (rel === "" || (!rel.startsWith("..") && !rel.startsWith("/"))) {
     throw new Error(
-      `Refusing to store or read credentials inside the git checkout (${abs}). Use an out-of-repo path like ~/.config/terminalq/test-bed-auth.json.`,
+      `Refusing to store or read credentials inside the git checkout (${targetReal}). Use an out-of-repo path like ~/.config/terminalq/test-bed-auth.json.`,
     );
   }
 }
@@ -333,10 +348,16 @@ export async function startTq({
 
   let exited = false;
   let exitCode = null;
+  let spawnError = null;
   const exitPromise = new Promise((resolveExit) => {
     child.once("exit", (code) => {
       exited = true;
       exitCode = code;
+      resolveExit();
+    });
+    child.once("error", (err) => {
+      spawnError = err;
+      exited = true;
       resolveExit();
     });
   });
@@ -368,6 +389,9 @@ export async function startTq({
   const deadline = Date.now() + 20_000;
   try {
     while (Date.now() < deadline) {
+      if (spawnError) {
+        throw new Error(`Failed to spawn tq (${tqBin}): ${spawnError.message}`);
+      }
       if (exited) {
         throw new Error(`tq exited prematurely (code=${exitCode}). stderr:\n${stderr}`);
       }
@@ -448,7 +472,9 @@ export async function loginNativeSession({ origin, username, password, newPasswo
     redirect: "manual",
   });
   if (!response.ok) {
-    throw new Error(`Native login failed for ${username} (HTTP ${response.status})`);
+    const err = new Error(`Native login failed for ${username} (HTTP ${response.status})`);
+    err.status = response.status;
+    throw err;
   }
   const body = await response.json();
   const cookie = extractTqSessionCookie(response);
@@ -500,12 +526,25 @@ export function writeStorageState({ filePath, origin, cookieValue }) {
   return writePrivateFile(filePath, JSON.stringify(state, null, 2) + "\n");
 }
 
-export function readCookieFromStorageState(filePath) {
+export function readCookieFromStorageState(filePath, expectedOrigin = null) {
   assertPrivateFilePermissions(filePath);
   const parsed = JSON.parse(readFileSync(filePath, "utf8"));
   const entry = (parsed.cookies || []).find((c) => c.name === "tq_session");
   if (!entry?.value) {
     throw new Error(`No tq_session cookie found in ${filePath}`);
+  }
+  if (expectedOrigin) {
+    const target = new URL(expectedOrigin);
+    if (entry.domain && entry.domain.toLowerCase() !== target.hostname.toLowerCase()) {
+      throw new Error(
+        `Refusing to send session cookie from ${filePath} (domain=${entry.domain}) to mismatched target host ${target.hostname}.`,
+      );
+    }
+    if (entry.secure && target.protocol !== "https:") {
+      throw new Error(
+        `Refusing to send Secure session cookie from ${filePath} over non-HTTPS origin ${expectedOrigin}.`,
+      );
+    }
   }
   return entry.value;
 }
@@ -571,14 +610,23 @@ export async function ensureMemberAccount({
     if (login.cookie) {
       return { principalId: existing.principal_id, cookie: login.cookie };
     }
-  } catch {
-    // Password differs or must_change is true: reset via owner PATCH and rotate.
+  } catch (err) {
+    // Only rotate password on explicit auth/rotation rejection — never on 5xx/network faults.
+    if (err?.status !== 401 && err?.status !== 403) {
+      throw err;
+    }
   }
 
   const freshList = await apiRequest({ origin, cookie: ownerCookie, path: "accounts" });
+  if (!freshList.ok) {
+    throw new Error(`Failed refreshing accounts list for ${username} (HTTP ${freshList.status})`);
+  }
   const fresh = (freshList.json?.accounts || []).find(
     (acct) => acct.principal_id === existing.principal_id,
   );
+  if (!fresh) {
+    throw new Error(`Member account ${username} (${existing.principal_id}) disappeared before password reset`);
+  }
   const resetTemp = generateStrongPassword();
   const patched = await apiRequest({
     origin,

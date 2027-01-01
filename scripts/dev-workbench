@@ -20,12 +20,11 @@ import crypto from "node:crypto";
 import {
   appendFileSync,
   existsSync,
-  mkdirSync,
   openSync,
+  readFileSync,
   rmSync,
   unlinkSync,
 } from "node:fs";
-import http from "node:http";
 import { join, resolve } from "node:path";
 
 import {
@@ -34,6 +33,7 @@ import {
   WEBSITE_PUBLIC_DIR,
   apiRequest,
   assertLoopbackOrigin,
+  assertOutsideRepo,
   assertPrivateFilePermissions,
   defaultStateDir,
   enrollAccounts,
@@ -161,7 +161,7 @@ async function waitForHttp(url, timeoutMs = 20_000) {
   while (Date.now() < deadline) {
     try {
       const res = await fetch(url, { redirect: "manual" });
-      if (res.status >= 200 && res.status < 500) {
+      if (res.status >= 200 && res.status < 300) {
         return;
       }
     } catch {
@@ -170,6 +170,18 @@ async function waitForHttp(url, timeoutMs = 20_000) {
     await new Promise((r) => setTimeout(r, 100));
   }
   throw new Error(`Timed out waiting for HTTP readiness at ${url}`);
+}
+
+function isExpectedWorkbenchPid(pid) {
+  if (!isPidAlive(pid)) return false;
+  try {
+    const cmdlinePath = `/proc/${pid}/cmdline`;
+    if (!existsSync(cmdlinePath)) return true;
+    const cmdline = readFileSync(cmdlinePath, "utf8");
+    return /tq|vite|node|python3|dev-workbench/.test(cmdline);
+  } catch {
+    return false;
+  }
 }
 
 function resolveTailscaleDnsName() {
@@ -297,7 +309,7 @@ async function stopWorkbench(stateDir) {
   const pids = [state.pids?.workbench, state.pids?.vite, state.pids?.tq, state.pids?.website]
     .filter((pid) => Number.isInteger(pid) && pid !== process.pid);
   for (const pid of pids) {
-    if (isPidAlive(pid)) {
+    if (isExpectedWorkbenchPid(pid)) {
       try {
         process.kill(pid, "SIGTERM");
       } catch {
@@ -307,7 +319,7 @@ async function stopWorkbench(stateDir) {
   }
   await new Promise((r) => setTimeout(r, 400));
   for (const pid of pids) {
-    if (isPidAlive(pid)) {
+    if (isExpectedWorkbenchPid(pid)) {
       try {
         process.kill(pid, "SIGKILL");
       } catch {
@@ -376,11 +388,21 @@ function showStatus(stateDir, asJson) {
 }
 
 async function runStart(opts) {
+  assertOutsideRepo(opts.stateDir);
+  if (opts.home) {
+    assertOutsideRepo(opts.home);
+  }
   ensurePrivateDir(opts.stateDir);
   const existing = loadActiveWorkbenchState(opts.stateDir);
-  if (existing && isPidAlive(existing.pids?.tq) && isPidAlive(existing.pids?.vite)) {
+  const anyAlive =
+    existing &&
+    (isPidAlive(existing.pids?.workbench) ||
+      isPidAlive(existing.pids?.tq) ||
+      isPidAlive(existing.pids?.vite) ||
+      isPidAlive(existing.pids?.website));
+  if (anyAlive) {
     throw new Error(
-      `dev-workbench is already running at ${existing.web_origin}. Run ./scripts/dev-workbench stop first.`,
+      `dev-workbench still has active process(es) for ${existing.web_origin}. Run ./scripts/dev-workbench stop first.`,
     );
   }
 
@@ -456,9 +478,28 @@ async function runStart(opts) {
   if (opts.mode === "live") {
     const liveConfigPath = join(homeDir, "live/config.toml");
     if (existsSync(liveConfigPath)) {
-      const { readFileSync } = await import("node:fs");
       const currentCfg = readFileSync(liveConfigPath, "utf8");
-      if (!currentCfg.includes("model_id")) {
+      const lines = currentCfg.split(/\r?\n/);
+      let inLive = false;
+      let liveHeaderIdx = -1;
+      let modelIdx = -1;
+      for (let idx = 0; idx < lines.length; idx += 1) {
+        const trimmed = lines[idx].trim();
+        if (/^\[[^\]]+\]$/.test(trimmed)) {
+          inLive = trimmed === "[live]";
+          if (inLive) liveHeaderIdx = idx;
+        } else if (inLive && /^model_id\s*=/.test(trimmed)) {
+          modelIdx = idx;
+          break;
+        }
+      }
+      if (modelIdx >= 0) {
+        lines[modelIdx] = `model_id = "${opts.modelId}"`;
+        writePrivateFile(liveConfigPath, lines.join("\n"));
+      } else if (liveHeaderIdx >= 0) {
+        lines.splice(liveHeaderIdx + 1, 0, `model_id = "${opts.modelId}"`);
+        writePrivateFile(liveConfigPath, lines.join("\n"));
+      } else {
         appendFileSync(liveConfigPath, `\n[live]\nmodel_id = "${opts.modelId}"\n`, "utf8");
       }
     }

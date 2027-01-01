@@ -58,7 +58,13 @@ function parseArgs(argv) {
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === "--config" || arg === "--path") opts.configPath = resolve(args[++i]);
-    else if (arg === "--agents") opts.agents = Math.max(1, Math.min(8, Number(args[++i])));
+    else if (arg === "--agents") {
+      const n = Number(args[++i]);
+      if (!Number.isInteger(n) || n < 1 || n > 8) {
+        throw new Error(`--agents must be an integer between 1 and 8`);
+      }
+      opts.agents = n;
+    }
     else if (arg === "--out" || arg === "--out-dir") opts.outDir = resolve(args[++i]);
     else if (arg === "--json") opts.json = true;
     else if (arg === "-h" || arg === "--help") {
@@ -414,6 +420,7 @@ async function main() {
   const cfg = loadBrokerConfig(opts.configPath);
 
   if (opts.command === "broker") {
+    assertOutsideRepo(opts.outDir);
     const sessions = await mintBrokerSessions({
       origin: cfg.origin,
       owner: cfg.owner,

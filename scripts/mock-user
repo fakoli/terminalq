@@ -78,9 +78,19 @@ function parseArgs(argv) {
           .map((s) => s.trim().toLowerCase().replace(/^@/, ""))
           .filter(Boolean),
       );
-    } else if (arg === "--count") opts.count = Number(args[++i]);
-    else if (arg === "--cycles") opts.cycles = Number(args[++i]);
-    else if (arg === "--interval-ms") opts.intervalMs = Number(args[++i]);
+    } else if (arg === "--count") {
+      const n = Number(args[++i]);
+      if (!Number.isInteger(n) || n < 1) throw new Error(`--count must be an integer >= 1`);
+      opts.count = n;
+    } else if (arg === "--cycles") {
+      const n = Number(args[++i]);
+      if (!Number.isInteger(n) || n < 1) throw new Error(`--cycles must be an integer >= 1`);
+      opts.cycles = n;
+    } else if (arg === "--interval-ms") {
+      const n = Number(args[++i]);
+      if (!Number.isInteger(n) || n < 0) throw new Error(`--interval-ms must be an integer >= 0`);
+      opts.intervalMs = n;
+    }
     else if (arg === "--state-dir") opts.stateDir = resolve(args[++i]);
     else if (arg === "--json") opts.json = true;
     else if (arg === "-h" || arg === "--help") {
@@ -122,16 +132,20 @@ function sleep(ms) {
 function resolveConnection(opts) {
   const wb = loadActiveWorkbenchState(opts.stateDir);
   const origin = assertTargetOrigin(opts.url || wb?.web_origin || "", "target origin");
-  const storagePath = opts.storageState || wb?.storage_states?.[opts.asPersona];
+  const matchesWorkbench = Boolean(wb?.web_origin && origin === wb.web_origin);
+  const storagePath =
+    opts.storageState || (matchesWorkbench ? wb?.storage_states?.[opts.asPersona] : null);
   if (!storagePath) {
     throw new Error(
-      `No storageState available for persona "${opts.asPersona}". Start ./scripts/dev-workbench --accounts or pass --storage-state.`,
+      opts.url && wb?.web_origin && origin !== wb.web_origin
+        ? `Explicit --url ${origin} differs from local workbench ${wb.web_origin}; pass an explicit --storage-state for that origin.`
+        : `No storageState available for persona "${opts.asPersona}". Start ./scripts/dev-workbench --accounts or pass --storage-state.`,
     );
   }
-  const cookie = readCookieFromStorageState(storagePath);
-  const ownerStorage = wb?.storage_states?.owner || null;
-  const ownerCookie = ownerStorage ? readCookieFromStorageState(ownerStorage) : null;
-  const roomId = opts.roomId || wb?.default_room_id;
+  const cookie = readCookieFromStorageState(storagePath, origin);
+  const ownerStorage = matchesWorkbench ? wb?.storage_states?.owner || null : null;
+  const ownerCookie = ownerStorage ? readCookieFromStorageState(ownerStorage, origin) : null;
+  const roomId = opts.roomId || (matchesWorkbench ? wb?.default_room_id : null);
   if (!roomId && opts.command !== "watch-peer") {
     throw new Error("No --room specified and no default_room_id in dev-workbench state.");
   }
@@ -262,8 +276,9 @@ async function runScenario(opts, conn) {
   }
 
   if (opts.scenario === "inbox-noise") {
-    if (!conn.ownerCookie || !conn.wb?.principals?.alex_mock) {
-      throw new Error("inbox-noise requires a dev-workbench started with --accounts.");
+    const inviteePrincipalId = conn.wb?.principals?.[opts.asPersona];
+    if (!conn.ownerCookie || !inviteePrincipalId || opts.asPersona === "owner") {
+      throw new Error("inbox-noise requires a dev-workbench started with --accounts and a non-owner --as persona.");
     }
     const created = await apiRequest({
       origin: conn.origin,
@@ -288,7 +303,7 @@ async function runScenario(opts, conn) {
       origin: conn.origin,
       ownerCookie: conn.ownerCookie,
       roomId: bgRoomId,
-      inviteePrincipalId: conn.wb.principals.alex_mock,
+      inviteePrincipalId,
       inviteeKind: "human",
       roomRole: "member",
       inviteeCookie: conn.cookie,

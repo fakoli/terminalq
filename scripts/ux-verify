@@ -16,7 +16,7 @@
  *   - Saves desktop/tablet/mobile PNG screenshots for agent multimodal inspection
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join, resolve } from "node:path";
 

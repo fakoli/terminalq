@@ -197,6 +197,12 @@ export async function runMobileWebKitJourney({
         throw new Error("No room buttons visible inside Rooms drawer");
       }
 
+      const rosterEntries = roomsDrawer.locator(".tq-member");
+      const rosterCount = await rosterEntries.count();
+      if (rosterCount === 0) {
+        throw new Error("No roster/participant rows visible inside Rooms drawer");
+      }
+
       const activeBtn = roomsDrawer.locator('button[data-room-id][aria-current="page"]').first();
       const initialRoomId = (await activeBtn.count())
         ? await activeBtn.getAttribute("data-room-id")
@@ -209,25 +215,32 @@ export async function runMobileWebKitJourney({
           const candidateId = await candidate.getAttribute("data-room-id");
           if (candidateId && candidateId !== initialRoomId) {
             await candidate.tap();
-            await roomsDrawer.waitFor({ state: "hidden", timeout: 5_000 }).catch(() => undefined);
+            await roomsDrawer.waitFor({ state: "hidden", timeout: 5_000 });
+            // Reopen drawer and confirm the selected room actually became active.
+            const switcher = page.locator('[data-testid="mobile-room-switcher"]');
+            await switcher.tap();
+            await roomsDrawer.waitFor({ state: "visible", timeout: 5_000 });
+            const confirmedActive = roomsDrawer.locator(
+              `button[data-room-id="${candidateId}"][aria-current="page"]`,
+            );
+            if ((await confirmedActive.count()) === 0) {
+              throw new Error(`Room switch tap did not activate room ${candidateId}`);
+            }
             switchedTo = candidateId;
             break;
           }
         }
+      }
+
+      // Restore original room if we switched, otherwise close drawer.
+      if (switchedTo && initialRoomId) {
+        await roomsDrawer.locator(`button[data-room-id="${initialRoomId}"]`).first().tap();
+        await roomsDrawer.waitFor({ state: "hidden", timeout: 5_000 });
       } else {
         await roomsDrawer.getByRole("button", { name: "Close drawer" }).tap();
         await roomsDrawer.waitFor({ state: "hidden", timeout: 5_000 });
       }
-
-      // Restore original room via 1-tap header room switcher if we switched
-      if (switchedTo && initialRoomId) {
-        const switcher = page.locator('[data-testid="mobile-room-switcher"]');
-        await switcher.tap();
-        await roomsDrawer.waitFor({ state: "visible", timeout: 5_000 });
-        await roomsDrawer.locator(`button[data-room-id="${initialRoomId}"]`).first().tap();
-        await roomsDrawer.waitFor({ state: "hidden", timeout: 5_000 }).catch(() => undefined);
-      }
-      return { roomCount: count, initialRoomId, switchedTo };
+      return { roomCount: count, rosterCount, initialRoomId, switchedTo };
     });
 
     // 4. 1-tap header room title switcher -> Rooms drawer -> Close

@@ -47,7 +47,13 @@ function parseArgs(argv) {
   };
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
-    if (arg === "--workers") opts.workers = Math.max(1, Number(args[++i]));
+    if (arg === "--workers") {
+      const n = Number(args[++i]);
+      if (!Number.isInteger(n) || n < 1) {
+        throw new Error(`--workers must be an integer >= 1`);
+      }
+      opts.workers = n;
+    }
     else if (arg === "--scenarios") {
       const raw = args[++i];
       opts.scenarios = raw === "all" ? ALL_SCENARIOS : raw.split(",").map((s) => s.trim()).filter(Boolean);
