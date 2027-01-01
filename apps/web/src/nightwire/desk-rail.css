@@ -32,7 +32,7 @@
   background: transparent;
   border: 0;
   color: var(--nw-dim);
-  text-align: left;
+  text-align: start;
   padding: 0;
   min-height: var(--nw-touch-min);
   gap: 7px;
@@ -58,7 +58,7 @@
   width: 36px;
   border-radius: var(--nw-radius);
 }
-.nightwire-rail-new-btn { margin-right: -4px; }
+.nightwire-rail-new-btn { margin-inline-end: -4px; }
 :is(.nightwire-rail-tab,.nightwire-side-tab):hover { color: var(--nw-accent); }
 :is(.nightwire-rail-tab,.nightwire-side-tab):focus-visible { outline: 2px solid var(--nw-accent); outline-offset: 2px; }
 .nightwire-rail-new-btn:hover, .nightwire-agent-spec-btn:hover,
@@ -76,9 +76,9 @@
   padding: 10px 8px;
   color: var(--nw-ink);
 }
-.nightwire-roster-row .nightwire-agent { padding-right: 0; }
+.nightwire-roster-row .nightwire-agent { padding-inline-end: 0; }
 .nightwire-agent { align-items: flex-start; }
-.nightwire-agent-who { display: grid; min-width: 0; text-align: left; }
+.nightwire-agent-who { display: grid; min-width: 0; text-align: start; }
 .nightwire-agent-name { font-weight: 700; gap: 8px; line-height: 1.4; }
 .nightwire-agent-role,
 .nightwire-agent-act-text { font-size: var(--nw-size-label); line-height: 1.55; }
@@ -86,7 +86,7 @@
 .nightwire-agent-act-text { color: var(--nw-copy); overflow-wrap: anywhere; white-space: normal; }
 [data-activity-status="dissent"] .nightwire-agent-act-text { color: var(--nw-dissent-red); }
 .nightwire-agent-all { align-items: center; margin-bottom: 10px; }
-.nightwire-agent-all svg:last-child { margin-left: auto; }
+.nightwire-agent-all svg:last-child { margin-inline-start: auto; }
 
 :is(.nightwire-agent,.nightwire-room-card):hover { background: var(--nw-agent-hover-bg); }
 :is(.nightwire-agent,.nightwire-room-card,.nightwire-roster-row).is-selected {
@@ -128,7 +128,7 @@
   list-style: none;
 }
 .nightwire-desk-footer summary::-webkit-details-marker { display: none; }
-.nightwire-desk-footer summary svg:last-child { margin-left: auto; }
+.nightwire-desk-footer summary svg:last-child { margin-inline-start: auto; }
 .nightwire-desk-footer[open] summary svg:last-child { rotate: 90deg; }
 .nightwire-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-block: 8px; }
 .nightwire-legend-item { display: inline-flex; align-items: center; gap: 5px; }

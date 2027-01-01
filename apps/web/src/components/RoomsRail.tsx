@@ -10,6 +10,7 @@ import {
   MessageIcon,
   GlobeIcon,
   HeartbeatIcon,
+  PanelLeftIcon,
   PlusIcon,
   SettingsGearIcon,
   UserPlusIcon,
@@ -109,6 +110,8 @@ export interface RoomsRailProps {
   readonly onOpenAddBot?: () => void;
   readonly onOpenPromoteRoom?: (roomId: string) => void;
   readonly onOpenInvite?: () => void;
+  readonly onCollapse?: () => void;
+  readonly collapseLabel?: string;
   readonly announcement?: string | null;
   readonly loading?: boolean;
 }
@@ -290,6 +293,8 @@ export function RoomsRailView({
   onOpenAddBot,
   onOpenPromoteRoom,
   onOpenInvite,
+  onCollapse,
+  collapseLabel = "Collapse rooms and bots",
   announcement = null,
   loading = false,
   onRoomsListElement,
@@ -643,19 +648,34 @@ export function RoomsRailView({
               {rooms.length}
             </span>
           </div>
-          {!dualModeTabs && onOpenCreateRoom ? (
-            <button
-              type="button"
-              className="tq-icon-btn"
-              onClick={onOpenCreateRoom}
-              data-testid="open-create-room-button"
-              aria-label="New room"
-              title="New room"
-              data-tooltip="New room"
-            >
-              <PlusIcon size={14} />
-            </button>
-          ) : null}
+          <div className="tq-room-tree-actions">
+            {!dualModeTabs && onOpenCreateRoom ? (
+              <button
+                type="button"
+                className="tq-icon-btn"
+                onClick={onOpenCreateRoom}
+                data-testid="open-create-room-button"
+                aria-label="New room"
+                title="New room"
+                data-tooltip="New room"
+              >
+                <PlusIcon size={14} />
+              </button>
+            ) : null}
+            {!dualModeTabs && onCollapse ? (
+              <button
+                type="button"
+                className="tq-icon-btn"
+                data-testid="collapse-rooms-rail-button"
+                aria-label={collapseLabel}
+                title={collapseLabel}
+                data-tooltip={collapseLabel}
+                onClick={onCollapse}
+              >
+                <PanelLeftIcon size={16} />
+              </button>
+            ) : null}
+          </div>
         </div>
 
         {rooms.length === 0 ? (
@@ -854,6 +874,19 @@ export function RoomsRailView({
                 onClick={onOpenCreateRoom}
               >
                 <PlusIcon size={18} />
+              </button>
+            ) : null}
+            {onCollapse ? (
+              <button
+                type="button"
+                className="nightwire-rail-new-btn"
+                data-testid="collapse-rooms-rail-button"
+                aria-label={collapseLabel}
+                title={collapseLabel}
+                data-tooltip={collapseLabel}
+                onClick={onCollapse}
+              >
+                <PanelLeftIcon size={16} />
               </button>
             ) : null}
           </div>

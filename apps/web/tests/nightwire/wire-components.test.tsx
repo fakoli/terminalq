@@ -96,7 +96,7 @@ describe("Night Wire Center Wire CSS invariants (R011 / R014 / D009)", () => {
       expect(Number(blurMatch[1])).toBeLessThanOrEqual(3);
     }
 
-    expect(wireCss).toContain("padding-left: var(--nw-dispatch-inset);");
+    expect(wireCss).toContain("padding-inline-start: var(--nw-dispatch-inset);");
     expect(wireCss).toContain("background: var(--nw-dissent-tint);");
     expect(wireCss).toContain(".nightwire-dispatch-head");
     expect(wireCss).toContain(".nightwire-thread-bar");

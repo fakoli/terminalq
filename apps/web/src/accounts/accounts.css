@@ -35,7 +35,7 @@
   outline-offset: 2px;
 }
 .password-entry { position: relative; }
-.account-entry .password-entry input, .tq-modal .password-entry input[name] { padding-right: 68px; }
+.account-entry .password-entry input, .tq-modal .password-entry input[name] { padding-inline-end: 68px; }
 .password-entry button, .account-actions button, button.account-action, button.account-primary, .account-dialog nav button {
   color: var(--nw-accent);
   background: transparent;

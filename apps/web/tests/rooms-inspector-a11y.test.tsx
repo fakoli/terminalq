@@ -2528,4 +2528,62 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
     ).toBeGreaterThan(0);
     expect(sendBtn?.textContent?.trim()).toBe("");
   });
+
+  it("collapses and reopens the Rooms & Bots rail on desktop while omitting desktop collapse controls on mobile", () => {
+    const view = render(
+      <RoomsWorkspaceLayout
+        rooms={ROOMS_FIXTURE}
+        activeRoomId="room_night_wire"
+        activeRoomTitle="Night Wire"
+        activeRoomProfile="night_wire"
+        members={MEMBERS_FIXTURE}
+        contributions={CONTRIBUTIONS_FIXTURE}
+        evidence={EVIDENCE_FIXTURE}
+        composerPolicy={COMPOSER_POLICY_FIXTURE}
+        draftValue=""
+        onDraftChange={vi.fn()}
+        onSelectRoom={vi.fn()}
+        viewportMode="desktop"
+      />,
+    );
+
+    const shell = screen.getByTestId("rooms-workspace-layout");
+    expect(shell.getAttribute("data-rail-collapsed")).toBe("false");
+    expect(screen.getByRole("link", { name: "Skip to rooms rail" })).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("collapse-rooms-rail-button"));
+
+    expect(shell.getAttribute("data-rail-collapsed")).toBe("true");
+    expect(screen.queryByRole("link", { name: "Skip to rooms rail" })).toBeNull();
+    const peekTab = screen.getByTestId("rooms-rail-peek-tab");
+    expect(peekTab.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByRole("button", { name: "Show rooms" })).toBe(peekTab);
+
+    fireEvent.click(peekTab);
+
+    expect(shell.getAttribute("data-rail-collapsed")).toBe("false");
+    expect(screen.getByRole("link", { name: "Skip to rooms rail" })).toBeTruthy();
+    expect(screen.getByTestId("collapse-rooms-rail-button")).toBeTruthy();
+
+    view.rerender(
+      <RoomsWorkspaceLayout
+        rooms={ROOMS_FIXTURE}
+        activeRoomId="room_night_wire"
+        activeRoomTitle="Night Wire"
+        activeRoomProfile="night_wire"
+        members={MEMBERS_FIXTURE}
+        contributions={CONTRIBUTIONS_FIXTURE}
+        evidence={EVIDENCE_FIXTURE}
+        composerPolicy={COMPOSER_POLICY_FIXTURE}
+        draftValue=""
+        onDraftChange={vi.fn()}
+        onSelectRoom={vi.fn()}
+        viewportMode="mobile"
+      />,
+    );
+
+    expect(shell.getAttribute("data-rail-collapsed")).toBe("false");
+    expect(screen.queryByTestId("collapse-rooms-rail-button")).toBeNull();
+    expect(screen.queryByTestId("rooms-rail-peek-tab")).toBeNull();
+  });
 });

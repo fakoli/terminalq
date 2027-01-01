@@ -41,7 +41,7 @@
 
 .nightwire-side-problem-title {
   color: var(--nw-dissent-red);
-  margin-right: 6px;
+  margin-inline-end: 6px;
 }
 
 .nightwire-side-problem-detail {
@@ -50,7 +50,7 @@
 
 .nightwire-side-problem-fields {
   margin: 5px 0 0;
-  padding-left: 16px;
+  padding-inline-start: 16px;
   font-size: var(--nw-size-label);
   color: var(--nw-dissent-ink);
 }
@@ -157,7 +157,7 @@
   margin: 4px 0 0;
   font-size: var(--nw-size-label);
 }
-.nightwire-book-table { width: 100%; border-collapse: collapse; text-align: left; }
+.nightwire-book-table { width: 100%; border-collapse: collapse; text-align: start; }
 .nightwire-book-table th {
   color: var(--nw-dim);
   font-size: var(--nw-size-label);
@@ -170,7 +170,7 @@
 }
 .nightwire-book-row:hover, .nightwire-book-row:focus-within { background: var(--nw-hover-bg); }
 .nightwire-book-row td { padding: 0; }
-.nightwire-book-num { text-align: right; }
+.nightwire-book-num { text-align: end; }
 .nightwire-book-up { color: var(--nw-positive-green); }
 .nightwire-book-down { color: var(--nw-dissent-red); }
 .nightwire-book-row-btn {
@@ -191,7 +191,7 @@
 .nightwire-book-flag { text-wrap: balance; font-weight: 700; font-size: var(--nw-size-label); margin-block: 6px 4px; }
 .nightwire-book-flag.is-warn { color: var(--nw-dissent-red); }
 .nightwire-book-flag.is-ok { color: var(--nw-positive-green); }
-.nightwire-book-warnings { margin: 8px 0; padding-left: 16px; color: var(--nw-dissent-red); }
+.nightwire-book-warnings { margin: 8px 0; padding-inline-start: 16px; color: var(--nw-dissent-red); }
 .nightwire-ledger-list { margin: 0; list-style: none; padding: 0; }
 .nightwire-ledger-row {
   display: grid;

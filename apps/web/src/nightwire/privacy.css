@@ -92,8 +92,8 @@
   margin: 24px 0 10px;
   gap: 20px 12px;
 }
-.tq-room-privacy dd { margin: 0; font-weight: 700; text-align: right; }
-.tq-privacy-providers { text-align: right; }
+.tq-room-privacy dd { margin: 0; font-weight: 700; text-align: end; }
+.tq-privacy-providers { text-align: end; }
 .tq-privacy-memory, .tq-room-privacy section + section {
   margin-top: 24px;
   padding-top: 20px;

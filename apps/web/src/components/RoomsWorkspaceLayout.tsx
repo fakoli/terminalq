@@ -24,6 +24,7 @@ import {
   LockIcon,
   TerminalMark,
   MenuIcon,
+  PanelLeftIcon,
   PanelRightIcon,
   RebriefIcon,
   SearchPinIcon,
@@ -217,6 +218,7 @@ export interface RoomsWorkspaceLayoutProps {
 export interface RoomsWorkspaceLayoutViewProps extends RoomsWorkspaceLayoutProps {
   readonly baseId: string;
   readonly detectedViewport: WorkspaceViewportMode;
+  readonly railCollapsed: boolean;
   readonly inspectorCollapsed: boolean;
   readonly openMobileDrawer: "rooms" | "inspector" | null;
   readonly mobileMenuOpen: boolean;
@@ -241,6 +243,7 @@ export interface RoomsWorkspaceLayoutViewProps extends RoomsWorkspaceLayoutProps
   readonly readStateError: string | null;
   readonly chartRequest: MarketChartExternalRequest | null;
   readonly onSelectTickerSymbol: (symbol: string) => void;
+  readonly onShellElement: (element: HTMLElement | null) => void;
   readonly onMainElement: (element: HTMLElement | null) => void;
   readonly onWireScrollElement: (element: HTMLElement | null) => void;
   readonly onRoomsTriggerElement: (element: HTMLButtonElement | null) => void;
@@ -249,6 +252,8 @@ export interface RoomsWorkspaceLayoutViewProps extends RoomsWorkspaceLayoutProps
   readonly onDrawerContainerElement: (element: HTMLElement | null) => void;
   readonly onDrawerCloseElement: (element: HTMLButtonElement | null) => void;
   readonly onSkipToMain: () => void;
+  readonly onToggleRail: () => void;
+  readonly onCollapseRail: () => void;
   readonly onToggleInspector: () => void;
   readonly onCollapseInspector: () => void;
   readonly onToggleMobileMenu: () => void;
@@ -771,6 +776,7 @@ export function RoomsWorkspaceLayoutView({
   onCancelRun,
   onRefreshRuntimeState,
   detectedViewport,
+  railCollapsed,
   inspectorCollapsed,
   openMobileDrawer,
   mobileMenuOpen,
@@ -792,6 +798,7 @@ export function RoomsWorkspaceLayoutView({
   readStateError,
   chartRequest,
   onSelectTickerSymbol,
+  onShellElement,
   onMainElement,
   onWireScrollElement,
   onRoomsTriggerElement,
@@ -800,6 +807,8 @@ export function RoomsWorkspaceLayoutView({
   onDrawerContainerElement,
   onDrawerCloseElement,
   onSkipToMain,
+  onToggleRail,
+  onCollapseRail,
   onToggleInspector,
   onCollapseInspector,
   onToggleMobileMenu,
@@ -1034,23 +1043,46 @@ export function RoomsWorkspaceLayoutView({
       onOpenAddBot={openFromRail(onOpenAddBot)}
       onOpenPromoteRoom={openFromRail(onOpenPromoteRoom)}
       onOpenInvite={openFromRail(onOpenInvite)}
+      onCollapse={effectiveViewport === "mobile" ? undefined : onCollapseRail}
+      collapseLabel="Collapse rooms and bots"
     />
   );
 
+  const showDesktopRail = effectiveViewport !== "mobile" && !railCollapsed;
+  const showRailPeek = effectiveViewport !== "mobile" && railCollapsed;
   const showDesktopInspector = effectiveViewport !== "mobile" && !inspectorCollapsed;
+  const showInspectorPeek = !sharedRole && effectiveViewport !== "mobile" && inspectorCollapsed;
+  const peekBotCount = members.filter(
+    (member) => member.kind === "bot" && member.status !== "removed",
+  ).length;
+  const railPeekSummaryParts: string[] = [];
+  if (rooms.length > 0) railPeekSummaryParts.push(`${rooms.length} ${rooms.length === 1 ? "room" : "rooms"}`);
+  if (peekBotCount > 0) railPeekSummaryParts.push(`${peekBotCount} ${peekBotCount === 1 ? "bot" : "bots"}`);
+  const railPeekSummary = railPeekSummaryParts.join(", ");
+  const peekSummaryParts: string[] = [];
+  if (peekBotCount > 0) peekSummaryParts.push(`${peekBotCount} ${peekBotCount === 1 ? "bot" : "bots"}`);
+  if (evidence.length > 0) peekSummaryParts.push(`${evidence.length} ${evidence.length === 1 ? "source" : "sources"}`);
+  const peekSummary = peekSummaryParts.join(", ");
+  const desktopGridBase = showInspectorPeek
+    ? "tq-rooms-grid tq-rooms-grid--inspector-collapsed tq-rooms-grid--inspector-peek"
+    : inspectorCollapsed
+      ? "tq-rooms-grid tq-rooms-grid--inspector-collapsed"
+      : "tq-rooms-grid";
   const gridClassName =
     effectiveViewport === "mobile"
       ? "tq-rooms-grid tq-rooms-grid--mobile"
-      : inspectorCollapsed
-        ? "tq-rooms-grid tq-rooms-grid--inspector-collapsed"
-        : "tq-rooms-grid";
+      : showRailPeek
+        ? `${desktopGridBase} tq-rooms-grid--rail-collapsed`
+        : desktopGridBase;
 
   return (
     <div
+      ref={onShellElement}
       className="tq-rooms-shell"
       data-testid="rooms-workspace-layout"
       data-viewport-mode={effectiveViewport}
       data-room-profile={activeRoomProfile}
+      data-rail-collapsed={showRailPeek ? "true" : "false"}
       data-inspector-collapsed={effectiveViewport !== "mobile" && inspectorCollapsed ? "true" : "false"}
     >
       <div
@@ -1060,7 +1092,7 @@ export function RoomsWorkspaceLayoutView({
         <a className="tq-skip-link" href={`#${mainLandmarkId}`} onClick={onSkipToMain}>
           Skip to conversation
         </a>
-        {effectiveViewport !== "mobile" ? (
+        {showDesktopRail ? (
           <a className="tq-skip-link" href={`#${railLandmarkId}`}>
             Skip to rooms rail
           </a>
@@ -1245,20 +1277,6 @@ export function RoomsWorkspaceLayoutView({
           ) : null}
 
           <AccountButton roomId={activeRoomId} />
-          {!sharedRole && effectiveViewport !== "mobile" && inspectorCollapsed ? (
-            <button
-              type="button"
-              className="tq-icon-btn"
-              ref={onInspectorTriggerElement}
-              aria-label="Show inspector"
-              title="Show inspector"
-              data-tooltip="Show inspector"
-              aria-expanded={false}
-              onClick={onToggleInspector}
-            >
-              <PanelRightIcon size={15} />
-            </button>
-          ) : null}
         </div>
       </header>
 
@@ -1356,10 +1374,29 @@ export function RoomsWorkspaceLayoutView({
         className={gridClassName}
         aria-hidden={isMobileDrawerOpen || undefined}
       >
-        {effectiveViewport !== "mobile" ? (
+        {showDesktopRail ? (
           <div id={railLandmarkId} className="tq-rooms-rail-pane">
             {railNode}
           </div>
+        ) : showRailPeek ? (
+          <button
+            type="button"
+            className="tq-rail-peek-tab"
+            data-testid="rooms-rail-peek-tab"
+            ref={onRoomsTriggerElement}
+            title={railPeekSummary ? `Show rooms and bots (${railPeekSummary})` : "Show rooms and bots"}
+            aria-expanded={false}
+            onClick={onToggleRail}
+          >
+            <PanelLeftIcon size={15} />
+            <span className="nw-sr-only">Show</span>{" "}
+            <span className="tq-rail-peek-label">rooms</span>
+            {rooms.length > 0 ? (
+              <span className="tq-rail-peek-count" aria-hidden="true">
+                {rooms.length}
+              </span>
+            ) : null}
+          </button>
         ) : null}
 
         <main
@@ -1571,6 +1608,25 @@ export function RoomsWorkspaceLayoutView({
           <div id={inspectorLandmarkId} className="tq-rooms-inspector-pane">
             {inspectorNode}
           </div>
+        ) : showInspectorPeek ? (
+          <button
+            type="button"
+            className="tq-inspector-peek-tab"
+            data-testid="inspector-peek-tab"
+            ref={onInspectorTriggerElement}
+            title={peekSummary ? `Show inspector (${peekSummary})` : "Show inspector"}
+            aria-expanded={false}
+            onClick={onToggleInspector}
+          >
+            <PanelRightIcon size={15} />
+            <span className="nw-sr-only">Show</span>{" "}
+            <span className="tq-inspector-peek-label">inspector</span>
+            {evidence.length + peekBotCount > 0 ? (
+              <span className="tq-inspector-peek-count" aria-hidden="true">
+                {evidence.length + peekBotCount}
+              </span>
+            ) : null}
+          </button>
         ) : null}
       </div>
 
@@ -1637,8 +1693,12 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const baseId = useId();
   const [detectedViewport, setDetectedViewport] =
     useState<WorkspaceViewportMode>(detectViewportMode);
+  const [railCollapsed, setRailCollapsed] = useState(false);
   const [inspectorCollapsed, setInspectorCollapsed] = useState<boolean>(
-    () => !!props.sharedRole || (props.viewportMode ?? detectViewportMode()) === "intermediate",
+    () =>
+      !!props.sharedRole ||
+      (props.viewportMode ?? detectViewportMode()) === "intermediate" ||
+      props.activeRoomProfile !== "night_wire",
   );
   const [openMobileDrawer, setOpenMobileDrawer] = useState<"rooms" | "inspector" | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -1674,6 +1734,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   };
   const [readStateError, setReadStateError] = useState<string | null>(null);
 
+  const shellRef = useRef<HTMLElement | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
   const wireScrollRef = useRef<HTMLElement | null>(null);
   const roomsTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -1712,6 +1773,9 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const batchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeBatchDelayRef = useRef<number | null>(null);
 
+  const handleShellElement = (element: HTMLElement | null) => {
+    shellRef.current = element;
+  };
   const handleMainElement = (element: HTMLElement | null) => {
     mainRef.current = element;
   };
@@ -1746,10 +1810,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
       return;
     }
-    const mobileQuery = window.matchMedia("(max-width: 768px)");
-    const intermediateQuery = window.matchMedia("(max-width: 1120px)");
-    const update = () => {
-      const next = detectViewportMode();
+    const applyMode = (next: WorkspaceViewportMode) => {
       setDetectedViewport(next);
       if (prevViewportRef.current !== next) {
         prevViewportRef.current = next;
@@ -1761,20 +1822,40 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
           mobileMenuOpenRef.current = false;
           setMobileMenuOpen(false);
         } else if (next === "desktop") {
-          setInspectorCollapsed(false);
+          setInspectorCollapsed(!!props.sharedRole || props.activeRoomProfile !== "night_wire");
           setOpenMobileDrawer(null);
           mobileMenuOpenRef.current = false;
           setMobileMenuOpen(false);
         }
       }
     };
+    const update = () => {
+      const containerWidth = shellRef.current?.clientWidth ?? 0;
+      const fromContainer: WorkspaceViewportMode | null =
+        containerWidth > 0
+          ? containerWidth <= 768
+            ? "mobile"
+            : containerWidth <= 1120
+              ? "intermediate"
+              : "desktop"
+          : null;
+      applyMode(fromContainer ?? detectViewportMode());
+    };
+    const mobileQuery = window.matchMedia("(max-width: 768px)");
+    const intermediateQuery = window.matchMedia("(max-width: 1120px)");
     mobileQuery.addEventListener("change", update);
     intermediateQuery.addEventListener("change", update);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver === "function" && shellRef.current) {
+      observer = new ResizeObserver(update);
+      observer.observe(shellRef.current);
+    }
     return () => {
       mobileQuery.removeEventListener("change", update);
       intermediateQuery.removeEventListener("change", update);
+      observer?.disconnect();
     };
-  }, [props.viewportMode]);
+  }, [props.viewportMode, props.sharedRole, props.activeRoomProfile]);
 
   useEffect(() => {
     if (props.viewportMode === undefined) {
@@ -2284,6 +2365,25 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     mainRef.current?.focus();
   };
 
+  const handleToggleRail = () => {
+    const expanding = railCollapsed;
+    setRailCollapsed((prev) => !prev);
+    if (expanding) {
+      requestAnimationFrame(() =>
+        mainRef.current?.parentElement
+          ?.querySelector<HTMLButtonElement>('[data-testid="collapse-rooms-rail-button"]')
+          ?.focus(),
+      );
+    } else {
+      requestAnimationFrame(() => roomsTriggerRef.current?.focus());
+    }
+  };
+
+  const handleCollapseRail = () => {
+    setRailCollapsed(true);
+    requestAnimationFrame(() => roomsTriggerRef.current?.focus());
+  };
+
   const handleToggleInspector = () => {
     if (!inspectorCollapsed) {
       setFocusedArtifactRequest(null);
@@ -2363,6 +2463,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       {...props}
       baseId={baseId}
       detectedViewport={detectedViewport}
+      railCollapsed={railCollapsed}
       inspectorCollapsed={!!props.sharedRole || inspectorCollapsed}
       openMobileDrawer={openMobileDrawer}
       mobileMenuOpen={mobileMenuOpen}
@@ -2384,6 +2485,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       readStateError={readStateError}
       chartRequest={chartRequest}
       onSelectTickerSymbol={handleSelectTickerSymbol}
+      onShellElement={handleShellElement}
       onMainElement={handleMainElement}
       onWireScrollElement={handleWireScrollElement}
       onRoomsTriggerElement={handleRoomsTriggerElement}
@@ -2392,6 +2494,8 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       onDrawerContainerElement={handleDrawerContainerElement}
       onDrawerCloseElement={handleDrawerCloseElement}
       onSkipToMain={handleSkipToMain}
+      onToggleRail={handleToggleRail}
+      onCollapseRail={handleCollapseRail}
       onToggleInspector={handleToggleInspector}
       onCollapseInspector={handleCollapseInspector}
       onToggleMobileMenu={handleToggleMobileMenu}
