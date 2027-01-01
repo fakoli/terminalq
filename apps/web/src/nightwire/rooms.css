@@ -1494,7 +1494,7 @@
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
-@container (max-width: 1080px) {
+@container (max-width: 1120px) {
   .tq-rooms-grid:not(.tq-rooms-grid--mobile) {
     grid-template-columns: var(--tq-rail-col) minmax(0, 1fr);
   }
@@ -2032,7 +2032,7 @@
 /* Mirror mobile layout rules on the .tq-rooms-shell inline container so 200% zoom
    switches the masthead, room-switcher controls, and composer cleanly without viewport media queries. */
 @container (max-width: 768px) {
-  .tq-rooms-masthead, .tq-rooms-grid { --nw-mark-size: 30px; }
+  .tq-rooms-masthead, .tq-rooms-grid, .tq-drawer { --nw-mark-size: 30px; }
   .tq-rooms-masthead { grid-template-columns: 1fr auto; }
   .tq-rooms-masthead-left { padding-inline-start: 7px; gap: 5px; min-height: 54px; background: transparent; }
   .tq-rooms-wordmark { font-size: 20px; }

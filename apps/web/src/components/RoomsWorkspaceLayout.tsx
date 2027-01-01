@@ -1747,6 +1747,9 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const drawerNeedsInitialFocusRef = useRef(false);
   const prevViewportRef = useRef<WorkspaceViewportMode>(props.viewportMode ?? detectViewportMode());
   const prevRoomIdRef = useRef<string | null>(props.activeRoomId);
+  const prevRoomProfileRef = useRef<RoomsWorkspaceLayoutProps["activeRoomProfile"]>(
+    props.activeRoomProfile,
+  );
   const prevPrincipalIdRef = useRef<string | null>(props.searchPinsProps?.currentPrincipalId ?? null);
   const artifactFocusSeqRef = useRef(0);
   const contributionFocusSeqRef = useRef(0);
@@ -1872,13 +1875,24 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
         mobileMenuOpenRef.current = false;
         setMobileMenuOpen(false);
       } else if (props.viewportMode === "desktop") {
-        setInspectorCollapsed(false);
+        setInspectorCollapsed(!!props.sharedRole || props.activeRoomProfile !== "night_wire");
         setOpenMobileDrawer(null);
         mobileMenuOpenRef.current = false;
         setMobileMenuOpen(false);
       }
     }
-  }, [props.viewportMode]);
+  }, [props.viewportMode, props.sharedRole, props.activeRoomProfile]);
+
+  useLayoutEffect(() => {
+    if (prevRoomProfileRef.current === props.activeRoomProfile) {
+      return;
+    }
+    prevRoomProfileRef.current = props.activeRoomProfile;
+    const currentViewport = props.viewportMode ?? detectedViewport;
+    if (currentViewport === "desktop") {
+      setInspectorCollapsed(!!props.sharedRole || props.activeRoomProfile !== "night_wire");
+    }
+  }, [props.activeRoomProfile, props.sharedRole, props.viewportMode, detectedViewport]);
 
   useEffect(() => {
     const liveAnnouncements = props.liveAnnouncements ?? [];
