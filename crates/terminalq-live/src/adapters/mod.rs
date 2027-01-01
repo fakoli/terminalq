@@ -4,6 +4,7 @@
 pub mod fred;
 pub mod market_quotes;
 pub mod sec_edgar;
+pub mod sec_xbrl;
 
 use std::time::Duration;
 
@@ -565,4 +566,11 @@ pub use sec_edgar::{
     MAX_SECTIONS_PER_FILING, SecEdgarAdapter, SecEdgarAdapterError, SecEdgarParseError,
     SecEdgarProviderConfig, SecFilingMetadata, SecFilingSection, SecFilingsPayload, SecFormType,
     parse_sec_consensus_json, parse_sec_filings_json, validate_accession_number, validate_cik,
+};
+pub use sec_xbrl::{
+    BalanceSheet, CashFlowStatement, DEFAULT_MAX_COMPANYFACTS_BYTES, DerivedMarginsAndGrowth,
+    IncomeStatement, MAX_NORMALIZED_ANNUAL_PERIODS, MAX_NORMALIZED_QUARTERLY_PERIODS,
+    NormalizedCompanyFacts, NormalizedFinancialPeriod, SecXbrlError, XbrlDerivation,
+    XbrlFactCitation, XbrlMetricValue, XbrlPeriodKind, normalize_companyfacts_json,
+    normalize_companyfacts_json_bounded,
 };
