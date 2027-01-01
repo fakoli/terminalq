@@ -143,7 +143,10 @@ def risk(issuers, charts, now):
                 and regular["end"] <= now.timestamp() and regular["end"] - 300 <= meta["regularMarketTime"] <= regular["end"] + 300
                 and session in (None, regular["end"]), "Need matching completed sessions")
         session = regular["end"]
-        close = price(bars[regular["start"]]).quantize(Decimal(".01"), ROUND_HALF_UP)
+        raw_close = bars[regular["start"]]
+        if raw_close is None:
+            raw_close = meta.get("regularMarketPrice")
+        close = price(raw_close).quantize(Decimal(".01"), ROUND_HALF_UP)
         value = shares * close
         invested += value
         rows.append(f"{symbol} · {shares} shares × ${close:.2f} = ${value:,.2f}. Hypothetical loss ${value/10:,.2f}.")
