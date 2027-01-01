@@ -1888,11 +1888,11 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       return;
     }
     prevRoomProfileRef.current = props.activeRoomProfile;
-    const currentViewport = props.viewportMode ?? detectedViewport;
+    const currentViewport = props.viewportMode ?? prevViewportRef.current;
     if (currentViewport === "desktop") {
       setInspectorCollapsed(!!props.sharedRole || props.activeRoomProfile !== "night_wire");
     }
-  }, [props.activeRoomProfile, props.sharedRole, props.viewportMode, detectedViewport]);
+  }, [props.activeRoomProfile, props.sharedRole, props.viewportMode]);
 
   useEffect(() => {
     const liveAnnouncements = props.liveAnnouncements ?? [];
