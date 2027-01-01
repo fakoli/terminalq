@@ -2352,6 +2352,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/market/ticker": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read server-formatted market quotes for the scrolling header ticker tape.
+         * @description Authenticated human callers (owner and shared room members). In synthetic mode,
+         *     returns deterministic local fixture quotes labeled Synthetic tape with zero
+         *     external requests. In live mode, uses a configured market_quotes service when
+         *     present or falls back to cached read-only Yahoo Finance quotes (60 s TTL).
+         *     Owner-only portfolio symbols are never exposed to non-owner room members.
+         */
+        get: operations["marketTickerGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/voice/status": {
         parameters: {
             query?: never;
@@ -5764,6 +5788,32 @@ export interface components {
             /** @description Top, middle and bottom price labels. */
             scale: components["schemas"]["MarketPrice"][];
             bars: components["schemas"]["MarketBar"][];
+        };
+        MarketTickerQuote: {
+            symbol: string;
+            name?: string;
+            currency?: string;
+            /** @description Server-formatted price text (no client-side rounding or math). */
+            price_display: string;
+            /** @description Server-formatted signed percent change text (no client-side math). */
+            change_pct_display: string;
+            /** @enum {string} */
+            direction: "up" | "down" | "flat";
+            /** @enum {string} */
+            origin: "custom" | "portfolio" | "room" | "default";
+            /** @enum {string} */
+            status: "ok" | "stale" | "unavailable";
+            observed_at?: components["schemas"]["Timestamp"];
+        };
+        MarketTickerResponse: {
+            /** @enum {string} */
+            mode: "synthetic" | "live";
+            source_label: string;
+            delayed: boolean;
+            fetched_at: components["schemas"]["Timestamp"];
+            room_aware_applied: boolean;
+            default_symbols: string[];
+            quotes: components["schemas"]["MarketTickerQuote"][];
         };
         /**
          * @description Category of read-only live financial data adapter or local Anvil inference provider.
@@ -10419,6 +10469,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MarketHistory"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    marketTickerGet: {
+        parameters: {
+            query?: {
+                /** @description Comma-separated list of up to 16 ticker symbols. */
+                symbols?: string;
+                /** @description Optional active room ID for authorized room-aware cashtag extraction. */
+                room_id?: string;
+                /** @description Include tickers explicitly referenced ($TICKER) in the active room (default true). */
+                room_aware?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Server-formatted ticker quotes for the header ribbon. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarketTickerResponse"];
                 };
             };
             400: components["responses"]["ValidationProblem"];

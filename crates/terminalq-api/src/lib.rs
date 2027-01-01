@@ -23,6 +23,7 @@ pub mod live_night_wire;
 pub mod live_portfolio;
 pub mod live_starter_seed;
 mod market_history;
+pub mod market_ticker;
 pub mod mcp_bridge;
 mod member_access;
 pub mod memory_routes;

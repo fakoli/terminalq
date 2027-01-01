@@ -22,10 +22,11 @@ export interface MarketHistoryControls {
   choosePeriod: (period: ChartRequest["range"]) => void;
 }
 
-export function useMarketHistory(): MarketHistoryControls {
+export function useMarketHistory(initialSymbol?: string | null): MarketHistoryControls {
   const api = useAccountApi() ?? launcher;
   const pending = useRef<AbortController | null>(null);
-  const [ticker, setTicker] = useState("");
+  const autoLoadedRef = useRef<string | null>(null);
+  const [ticker, setTicker] = useState(() => (initialSymbol ? initialSymbol.trim().toUpperCase() : ""));
   const [range, setRange] = useState<ChartRequest["range"]>("1mo");
   const [candles, setCandles] = useState(true);
   const [index, setIndex] = useState(0);
@@ -60,6 +61,15 @@ export function useMarketHistory(): MarketHistoryControls {
       if (!controller.signal.aborted) setBusy(false);
     }
   }
+
+  useEffect(() => {
+    const normalized = initialSymbol ? initialSymbol.trim().toUpperCase() : "";
+    if (normalized && normalized !== autoLoadedRef.current && /^[A-Z0-9][A-Z0-9.-]{0,15}$/.test(normalized)) {
+      autoLoadedRef.current = normalized;
+      setTicker(normalized);
+      void requestHistory({ symbol: normalized, range: "1mo" });
+    }
+  }, [initialSymbol]);
   const symbol = ticker.trim().toUpperCase();
   const visible = history?.symbol === symbol && history.range === range ? history : undefined;
   return {

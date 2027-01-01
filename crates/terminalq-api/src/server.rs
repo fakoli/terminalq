@@ -1320,6 +1320,9 @@ fn router_with_components(
             .layer(Extension(dispatcher.clone()));
     }
 
+    let ticker_auth = auth.clone();
+    let ticker_pool = runtime_pool.clone();
+    let ticker_live_portfolio = live_portfolio.clone();
     let mut app = Router::new()
         .route("/", get(index))
         .route("/assets/app.js", get(web_app_javascript))
@@ -1459,6 +1462,15 @@ fn router_with_components(
     if let Some(ext_router) = extensions_router {
         app = app.merge(ext_router);
     }
+    let ticker_router =
+        crate::market_ticker::router(crate::market_ticker::MarketTickerRoutesState {
+            auth: ticker_auth,
+            mode: config.mode,
+            pool: ticker_pool,
+            live_portfolio: Some(ticker_live_portfolio),
+            cache: Arc::new(crate::market_ticker::MarketTickerCache::new()),
+        });
+    app = app.merge(ticker_router);
     if let Some(cancel_router) = run_cancel_fallback {
         app = app.fallback_service(cancel_router);
     }

@@ -1,0 +1,41 @@
+{
+  "mode": "synthetic",
+  "source_label": "Synthetic tape",
+  "delayed": false,
+  "fetched_at": "2027-01-01T00:00:00Z",
+  "room_aware_applied": true,
+  "default_symbols": [
+    "NVDA",
+    "AAPL",
+    "MSFT",
+    "SPY",
+    "QQQ",
+    "TSM",
+    "AMZN",
+    "^VIX"
+  ],
+  "quotes": [
+    {
+      "symbol": "NVDA",
+      "name": "NVIDIA Corp.",
+      "currency": "USD",
+      "price_display": "138.42",
+      "change_pct_display": "+2.41%",
+      "direction": "up",
+      "origin": "default",
+      "status": "ok",
+      "observed_at": "2027-01-01T00:00:00Z"
+    },
+    {
+      "symbol": "AAPL",
+      "name": "Apple Inc.",
+      "currency": "USD",
+      "price_display": "229.15",
+      "change_pct_display": "-0.38%",
+      "direction": "down",
+      "origin": "default",
+      "status": "ok",
+      "observed_at": "2027-01-01T00:00:00Z"
+    }
+  ]
+}

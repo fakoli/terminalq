@@ -1,4 +1,5 @@
-import { MarketChartButton } from "./MarketChart";
+import { MarketChartButton, type MarketChartExternalRequest } from "./MarketChart";
+import { MarketTickerRibbon } from "./MarketTickerRibbon";
 import { AccountButton } from "../accounts/AccountButton";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, KeyboardEventHandler } from "react";
@@ -238,6 +239,8 @@ export interface RoomsWorkspaceLayoutViewProps extends RoomsWorkspaceLayoutProps
   readonly batchedLiveText: string;
   readonly markingRead: boolean;
   readonly readStateError: string | null;
+  readonly chartRequest: MarketChartExternalRequest | null;
+  readonly onSelectTickerSymbol: (symbol: string) => void;
   readonly onMainElement: (element: HTMLElement | null) => void;
   readonly onWireScrollElement: (element: HTMLElement | null) => void;
   readonly onRoomsTriggerElement: (element: HTMLButtonElement | null) => void;
@@ -787,6 +790,8 @@ export function RoomsWorkspaceLayoutView({
   batchedLiveText,
   markingRead,
   readStateError,
+  chartRequest,
+  onSelectTickerSymbol,
   onMainElement,
   onWireScrollElement,
   onRoomsTriggerElement,
@@ -1137,7 +1142,12 @@ export function RoomsWorkspaceLayoutView({
               </div>
             </div>
             <div className="tq-rooms-main-actions">
-              {!sharedRole && activeRoomMode === "live" && <MarketChartButton compact={effectiveViewport === "mobile"} />}
+              {!sharedRole && activeRoomMode === "live" && (
+                <MarketChartButton
+                  compact={effectiveViewport === "mobile"}
+                  externalRequest={chartRequest}
+                />
+              )}
               {primaryHeaderPin ? (
                 <button
                   type="button"
@@ -1359,6 +1369,12 @@ export function RoomsWorkspaceLayoutView({
           className="tq-rooms-main"
           aria-label={`${activeRoomTitle} conversation`}
         >
+          <MarketTickerRibbon
+            roomId={activeRoomId}
+            mode={activeRoomMode}
+            canOpenChart={!sharedRole && activeRoomMode === "live"}
+            onSelectSymbol={onSelectTickerSymbol}
+          />
           {readStateError ? (
             <div className="tq-error-alert" role="alert" data-testid="read-state-error">
               {readStateError}
@@ -1648,6 +1664,12 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const sentReplyId = useRef<string | null>(null);
   const [batchedLiveText, setBatchedLiveText] = useState<string>("");
   const [markingRead, setMarkingRead] = useState(false);
+  const [chartRequest, setChartRequest] = useState<MarketChartExternalRequest | null>(null);
+  const chartRequestNonceRef = useRef(0);
+  const handleSelectTickerSymbol = (symbol: string) => {
+    chartRequestNonceRef.current += 1;
+    setChartRequest({ symbol, nonce: chartRequestNonceRef.current });
+  };
   const [readStateError, setReadStateError] = useState<string | null>(null);
 
   const mainRef = useRef<HTMLElement | null>(null);
@@ -2358,6 +2380,8 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       batchedLiveText={batchedLiveText}
       markingRead={markingRead}
       readStateError={readStateError}
+      chartRequest={chartRequest}
+      onSelectTickerSymbol={handleSelectTickerSymbol}
       onMainElement={handleMainElement}
       onWireScrollElement={handleWireScrollElement}
       onRoomsTriggerElement={handleRoomsTriggerElement}

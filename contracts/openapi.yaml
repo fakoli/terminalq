@@ -5541,6 +5541,61 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/market/ticker:
+    get:
+      operationId: marketTickerGet
+      tags: [live]
+      summary: Read server-formatted market quotes for the scrolling header ticker tape.
+      description: |
+        Authenticated human callers (owner and shared room members). In synthetic mode,
+        returns deterministic local fixture quotes labeled Synthetic tape with zero
+        external requests. In live mode, uses a configured market_quotes service when
+        present or falls back to cached read-only Yahoo Finance quotes (60 s TTL).
+        Owner-only portfolio symbols are never exposed to non-owner room members.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: symbols
+        in: query
+        required: false
+        description: Comma-separated list of up to 16 ticker symbols.
+        schema:
+          type: string
+          maxLength: 320
+      - name: room_id
+        in: query
+        required: false
+        description: Optional active room ID for authorized room-aware cashtag extraction.
+        schema:
+          type: string
+          maxLength: 128
+      - name: room_aware
+        in: query
+        required: false
+        description: Include tickers explicitly referenced ($TICKER) in the active room (default true).
+        schema:
+          type: boolean
+          default: true
+      responses:
+        '200':
+          description: Server-formatted ticker quotes for the header ribbon.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketTickerResponse'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/voice/status:
     get:
       operationId: voiceStatusGet
@@ -13824,6 +13879,71 @@ components:
           maxItems: 370
           items:
             $ref: '#/components/schemas/MarketBar'
+    MarketTickerQuote:
+      type: object
+      additionalProperties: false
+      required: [symbol, price_display, change_pct_display, direction, origin, status]
+      properties:
+        symbol:
+          type: string
+          pattern: '^[A-Z0-9^][A-Z0-9.\-^=]{0,15}$'
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        currency:
+          type: string
+          pattern: '^[A-Za-z]{3}$'
+        price_display:
+          type: string
+          minLength: 1
+          maxLength: 32
+          description: Server-formatted price text (no client-side rounding or math).
+        change_pct_display:
+          type: string
+          minLength: 1
+          maxLength: 24
+          description: Server-formatted signed percent change text (no client-side math).
+        direction:
+          type: string
+          enum: [up, down, flat]
+        origin:
+          type: string
+          enum: [custom, portfolio, room, default]
+        status:
+          type: string
+          enum: [ok, stale, unavailable]
+        observed_at:
+          $ref: '#/components/schemas/Timestamp'
+    MarketTickerResponse:
+      type: object
+      additionalProperties: false
+      required: [mode, source_label, delayed, fetched_at, room_aware_applied, default_symbols, quotes]
+      properties:
+        mode:
+          type: string
+          enum: [synthetic, live]
+        source_label:
+          type: string
+          minLength: 1
+          maxLength: 80
+        delayed:
+          type: boolean
+        fetched_at:
+          $ref: '#/components/schemas/Timestamp'
+        room_aware_applied:
+          type: boolean
+        default_symbols:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            pattern: '^[A-Z0-9^][A-Z0-9.\-^=]{0,15}$'
+        quotes:
+          type: array
+          maxItems: 16
+          items:
+            $ref: '#/components/schemas/MarketTickerQuote'
     LiveProviderKind:
       type: string
       enum: [local_portfolio, market_quotes, macro_fred, sec_edgar, local_anvil]

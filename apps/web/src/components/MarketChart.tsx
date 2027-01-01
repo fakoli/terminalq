@@ -8,14 +8,47 @@ const periods = [["1mo", "1M"], ["3mo", "3M"], ["6mo", "6M"], ["1y", "1Y"]] as c
 const movement = { up: "Higher", down: "Lower", flat: "Unchanged" };
 const prices = ["open", "high", "low", "close", "volume"] as const;
 
-export function MarketChartButton({ compact }: { compact: boolean }) {
-  const [open, setOpen] = useState(false);
-  return <MarketChartView compact={compact} open={open} setOpen={setOpen} />;
+export interface MarketChartExternalRequest {
+  readonly symbol: string;
+  readonly nonce: number;
 }
 
-function MarketChartView({ compact, open, setOpen }: {
+export function MarketChartButton({
+  compact,
+  externalRequest,
+}: {
+  compact: boolean;
+  externalRequest?: MarketChartExternalRequest | null;
+}) {
+  const [open, setOpen] = useState(false);
+  const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
+  const lastNonceRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (externalRequest && externalRequest.nonce !== lastNonceRef.current) {
+      lastNonceRef.current = externalRequest.nonce;
+      setSelectedSymbol(externalRequest.symbol);
+      setOpen(true);
+    }
+  }, [externalRequest]);
+
+  return (
+    <MarketChartView
+      compact={compact}
+      open={open}
+      initialSymbol={selectedSymbol}
+      setOpen={(next) => {
+        setOpen(next);
+        if (!next) setSelectedSymbol(null);
+      }}
+    />
+  );
+}
+
+function MarketChartView({ compact, open, initialSymbol, setOpen }: {
   compact: boolean;
   open: boolean;
+  initialSymbol?: string | null;
   setOpen: (open: boolean) => void;
 }) {
   return <>
@@ -26,15 +59,15 @@ function MarketChartView({ compact, open, setOpen }: {
       </svg>
       {!compact && <span>Chart</span>}
     </button>
-    {open && <MarketDialog dismiss={() => setOpen(false)} />}
+    {open && <MarketDialog key={initialSymbol ?? "manual"} initialSymbol={initialSymbol} dismiss={() => setOpen(false)} />}
   </>;
 }
 
-function MarketDialog({ dismiss }: { dismiss: () => void }) {
+function MarketDialog({ initialSymbol, dismiss }: { initialSymbol?: string | null; dismiss: () => void }) {
   const titleId = useId();
   const field = useRef<HTMLInputElement>(null);
   useEffect(() => { field.current?.focus(); }, []);
-  const chart = useMarketHistory();
+  const chart = useMarketHistory(initialSymbol);
   return <MarketDialogView titleId={titleId} field={field} chart={chart} dismiss={dismiss} />;
 }
 
