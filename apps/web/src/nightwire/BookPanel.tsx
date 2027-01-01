@@ -323,6 +323,7 @@ export function BookPanel({
                   key={position.position_id}
                   className="nightwire-book-row"
                   data-symbol={position.symbol}
+                  onClick={() => handleRowActivate(position.symbol)}
                 >
                   <td className="nightwire-book-sym">
                     <button
@@ -330,41 +331,15 @@ export function BookPanel({
                       className="nightwire-book-row-btn"
                       title={rowLabel}
                       aria-label={rowLabel}
-                      onClick={() => handleRowActivate(position.symbol)}
                     >
                       {position.symbol}<ChevronIcon size={12} />
                     </button>
                   </td>
                   <td className="nightwire-book-num">
-                    <button
-                      type="button"
-                      tabIndex={-1}
-                      className="nightwire-book-cell-btn"
-                      onClick={() => handleRowActivate(position.symbol)}
-                    >
-                      {position.weight_display || EM_DASH}
-                    </button>
+                    {position.weight_display || EM_DASH}
                   </td>
-                  <td className="nightwire-book-num">
-                    <button
-                      type="button"
-                      tabIndex={-1}
-                      className="nightwire-book-cell-btn"
-                      onClick={() => handleRowActivate(position.symbol)}
-                    >
-                      {lastText}
-                    </button>
-                  </td>
-                  <td className={chgClassName}>
-                    <button
-                      type="button"
-                      tabIndex={-1}
-                      className="nightwire-book-cell-btn"
-                      onClick={() => handleRowActivate(position.symbol)}
-                    >
-                      {chgText}
-                    </button>
-                  </td>
+                  <td className="nightwire-book-num">{lastText}</td>
+                  <td className={chgClassName}>{chgText}</td>
                 </tr>
               );
             })}
