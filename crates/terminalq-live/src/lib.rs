@@ -21,6 +21,7 @@ pub mod portfolio_ingest;
 pub mod portfolio_store;
 pub mod prompts;
 pub mod provider_health;
+pub mod rate_limit;
 pub mod revocation;
 pub mod watchlist_ingest;
 
@@ -127,6 +128,14 @@ pub use provider_health::{
     MAX_DIAGNOSTIC_SUMMARY_LEN, ProviderHealthError, ProviderHealthInput, ProviderHealthSummary,
     ProviderObservationSignal, build_live_providers_status, evaluate_live_providers,
     evaluate_provider_health,
+};
+pub use rate_limit::{
+    AcquireSlotError, CircuitBreakerError, CircuitState, DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
+    DEFAULT_CIRCUIT_OPEN_COOLDOWN, DEFAULT_HOST_MAX_RPS, DEFAULT_SEC_MAX_RPS, EgressRateLimiter,
+    HARD_CAP_SEC_MAX_RPS, HostEgressTelemetry, MAX_RETRY_AFTER_CAP, MAX_SEC_USER_AGENT_LEN,
+    RateLimitConfig, RateLimitConfigError, SEC_USER_AGENT_ENV_VAR, SecUserAgent,
+    compute_jittered_backoff, domain_family_for_host, effective_retry_delay, is_sec_gov_host,
+    normalize_host_key, parse_retry_after,
 };
 pub use revocation::{
     PersistedPolicyVersionFloor, PersistedRevocationSnapshot, PersistedRevokedBinding,
