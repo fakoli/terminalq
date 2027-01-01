@@ -22,22 +22,28 @@ export interface MarketHistoryControls {
   choosePeriod: (period: ChartRequest["range"]) => void;
 }
 
-export function useMarketHistory(): MarketHistoryControls {
+export function useMarketHistory(initialSymbol?: string | null): MarketHistoryControls {
   const api = useAccountApi() ?? launcher;
   const pending = useRef<AbortController | null>(null);
-  const [ticker, setTicker] = useState("");
+  const autoLoadedRef = useRef<string | null>(null);
+  const [ticker, setTicker] = useState(() => (initialSymbol ? initialSymbol.trim().toUpperCase() : ""));
   const [range, setRange] = useState<ChartRequest["range"]>("1mo");
   const [candles, setCandles] = useState(true);
   const [index, setIndex] = useState(0);
   const [history, setHistory] = useState<MarketHistory>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  useEffect(() => () => pending.current?.abort(), []);
+  useEffect(() => () => {
+    pending.current?.abort();
+    pending.current = null;
+    autoLoadedRef.current = null;
+  }, []);
 
   async function requestHistory(query: ChartRequest) {
     pending.current?.abort();
     setHistory(undefined);
     if (!/^[A-Z0-9][A-Z0-9.-]{0,15}$/.test(query.symbol)) {
+      pending.current = null;
       setBusy(false);
       setError("Enter a stock or ETF ticker, such as MSFT.");
       return;
@@ -48,18 +54,32 @@ export function useMarketHistory(): MarketHistoryControls {
     setError("");
     try {
       const result = await api.marketHistory(query, controller.signal);
-      if (!controller.signal.aborted) {
+      if (pending.current === controller && !controller.signal.aborted) {
         setIndex(result.bars.length - 1);
         setHistory(result);
       }
     } catch (cause) {
-      if (!controller.signal.aborted) setError(cause instanceof ApiResponseError && [401, 403].includes(cause.status)
-        ? "Sign in as the live workspace owner to view charts."
-        : `Daily prices unavailable for ${query.symbol}. Check the ticker or try again later.`);
+      if (pending.current === controller && !controller.signal.aborted) {
+        setError(cause instanceof ApiResponseError && [401, 403].includes(cause.status)
+          ? "Sign in as the live workspace owner to view charts."
+          : `Daily prices unavailable for ${query.symbol}. Check the ticker or try again later.`);
+      }
     } finally {
-      if (!controller.signal.aborted) setBusy(false);
+      if (pending.current === controller) {
+        pending.current = null;
+        if (!controller.signal.aborted) setBusy(false);
+      }
     }
   }
+
+  useEffect(() => {
+    const normalized = initialSymbol ? initialSymbol.trim().toUpperCase() : "";
+    if (normalized && normalized !== autoLoadedRef.current && /^[A-Z0-9][A-Z0-9.-]{0,15}$/.test(normalized)) {
+      autoLoadedRef.current = normalized;
+      setTicker(normalized);
+      void requestHistory({ symbol: normalized, range: "1mo" });
+    }
+  }, [initialSymbol]);
   const symbol = ticker.trim().toUpperCase();
   const visible = history?.symbol === symbol && history.range === range ? history : undefined;
   return {

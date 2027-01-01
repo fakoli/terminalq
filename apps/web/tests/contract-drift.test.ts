@@ -75,6 +75,7 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "mail-delivery.json",
   "mandate-update.json",
   "market-history.json",
+  "market-ticker.json",
   "mcp-discovery.json",
   "memories.json",
   "message-create.json",
@@ -260,6 +261,7 @@ type ExpectedOperationIds =
   | "botHeartbeatPulse"
   | "voiceStatusGet"
   | "voiceTranscribe"
+  | "marketTickerGet"
   | "liveProvidersStatusGet";
 
 type ExpectedApiPaths =
@@ -356,6 +358,7 @@ type ExpectedApiPaths =
   | "/api/v1/portfolio/imports"
   | "/api/v1/portfolio/imports/latest"
   | "/api/v1/market/history"
+  | "/api/v1/market/ticker"
   | "/api/v1/catalog"
   | "/api/v1/catalog/skills"
   | "/api/v1/catalog/skills/{id}"

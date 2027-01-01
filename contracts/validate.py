@@ -485,6 +485,7 @@ EXAMPLE_SCHEMA_MAP = {
     "mcp-discovery": "McpDiscoveryResult",
     "heartbeat-pulse": "HeartbeatPulseResult",
     "market-history": "MarketHistory",
+    "market-ticker": "MarketTickerResponse",
     "room-list-invalidation": "RoomListInvalidation",
     "rooms": "RoomList",
     "room-snapshot": "RoomSnapshot",

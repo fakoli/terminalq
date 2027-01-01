@@ -201,6 +201,7 @@ Schema-only rows identify operations without a dedicated golden response.
 | OpenAPI operation | `marketHistory` (`POST /api/v1/market/history`) | `contracts/examples/market-history.json` (`MarketHistory`) · Owner-initiated, private live chart only. No room publication, evidence ingestion or service grant. |
 | OpenAPI operation | `voiceStatusGet` (`GET /api/v1/voice/status`) | Schema-validated in `contracts/openapi.yaml` (`VoiceStatus`) · Credential-free local Anvil Voice readiness probe; reports `configured=false` in synthetic mode. |
 | OpenAPI operation | `voiceTranscribe` (`POST /api/v1/voice/transcribe`) | Schema-validated in `contracts/openapi.yaml` (`VoiceTranscribeResult`) · Authenticated live-mode STT preview and `llm.voice` tidy-up; fails closed `403` in synthetic mode. |
+| OpenAPI operation | `marketTickerGet` (`GET /api/v1/market/ticker`) | `contracts/examples/market-ticker.json` (`MarketTickerResponse`) · Authenticated human callers; synthetic deterministic tape or cached live hybrid quotes without exposing owner holdings to non-owners. |
 | OpenAPI operation | `liveProvidersStatusGet` (`GET /api/v1/live/providers/status`) | `contracts/examples/provider-status.json` (`LiveProvidersStatus`) |
 | OpenAPI problem response | `ValidationProblem` (`400`, `application/problem+json`) | `contracts/examples/problem.json` |
 | OpenAPI problem response | `RuntimeConflictProblem` (`409`, `application/problem+json`) | Schema- and conflict-variant-validated in `contracts/openapi.yaml` & `contracts/validate.py` |
