@@ -8,13 +8,13 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use chrono::{SecondsFormat, TimeDelta, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use terminalq_api::auth::{
     AuthState, LOCAL_OWNER_DISPLAY_NAME, LOCAL_OWNER_PRINCIPAL_ID, SessionPrincipal,
 };
@@ -56,7 +56,8 @@ use tower::ServiceExt;
 
 // HTTP decisions check the real clock even when the creation event uses a fixed fixture date.
 fn pending_disclosure_expiry() -> String {
-    (Utc::now() + TimeDelta::hours(1)).to_rfc3339_opts(SecondsFormat::Secs, true)
+    DateTime::<Utc>::from(SystemTime::now() + Duration::from_secs(3600))
+        .to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
 const TEST_HOST: &str = "127.0.0.1:7313";
