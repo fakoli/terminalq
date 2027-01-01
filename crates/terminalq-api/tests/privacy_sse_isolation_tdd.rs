@@ -8,6 +8,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
+use chrono::{SecondsFormat, TimeDelta, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -52,6 +53,11 @@ use terminalq_store::service_bindings::{
 use terminalq_store::startup::open_local;
 use terminalq_store::tx::CommittedEventPublisher;
 use tower::ServiceExt;
+
+// HTTP decisions check the real clock even when the creation event uses a fixed fixture date.
+fn pending_disclosure_expiry() -> String {
+    (Utc::now() + TimeDelta::hours(1)).to_rfc3339_opts(SecondsFormat::Secs, true)
+}
 
 const TEST_HOST: &str = "127.0.0.1:7313";
 const TEST_ORIGIN: &str = "http://127.0.0.1:7313";
@@ -547,7 +553,7 @@ async fn full_server_privacy_sse_isolates_owner_events_and_signals_revocation_re
                 proposed_summary: "Approved shared synthesis after private events".to_owned(),
                 non_recallable_notice: None,
                 processing_destination: None,
-                expires_at: "2027-01-01T00:00:00Z".to_owned(),
+                expires_at: pending_disclosure_expiry(),
                 now: "2026-06-01T12:00:00Z".to_owned(),
                 timestamp_epoch_ms: 1_780_315_200_000,
             },
@@ -824,7 +830,7 @@ async fn simultaneous_bidirectional_authorized_privacy_sse_isolates_principal_a_
                 proposed_summary: "PRIVATE_FOR_PRINCIPAL_A_ONLY".to_owned(),
                 non_recallable_notice: None,
                 processing_destination: None,
-                expires_at: "2027-01-01T00:00:00Z".to_owned(),
+                expires_at: pending_disclosure_expiry(),
                 now: "2026-06-01T12:00:00Z".to_owned(),
                 timestamp_epoch_ms: 1_780_315_200_000,
             },
@@ -848,7 +854,7 @@ async fn simultaneous_bidirectional_authorized_privacy_sse_isolates_principal_a_
                 proposed_summary: "PRIVATE_FOR_PRINCIPAL_B_ONLY".to_owned(),
                 non_recallable_notice: None,
                 processing_destination: None,
-                expires_at: "2027-01-01T00:00:00Z".to_owned(),
+                expires_at: pending_disclosure_expiry(),
                 now: "2026-06-01T12:00:01Z".to_owned(),
                 timestamp_epoch_ms: 1_780_315_201_000,
             },
@@ -872,7 +878,7 @@ async fn simultaneous_bidirectional_authorized_privacy_sse_isolates_principal_a_
                 proposed_summary: "Shared room bulletin".to_owned(),
                 non_recallable_notice: None,
                 processing_destination: None,
-                expires_at: "2027-01-01T00:00:00Z".to_owned(),
+                expires_at: pending_disclosure_expiry(),
                 now: "2026-06-01T12:00:02Z".to_owned(),
                 timestamp_epoch_ms: 1_780_315_202_000,
             },
@@ -1294,7 +1300,7 @@ async fn sequence_gap_reset_is_never_swallowed_after_privacy_events() {
                 proposed_summary: "Owner privacy event before sequence gap".to_owned(),
                 non_recallable_notice: None,
                 processing_destination: None,
-                expires_at: "2027-01-01T00:00:00Z".to_owned(),
+                expires_at: pending_disclosure_expiry(),
                 now: "2026-06-01T12:00:00Z".to_owned(),
                 timestamp_epoch_ms: 1_780_315_200_000,
             },
@@ -1351,7 +1357,7 @@ async fn concurrent_revocation_racing_with_subscribe_triggers_authorization_chan
                 proposed_summary: "Seed event at sequence 1".to_owned(),
                 non_recallable_notice: None,
                 processing_destination: None,
-                expires_at: "2027-01-01T00:00:00Z".to_owned(),
+                expires_at: pending_disclosure_expiry(),
                 now: "2026-06-01T12:00:00Z".to_owned(),
                 timestamp_epoch_ms: 1_780_315_200_000,
             },
