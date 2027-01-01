@@ -54,14 +54,31 @@ class PublicResearch(unittest.TestCase):
         self.assertIn("+25.00%", text)
         self.assertIn("2026-01-27 12:00:00 UTC", text)
 
-    def test_timestamp_only_evidence_keeps_causation_open(self):
-        with patch.object(data, "fetch", side_effect=[source("8-K"), prices(daily=False)]), \
-                patch.object(data, "datetime", wraps=datetime) as clock:
-            clock.now.return_value = NOW
-            case, = data.collect("brief", "research@example.test")
-        self.assertIn("neither establish nor exclude", case["evidence"])
-        self.assertIn("unresolved in either direction", case["questions"][1][1])
-        self.assertIn("Do not rule the filing in or out", case["questions"][2][1])
+    def test_premarket_timing_distinguishes_acceptance_from_the_underlying_event(self):
+        for offset, timing in [(-1, "before the bar"), (0, "during the bar"), (299, "during the bar"),
+                               (300, "at or after the bar closed"), (301, "at or after the bar closed")]:
+            filing = source("8-K")
+            accepted = datetime.fromtimestamp(STAMP + offset, timezone.utc)
+            filing["filings"]["recent"]["acceptanceDateTime"] = [accepted.isoformat()]
+            with patch.object(data, "fetch", side_effect=[filing, prices(daily=False)]), \
+                    patch.object(data, "datetime", wraps=datetime) as clock:
+                clock.now.return_value = NOW
+                case, = data.collect("brief", "research@example.test")
+            self.assertIn(timing, case["evidence"])
+            self.assertEqual("too late" in case["evidence"], offset >= 300)
+            self.assertIn("underlying event", case["questions"][1][1])
+            self.assertIn("cause open", case["questions"][2][1])
+
+    def test_earnings_question_does_not_assume_growth(self):
+        for income in (10, 20, 40):
+            profit = concept(data.PROFIT)
+            profit["units"]["USD"][1]["val"] = income
+            with patch.object(data, "fetch", side_effect=[source(), profit, concept(data.CASH)]), \
+                    patch.object(data, "datetime", wraps=datetime) as clock:
+                clock.now.return_value = NOW
+                case, = data.collect("earnings", "research@example.test")
+            self.assertNotIn("higher", case["questions"][0][1])
+            self.assertIn(f"Net income ${income:,},", case["evidence"])
 
     def test_reject_missing_and_stale_bars(self):
         for symbol, now in (("AMD", NOW), ("NVDA", NOW + timedelta(days=6)), ("NVDA", NOW)):

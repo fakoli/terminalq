@@ -84,10 +84,17 @@ def morning(data, payload, now):
     previous, before_open = price(meta["chartPreviousClose"]), price(bars.get(last))
     change = (before_open / previous - 1) * 100
     _, accepted, _, url = filing(data, "8-K", now)
+    if accepted.timestamp() >= pre["end"]:
+        timing = "at or after the bar closed, too late for the acceptance itself to cause the earlier move"
+    elif accepted.timestamp() >= last:
+        timing = "during the bar"
+    else:
+        timing = "before the bar"
     return (f"NVDA · Previous regular close ${previous:.2f}. Five-minute bar starting "
             f"{datetime.fromtimestamp(last, UTC):%Y-%m-%d %H:%M} UTC closed at ${before_open:.4f} "
             f"before the open ({change:+.2f}%).\n"
-            f"Most recent SEC 8-K accepted {accepted:%Y-%m-%d %H:%M:%S} UTC. Cause unresolved. These timestamps neither establish nor exclude a connection. No filing text or news search was supplied.\n"
+            f"Most recent SEC 8-K accepted {accepted:%Y-%m-%d %H:%M:%S} UTC, {timing}. "
+            "The acceptance time does not date the underlying event. No filing text or news search was supplied.\n"
             f"{url}\nhttps://{MARKET}/v8/finance/chart/NVDA?interval=5m&range=1d&includePrePost=true")
 
 
@@ -173,11 +180,11 @@ def collect(case, contact):
             add("Morning brief", morning(submissions("NVDA"), prices("NVDA", "interval=5m&range=1d&includePrePost=true"),
                                          datetime.now(UTC)),
                 ("mara", "Quantify the NVDA premarket move. Leave its cause open."),
-                ("ledger", "Compare the timestamps. Explain why the filing’s role remains unresolved in either direction."),
-                " Keep the cause open. Do not rule the filing in or out, or imply anyone searched the news.")
+                ("ledger", "Compare the timestamps. Distinguish acceptance of the filing from the underlying event."),
+                " Keep the cause open. Respect the sequence of events and do not imply anyone searched the news.")
         if case in ("earnings", "all"):
             add("Earnings quality", earnings(submissions("NVDA"), concept(PROFIT), concept(CASH), datetime.now(UTC)),
-                ("quill", "Did NVDA turn higher year-to-date earnings into operating cash? Compare the ratios."),
+                ("quill", "How did NVDA’s year-to-date net income and operating cash flow change? Compare the ratios."),
                 ("vigil", "Challenge the conclusion. What can the two reporting periods leave unexplained?"))
         if case in ("risk", "all"):
             add("Shared risk", risk({s: submissions(s) for s in ISSUERS},
