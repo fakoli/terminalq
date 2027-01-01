@@ -29,7 +29,7 @@ def verify_results(home, output, scenarios):
             AND r.status='completed' AND b.status='completed' AND r.completion_outcome='complete'
             AND r.tool_calls_used=0 AND m.status='filed'
     """
-    reports = [json.loads(line) for line in output.splitlines()]
+    reports = [json.loads(line) for line in output.removesuffix("\n").split("\n")]
     database = sqlite3.connect((home / "live/store.sqlite3").as_uri() + "?mode=ro", uri=True)
     try:
         seen = set()
@@ -73,7 +73,7 @@ def run_desk(scenarios, home, environment):
             raise RuntimeError("Local launcher unavailable")
         result = subprocess.run(["node", ROOT / "apps/web/e2e/research.mjs"], stdout=subprocess.PIPE,
                        env={k: v for k, v in environment.items() if not k.startswith("TERMINALQ_")},
-                       input=json.dumps(dict(scenarios=scenarios, handoff=str(handoff))), text=True, check=True)
+                       input=json.dumps(dict(scenarios=scenarios, handoff=handoff.as_uri())), text=True, check=True)
     finally:
         service.terminate()
         try:

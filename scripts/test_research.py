@@ -119,8 +119,15 @@ class PublicResearch(unittest.TestCase):
             reply = dict(analyst="Atlas", run=1, turn=2, contribution=4, reply="answer")
             scenarios = [dict(title="test", evidence="evidence", questions=[("atlas", "")])]
             def check(**updates):
-                return verify(home, json.dumps(dict(title="test", evidence="evidence", room=3, replies=[dict(reply, **updates)])), scenarios)
+                return verify(home, json.dumps(dict(title="test", evidence="evidence", room=3, replies=[dict(reply, **updates)]), ensure_ascii=False) + "\n", scenarios)
             self.assertEqual(check()[0]["mode"], "live")
+            for separator in ("\u2028", "\u2029", "\x85"):
+                value = "first" + separator + "second"
+                connection.execute("UPDATE room_messages SET body=?", (value,))
+                connection.commit()
+                self.assertEqual(check(reply=value)[0]["replies"][0]["reply"], value)
+            connection.execute("UPDATE room_messages SET body='answer'")
+            connection.commit()
             for bad in [dict(reply="wrong"), dict(contribution=8), dict(analyst="Mara")]:
                 with self.assertRaises(RuntimeError):
                     check(**bad)
