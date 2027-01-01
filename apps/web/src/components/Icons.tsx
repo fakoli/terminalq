@@ -60,6 +60,16 @@ export function SendIcon({ size = 15, className, style }: IconProps) {
   );
 }
 
+/** Upward arrow icon for the 2-row composer send button. */
+export function ArrowUpIcon({ size = 16, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)} strokeWidth={1.9}>
+      <path d="M8 12.75V3.5" />
+      <path d="M4 7.25L8 3.25L12 7.25" />
+    </svg>
+  );
+}
+
 /** Plus icon for creating a new room or adding items. */
 export function PlusIcon({ size = 14, className, style }: IconProps) {
   return (
@@ -388,4 +398,37 @@ export function MessageIcon({ size = 16, className, style }: IconProps) {
 
 export function FormatIcon({ size = 18 }: IconProps) {
   return <svg {...baseProps(size)}><path d="M3.5 11 8 2l4.5 9M5 8h6M2 14h12" /></svg>;
+}
+
+/** Emoji / trend icon picker trigger icon. */
+export function SmileIcon({ size = 16, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <circle cx="8" cy="8" r="6.25" />
+      <path d="M5.5 9.75C6.15 10.75 7 11.25 8 11.25C9 11.25 9.85 10.75 10.5 9.75" />
+      <circle cx="6" cy="6.5" r="0.7" fill="currentColor" stroke="none" />
+      <circle cx="10" cy="6.5" r="0.7" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+/** Microphone icon for Anvil Voice dictation. */
+export function MicIcon({ size = 16, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <rect x="5.75" y="2" width="4.5" height="7.25" rx="2.25" />
+      <path d="M3.5 7.75A4.5 4.5 0 0 0 12.5 7.75" />
+      <path d="M8 12.25V14.25" />
+      <path d="M5.75 14.25H10.25" />
+    </svg>
+  );
+}
+
+/** Solid stop square icon while Anvil Voice recording is active. */
+export function StopSquareIcon({ size = 14, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <rect x="3.5" y="3.5" width="9" height="9" rx="1.5" fill="currentColor" stroke="none" />
+    </svg>
+  );
 }

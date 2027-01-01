@@ -18,6 +18,7 @@ import type {
 } from "./DisclosureApprovalCard";
 import {
   BotIcon,
+  ChevronIcon,
   CloseIcon,
   LockIcon,
   TerminalMark,
@@ -202,6 +203,12 @@ export interface RoomsWorkspaceLayoutProps {
   readonly onOpenAddBot?: () => void;
   readonly onOpenPromoteRoom?: (roomId: string) => void;
   readonly onOpenInvite?: () => void;
+  readonly onUpdateReplyPolicy?: (replyPolicy: {
+    readonly mode: "explicit_only" | "coordinator_opt_in";
+    readonly coordinator_principal_id: string | null;
+    readonly allow_broadcast: boolean;
+    readonly allow_handoffs: boolean;
+  }) => Promise<void> | void;
   readonly onStopBranch?: (runId: string, turnId: string) => void;
   readonly onCancelTurn?: (turnId: string) => void;
 }
@@ -821,6 +828,7 @@ export function RoomsWorkspaceLayoutView({
   onOpenAddBot,
   onOpenPromoteRoom,
   onOpenInvite,
+  onUpdateReplyPolicy,
   onStopBranch,
   onCancelTurn,
   onDecideApproval,
@@ -1013,6 +1021,7 @@ export function RoomsWorkspaceLayoutView({
       onConfigureBot={openFromRail(onConfigureBot)}
       botLoadoutBadgesByPrincipalId={botLoadoutBadgesByPrincipalId}
       inspectedBotPrincipalId={inspectedBotPrincipalId}
+      deskChiefPrincipalId={composerPolicy?.reply_policy.coordinator_principal_id ?? null}
       dualModeTabs={dualModeRail}
       botDissentNotes={botDissentNotes}
       botAvatarByPrincipalId={botAvatarByPrincipalId}
@@ -1104,6 +1113,19 @@ export function RoomsWorkspaceLayoutView({
                     onClick={() => onSelectPrincipal(null)}>
                     {activeRoomTitle}
                     <span>{filteredMember.display_name} · Show all messages</span>
+                  </button>
+                ) : effectiveViewport === "mobile" ? (
+                  <button
+                    type="button"
+                    className="tq-mobile-room-switcher"
+                    data-testid="mobile-room-switcher"
+                    aria-haspopup="dialog"
+                    aria-expanded={openMobileDrawer === "rooms"}
+                    aria-label={`${activeRoomTitle} — switch rooms and view participants`}
+                    onClick={onOpenRoomsDrawer}
+                  >
+                    <span className="tq-mobile-room-switcher-label">{activeRoomTitle}</span>
+                    <ChevronIcon size={13} direction="down" />
                   </button>
                 ) : activeRoomTitle}
               </h2>
@@ -1246,8 +1268,11 @@ export function RoomsWorkspaceLayoutView({
             aria-label="Mobile workspace navigation"
             data-testid="mobile-nav-menu"
             onBlur={(event) => {
-              if (!event.currentTarget.contains(event.relatedTarget) &&
-                  event.relatedTarget?.getAttribute("data-testid") !== "mobile-menu-button") {
+              if (
+                event.relatedTarget &&
+                !event.currentTarget.contains(event.relatedTarget) &&
+                event.relatedTarget.getAttribute("data-testid") !== "mobile-menu-button"
+              ) {
                 onCloseMobileMenu();
               }
             }}
@@ -1354,7 +1379,20 @@ export function RoomsWorkspaceLayoutView({
                   "Shared room" : activeRoomKind === "temporary" ? "Temporary room" : "Private room"}
               </span>
               <span>·</span>
-              <span>{participantCount} {participantCount === 1 ? "participant" : "participants"}</span>
+              {effectiveViewport === "mobile" ? (
+                <button
+                  type="button"
+                  className="tq-mobile-participants-btn"
+                  data-testid="mobile-participants-button"
+                  aria-haspopup="dialog"
+                  aria-expanded={openMobileDrawer === "rooms"}
+                  onClick={onOpenRoomsDrawer}
+                >
+                  {participantCount} {participantCount === 1 ? "participant" : "participants"}
+                </button>
+              ) : (
+                <span>{participantCount} {participantCount === 1 ? "participant" : "participants"}</span>
+              )}
               {(sharedHistoryStart ?? historyVisibleFromSeq) > 0 && <span data-history-boundary-notice="true">
                 {sharedRole ? "Earlier history is restricted" : `History starts at #${historyVisibleFromSeq}`}
               </span>}
@@ -1503,6 +1541,8 @@ export function RoomsWorkspaceLayoutView({
                 parentSummary={replyParentSummary}
                 onClearParent={onClearReplyParent}
                 activeDisplayFilterPrincipalIds={selectedPrincipalId ? [selectedPrincipalId] : []}
+                canManageDeskChief={Boolean(onUpdateReplyPolicy) && sharedRole === undefined}
+                onUpdateReplyPolicy={onUpdateReplyPolicy}
                 baseUrl={composerBaseUrl}
                 transport={composerTransport}
                 onMessageSent={onMessageSent}

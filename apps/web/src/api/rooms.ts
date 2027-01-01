@@ -898,7 +898,8 @@ function isAddressingSelectionShape(value: unknown): value is AddressingSelectio
       isIdentifierArray(value.selected_principal_ids)) &&
     (value.mention_handles === undefined || isStringArray(value.mention_handles)) &&
     (value.broadcast_confirmed === undefined || typeof value.broadcast_confirmed === "boolean") &&
-    (value.desk_convened === undefined || typeof value.desk_convened === "boolean")
+    (value.desk_convened === undefined || typeof value.desk_convened === "boolean") &&
+    (value.humans_only === undefined || typeof value.humans_only === "boolean")
   );
 }
 

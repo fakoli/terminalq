@@ -1467,6 +1467,36 @@ describe("TurnActivityBar", () => {
     }
   });
 
+  it("renders green-up/red-down trend icons, bundled Twemoji SVGs, callout cards, and leaves code literal", () => {
+    const body = [
+      "### Earnings & Risk Snapshot 📊",
+      "",
+      "- **NVDA** :up: +3.4% on stronger gross margin ✅",
+      "- **AMD** 📉 -1.8% into guidance ⚠️",
+      "- **Cash** :flat: unchanged 📄",
+      "",
+      "> [!RISK] Supply-chain concentration remains unhedged.",
+      "",
+      "- [x] Verified 10-Q figures",
+      "- [ ] Review Q4 outlook",
+      "",
+      "Literal code stays raw: `:up: 📈 :down:`",
+    ].join("\n");
+
+    const { container } = render(<MessageBody body={body} />);
+    expect(container.querySelector('[data-trend-icon="up"]')).not.toBeNull();
+    expect(container.querySelector('[data-trend-icon="down"]')).not.toBeNull();
+    expect(container.querySelector('[data-trend-icon="flat"]')).not.toBeNull();
+    expect(container.querySelector('[data-emoji-id="chart"]')).not.toBeNull();
+    expect(container.querySelector('[data-emoji-id="check"]')).not.toBeNull();
+    expect(container.querySelector('[data-emoji-id="warn"]')).not.toBeNull();
+    expect(container.querySelector('[data-emoji-id="filing"]')).not.toBeNull();
+    expect(container.querySelector('[data-callout-kind="risk"]')).not.toBeNull();
+    expect(container.querySelectorAll(".tq-task-box.is-checked")).toHaveLength(1);
+    expect(container.querySelectorAll(".tq-task-box")).toHaveLength(2);
+    expect(container.querySelector("code")?.textContent).toBe(":up: 📈 :down:");
+  });
+
   it("lets operators choose bot characters in AddBotDialog library and custom creation", () => {
     const onSelectBotAvatar = vi.fn();
     const onCreateBot = vi.fn();
@@ -1623,5 +1653,90 @@ describe("TurnActivityBar", () => {
     expect(document.querySelector('[data-turn-id="trn_direct_1"]')).toBeNull();
     expect(screen.getByText("Pinterest trades under PINS.")).toBeTruthy();
     expect(screen.queryByRole("heading", { name: "Quill Research Dispatch" })).toBeNull();
+  });
+
+  it("supports quick @desk insertion and room-owner Desk Chief selection in RoomComposer", async () => {
+    const onUpdateReplyPolicy = vi.fn().mockResolvedValue(undefined);
+    const transport = {
+      previewMessage: vi.fn().mockResolvedValue({
+        room_id: "rm_desk",
+        roster_revision: 1,
+        policy_revision: 1,
+        addressing_mode: "default_policy" as const,
+        audience: [],
+        responders: [],
+        ambiguous_mentions: [],
+        broadcast_bound_exceeded: false,
+        display_filter_ignored: true as const,
+        estimated_bot_runs: 1,
+      }),
+      createMessage: vi.fn(),
+    };
+    const deskPolicy = {
+      room_kind: "persistent" as const,
+      room_status: "active" as const,
+      reply_policy: {
+        mode: "coordinator_opt_in" as const,
+        coordinator_principal_id: "prn_bot_a",
+        allow_broadcast: true,
+        allow_handoffs: true,
+      },
+      execution_limits: { max_bot_replies_per_message: 4 },
+      policy_revision: 1,
+      roster_revision: 1,
+    };
+    const deskMembers = [
+      {
+        principal_id: "prn_owner",
+        kind: "human" as const,
+        display_name: "Owner",
+        room_role: "owner" as const,
+        status: "active" as const,
+      },
+      {
+        principal_id: "prn_bot_a",
+        kind: "bot" as const,
+        display_name: "Atlas",
+        handle: "@atlas",
+        room_role: "member" as const,
+        status: "active" as const,
+      },
+      {
+        principal_id: "prn_bot_b",
+        kind: "bot" as const,
+        display_name: "Mara",
+        handle: "@mara",
+        room_role: "member" as const,
+        status: "active" as const,
+      },
+    ];
+
+    render(
+      <RoomComposer
+        roomId="rm_desk"
+        roomTitle="Dev Lounge"
+        policy={deskPolicy}
+        members={deskMembers}
+        canManageDeskChief
+        onUpdateReplyPolicy={onUpdateReplyPolicy}
+        transport={transport}
+      />,
+    );
+
+    expect(screen.getByText("Desk Chief · Atlas")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("composer-desk-swarm-btn"));
+    expect((screen.getByLabelText("Draft message") as HTMLTextAreaElement).value).toBe("@desk ");
+    expect(screen.getByText("@desk swarm · Atlas synthesizes")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("room-controls-button"));
+    fireEvent.change(screen.getByTestId("room-controls-desk-chief-select"), {
+      target: { value: "prn_bot_b" },
+    });
+    expect(onUpdateReplyPolicy).toHaveBeenCalledWith({
+      mode: "coordinator_opt_in",
+      coordinator_principal_id: "prn_bot_b",
+      allow_broadcast: true,
+      allow_handoffs: true,
+    });
   });
 });

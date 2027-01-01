@@ -258,6 +258,8 @@ type ExpectedOperationIds =
   | "botLoadoutGet"
   | "botLoadoutUpdate"
   | "botHeartbeatPulse"
+  | "voiceStatusGet"
+  | "voiceTranscribe"
   | "liveProvidersStatusGet";
 
 type ExpectedApiPaths =
@@ -365,6 +367,8 @@ type ExpectedApiPaths =
   | "/api/v1/bot-loadouts"
   | "/api/v1/bots/{bot_id}/loadout"
   | "/api/v1/bots/{bot_id}/heartbeat/pulse"
+  | "/api/v1/voice/status"
+  | "/api/v1/voice/transcribe"
   | "/api/v1/live/providers/status";
 
 type _ContractTypeAssertions = [

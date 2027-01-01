@@ -147,6 +147,21 @@ pub struct ResolvedRecipientRecord {
     pub excluded_reason: Option<String>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_humans_only_audience(kind: &str, audience: &[PrincipalSummaryRecord]) -> Option<bool> {
+    if kind == "message"
+        && !audience.is_empty()
+        && audience.iter().all(|member| member.kind == "human")
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// Wire-compatible preview matching `components.schemas.RoomMessagePreviewResult`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomMessagePreviewRecord {
@@ -161,6 +176,8 @@ pub struct RoomMessagePreviewRecord {
     pub unknown_mentions: Vec<String>,
     #[serde(default)]
     pub convened_via_desk: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub humans_only: bool,
     pub broadcast_bound_exceeded: bool,
     pub display_filter_ignored: bool,
     pub estimated_bot_runs: u32,
@@ -549,6 +566,8 @@ pub struct ContributionRecord {
     pub in_collapsed_thread: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linked_briefing_artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub humans_only: Option<bool>,
 }
 
 /// Wire-compatible commit response matching `components.schemas.RoomMessageCreateResult`.
@@ -1590,6 +1609,11 @@ impl MessageStore {
             pinned_in_room: false,
             in_collapsed_thread: Some(false),
             linked_briefing_artifact_id: None,
+            humans_only: if command.addressing.humans_only {
+                Some(true)
+            } else {
+                None
+            },
         };
 
         let result = RoomMessageCreateResultRecord {
@@ -1926,6 +1950,7 @@ impl MessageStore {
             pinned_in_room: false,
             in_collapsed_thread: None,
             linked_briefing_artifact_id: None,
+            humans_only: None,
         })
     }
 
@@ -2907,6 +2932,42 @@ fn resolve_preview_read_only(
         }
     }
 
+    // Humans-only short-circuit: never inspect bot mentions or broadcast limits;
+    // delegate directly to the pure domain engine for human-only audience.
+    if addressing.humans_only {
+        let domain_req = AddressingPreviewRequest {
+            room_id: room_id.clone(),
+            sender_principal_id: sender_principal_id.clone(),
+            body: body.to_owned(),
+            addressing: addressing.clone(),
+            expected_roster_revision: None,
+            expected_policy_revision: None,
+            active_display_filter_principal_ids: active_display_filter_principal_ids.to_vec(),
+        };
+        let domain_preview = resolve_addressing_preview(policy, roster, now_epoch, &domain_req)
+            .map_err(map_addressing_error)?;
+        return Ok(RoomMessagePreviewRecord {
+            room_id: room_id.as_str().to_owned(),
+            roster_revision: state.roster_revision,
+            policy_revision: state.policy_revision,
+            addressing_mode: domain_preview.addressing_mode.as_str().to_owned(),
+            audience: domain_preview
+                .audience
+                .into_iter()
+                .map(domain_recipient_to_record)
+                .collect(),
+            responders: Vec::new(),
+            ambiguous_mentions: Vec::new(),
+            unknown_mentions: Vec::new(),
+            convened_via_desk: false,
+            humans_only: true,
+            broadcast_bound_exceeded: false,
+            display_filter_ignored: true,
+            estimated_bot_runs: 0,
+            parent_summary,
+        });
+    }
+
     // Validate selected recipients against active roster.
     let mut explicit_selected: BTreeSet<PrincipalId> = BTreeSet::new();
     for pid in &addressing.selected_principal_ids {
@@ -3028,6 +3089,7 @@ fn resolve_preview_read_only(
                     ambiguous_mentions: Vec::new(),
                     unknown_mentions: domain_preview.unknown_mentions,
                     convened_via_desk: domain_preview.convened_via_desk,
+                    humans_only: domain_preview.humans_only,
                     broadcast_bound_exceeded: false,
                     display_filter_ignored: true,
                     estimated_bot_runs: domain_preview.estimated_bot_runs,
@@ -3162,6 +3224,7 @@ fn resolve_preview_read_only(
         ambiguous_mentions,
         unknown_mentions,
         convened_via_desk,
+        humans_only: false,
         broadcast_bound_exceeded,
         display_filter_ignored: true,
         estimated_bot_runs,
@@ -3208,6 +3271,7 @@ fn build_broadcast_bound_exceeded_preview(
         ambiguous_mentions: Vec::new(),
         unknown_mentions,
         convened_via_desk: false,
+        humans_only: false,
         broadcast_bound_exceeded: true,
         display_filter_ignored: true,
         estimated_bot_runs: 0,
@@ -3842,6 +3906,8 @@ async fn project_contribution_row(
         None => None,
     };
 
+    let humans_only = is_humans_only_audience(&row.contribution_kind, &audience);
+
     Ok(ContributionRecord {
         contribution_id: row.contribution_id.clone(),
         room_id: row.room_id.clone(),
@@ -3877,6 +3943,7 @@ async fn project_contribution_row(
         pinned_in_room,
         in_collapsed_thread,
         linked_briefing_artifact_id: None,
+        humans_only,
     })
 }
 
@@ -4314,6 +4381,7 @@ fn fingerprint_create_message(cmd: &CreateMessageCommand) -> RequestFingerprint 
     }
     hasher.update([u8::from(cmd.addressing.broadcast_confirmed)]);
     hasher.update([u8::from(cmd.addressing.desk_convened)]);
+    hasher.update([u8::from(cmd.addressing.humans_only)]);
     hasher.update(cmd.expected_roster_revision.to_be_bytes());
     hasher.update(cmd.expected_policy_revision.to_be_bytes());
     RequestFingerprint::from_sha256(hasher.finalize().into())

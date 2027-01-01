@@ -1539,6 +1539,29 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
     fireEvent.keyDown(inspectorDrawer, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "Contextual inspector" })).toBeNull();
     expect(document.activeElement).toBe(menuTrigger);
+
+    // iOS Safari regression: tapping a menu item fires blur(relatedTarget: null) before click.
+    // The mobile nav menu must remain mounted so Rooms opens cleanly.
+    fireEvent.click(menuTrigger);
+    const roomsNavBtn = within(screen.getByTestId("mobile-nav-menu")).getByRole("button", {
+      name: /Rooms/i,
+    });
+    fireEvent.blur(roomsNavBtn, { relatedTarget: null });
+    expect(screen.getByTestId("mobile-nav-menu")).toBeTruthy();
+    fireEvent.click(roomsNavBtn);
+    const roomsDrawer = screen.getByRole("dialog", { name: "Rooms and roster" });
+    expect(roomsDrawer).toBeTruthy();
+    fireEvent.keyDown(roomsDrawer, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Rooms and roster" })).toBeNull();
+
+    // Direct 1-tap mobile room title & participant count buttons open Rooms and roster
+    fireEvent.click(screen.getByTestId("mobile-room-switcher"));
+    expect(screen.getByRole("dialog", { name: "Rooms and roster" })).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "Rooms and roster" }), { key: "Escape" });
+
+    fireEvent.click(screen.getByTestId("mobile-participants-button"));
+    expect(screen.getByRole("dialog", { name: "Rooms and roster" })).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "Rooms and roster" }), { key: "Escape" });
   });
 
   it("excludes inactive tabIndex=-1 tabs from mobile drawer Tab/Shift+Tab focus cycle even when active tabpanel has no focusable children (F04)", () => {

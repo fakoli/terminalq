@@ -400,12 +400,12 @@ pub async fn execute_bot_heartbeat_pulse(
         .unwrap_or("Nothing changed.")
         .trim()
         .to_owned();
-    let message_text = decision
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
+    let message_text = terminalq_runtime::harness::response_hygiene::deslop_response_text(
+        decision
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    );
 
     let should_post =
         (actionable || !resolved.loadout.heartbeat.suppress_noop) && !message_text.is_empty();

@@ -616,7 +616,7 @@ async fn accept_invitation(
     }
 }
 
-async fn ensure_operator_accepted_bot_room_grant(
+pub(crate) async fn ensure_operator_accepted_bot_room_grant(
     pool: &sqlx::SqlitePool,
     room_id_raw: &str,
     bot_principal_id_raw: &str,

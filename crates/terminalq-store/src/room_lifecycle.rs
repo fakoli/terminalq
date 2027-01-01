@@ -765,6 +765,11 @@ impl RoomLifecycleStore {
             }
         }
 
+        if let Some(coord_id) = reply_policy.coordinator_principal_id() {
+            ensure_coordinator_owned_by_room_owner(&mut tx, &command.actor_principal_id, coord_id)
+                .await?;
+        }
+
         let room_id = derive_room_id(
             &mut tx,
             &command.actor_principal_id,
@@ -1150,6 +1155,12 @@ impl RoomLifecycleStore {
         if let Some(next_reply_policy) = command.reply_policy.clone() {
             if let Some(coord_id) = next_reply_policy.coordinator_principal_id() {
                 ensure_active_bot_member(&mut tx, &command.room_id, coord_id).await?;
+                ensure_coordinator_owned_by_room_owner(
+                    &mut tx,
+                    &command.actor_principal_id,
+                    coord_id,
+                )
+                .await?;
             }
             let current_rev = policy.policy_revision();
             policy = policy
@@ -3138,6 +3149,28 @@ async fn ensure_human_principal(
         Some("human") => Ok(()),
         _ => Err(RoomLifecycleError::Forbidden),
     }
+}
+
+async fn ensure_coordinator_owned_by_room_owner(
+    conn: &mut SqliteConnection,
+    room_owner_principal_id: &PrincipalId,
+    bot_principal_id: &PrincipalId,
+) -> Result<(), RoomLifecycleError> {
+    let operator_id: Option<String> =
+        sqlx::query_scalar("SELECT operator_principal_id FROM bots WHERE principal_id = ?")
+            .bind(bot_principal_id.as_str())
+            .fetch_optional(conn)
+            .await?;
+    if let Some(operator) = operator_id {
+        if operator != room_owner_principal_id.as_str() {
+            return Err(validation_error(
+                "reply_policy.coordinator_principal_id",
+                "coordinator_not_owned_by_room_owner",
+                "Desk chief must belong to the room owner.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn ensure_active_bot_member(

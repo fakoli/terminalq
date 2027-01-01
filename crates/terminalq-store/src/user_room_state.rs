@@ -122,6 +122,10 @@ impl BotAvailabilityStatus {
     }
 }
 
+fn is_false_flag(value: &bool) -> bool {
+    !*value
+}
+
 /// Wire-compatible addressing selection matching `components.schemas.AddressingSelection`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddressingSelectionRecord {
@@ -134,6 +138,8 @@ pub struct AddressingSelectionRecord {
     pub broadcast_confirmed: bool,
     #[serde(default)]
     pub desk_convened: bool,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
+    pub humans_only: bool,
 }
 
 impl AddressingSelectionRecord {
@@ -148,6 +154,7 @@ impl AddressingSelectionRecord {
             mention_handles: selection.mention_handles.clone(),
             broadcast_confirmed: selection.broadcast_confirmed,
             desk_convened: selection.desk_convened,
+            humans_only: selection.humans_only,
         }
     }
 
@@ -216,6 +223,7 @@ impl AddressingSelectionRecord {
             mention_handles: self.mention_handles.clone(),
             broadcast_confirmed: self.broadcast_confirmed,
             desk_convened: self.desk_convened,
+            humans_only: self.humans_only,
         })
     }
 }

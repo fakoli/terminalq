@@ -294,6 +294,7 @@ async fn stale_expected_revision_fails_closed_without_altering_inflight_turn_pol
                 mention_handles: Vec::new(),
                 broadcast_confirmed: false,
                 desk_convened: false,
+                humans_only: false,
             },
             starter_id: None,
             expected_roster_revision: 0,

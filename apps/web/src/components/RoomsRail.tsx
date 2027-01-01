@@ -99,6 +99,7 @@ export interface RoomsRailProps {
     Record<string, { readonly internet: boolean; readonly heartbeat: boolean }>
   >;
   readonly inspectedBotPrincipalId?: string | null;
+  readonly deskChiefPrincipalId?: string | null;
   readonly dualModeTabs?: boolean;
   readonly activeRailTab?: "desk" | "rooms";
   readonly onSelectRailTab?: (tab: "desk" | "rooms") => void;
@@ -274,6 +275,7 @@ export function RoomsRailView({
   onConfigureBot,
   botLoadoutBadgesByPrincipalId,
   inspectedBotPrincipalId = null,
+  deskChiefPrincipalId = null,
   dualModeTabs = false,
   activeRailTab,
   onSelectRailTab,
@@ -380,6 +382,7 @@ export function RoomsRailView({
     const dissentNotes = dissentByBotId.get(member.principal_id) ?? [];
     const isSelected = selectedPrincipalId === member.principal_id;
     const isSpecSelected = inspectedBotPrincipalId === member.principal_id;
+    const isDeskChief = Boolean(deskChiefPrincipalId && deskChiefPrincipalId === member.principal_id);
 
     const loadoutBadges = botLoadoutBadgesByPrincipalId?.[member.principal_id];
     const hasRightActions = Boolean(onInspectBotSpec || onConfigureBot);
@@ -442,6 +445,15 @@ export function RoomsRailView({
                 <span className="nw-sr-only"> {member.handle}</span>
               ) : null}
             </span>
+            {isDeskChief ? (
+              <span
+                className="tq-desk-chief-badge"
+                data-testid="desk-chief-badge"
+                title="Channel Desk Chief · speaks for the desk and synthesizes @desk swarm replies"
+              >
+                Desk Chief
+              </span>
+            ) : null}
             {member.specialty ? (
               <span className="tq-member-role">
                 {member.specialty}

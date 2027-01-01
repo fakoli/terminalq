@@ -54,19 +54,20 @@ use terminalq_runtime::execution::{
     StoreApprovalVerifier, ValidationPolicy,
 };
 use terminalq_runtime::harness::{
-    BoxFuture, DEFAULT_LOCAL_ANVIL_HARNESS_ID, DEFAULT_SYNTHETIC_ENDPOINT_ID,
-    DEFAULT_SYNTHETIC_HARNESS_ID, ExecutionRestrictions, HarnessAdapter, HarnessCancelHandle,
-    HarnessCapabilities, HarnessExecutionHandle, HarnessExecutionRequest, HarnessHealth,
-    HarnessStartError, HarnessVersion, LocalAnvilAdapter, LocalAnvilConfig,
-    RestrictionVerification, RestrictionViolation, SyntheticClock, SyntheticHarnessAdapter,
-    SyntheticHarnessConfig, SyntheticIdGenerator, SyntheticScriptedResponse, TerminalOutcomeDetail,
-    default_synthetic_model, outcome_channel,
+    BoxFuture, DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_LOCAL_ANVIL_HARNESS_ID,
+    DEFAULT_SYNTHETIC_ENDPOINT_ID, DEFAULT_SYNTHETIC_HARNESS_ID, ExecutionRestrictions,
+    HarnessAdapter, HarnessCancelHandle, HarnessCapabilities, HarnessExecutionHandle,
+    HarnessExecutionRequest, HarnessHealth, HarnessStartError, HarnessVersion, LocalAnvilAdapter,
+    LocalAnvilConfig, MAX_CONTEXT_WINDOW_TOKENS, RestrictionVerification, RestrictionViolation,
+    SyntheticClock, SyntheticHarnessAdapter, SyntheticHarnessConfig, SyntheticIdGenerator,
+    SyntheticScriptedResponse, TerminalOutcomeDetail, default_synthetic_model, outcome_channel,
 };
 use terminalq_runtime::revocation_bus::RevocationBus;
 use terminalq_runtime::scheduler::{
     BotExecutionOutcome, BoxedExecutionFuture, IsolatedRunContext, RunLifecycleHandle,
     ScheduledBotExecutor, SchedulerConfig, SystemSchedulerClock, TurnScheduler,
-    build_context_assembly_inputs, outcome_from_run_execution_result,
+    build_context_assembly_inputs, build_synthesis_supplemental_evidence,
+    outcome_from_run_execution_result,
 };
 use terminalq_runtime::tools::{
     ApprovalVerifier, CacheStatus, EvidenceEnvelope, EvidenceId, EvidenceSourceKind,
@@ -928,6 +929,7 @@ impl ServerRuntimeExecutor {
                 }) {
                     let mut config = LocalAnvilConfig::loopback(endpoint_url.clone());
                     config.local_router_auth_header = header;
+                    config.max_context_tokens = Some(MAX_CONTEXT_WINDOW_TOKENS);
                     match LocalAnvilAdapter::new(config) {
                         Ok(adapter) => {
                             let inner_harness: Arc<dyn HarnessAdapter> = Arc::new(adapter);
@@ -1229,7 +1231,13 @@ impl ServerRuntimeExecutor {
         )
         .map_err(|_| safe_validation_failure())?;
 
-        let (bot_definition, bot_version_for_store, room_bot_grants, destination_record) = self
+        let (
+            bot_definition,
+            bot_version_for_store,
+            room_bot_grants,
+            destination_record,
+            effective_context_tokens,
+        ) = self
             .resolve_bot_and_room_grants(
                 ctx,
                 &owner_principal,
@@ -1244,8 +1252,8 @@ impl ServerRuntimeExecutor {
             .run_timeout_seconds
             .saturating_mul(1_000)
             .clamp(1_000, MAX_RUN_TIME_BUDGET_MS);
-        let budget =
-            TurnBudget::new(budget_time_ms, 16_000, 8, 2).map_err(|_| safe_validation_failure())?;
+        let budget = TurnBudget::new(budget_time_ms, effective_context_tokens, 8, 2)
+            .map_err(|_| safe_validation_failure())?;
 
         let store_mode = match self.mode {
             Mode::Synthetic => StoreExecutionMode::Synthetic,
@@ -1368,8 +1376,9 @@ impl ServerRuntimeExecutor {
             && bot_definition
                 .declared_capabilities()
                 .contains(&BotCapability::ReadRoomContext);
-        let mut supplemental_evidence = Vec::new();
-        if matches!(self.mode, Mode::Live) && can_read_room_context {
+        let mut supplemental_evidence = build_synthesis_supplemental_evidence(ctx);
+        if matches!(self.mode, Mode::Live) && can_read_room_context && !ctx.is_coordinator_synthesis
+        {
             if let (Some(ext), Some(endpoint_url)) = (
                 self.bot_extensions.as_ref(),
                 self.local_anvil_endpoint_url.as_deref(),
@@ -1540,6 +1549,7 @@ impl ServerRuntimeExecutor {
             BotVersion,
             RoomBotGrants,
             ProcessingDestinationRecord,
+            u64,
         ),
         Box<BotExecutionOutcome>,
     > {
@@ -1610,17 +1620,29 @@ impl ServerRuntimeExecutor {
         .map_err(|_| safe_storage_failure())?
         .ok_or_else(safe_bot_config_failure)?;
 
-        let instructions = if matches!(self.mode, Mode::Live) {
+        let (instructions, effective_context_tokens) = if matches!(self.mode, Mode::Live) {
             if let Some(ref ext) = self.bot_extensions {
                 match ext.resolve_bot_loadout(bot_id.as_str()).await {
-                    Ok(resolved) => resolved.compose_effective_instructions(&raw_instructions),
-                    Err(_) => raw_instructions,
+                    Ok(resolved) => {
+                        let assembled = resolved.assemble_prompt_layers(
+                            &current_ver.display_name,
+                            &current_ver.role,
+                            &raw_instructions,
+                            BotOutputType::Contribution,
+                            ctx.is_coordinator_synthesis,
+                        );
+                        (
+                            assembled.rendered_system_prompt,
+                            assembled.budget.effective_context_tokens,
+                        )
+                    }
+                    Err(_) => (raw_instructions, DEFAULT_CONTEXT_WINDOW_TOKENS),
                 }
             } else {
-                raw_instructions
+                (raw_instructions, DEFAULT_CONTEXT_WINDOW_TOKENS)
             }
         } else {
-            raw_instructions
+            (raw_instructions, 16_000)
         };
 
         let definition = current_ver
@@ -1680,7 +1702,13 @@ impl ServerRuntimeExecutor {
             .default_destination
             .clone();
 
-        Ok((definition, version, room_bot_grants, destination_record))
+        Ok((
+            definition,
+            version,
+            room_bot_grants,
+            destination_record,
+            effective_context_tokens,
+        ))
     }
 }
 

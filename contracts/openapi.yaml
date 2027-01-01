@@ -5541,6 +5541,91 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/voice/status:
+    get:
+      operationId: voiceStatusGet
+      tags: [live]
+      summary: Report credential-free readiness for local Anvil Voice dictation.
+      description: |
+        Reports whether the active session can use local Anvil Voice speech-to-text
+        dictation and optional transcript tidy-up. Always returns configured=false
+        in synthetic mode and never exposes endpoint URLs, key paths, or credentials.
+      security:
+      - cookieAuth: []
+      responses:
+        '200':
+          description: Local Anvil Voice readiness summary.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoiceStatus'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/voice/transcribe:
+    post:
+      operationId: voiceTranscribe
+      tags: [live]
+      summary: Transcribe a 16 kHz mono PCM WAV clip through local Anvil Voice.
+      description: |
+        Live mode only (fails closed with 403 in synthetic mode). Accepts a RIFF/WAVE
+        payload up to 4 MiB, forwards it to the configured loopback Anvil STT router,
+        and when cleanup=1 runs a transcript tidy-up pass via the configured local
+        voice cleanup model.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: preview
+        in: query
+        required: false
+        description: When 1 or true, returns a fast raw STT preview without cleanup.
+        schema:
+          type: string
+          enum: ['0', '1', 'false', 'true']
+      - name: cleanup
+        in: query
+        required: false
+        description: When 1 or true (and preview is false), runs local voice cleanup on the raw transcript.
+        schema:
+          type: string
+          enum: ['0', '1', 'false', 'true']
+      requestBody:
+        required: true
+        content:
+          audio/wav:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: Transcribed (and optionally cleaned) dictation text.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoiceTranscribeResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/live/providers/status:
     get:
       operationId: liveProvidersStatusGet
@@ -5938,6 +6023,7 @@ components:
         bot_id: {$ref: '#/components/schemas/Identifier'}
         avatar_character: {type: string}
         attributes: {$ref: '#/components/schemas/BotAttributes'}
+        context_window_tokens: {type: integer, minimum: 4096, maximum: 1048576}
         internet_enabled: {type: boolean}
         egress_mode: {type: string, enum: [allowlist, denylist, unrestricted]}
         egress_domains: {type: array, items: {type: string}}
@@ -5947,6 +6033,34 @@ components:
         mcp_ids: {type: array, items: {type: string}}
         heartbeat: {$ref: '#/components/schemas/BotHeartbeatConfig'}
         updated_at: {$ref: '#/components/schemas/Timestamp'}
+    PromptLayerRecord:
+      type: object
+      additionalProperties: false
+      required: [id, category, label, locked, padded, content, bytes, estimated_tokens]
+      properties:
+        id: {type: string, minLength: 1}
+        category: {type: string, enum: [mandated, platform, specialty, user]}
+        label: {type: string, minLength: 1}
+        locked: {type: boolean}
+        padded: {type: boolean}
+        content: {type: string}
+        bytes: {type: integer, minimum: 0}
+        estimated_tokens: {type: integer, minimum: 0}
+    PromptBudgetSummary:
+      type: object
+      additionalProperties: false
+      required: [requested_context_tokens, required_layer_tokens, user_layer_tokens, total_prompt_tokens, padding_tokens_added, effective_context_tokens, available_working_tokens, max_context_tokens, clamped, layers]
+      properties:
+        requested_context_tokens: {type: integer, minimum: 4096, maximum: 1048576}
+        required_layer_tokens: {type: integer, minimum: 0}
+        user_layer_tokens: {type: integer, minimum: 0}
+        total_prompt_tokens: {type: integer, minimum: 0}
+        padding_tokens_added: {type: integer, minimum: 0}
+        effective_context_tokens: {type: integer, minimum: 4096, maximum: 1048576}
+        available_working_tokens: {type: integer, minimum: 0}
+        max_context_tokens: {type: integer, minimum: 4096, maximum: 1048576}
+        clamped: {type: boolean}
+        layers: {type: array, items: {$ref: '#/components/schemas/PromptLayerRecord'}}
     BotLoadoutList:
       type: object
       additionalProperties: false
@@ -5971,6 +6085,7 @@ components:
         effective_tool_ids: {type: array, items: {type: string}}
         effective_skill_ids: {type: array, items: {type: string}}
         effective_mcp_ids: {type: array, items: {type: string}}
+        prompt_budget: {$ref: '#/components/schemas/PromptBudgetSummary'}
     PutBotLoadoutRequest:
       type: object
       additionalProperties: false
@@ -5982,6 +6097,7 @@ components:
         model_id: {anyOf: [{type: string}, {type: 'null'}]}
         avatar_character: {anyOf: [{type: string}, {type: 'null'}]}
         attributes: {anyOf: [{$ref: '#/components/schemas/BotAttributeInput'}, {type: 'null'}]}
+        context_window_tokens: {anyOf: [{type: integer, minimum: 4096, maximum: 1048576}, {type: 'null'}]}
         internet_enabled: {anyOf: [{type: boolean}, {type: 'null'}]}
         egress_mode: {anyOf: [{type: string, enum: [allowlist, denylist, unrestricted]}, {type: 'null'}]}
         egress_domains: {anyOf: [{type: array, items: {type: string}}, {type: 'null'}]}
@@ -7376,6 +7492,9 @@ components:
           type: [string, 'null']
           pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
           description: Linked BriefingArtifact rendered inline as a compact Brief card inside this chat turn.
+        humans_only:
+          type: boolean
+          description: True when this human message is visible exclusively to human room members and hidden from all bots.
         parent_summary:
           $ref: '#/components/schemas/ParentMessageSummary'
         linked_approval_ids:
@@ -9392,6 +9511,9 @@ components:
         desk_convened:
           type: boolean
           description: True when explicit @desk addressing convenes the configured specialist team into a collapsed RoomTurn thread plus Brief.
+        humans_only:
+          type: boolean
+          description: When true, restricts visibility strictly to active human room members and schedules zero bot responders.
     ResolvedRecipient:
       type: object
       additionalProperties: false
@@ -9519,6 +9641,9 @@ components:
         convened_via_desk:
           type: boolean
           description: True when @desk (or opt-in coordinator policy) will convene a collapsed multi-specialist thread and Brief.
+        humans_only:
+          type: boolean
+          description: True when the resolved audience contains only human room members and all bots are excluded.
     RoomMessageCreateRequest:
       type: object
       additionalProperties: false
@@ -14431,4 +14556,29 @@ components:
           type: string
           enum: [synthetic, live]
         synthetic:
+          type: boolean
+    VoiceStatus:
+      type: object
+      additionalProperties: false
+      description: Credential-free readiness summary returned by GET /api/v1/voice/status.
+      required: [configured, mode, cleanup_enabled]
+      properties:
+        configured:
+          type: boolean
+        mode:
+          type: string
+          enum: [synthetic, live]
+        cleanup_enabled:
+          type: boolean
+    VoiceTranscribeResult:
+      type: object
+      additionalProperties: false
+      description: Transcription payload returned by POST /api/v1/voice/transcribe.
+      required: [text, raw_text, cleaned]
+      properties:
+        text:
+          type: string
+        raw_text:
+          type: string
+        cleaned:
           type: boolean

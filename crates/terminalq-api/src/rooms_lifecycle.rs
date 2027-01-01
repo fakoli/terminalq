@@ -559,8 +559,23 @@ async fn create_room(
         }
     };
 
+    let initial_bots = command.initial_bot_principal_ids.clone();
+    let grant_actor = command.actor_principal_id.clone();
+    let grant_now = command.now.clone();
+
     match state.store.create_room(command).await {
         Ok(detail) => {
+            for bot_principal_id in &initial_bots {
+                let _ = crate::rooms_membership::ensure_operator_accepted_bot_room_grant(
+                    state.store.pool(),
+                    &detail.room.room_id,
+                    bot_principal_id.as_str(),
+                    "member",
+                    &grant_actor,
+                    &grant_now,
+                )
+                .await;
+            }
             state.room_created.send_replace(());
             routes::json_response(StatusCode::CREATED, detail)
         }

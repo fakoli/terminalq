@@ -668,6 +668,17 @@ async function runStart(opts) {
       );
 
       // Provision a ready-to-use collaborative Dev Lounge room with bots + mock counterparts.
+      const botsRes = await apiRequest({ origin: webOrigin, cookie: ownerLogin.cookie, path: "bots" });
+      const availableBots = new Set(
+        (botsRes.json?.items || []).map((b) => b.principal_id).filter(Boolean),
+      );
+      const deskChief = availableBots.has("prn_atlas_bot")
+        ? "prn_atlas_bot"
+        : availableBots.has("prn_general_assistant_bot")
+          ? "prn_general_assistant_bot"
+          : null;
+      const initialBots = ["prn_atlas_bot", "prn_mara_bot", "prn_vigil_bot", "prn_ledger_bot"]
+        .filter((bot) => availableBots.has(bot));
       const roomRes = await apiRequest({
         origin: webOrigin,
         cookie: ownerLogin.cookie,
@@ -675,9 +686,20 @@ async function runStart(opts) {
         path: "rooms",
         body: {
           title: "Dev Lounge",
-          purpose: "Interactive development room with live mock participants and bots.",
+          purpose: "Interactive development room with live mock participants, Desk Chief synthesis, and specialist bots.",
           profile: "general",
           room_kind: "persistent",
+          initial_bot_principal_ids: initialBots,
+          ...(deskChief
+            ? {
+                reply_policy: {
+                  mode: "coordinator_opt_in",
+                  coordinator_principal_id: deskChief,
+                  allow_broadcast: true,
+                  allow_handoffs: true,
+                },
+              }
+            : {}),
           idempotency_key: `dev-lounge-${crypto.randomUUID()}`,
         },
       });
@@ -686,22 +708,6 @@ async function runStart(opts) {
       }
       defaultRoomId = roomRes.json.room.room_id;
 
-      const botsRes = await apiRequest({ origin: webOrigin, cookie: ownerLogin.cookie, path: "bots" });
-      const availableBots = new Set(
-        (botsRes.json?.items || []).map((b) => b.principal_id).filter(Boolean),
-      );
-      for (const bot of ["prn_atlas_bot", "prn_mara_bot", "prn_ledger_bot"]) {
-        if (availableBots.has(bot)) {
-          await inviteAndAccept({
-            origin: webOrigin,
-            ownerCookie: ownerLogin.cookie,
-            roomId: defaultRoomId,
-            inviteePrincipalId: bot,
-            inviteeKind: "bot",
-            roomRole: "member",
-          });
-        }
-      }
       await inviteAndAccept({
         origin: webOrigin,
         ownerCookie: ownerLogin.cookie,

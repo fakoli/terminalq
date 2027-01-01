@@ -340,7 +340,9 @@ export function AskZoneView({
           aria-label="Example questions"
           data-open={examplesOpen}
           onBlur={(event) => {
-            if (!event.currentTarget.contains(event.relatedTarget)) onChangeExamples(false);
+            if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) {
+              onChangeExamples(false);
+            }
           }}
           onKeyDown={(event) => {
             if (event.key === "Escape" && examplesOpen) {

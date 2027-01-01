@@ -25,6 +25,7 @@ static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 struct TestApp {
     app: Router,
     cookie: String,
+    pool: sqlx::SqlitePool,
     root: PathBuf,
 }
 
@@ -47,9 +48,13 @@ async fn boot_app(label: &str) -> TestApp {
     if let Some(parent) = config.store_path().parent() {
         std::fs::create_dir_all(parent).expect("create mode store parent dir");
     }
+    let store_url = format!("sqlite://{}", config.store_path().display());
     let prepared = initialize_services(&config)
         .await
         .expect("initialize server services");
+    let pool = sqlx::SqlitePool::connect(&store_url)
+        .await
+        .expect("connect test sqlite pool");
     let services = prepared.start_dispatcher();
 
     let auth = AuthState::from_bootstrap_secret(TEST_SECRET, Mode::Synthetic);
@@ -77,7 +82,12 @@ async fn boot_app(label: &str) -> TestApp {
         .expect("cookie kv")
         .to_string();
 
-    TestApp { app, cookie, root }
+    TestApp {
+        app,
+        cookie,
+        pool,
+        root,
+    }
 }
 
 async fn send_json(
@@ -614,4 +624,211 @@ async fn extensions_routes_honor_allowed_origin_and_block_synthetic_mcp_and_unal
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn bot_loadout_returns_separated_prompt_budget_and_pads_context_window() {
+    let harness = boot_app("prompt-budget").await;
+
+    let (status, _, created_bot) = send_json(
+        &harness.app,
+        Some(&harness.cookie),
+        Method::POST,
+        "/api/v1/bots",
+        Some(json!({
+            "display_name": "Mara Budget Test",
+            "role": "Macro researcher",
+            "instructions": "Verify macro data carefully.",
+            "instructions_summary": "Verify macro data carefully.",
+            "harness_id": "synthetic_harness",
+            "model_selection": {
+                "provider_alias": "synthetic_local",
+                "model_id": "synthetic-default"
+            },
+            "declared_capabilities": ["read_room_context", "publish_contribution"],
+            "required_tools": ["deterministic_calculate"],
+            "supported_output_types": ["contribution"],
+            "processing_policy": {
+                "default_destination": { "kind": "local", "endpoint_id": "synthetic_local" },
+                "allowed_local_endpoints": ["synthetic_local"],
+                "selected_external_destinations": [],
+                "paid_api_opt_in": false,
+                "paid_api_disabled_in_v1": true
+            },
+            "idempotency_key": "test_prompt_budget_bot_1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create bot: {created_bot}");
+    let bot_id = created_bot["bot"]["bot_id"].as_str().expect("bot_id");
+    let path = format!("/api/v1/bots/{bot_id}/loadout");
+
+    let (status, _, initial) = send_json(
+        &harness.app,
+        Some(&harness.cookie),
+        Method::GET,
+        &path,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(initial["loadout"]["context_window_tokens"], 131_072);
+    let budget = &initial["prompt_budget"];
+    assert_eq!(budget["requested_context_tokens"], 131_072);
+    let required_tokens = budget["required_layer_tokens"]
+        .as_u64()
+        .expect("required_layer_tokens");
+    assert!(required_tokens > 0);
+    assert_eq!(budget["padding_tokens_added"], required_tokens);
+    assert_eq!(
+        budget["effective_context_tokens"],
+        131_072 + required_tokens
+    );
+    let categories: Vec<&str> = budget["layers"]
+        .as_array()
+        .expect("layers array")
+        .iter()
+        .filter_map(|l| l["category"].as_str())
+        .collect();
+    assert!(categories.contains(&"mandated"));
+    assert!(categories.contains(&"platform"));
+    assert!(categories.contains(&"specialty"));
+    assert!(categories.contains(&"user"));
+
+    // Updating context_window_tokens persists and recalculates the padded effective budget.
+    let (status, _, updated) = send_json(
+        &harness.app,
+        Some(&harness.cookie),
+        Method::PUT,
+        &path,
+        Some(json!({ "context_window_tokens": 262_144 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["loadout"]["context_window_tokens"], 262_144);
+    assert_eq!(
+        updated["prompt_budget"]["requested_context_tokens"],
+        262_144
+    );
+    assert_eq!(
+        updated["prompt_budget"]["effective_context_tokens"],
+        262_144 + required_tokens
+    );
+}
+
+#[tokio::test]
+async fn room_desk_chief_must_belong_to_room_owner() {
+    let harness = boot_app("desk-chief-owner").await;
+
+    let (status, _, owner_bot) = send_json(
+        &harness.app,
+        Some(&harness.cookie),
+        Method::POST,
+        "/api/v1/bots",
+        Some(json!({
+            "display_name": "Atlas Chief",
+            "role": "Desk chief & synthesis lead",
+            "instructions": "Synthesize specialist reports.",
+            "instructions_summary": "Synthesize specialist reports.",
+            "harness_id": "synthetic_harness",
+            "model_selection": {
+                "provider_alias": "synthetic_local",
+                "model_id": "synthetic-default"
+            },
+            "declared_capabilities": ["read_room_context", "publish_contribution"],
+            "required_tools": ["deterministic_calculate"],
+            "supported_output_types": ["contribution"],
+            "processing_policy": {
+                "default_destination": { "kind": "local", "endpoint_id": "synthetic_local" },
+                "allowed_local_endpoints": ["synthetic_local"],
+                "selected_external_destinations": [],
+                "paid_api_opt_in": false,
+                "paid_api_disabled_in_v1": true
+            },
+            "idempotency_key": "test_desk_chief_owner_bot_1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create owner bot: {owner_bot}");
+    let owner_bot_principal = owner_bot["bot"]["principal_id"]
+        .as_str()
+        .expect("owner bot principal_id")
+        .to_owned();
+
+    // Seed another operator's bot principal directly in SQLite so we can verify
+    // the room owner cannot assign a foreign operator's bot as Desk Chief.
+    sqlx::query(
+        "INSERT INTO principals (id, kind, display_name, created_at) \
+         VALUES ('prn_other_human', 'human', 'Other Owner', '2026-01-15T00:00:00Z')",
+    )
+    .execute(&harness.pool)
+    .await
+    .expect("insert other human");
+    sqlx::query(
+        "INSERT INTO principals (id, kind, display_name, created_at) \
+         VALUES ('prn_foreign_bot', 'bot', 'Foreign Bot', '2026-01-15T00:00:00Z')",
+    )
+    .execute(&harness.pool)
+    .await
+    .expect("insert foreign bot principal");
+    sqlx::query(
+        "INSERT INTO bots (bot_id, principal_id, operator_principal_id, status, current_version, revision, created_at, updated_at) \
+         VALUES ('bot_foreign', 'prn_foreign_bot', 'prn_other_human', 'active', 1, 1, '2026-01-15T00:00:00Z', '2026-01-15T00:00:00Z')",
+    )
+    .execute(&harness.pool)
+    .await
+    .expect("insert foreign bot");
+
+    let (status, _, rejected) = send_json(
+        &harness.app,
+        Some(&harness.cookie),
+        Method::POST,
+        "/api/v1/rooms",
+        Some(json!({
+            "title": "Foreign Desk Chief Test",
+            "profile": "general",
+            "room_kind": "persistent",
+            "initial_bot_principal_ids": ["prn_foreign_bot"],
+            "reply_policy": {
+                "mode": "coordinator_opt_in",
+                "coordinator_principal_id": "prn_foreign_bot",
+                "allow_broadcast": true,
+                "allow_handoffs": true
+            },
+            "idempotency_key": "idem_foreign_desk_chief_1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        rejected["errors"][0]["code"],
+        "coordinator_not_owned_by_room_owner"
+    );
+
+    // Assigning the room owner's own bot succeeds.
+    let (status, _, created) = send_json(
+        &harness.app,
+        Some(&harness.cookie),
+        Method::POST,
+        "/api/v1/rooms",
+        Some(json!({
+            "title": "Owner Desk Chief Test",
+            "profile": "general",
+            "room_kind": "persistent",
+            "initial_bot_principal_ids": [owner_bot_principal],
+            "reply_policy": {
+                "mode": "coordinator_opt_in",
+                "coordinator_principal_id": owner_bot_principal,
+                "allow_broadcast": true,
+                "allow_handoffs": true
+            },
+            "idempotency_key": "idem_owner_desk_chief_1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        created["policy"]["reply_policy"]["coordinator_principal_id"],
+        owner_bot_principal
+    );
 }

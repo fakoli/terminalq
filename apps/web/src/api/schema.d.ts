@@ -2352,6 +2352,51 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/voice/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Report credential-free readiness for local Anvil Voice dictation.
+         * @description Reports whether the active session can use local Anvil Voice speech-to-text
+         *     dictation and optional transcript tidy-up. Always returns configured=false
+         *     in synthetic mode and never exposes endpoint URLs, key paths, or credentials.
+         */
+        get: operations["voiceStatusGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/voice/transcribe": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Transcribe a 16 kHz mono PCM WAV clip through local Anvil Voice.
+         * @description Live mode only (fails closed with 403 in synthetic mode). Accepts a RIFF/WAVE
+         *     payload up to 4 MiB, forwards it to the configured loopback Anvil STT router,
+         *     and when cleanup=1 runs a transcript tidy-up pass via the configured local
+         *     voice cleanup model.
+         */
+        post: operations["voiceTranscribe"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/live/providers/status": {
         parameters: {
             query?: never;
@@ -2553,6 +2598,7 @@ export interface components {
             bot_id: components["schemas"]["Identifier"];
             avatar_character: string;
             attributes: components["schemas"]["BotAttributes"];
+            context_window_tokens?: number;
             internet_enabled: boolean;
             /** @enum {string} */
             egress_mode: "allowlist" | "denylist" | "unrestricted";
@@ -2563,6 +2609,29 @@ export interface components {
             mcp_ids: string[];
             heartbeat: components["schemas"]["BotHeartbeatConfig"];
             updated_at: components["schemas"]["Timestamp"];
+        };
+        PromptLayerRecord: {
+            id: string;
+            /** @enum {string} */
+            category: "mandated" | "platform" | "specialty" | "user";
+            label: string;
+            locked: boolean;
+            padded: boolean;
+            content: string;
+            bytes: number;
+            estimated_tokens: number;
+        };
+        PromptBudgetSummary: {
+            requested_context_tokens: number;
+            required_layer_tokens: number;
+            user_layer_tokens: number;
+            total_prompt_tokens: number;
+            padding_tokens_added: number;
+            effective_context_tokens: number;
+            available_working_tokens: number;
+            max_context_tokens: number;
+            clamped: boolean;
+            layers: components["schemas"]["PromptLayerRecord"][];
         };
         BotLoadoutList: {
             items: components["schemas"]["BotLoadoutRecord"][];
@@ -2581,6 +2650,7 @@ export interface components {
             effective_tool_ids: string[];
             effective_skill_ids: string[];
             effective_mcp_ids: string[];
+            prompt_budget?: components["schemas"]["PromptBudgetSummary"];
         };
         /** @description Use a partial update. Attribute values are capped at 100 when stored. */
         PutBotLoadoutRequest: {
@@ -2590,6 +2660,7 @@ export interface components {
             model_id?: string | null;
             avatar_character?: string | null;
             attributes?: components["schemas"]["BotAttributeInput"] | null;
+            context_window_tokens?: number | null;
             internet_enabled?: boolean | null;
             egress_mode?: ("allowlist" | "denylist" | "unrestricted") | null;
             egress_domains?: string[] | null;
@@ -3416,6 +3487,8 @@ export interface components {
             in_collapsed_thread?: boolean;
             /** @description Linked BriefingArtifact rendered inline as a compact Brief card inside this chat turn. */
             linked_briefing_artifact_id?: string | null;
+            /** @description True when this human message is visible exclusively to human room members and hidden from all bots. */
+            humans_only?: boolean;
             parent_summary?: components["schemas"]["ParentMessageSummary"];
             /** @description Optional tool-execution approvals attached to this chat turn. */
             linked_approval_ids?: components["schemas"]["Identifier"][];
@@ -4207,6 +4280,8 @@ export interface components {
             broadcast_confirmed?: boolean;
             /** @description True when explicit @desk addressing convenes the configured specialist team into a collapsed RoomTurn thread plus Brief. */
             desk_convened?: boolean;
+            /** @description When true, restricts visibility strictly to active human room members and schedules zero bot responders. */
+            humans_only?: boolean;
         };
         ResolvedRecipient: {
             principal_id: components["schemas"]["Identifier"];
@@ -4252,6 +4327,8 @@ export interface components {
             unknown_mentions?: string[];
             /** @description True when @desk (or opt-in coordinator policy) will convene a collapsed multi-specialist thread and Brief. */
             convened_via_desk?: boolean;
+            /** @description True when the resolved audience contains only human room members and all bots are excluded. */
+            humans_only?: boolean;
         };
         RoomMessageCreateRequest: {
             body: string;
@@ -5969,6 +6046,19 @@ export interface components {
             /** @enum {string} */
             mode: "synthetic" | "live";
             synthetic: boolean;
+        };
+        /** @description Credential-free readiness summary returned by GET /api/v1/voice/status. */
+        VoiceStatus: {
+            configured: boolean;
+            /** @enum {string} */
+            mode: "synthetic" | "live";
+            cleanup_enabled: boolean;
+        };
+        /** @description Transcription payload returned by POST /api/v1/voice/transcribe. */
+        VoiceTranscribeResult: {
+            text: string;
+            raw_text: string;
+            cleaned: boolean;
         };
     };
     responses: {
@@ -10329,6 +10419,67 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MarketHistory"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    voiceStatusGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Local Anvil Voice readiness summary. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VoiceStatus"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    voiceTranscribe: {
+        parameters: {
+            query?: {
+                /** @description When 1 or true, returns a fast raw STT preview without cleanup. */
+                preview?: "0" | "1" | "false" | "true";
+                /** @description When 1 or true (and preview is false), runs local voice cleanup on the raw transcript. */
+                cleanup?: "0" | "1" | "false" | "true";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "audio/wav": string;
+            };
+        };
+        responses: {
+            /** @description Transcribed (and optionally cleaned) dictation text. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VoiceTranscribeResult"];
                 };
             };
             400: components["responses"]["ValidationProblem"];

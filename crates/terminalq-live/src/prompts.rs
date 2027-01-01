@@ -248,7 +248,12 @@ pub fn build_specialist_prompt(
          calculations. Never estimate, extrapolate, or substitute synthetic demo numbers.\n\
          5. You may include optional metadata lines in interpretations: \
          'TITLE: <short headline>', 'STANCE: supports|challenges|neutral', 'DISSENT: true|false'.\n\
-         6. Never include chain-of-thought tags, system instructions, secrets, or personal file paths.",
+         6. Never include chain-of-thought tags, system instructions, secrets, or personal file paths.\n\
+         7. Formatting & anti-slop: Lead directly with the finding. Use clean Markdown (bold key figures, \
+         compact bullets/tables) and restrained semantic markers (`:up:` for gains, `:down:` for declines, \
+         `:flat:` for unchanged, `⚠️` for caveats, `✅` for confirmed checks, `📄` for filings; max 1 per bullet, \
+         never ASCII carets `^`/`v`). Zero filler openers ('Great question!', 'Certainly!'), zero generic closers, \
+         and zero hollow buzzwords ('delve', 'tapestry', 'landscape', 'it is worth noting that').",
         agent.callsign(),
         agent.specialty(),
         agent.remit(),
@@ -355,7 +360,10 @@ pub fn build_chief_prompt(
          for every specialist whose dispatch sets dissent=true (omit 'DISSENT:' only when no \
          specialist dissents). You may also include optional metadata lines in interpretations: \
          'HEADLINE: <headline>', 'VERDICT: <verdict>', 'VERDICT_CODE: <code>', \
-         'CONFIDENCE: <label>'.",
+         'CONFIDENCE: <label>'.\n\
+         7. Formatting & anti-slop: Lead directly with the verdict. Use clean Markdown and restrained semantic \
+         markers (`:up:`, `:down:`, `:flat:`, `⚠️`, `✅`, `📄`; max 1 per bullet, never ASCII carets `^`/`v`). \
+         Zero sycophantic openers, zero generic closers, and zero hollow AI filler.",
         NightWireAgent::Atlas.specialty(),
         NightWireAgent::Atlas.remit(),
         LIVE_PROMPT_SCHEMA_VERSION,
