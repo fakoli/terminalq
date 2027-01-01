@@ -179,6 +179,53 @@ export function resolveChromiumExecutable() {
   return undefined;
 }
 
+/**
+ * Check whether Playwright's WebKit engine is installed and launchable.
+ * Returns { available, executablePath } without hardcoding machine paths.
+ */
+export function resolveWebKitAvailability() {
+  const configured = process.env.TERMINALQ_WEBKIT_EXECUTABLE?.trim();
+  if (configured && existsSync(configured)) {
+    return { available: true, executablePath: configured };
+  }
+  try {
+    const { webkit } = loadPlaywright();
+    const managed = webkit.executablePath();
+    if (managed && existsSync(managed)) {
+      return { available: true, executablePath: undefined };
+    }
+  } catch {
+    // Fall through to cache discovery.
+  }
+
+  const cacheRoots = [
+    process.env.PLAYWRIGHT_BROWSERS_PATH?.trim(),
+    join(os.homedir(), ".cache", "ms-playwright"),
+  ].filter(Boolean);
+
+  for (const root of cacheRoots) {
+    if (!existsSync(root)) continue;
+    const entries = readdirSync(root);
+    const webkitDirs = entries
+      .filter((name) => /^webkit-\d+$/.test(name))
+      .sort((a, b) => Number(b.slice(7)) - Number(a.slice(7)));
+    for (const dir of webkitDirs) {
+      for (const rel of [
+        "pw_run.sh",
+        "minibrowser-wpe/MiniBrowser",
+        "minibrowser-gtk/MiniBrowser",
+      ]) {
+        const candidate = join(root, dir, rel);
+        if (existsSync(candidate)) {
+          return { available: true, executablePath: candidate };
+        }
+      }
+    }
+  }
+
+  return { available: false, executablePath: undefined };
+}
+
 export function generateStrongPassword() {
   return `tq-dev-${crypto.randomBytes(18).toString("base64url")}`;
 }

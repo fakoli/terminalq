@@ -30,7 +30,9 @@ import {
   loadAxeBuilder,
   loadPlaywright,
   resolveChromiumExecutable,
+  resolveWebKitAvailability,
 } from "./dev/lib.mjs";
+import { runMobileWebKitJourney } from "./dev/mobile-webkit-journey.mjs";
 
 const DEFAULT_VIEWPORTS = ["1440x900", "960x720", "390x844"];
 
@@ -48,6 +50,7 @@ function parseArgs(argv) {
     stateDir: defaultStateDir(),
     json: false,
     noAxe: false,
+    webkitMobile: "auto",
   };
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
@@ -63,6 +66,8 @@ function parseArgs(argv) {
     else if (arg === "--state-dir") opts.stateDir = resolve(args[++i]);
     else if (arg === "--json") opts.json = true;
     else if (arg === "--no-axe") opts.noAxe = true;
+    else if (arg === "--webkit-mobile") opts.webkitMobile = "require";
+    else if (arg === "--no-webkit-mobile") opts.webkitMobile = "off";
     else if (arg === "-h" || arg === "--help") {
       printUsage();
       process.exit(0);
@@ -86,6 +91,8 @@ Options:
   --room ROOM_ID          Click and verify a specific room in the left rail
   --viewports LIST        Comma-separated WxH list (default: 1440x900,960x720,390x844)
   --no-reflow-320         Skip extra 320px reflow check
+  --webkit-mobile         Require interactive WebKit mobile touch journey gate (fail closed if missing)
+  --no-webkit-mobile      Skip interactive WebKit mobile touch journey gate
   --website               Verify website/public/ (runs scripts/check-website + browser audit)
   --out DIR               Output directory for screenshots and report.json
   --state-dir PATH        dev-workbench state directory
@@ -220,12 +227,11 @@ async function main() {
 
       if (opts.roomId) {
         const roomBtn = page.locator(`button[data-room-id="${opts.roomId}"]`).first();
-        if (await roomBtn.isVisible().catch(() => false)) {
-          await roomBtn.click();
-          await page.waitForTimeout(400);
-        } else {
+        await roomBtn.waitFor({ state: "visible", timeout: 10_000 }).catch(() => {
           throw new Error(`Requested --room ${opts.roomId} is not visible in the room list.`);
-        }
+        });
+        await roomBtn.click();
+        await page.waitForTimeout(500);
       }
     }
 
@@ -314,6 +320,29 @@ async function main() {
     await browser.close();
   }
 
+  let webkitMobileReport = null;
+  if (!opts.website && opts.webkitMobile !== "off") {
+    const webkitAvail = resolveWebKitAvailability();
+    if (webkitAvail.available) {
+      webkitMobileReport = await runMobileWebKitJourney({
+        targetUrl,
+        storageState,
+        outDir: opts.outDir,
+      });
+      if (!webkitMobileReport.ok) {
+        passed = false;
+      }
+    } else if (opts.webkitMobile === "require") {
+      throw new Error(
+        "WebKit mobile journey gate was required (--webkit-mobile), but Playwright WebKit is not installed. Run: npx --prefix apps/web playwright install webkit",
+      );
+    } else {
+      warnings.push(
+        "Skipped interactive WebKit mobile touch journey because Playwright WebKit is not installed.",
+      );
+    }
+  }
+
   if (checks.length === 0 || consoleErrors.length > 0 || pageErrors.length > 0 || httpErrors.length > 0) {
     passed = false;
   }
@@ -330,6 +359,7 @@ async function main() {
     http_errors: httpErrors,
     warnings,
     checks,
+    webkit_mobile: webkitMobileReport,
     out_dir: opts.outDir,
   };
 
@@ -353,6 +383,19 @@ async function main() {
           (c.screenshot ? ` screenshot=${c.screenshot}` : "") +
           `\n`,
       );
+    }
+    if (webkitMobileReport) {
+      process.stdout.write(
+        `  [${webkitMobileReport.ok ? "PASS" : "FAIL"}] webkit-mobile (${webkitMobileReport.viewport}) — steps=${webkitMobileReport.steps_run} console=${webkitMobileReport.console_errors.length} http=${webkitMobileReport.http_errors.length}\n`,
+      );
+      for (const step of webkitMobileReport.steps) {
+        if (!step.ok) {
+          process.stdout.write(`    [FAIL] ${step.name}: ${step.error}\n`);
+        }
+      }
+    }
+    if (warnings.length) {
+      for (const w of warnings) process.stdout.write(`  [WARN] ${w}\n`);
     }
     if (consoleErrors.length) process.stdout.write(`  Console: ${JSON.stringify(consoleErrors)}\n`);
     if (pageErrors.length) process.stdout.write(`  PageErrors: ${JSON.stringify(pageErrors)}\n`);
