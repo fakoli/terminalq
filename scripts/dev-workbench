@@ -1,0 +1,555 @@
+#!/usr/bin/env node
+/**
+ * TerminalQ Fast Dev Workbench
+ *
+ * Keeps a persistent local `tq` backend running alongside Vite HMR (`<200ms` UI
+ * hot reload with zero Rust rebuilds) and optional `website/public` static preview.
+ * Auto-mints authenticated 0600 Playwright storageStates (owner + optional
+ * mock-colleague and mock-viewer accounts in --accounts mode) with zero frontpage
+ * login friction.
+ *
+ * Usage:
+ *   ./scripts/dev-workbench start [--mode synthetic|live] [--accounts] [--with-website]
+ *                                 [--port 5173] [--api-port 0] [--website-port 8080]
+ *                                 [--home PATH] [--state-dir PATH] [--background]
+ *   ./scripts/dev-workbench status [--state-dir PATH] [--json]
+ *   ./scripts/dev-workbench stop [--state-dir PATH]
+ */
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  openSync,
+  rmSync,
+  unlinkSync,
+} from "node:fs";
+import http from "node:http";
+import { join, resolve } from "node:path";
+
+import {
+  REPO_ROOT,
+  WEB_ROOT,
+  WEBSITE_PUBLIC_DIR,
+  apiRequest,
+  defaultStateDir,
+  enrollAccounts,
+  ensureMemberAccount,
+  ensurePrivateDir,
+  generateStrongPassword,
+  inviteAndAccept,
+  loadActiveWorkbenchState,
+  loginNativeSession,
+  mintBootstrapCookie,
+  resolveTqBin,
+  startTq,
+  writePrivateFile,
+  writeStorageState,
+} from "./dev/lib.mjs";
+
+function parseArgs(argv) {
+  const args = argv.slice(2);
+  let command = "start";
+  if (args[0] && !args[0].startsWith("-")) {
+    command = args.shift();
+  }
+  const opts = {
+    command,
+    mode: "synthetic",
+    accounts: false,
+    withWebsite: false,
+    port: 5173,
+    apiPort: 0,
+    websitePort: 8080,
+    home: null,
+    stateDir: defaultStateDir(),
+    background: false,
+    json: false,
+  };
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--mode") opts.mode = args[++i];
+    else if (arg === "--accounts") opts.accounts = true;
+    else if (arg === "--with-website") opts.withWebsite = true;
+    else if (arg === "--port") opts.port = Number(args[++i]);
+    else if (arg === "--api-port") opts.apiPort = Number(args[++i]);
+    else if (arg === "--website-port") opts.websitePort = Number(args[++i]);
+    else if (arg === "--home") opts.home = resolve(args[++i]);
+    else if (arg === "--state-dir") opts.stateDir = resolve(args[++i]);
+    else if (arg === "--background") opts.background = true;
+    else if (arg === "--json") opts.json = true;
+    else if (arg === "-h" || arg === "--help") {
+      printUsage();
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  if (!["start", "status", "stop"].includes(opts.command)) {
+    throw new Error(`Unknown command: ${opts.command}`);
+  }
+  if (!["synthetic", "live"].includes(opts.mode)) {
+    throw new Error(`--mode must be synthetic or live; got ${opts.mode}`);
+  }
+  return opts;
+}
+
+function printUsage() {
+  process.stdout.write(`TerminalQ Fast Dev Workbench
+
+Usage:
+  ./scripts/dev-workbench start [options]
+  ./scripts/dev-workbench status [--state-dir PATH] [--json]
+  ./scripts/dev-workbench stop [--state-dir PATH]
+
+Options:
+  --mode synthetic|live   Backend mode (default: synthetic)
+  --accounts              Enroll native accounts + seed alex_mock (member) & sam_viewer (viewer)
+  --with-website          Also serve website/public/ on 127.0.0.1:--website-port
+  --port N                Vite HMR port (default: 5173)
+  --api-port N            tq API port (default: 0 = ephemeral)
+  --website-port N        Static website port when --with-website is set (default: 8080)
+  --home PATH             Persistent tq workspace home (default: ephemeral inside state-dir)
+  --state-dir PATH        Private 0700 state directory (default: /tmp/terminalq-workbench-<uid>)
+  --background            Detach and return once all servers are healthy
+  --json                  Machine-readable status output
+`);
+}
+
+function isPidAlive(pid) {
+  if (!pid || !Number.isInteger(pid)) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForHttp(url, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(url, { redirect: "manual" });
+      if (res.status >= 200 && res.status < 500) {
+        return;
+      }
+    } catch {
+      // Retry until ready.
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`Timed out waiting for HTTP readiness at ${url}`);
+}
+
+function startVite({ apiOrigin, port, logFile }) {
+  const viteBin = join(WEB_ROOT, "node_modules/.bin", process.platform === "win32" ? "vite.cmd" : "vite");
+  const configPath = join(REPO_ROOT, "scripts/dev/vite.workbench.config.mjs");
+  const fd = openSync(logFile, "a", 0o600);
+  const child = spawn(viteBin, ["--config", configPath], {
+    cwd: WEB_ROOT,
+    env: {
+      ...process.env,
+      TERMINALQ_DEV_API_TARGET: apiOrigin,
+      TERMINALQ_DEV_WEB_PORT: String(port),
+    },
+    stdio: ["ignore", fd, fd],
+    shell: process.platform === "win32",
+  });
+  return {
+    pid: child.pid,
+    child,
+    stop: async () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      child.kill("SIGTERM");
+      await Promise.race([
+        new Promise((r) => child.once("exit", r)),
+        new Promise((r) => setTimeout(r, 3_000)),
+      ]);
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+    },
+  };
+}
+
+function startWebsiteServer({ port, logFile }) {
+  const fd = openSync(logFile, "a", 0o600);
+  const child = spawn(
+    "python3",
+    ["-m", "http.server", String(port), "--bind", "127.0.0.1", "--directory", WEBSITE_PUBLIC_DIR],
+    {
+      cwd: REPO_ROOT,
+      stdio: ["ignore", fd, fd],
+    },
+  );
+  return {
+    pid: child.pid,
+    child,
+    stop: async () => {
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      child.kill("SIGTERM");
+      await Promise.race([
+        new Promise((r) => child.once("exit", r)),
+        new Promise((r) => setTimeout(r, 3_000)),
+      ]);
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+    },
+  };
+}
+
+async function stopWorkbench(stateDir) {
+  const state = loadActiveWorkbenchState(stateDir);
+  if (!state) {
+    process.stdout.write("No active dev-workbench state found.\n");
+    return;
+  }
+  const pids = [state.pids?.workbench, state.pids?.vite, state.pids?.tq, state.pids?.website]
+    .filter((pid) => Number.isInteger(pid) && pid !== process.pid);
+  for (const pid of pids) {
+    if (isPidAlive(pid)) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+        // Ignore already-exited processes.
+      }
+    }
+  }
+  await new Promise((r) => setTimeout(r, 400));
+  for (const pid of pids) {
+    if (isPidAlive(pid)) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Ignore.
+      }
+    }
+  }
+  // Clean ephemeral storageStates & state file
+  for (const file of Object.values(state.storage_states || {})) {
+    try {
+      if (file && existsSync(file)) unlinkSync(file);
+    } catch {
+      // Ignore.
+    }
+  }
+  const statePath = join(stateDir, "state.json");
+  if (existsSync(statePath)) unlinkSync(statePath);
+  process.stdout.write("Stopped dev-workbench and removed ephemeral session states.\n");
+}
+
+function showStatus(stateDir, asJson) {
+  const state = loadActiveWorkbenchState(stateDir);
+  if (!state) {
+    if (asJson) {
+      process.stdout.write(JSON.stringify({ running: false }, null, 2) + "\n");
+    } else {
+      process.stdout.write("dev-workbench: not running\n");
+    }
+    process.exit(1);
+  }
+  const alive = {
+    tq: isPidAlive(state.pids?.tq),
+    vite: isPidAlive(state.pids?.vite),
+    website: state.website_origin ? isPidAlive(state.pids?.website) : null,
+  };
+  const running = alive.tq && alive.vite && (alive.website !== false);
+  const summary = { running, ...state, alive };
+  if (asJson) {
+    process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
+  } else {
+    process.stdout.write(
+      `dev-workbench: ${running ? "running" : "degraded"}\n` +
+        `  App (Vite HMR):  ${state.web_origin}\n` +
+        `  API (tq ${state.mode}): ${state.api_origin}\n` +
+        (state.website_origin ? `  Website:         ${state.website_origin}\n` : "") +
+        `  Accounts mode:   ${state.accounts ? "enabled (owner, alex_mock, sam_viewer)" : "disabled (launcher bootstrap)"}\n` +
+        `  Default room:    ${state.default_room_id}\n` +
+        `  Storage states:  ${Object.entries(state.storage_states).map(([k, v]) => `${k}=${v}`).join(", ")}\n`,
+    );
+  }
+  process.exit(running ? 0 : 1);
+}
+
+async function runStart(opts) {
+  ensurePrivateDir(opts.stateDir);
+  const existing = loadActiveWorkbenchState(opts.stateDir);
+  if (existing && isPidAlive(existing.pids?.tq) && isPidAlive(existing.pids?.vite)) {
+    throw new Error(
+      `dev-workbench is already running at ${existing.web_origin}. Run ./scripts/dev-workbench stop first.`,
+    );
+  }
+
+  if (opts.background) {
+    const childArgs = process.argv.slice(2).filter((a) => a !== "--background");
+    const logPath = join(opts.stateDir, "workbench.log");
+    const fd = openSync(logPath, "a", 0o600);
+    const detached = spawn(process.execPath, [process.argv[1], ...childArgs], {
+      cwd: REPO_ROOT,
+      detached: true,
+      stdio: ["ignore", fd, fd],
+    });
+    detached.unref();
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      const state = loadActiveWorkbenchState(opts.stateDir);
+      if (state && isPidAlive(state.pids?.tq) && isPidAlive(state.pids?.vite)) {
+        showStatus(opts.stateDir, opts.json);
+        return;
+      }
+      if (!isPidAlive(detached.pid)) {
+        const { readFileSync } = await import("node:fs");
+        const tail = existsSync(logPath) ? readFileSync(logPath, "utf8").slice(-1500) : "";
+        throw new Error(`Background dev-workbench exited early.\n${tail}`);
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    throw new Error(`Timed out waiting for background dev-workbench. Check ${logPath}`);
+  }
+
+  const tqBin = resolveTqBin();
+  const homeDir = opts.home || join(opts.stateDir, "home");
+  ensurePrivateDir(homeDir);
+  const storageDir = ensurePrivateDir(join(opts.stateDir, "sessions"));
+
+  let ownerPassword = null;
+  if (opts.accounts && !existsSync(join(homeDir, `${opts.mode}.accounts-required`))) {
+    ownerPassword = generateStrongPassword();
+    enrollAccounts({
+      homeDir,
+      mode: opts.mode,
+      username: "devowner",
+      displayName: "Dev Owner",
+      password: ownerPassword,
+      tqBin,
+    });
+  } else if (opts.accounts) {
+    throw new Error(
+      `Workspace ${homeDir} is already enrolled with --accounts. Pass a fresh --home or omit --home for an ephemeral dev workbench.`,
+    );
+  }
+
+  const tq = await startTq({
+    homeDir,
+    mode: opts.mode,
+    accounts: opts.accounts,
+    port: opts.apiPort,
+    tqBin,
+  });
+
+  const webOrigin = `http://127.0.0.1:${opts.port}`;
+  const vite = startVite({
+    apiOrigin: tq.origin,
+    port: opts.port,
+    logFile: join(opts.stateDir, "vite.log"),
+  });
+
+  let website = null;
+  const websiteOrigin = opts.withWebsite ? `http://127.0.0.1:${opts.websitePort}` : null;
+  if (opts.withWebsite) {
+    website = startWebsiteServer({
+      port: opts.websitePort,
+      logFile: join(opts.stateDir, "website.log"),
+    });
+  }
+
+  const cleanup = async () => {
+    await vite.stop();
+    if (website) await website.stop();
+    await tq.stop();
+    try {
+      rmSync(storageDir, { recursive: true, force: true });
+      const statePath = join(opts.stateDir, "state.json");
+      if (existsSync(statePath)) unlinkSync(statePath);
+    } catch {
+      // Ignore cleanup errors.
+    }
+  };
+
+  process.on("SIGINT", async () => {
+    await cleanup();
+    process.exit(0);
+  });
+  process.on("SIGTERM", async () => {
+    await cleanup();
+    process.exit(0);
+  });
+
+  try {
+    await waitForHttp(`${webOrigin}/api/v1/health`);
+    if (websiteOrigin) {
+      await waitForHttp(`${websiteOrigin}/`);
+    }
+
+    const storageStates = {};
+    const principals = {};
+    let defaultRoomId = "room_night_wire";
+
+    if (!opts.accounts) {
+      // Exchange one-time bootstrap through Vite proxy so cookie origin matches webOrigin.
+      const ownerCookie = await mintBootstrapCookie({
+        origin: webOrigin,
+        bootstrapSecret: tq.bootstrapSecret,
+      });
+      storageStates.owner = writeStorageState({
+        filePath: join(storageDir, "owner.json"),
+        origin: webOrigin,
+        cookieValue: ownerCookie,
+      });
+      const session = await apiRequest({ origin: webOrigin, cookie: ownerCookie, path: "session" });
+      principals.owner = session.json?.principal_id || "prn_owner_human";
+    } else {
+      const ownerLogin = await loginNativeSession({
+        origin: webOrigin,
+        username: "devowner",
+        password: ownerPassword,
+      });
+      if (!ownerLogin.cookie) {
+        throw new Error("Dev owner login did not return a session cookie");
+      }
+      storageStates.owner = writeStorageState({
+        filePath: join(storageDir, "owner.json"),
+        origin: webOrigin,
+        cookieValue: ownerLogin.cookie,
+      });
+      principals.owner = "prn_owner_human";
+
+      const alex = await ensureMemberAccount({
+        origin: webOrigin,
+        ownerCookie: ownerLogin.cookie,
+        username: "alex_mock",
+        displayName: "Alex (Mock Member)",
+        password: generateStrongPassword(),
+      });
+      storageStates.alex_mock = writeStorageState({
+        filePath: join(storageDir, "alex_mock.json"),
+        origin: webOrigin,
+        cookieValue: alex.cookie,
+      });
+      principals.alex_mock = alex.principalId;
+
+      const sam = await ensureMemberAccount({
+        origin: webOrigin,
+        ownerCookie: ownerLogin.cookie,
+        username: "sam_viewer",
+        displayName: "Sam (Mock Viewer)",
+        password: generateStrongPassword(),
+      });
+      storageStates.sam_viewer = writeStorageState({
+        filePath: join(storageDir, "sam_viewer.json"),
+        origin: webOrigin,
+        cookieValue: sam.cookie,
+      });
+      principals.sam_viewer = sam.principalId;
+
+      // Provision a ready-to-use collaborative Dev Lounge room with bots + mock counterparts.
+      const roomRes = await apiRequest({
+        origin: webOrigin,
+        cookie: ownerLogin.cookie,
+        method: "POST",
+        path: "rooms",
+        body: {
+          title: "Dev Lounge",
+          purpose: "Interactive development room with live mock participants and bots.",
+          profile: "general",
+          room_kind: "persistent",
+          idempotency_key: `dev-lounge-${crypto.randomUUID()}`,
+        },
+      });
+      if (!roomRes.ok) {
+        throw new Error(`Failed creating Dev Lounge (HTTP ${roomRes.status}): ${roomRes.text}`);
+      }
+      defaultRoomId = roomRes.json.room.room_id;
+
+      const botsRes = await apiRequest({ origin: webOrigin, cookie: ownerLogin.cookie, path: "bots" });
+      const availableBots = new Set(
+        (botsRes.json?.items || []).map((b) => b.principal_id).filter(Boolean),
+      );
+      for (const bot of ["prn_atlas_bot", "prn_mara_bot", "prn_ledger_bot"]) {
+        if (availableBots.has(bot)) {
+          await inviteAndAccept({
+            origin: webOrigin,
+            ownerCookie: ownerLogin.cookie,
+            roomId: defaultRoomId,
+            inviteePrincipalId: bot,
+            inviteeKind: "bot",
+            roomRole: "member",
+          });
+        }
+      }
+      await inviteAndAccept({
+        origin: webOrigin,
+        ownerCookie: ownerLogin.cookie,
+        roomId: defaultRoomId,
+        inviteePrincipalId: alex.principalId,
+        inviteeKind: "human",
+        roomRole: "member",
+        inviteeCookie: alex.cookie,
+      });
+      await inviteAndAccept({
+        origin: webOrigin,
+        ownerCookie: ownerLogin.cookie,
+        roomId: defaultRoomId,
+        inviteePrincipalId: sam.principalId,
+        inviteeKind: "human",
+        roomRole: "viewer",
+        inviteeCookie: sam.cookie,
+      });
+    }
+
+    const state = {
+      started_at: new Date().toISOString(),
+      mode: opts.mode,
+      accounts: opts.accounts,
+      web_origin: webOrigin,
+      api_origin: tq.origin,
+      website_origin: websiteOrigin,
+      home_dir: homeDir,
+      default_room_id: defaultRoomId,
+      principals,
+      storage_states: storageStates,
+      pids: {
+        workbench: process.pid,
+        tq: tq.pid,
+        vite: vite.pid,
+        website: website ? website.pid : null,
+      },
+    };
+    writePrivateFile(join(opts.stateDir, "state.json"), JSON.stringify(state, null, 2) + "\n");
+
+    if (opts.json) {
+      process.stdout.write(JSON.stringify(state, null, 2) + "\n");
+    } else {
+      process.stdout.write(
+        `\nTerminalQ Dev Workbench ready:\n` +
+          `  App (Vite HMR):  ${webOrigin}\n` +
+          `  API (tq ${opts.mode}): ${tq.origin}\n` +
+          (websiteOrigin ? `  Website:         ${websiteOrigin}\n` : "") +
+          `  Accounts:        ${opts.accounts ? "enabled (owner, alex_mock, sam_viewer)" : "launcher bootstrap (owner)"}\n` +
+          `  Default room:    ${defaultRoomId}\n` +
+          `  Verify UI:       ./scripts/ux-verify\n` +
+          (opts.accounts
+            ? `  Live mock user:  ./scripts/mock-user scenario collab --room ${defaultRoomId}\n`
+            : "") +
+          `  Stop workbench:  ./scripts/dev-workbench stop\n\n`,
+      );
+    }
+
+    // Keep process alive until terminated.
+    await new Promise(() => {});
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
+
+const opts = parseArgs(process.argv);
+if (opts.command === "stop") {
+  await stopWorkbench(opts.stateDir);
+} else if (opts.command === "status") {
+  showStatus(opts.stateDir, opts.json);
+} else {
+  await runStart(opts);
+}

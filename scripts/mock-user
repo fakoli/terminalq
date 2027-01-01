@@ -1,0 +1,427 @@
+#!/usr/bin/env node
+/**
+ * TerminalQ Live Co-Interactive Mock User Co-Driver
+ *
+ * Drives one or more real server-backed counterpart accounts (e.g. alex_mock
+ * as member, sam_viewer as viewer) inside the exact same live room while a
+ * human interacts in their browser over real SSE.
+ *
+ * Usage:
+ *   ./scripts/mock-user post --body "Hello from Alex" [--room ID] [--as alex_mock] [--reply-to CONTRIB_ID] [--mention atlas]
+ *   ./scripts/mock-user burst [--room ID] [--as alex_mock] [--count 5] [--interval-ms 800]
+ *   ./scripts/mock-user viewer-try-post [--room ID] [--as sam_viewer]
+ *   ./scripts/mock-user scenario <collab|inbox-noise|race-conflict|edge-data> [--room ID] [--cycles 2] [--interval-ms 1500]
+ *   ./scripts/mock-user watch-peer [--as alex_mock] [--room ID]    # opens a real side-by-side Chromium window
+ */
+import crypto from "node:crypto";
+import { resolve } from "node:path";
+
+import {
+  apiRequest,
+  assertTargetOrigin,
+  defaultStateDir,
+  inviteAndAccept,
+  loadActiveWorkbenchState,
+  loadPlaywright,
+  postRoomMessage,
+  readCookieFromStorageState,
+  resolveChromiumExecutable,
+} from "./dev/lib.mjs";
+
+const BOT_NAME_TO_PRINCIPAL = {
+  atlas: { id: "prn_atlas_bot", handle: "@Atlas" },
+  mara: { id: "prn_mara_bot", handle: "@Mara" },
+  ledger: { id: "prn_ledger_bot", handle: "@Ledger" },
+  quill: { id: "prn_quill_bot", handle: "@Quill" },
+  vigil: { id: "prn_vigil_bot", handle: "@Vigil" },
+  assistant: { id: "prn_assistant_bot", handle: "@Assistant" },
+};
+
+function parseArgs(argv) {
+  const args = argv.slice(2);
+  const command = args.shift();
+  if (!command || command === "-h" || command === "--help") {
+    printUsage();
+    process.exit(0);
+  }
+  const opts = {
+    command,
+    scenario: null,
+    url: null,
+    storageState: null,
+    asPersona: command === "viewer-try-post" ? "sam_viewer" : "alex_mock",
+    roomId: null,
+    body: null,
+    replyTo: null,
+    mentions: [],
+    count: 4,
+    cycles: 2,
+    intervalMs: 1200,
+    stateDir: defaultStateDir(),
+    json: false,
+  };
+  if (command === "scenario") {
+    opts.scenario = args.shift();
+  }
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--url") opts.url = args[++i];
+    else if (arg === "--storage-state") opts.storageState = resolve(args[++i]);
+    else if (arg === "--as") opts.asPersona = args[++i];
+    else if (arg === "--room") opts.roomId = args[++i];
+    else if (arg === "--body") opts.body = args[++i];
+    else if (arg === "--reply-to") opts.replyTo = args[++i];
+    else if (arg === "--mention") {
+      opts.mentions.push(
+        ...args[++i]
+          .split(",")
+          .map((s) => s.trim().toLowerCase().replace(/^@/, ""))
+          .filter(Boolean),
+      );
+    } else if (arg === "--count") opts.count = Number(args[++i]);
+    else if (arg === "--cycles") opts.cycles = Number(args[++i]);
+    else if (arg === "--interval-ms") opts.intervalMs = Number(args[++i]);
+    else if (arg === "--state-dir") opts.stateDir = resolve(args[++i]);
+    else if (arg === "--json") opts.json = true;
+    else if (arg === "-h" || arg === "--help") {
+      printUsage();
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  return opts;
+}
+
+function printUsage() {
+  process.stdout.write(`TerminalQ Live Co-Interactive Mock User Co-Driver
+
+Usage:
+  ./scripts/mock-user post --body TEXT [--room ID] [--as PERSONA] [--reply-to CONTRIB_ID] [--mention atlas,mara]
+  ./scripts/mock-user burst [--room ID] [--as PERSONA] [--count N] [--interval-ms MS]
+  ./scripts/mock-user viewer-try-post [--room ID] [--as sam_viewer]
+  ./scripts/mock-user scenario <collab|inbox-noise|race-conflict|edge-data> [options]
+  ./scripts/mock-user watch-peer [--as alex_mock] [--room ID]
+
+Options:
+  --url ORIGIN            Target origin (auto-discovers active dev-workbench if omitted)
+  --storage-state PATH    Explicit 0600 storageState file (overrides workbench lookup)
+  --as PERSONA            Workbench persona: owner, alex_mock, sam_viewer
+  --room ROOM_ID          Room ID (defaults to workbench default_room_id)
+  --state-dir PATH        dev-workbench state directory
+  --cycles N              Number of cycles for scenario runs (default: 2)
+  --interval-ms MS        Delay between live actions in ms (default: 1200)
+  --json                  Emit structured JSON summary
+`);
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function resolveConnection(opts) {
+  const wb = loadActiveWorkbenchState(opts.stateDir);
+  const origin = assertTargetOrigin(opts.url || wb?.web_origin || "", "target origin");
+  const storagePath = opts.storageState || wb?.storage_states?.[opts.asPersona];
+  if (!storagePath) {
+    throw new Error(
+      `No storageState available for persona "${opts.asPersona}". Start ./scripts/dev-workbench --accounts or pass --storage-state.`,
+    );
+  }
+  const cookie = readCookieFromStorageState(storagePath);
+  const ownerStorage = wb?.storage_states?.owner || null;
+  const ownerCookie = ownerStorage ? readCookieFromStorageState(ownerStorage) : null;
+  const roomId = opts.roomId || wb?.default_room_id;
+  if (!roomId && opts.command !== "watch-peer") {
+    throw new Error("No --room specified and no default_room_id in dev-workbench state.");
+  }
+  return { origin, cookie, storagePath, ownerCookie, roomId, wb };
+}
+
+function resolveBots(mentionNames) {
+  const ids = [];
+  const handles = [];
+  for (const name of mentionNames) {
+    const bot = BOT_NAME_TO_PRINCIPAL[name];
+    if (!bot) {
+      throw new Error(
+        `Unknown bot mention "${name}". Expected one of: ${Object.keys(BOT_NAME_TO_PRINCIPAL).join(", ")}`,
+      );
+    }
+    ids.push(bot.id);
+    handles.push(bot.handle);
+  }
+  return { ids, handles };
+}
+
+async function runPost(opts, conn) {
+  if (!opts.body || !opts.body.trim()) {
+    throw new Error("post requires --body TEXT");
+  }
+  const { ids, handles } = resolveBots(opts.mentions);
+  const res = await postRoomMessage({
+    origin: conn.origin,
+    cookie: conn.cookie,
+    roomId: conn.roomId,
+    body: opts.body,
+    parentContributionId: opts.replyTo,
+    selectedBotPrincipalIds: ids,
+    mentionHandles: handles,
+  });
+  if (!res.ok) {
+    throw new Error(`Post failed (HTTP ${res.status}): ${res.text}`);
+  }
+  return {
+    action: "post",
+    persona: opts.asPersona,
+    room_id: conn.roomId,
+    contribution_id: res.json?.contribution?.contribution_id || null,
+    turn_id: res.json?.turn?.turn_id || null,
+  };
+}
+
+async function runBurst(opts, conn) {
+  const posted = [];
+  for (let i = 1; i <= opts.count; i += 1) {
+    const res = await postRoomMessage({
+      origin: conn.origin,
+      cookie: conn.cookie,
+      roomId: conn.roomId,
+      body: `[Live mock burst ${i}/${opts.count}] Checking live SSE streaming, scroll stability, and unread updates.`,
+    });
+    if (!res.ok) {
+      throw new Error(`Burst message ${i} failed (HTTP ${res.status}): ${res.text}`);
+    }
+    posted.push(res.json?.contribution?.contribution_id);
+    if (i < opts.count) await sleep(opts.intervalMs);
+  }
+  return { action: "burst", persona: opts.asPersona, room_id: conn.roomId, posted };
+}
+
+async function runViewerTryPost(opts, conn) {
+  const res = await postRoomMessage({
+    origin: conn.origin,
+    cookie: conn.cookie,
+    roomId: conn.roomId,
+    body: "Viewer unauthorized post probe — expected HTTP 403.",
+  });
+  if (res.status !== 403) {
+    throw new Error(`Expected viewer post to be rejected with HTTP 403, got HTTP ${res.status}`);
+  }
+  return {
+    action: "viewer-try-post",
+    persona: opts.asPersona,
+    room_id: conn.roomId,
+    rejected_status: res.status,
+    ok: true,
+  };
+}
+
+async function runScenario(opts, conn) {
+  const events = [];
+  if (opts.scenario === "collab") {
+    for (let c = 1; c <= opts.cycles; c += 1) {
+      const top = await postRoomMessage({
+        origin: conn.origin,
+        cookie: conn.cookie,
+        roomId: conn.roomId,
+        body: `[Alex · Cycle ${c}] Reviewing the latest room context while you inspect the UI — does the primary risk concentration hold up?`,
+      });
+      if (!top.ok) throw new Error(`collab top post failed (HTTP ${top.status}): ${top.text}`);
+      const parentId = top.json?.contribution?.contribution_id || null;
+      events.push({ step: `cycle-${c}-top`, contribution_id: parentId });
+      await sleep(opts.intervalMs);
+
+      // Only mention @Atlas if Atlas is an active member of this room (seeded in live mode).
+      const detail = await apiRequest({ origin: conn.origin, cookie: conn.cookie, path: `rooms/${conn.roomId}` });
+      const hasAtlas = (detail.json?.members || []).some(
+        (m) => m.principal_id === "prn_atlas_bot" && m.status === "active",
+      );
+      const threadReply = await postRoomMessage({
+        origin: conn.origin,
+        cookie: conn.cookie,
+        roomId: conn.roomId,
+        parentContributionId: parentId,
+        body: hasAtlas
+          ? `@Atlas [Alex · Thread ${c}] Can you summarize the key assumption in two sentences?`
+          : `[Alex · Thread ${c}] Following up in thread while you inspect live SSE updates.`,
+        selectedBotPrincipalIds: hasAtlas ? ["prn_atlas_bot"] : [],
+        mentionHandles: hasAtlas ? ["@Atlas"] : [],
+      });
+      if (!threadReply.ok) {
+        throw new Error(`collab thread reply failed (HTTP ${threadReply.status}): ${threadReply.text}`);
+      }
+      events.push({
+        step: `cycle-${c}-thread-atlas`,
+        contribution_id: threadReply.json?.contribution?.contribution_id || null,
+        turn_id: threadReply.json?.turn?.turn_id || null,
+      });
+      if (c < opts.cycles) await sleep(opts.intervalMs);
+    }
+    return { action: "scenario:collab", room_id: conn.roomId, events };
+  }
+
+  if (opts.scenario === "inbox-noise") {
+    if (!conn.ownerCookie || !conn.wb?.principals?.alex_mock) {
+      throw new Error("inbox-noise requires a dev-workbench started with --accounts.");
+    }
+    const created = await apiRequest({
+      origin: conn.origin,
+      cookie: conn.ownerCookie,
+      method: "POST",
+      path: "rooms",
+      body: {
+        title: `Background Wire · ${new Date().toISOString().slice(11, 19)}`,
+        purpose: "Temporary room generating live unread notifications for the active browser.",
+        profile: "general",
+        room_kind: "temporary",
+        ttl_hours: 1,
+        acknowledge_temporary_exceptions: true,
+        idempotency_key: `dev-noise-room-${crypto.randomUUID()}`,
+      },
+    });
+    if (!created.ok) {
+      throw new Error(`Failed creating background room (HTTP ${created.status}): ${created.text}`);
+    }
+    const bgRoomId = created.json.room.room_id;
+    await inviteAndAccept({
+      origin: conn.origin,
+      ownerCookie: conn.ownerCookie,
+      roomId: bgRoomId,
+      inviteePrincipalId: conn.wb.principals.alex_mock,
+      inviteeKind: "human",
+      roomRole: "member",
+      inviteeCookie: conn.cookie,
+    });
+    for (let i = 1; i <= opts.cycles; i += 1) {
+      const msg = await postRoomMessage({
+        origin: conn.origin,
+        cookie: conn.cookie,
+        roomId: bgRoomId,
+        body: `[Background ping ${i}/${opts.cycles}] Checking left-rail live room discovery and unread badge updates.`,
+      });
+      if (!msg.ok) throw new Error(`inbox-noise post failed (HTTP ${msg.status})`);
+      events.push({ step: `bg-ping-${i}`, room_id: bgRoomId, contribution_id: msg.json?.contribution?.contribution_id });
+      if (i < opts.cycles) await sleep(opts.intervalMs);
+    }
+    return { action: "scenario:inbox-noise", background_room_id: bgRoomId, events };
+  }
+
+  if (opts.scenario === "race-conflict") {
+    const detail = await apiRequest({ origin: conn.origin, cookie: conn.cookie, path: `rooms/${conn.roomId}` });
+    if (!detail.ok) throw new Error(`Failed reading room (HTTP ${detail.status})`);
+    // 1. Deliberate stale revision probe -> expect 409 Conflict.
+    const stale = await apiRequest({
+      origin: conn.origin,
+      cookie: conn.cookie,
+      method: "POST",
+      path: `rooms/${conn.roomId}/messages`,
+      body: {
+        body: "Stale revision probe",
+        addressing: { mode: "default_policy" },
+        expected_roster_revision: detail.json.policy.roster_revision + 99,
+        expected_policy_revision: detail.json.policy.policy_revision,
+        idempotency_key: `dev-stale-${crypto.randomUUID()}`,
+      },
+    });
+    events.push({ step: "stale-revision-conflict", status: stale.status, expected: 409 });
+    if (stale.status !== 409) {
+      throw new Error(`Expected stale revision conflict HTTP 409, got HTTP ${stale.status}`);
+    }
+    // 2. Concurrent idempotent duplicate submit -> both return matching contribution_id.
+    const sharedKey = `dev-idem-${crypto.randomUUID()}`;
+    const payload = {
+      body: "[Race test] Concurrent double-submit with shared idempotency key.",
+      addressing: { mode: "default_policy" },
+      expected_roster_revision: detail.json.policy.roster_revision,
+      expected_policy_revision: detail.json.policy.policy_revision,
+      idempotency_key: sharedKey,
+    };
+    const [r1, r2] = await Promise.all([
+      apiRequest({ origin: conn.origin, cookie: conn.cookie, method: "POST", path: `rooms/${conn.roomId}/messages`, body: payload }),
+      apiRequest({ origin: conn.origin, cookie: conn.cookie, method: "POST", path: `rooms/${conn.roomId}/messages`, body: payload }),
+    ]);
+    const id1 = r1.json?.contribution?.contribution_id;
+    const id2 = r2.json?.contribution?.contribution_id;
+    if (!r1.ok || !r2.ok || !id1 || id1 !== id2) {
+      throw new Error(`Idempotent concurrent submit mismatch: r1=${r1.status}/${id1}, r2=${r2.status}/${id2}`);
+    }
+    events.push({ step: "idempotent-double-submit", contribution_id: id1, statuses: [r1.status, r2.status] });
+    return { action: "scenario:race-conflict", room_id: conn.roomId, events };
+  }
+
+  if (opts.scenario === "edge-data") {
+    const payloads = [
+      "Unbreakable identifier stress test: https://example.test/research/2026-12-31/very_long_unbroken_segment_abcdefghijklmnopqrstuvwxyz0123456789_end",
+      "### Worst-case table & typography\n\n| Ticker | Metric | Delta |\n| --- | --- | --- |\n| NVDA | Operating Cash Flow (YTD) | +142.8% |\n| AMD | Joint 10% Stress Impact | -$12,345.67 |\n\n```json\n{\"status\": \"ok\", \"note\": \"verify horizontal containment on 320px and 390px viewports\"}\n```",
+      "Multilingual & punctuation check — 日本語テスト · café naïve résumé · $100,000 -> $90,000 · ⚠️",
+    ];
+    for (let i = 0; i < payloads.length; i += 1) {
+      const res = await postRoomMessage({
+        origin: conn.origin,
+        cookie: conn.cookie,
+        roomId: conn.roomId,
+        body: payloads[i],
+      });
+      if (!res.ok) throw new Error(`edge-data post ${i + 1} failed (HTTP ${res.status}): ${res.text}`);
+      events.push({ step: `edge-${i + 1}`, contribution_id: res.json?.contribution?.contribution_id });
+      if (i + 1 < payloads.length) await sleep(Math.min(opts.intervalMs, 500));
+    }
+    return { action: "scenario:edge-data", room_id: conn.roomId, events };
+  }
+
+  throw new Error(`Unknown scenario "${opts.scenario}". Expected: collab, inbox-noise, race-conflict, edge-data`);
+}
+
+async function runWatchPeer(opts, conn) {
+  const { chromium } = loadPlaywright();
+  const executablePath = resolveChromiumExecutable();
+  const browser = await chromium.launch({
+    headless: false,
+    ...(executablePath ? { executablePath } : {}),
+  });
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 840 },
+    storageState: conn.storagePath,
+  });
+  const page = await context.newPage();
+  await page.goto(`${conn.origin}/`, { waitUntil: "load" });
+  if (conn.roomId) {
+    const btn = page.locator(`button[data-room-id="${conn.roomId}"]`).first();
+    if (await btn.isVisible({ timeout: 5_000 }).catch(() => false)) {
+      await btn.click();
+    }
+  }
+  process.stdout.write(`Side-by-side peer browser open for ${opts.asPersona} at ${conn.origin}. Press Ctrl+C to close.\n`);
+  await new Promise((resolveExit) => {
+    browser.once("disconnected", resolveExit);
+    process.once("SIGINT", async () => {
+      await browser.close();
+      resolveExit();
+    });
+  });
+  return { action: "watch-peer", persona: opts.asPersona, closed: true };
+}
+
+async function main() {
+  const opts = parseArgs(process.argv);
+  const conn = resolveConnection(opts);
+  let result;
+  if (opts.command === "post") result = await runPost(opts, conn);
+  else if (opts.command === "burst") result = await runBurst(opts, conn);
+  else if (opts.command === "viewer-try-post") result = await runViewerTryPost(opts, conn);
+  else if (opts.command === "scenario") result = await runScenario(opts, conn);
+  else if (opts.command === "watch-peer") result = await runWatchPeer(opts, conn);
+  else throw new Error(`Unknown command: ${opts.command}`);
+
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+  } else {
+    process.stdout.write(`mock-user [${result.action}] ok: ${JSON.stringify(result)}\n`);
+  }
+}
+
+main().catch((err) => {
+  process.stderr.write(`mock-user error: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.exit(1);
+});
