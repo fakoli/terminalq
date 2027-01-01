@@ -30,6 +30,23 @@ if (!Number.isInteger(webPort) || webPort < 1 || webPort > 65535) {
 
 const accountsEnabled = process.env.TERMINALQ_DEV_ACCOUNTS === "1";
 
+const allowedOriginRaw = process.env.TERMINALQ_DEV_ALLOWED_ORIGIN?.trim() || "";
+let allowedHosts = undefined;
+if (allowedOriginRaw) {
+  let parsed;
+  try {
+    parsed = new URL(allowedOriginRaw);
+  } catch {
+    throw new Error(`Invalid TERMINALQ_DEV_ALLOWED_ORIGIN: ${allowedOriginRaw}`);
+  }
+  if (parsed.protocol !== "https:" || !parsed.hostname) {
+    throw new Error(
+      `TERMINALQ_DEV_ALLOWED_ORIGIN must be an explicit https://<host>[:port] origin; got: ${allowedOriginRaw}`,
+    );
+  }
+  allowedHosts = [parsed.hostname];
+}
+
 const accountsHtmlPlugin = {
   name: "terminalq-dev-accounts-html",
   transformIndexHtml(html) {
@@ -45,10 +62,11 @@ export default defineConfig({
     host: "127.0.0.1",
     port: webPort,
     strictPort: true,
+    ...(allowedHosts ? { allowedHosts } : {}),
     proxy: {
       "/api": {
         target: apiTarget,
-        // Preserve Host: 127.0.0.1:<webPort> so policy_guard validates Origin == http://<Host>.
+        // Preserve Host header so policy_guard validates loopback or --allowed-origin.
         changeOrigin: false,
       },
     },
@@ -57,6 +75,7 @@ export default defineConfig({
     host: "127.0.0.1",
     port: webPort,
     strictPort: true,
+    ...(allowedHosts ? { allowedHosts } : {}),
     proxy: {
       "/api": {
         target: apiTarget,

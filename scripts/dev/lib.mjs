@@ -244,6 +244,7 @@ export async function startTq({
   mode = "synthetic",
   accounts = false,
   port = 0,
+  allowedOrigin = null,
   tqBin = resolveTqBin(),
   extraEnv = {},
 }) {
@@ -274,7 +275,11 @@ export async function startTq({
 
   let stdout = "";
   let stderr = "";
-  const child = spawn(tqBin, ["start", "--home", homeDir, "--mode", mode, "--port", String(port)], {
+  const args = ["start", "--home", homeDir, "--mode", mode, "--port", String(port)];
+  if (allowedOrigin) {
+    args.push("--allowed-origin", assertTargetOrigin(allowedOrigin, "allowedOrigin"));
+  }
+  const child = spawn(tqBin, args, {
     env,
     stdio: ["ignore", "pipe", "pipe"],
   });

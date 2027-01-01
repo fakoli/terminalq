@@ -15,7 +15,7 @@
  *   ./scripts/dev-workbench status [--state-dir PATH] [--json]
  *   ./scripts/dev-workbench stop [--state-dir PATH]
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import {
   existsSync,
@@ -61,6 +61,10 @@ function parseArgs(argv) {
     port: 5173,
     apiPort: 0,
     websitePort: 8080,
+    tailscale: false,
+    tailscalePort: 7314,
+    tailscaleWebsitePort: 7315,
+    allowedOrigin: null,
     home: null,
     stateDir: defaultStateDir(),
     background: false,
@@ -74,6 +78,10 @@ function parseArgs(argv) {
     else if (arg === "--port") opts.port = Number(args[++i]);
     else if (arg === "--api-port") opts.apiPort = Number(args[++i]);
     else if (arg === "--website-port") opts.websitePort = Number(args[++i]);
+    else if (arg === "--tailscale") opts.tailscale = true;
+    else if (arg === "--tailscale-port") opts.tailscalePort = Number(args[++i]);
+    else if (arg === "--tailscale-website-port") opts.tailscaleWebsitePort = Number(args[++i]);
+    else if (arg === "--allowed-origin") opts.allowedOrigin = args[++i];
     else if (arg === "--home") opts.home = resolve(args[++i]);
     else if (arg === "--state-dir") opts.stateDir = resolve(args[++i]);
     else if (arg === "--background") opts.background = true;
@@ -109,6 +117,10 @@ Options:
   --port N                Vite HMR port (default: 5173)
   --api-port N            tq API port (default: 0 = ephemeral)
   --website-port N        Static website port when --with-website is set (default: 8080)
+  --tailscale             Publish tailnet-only HTTPS via \`tailscale serve\` (auto-discovers MagicDNS)
+  --tailscale-port N      Tailscale HTTPS port for app (default: 7314; fails closed if port in use)
+  --tailscale-website-port N  Tailscale HTTPS port for website when --with-website is set (default: 7315)
+  --allowed-origin URL    Explicit HTTPS origin to allow on tq + Vite without calling tailscale serve
   --home PATH             Persistent tq workspace home (default: ephemeral inside state-dir)
   --state-dir PATH        Private 0700 state directory (default: /tmp/terminalq-workbench-<uid>)
   --background            Detach and return once all servers are healthy
@@ -142,7 +154,63 @@ async function waitForHttp(url, timeoutMs = 20_000) {
   throw new Error(`Timed out waiting for HTTP readiness at ${url}`);
 }
 
-function startVite({ apiOrigin, port, accounts, logFile }) {
+function resolveTailscaleDnsName() {
+  const res = spawnSync("tailscale", ["status", "--self", "--json"], { encoding: "utf8" });
+  if (res.status !== 0) {
+    throw new Error(`tailscale status failed: ${(res.stderr || "").trim()}`);
+  }
+  const parsed = JSON.parse(res.stdout);
+  if (parsed.BackendState !== "Running") {
+    throw new Error(`Tailscale is not running (BackendState=${parsed.BackendState})`);
+  }
+  const dns = parsed.Self?.DNSName?.replace(/\.$/, "");
+  if (!dns) {
+    throw new Error("Could not determine Tailscale MagicDNS name from `tailscale status --self --json`.");
+  }
+  return dns;
+}
+
+function getTailscaleServeStatus() {
+  const res = spawnSync("tailscale", ["serve", "status", "--json"], { encoding: "utf8" });
+  if (res.status !== 0) {
+    throw new Error(`tailscale serve status failed: ${(res.stderr || "").trim()}`);
+  }
+  return JSON.parse(res.stdout || "{}");
+}
+
+function enableTailscaleServePort(httpsPort, localTarget) {
+  const status = getTailscaleServeStatus();
+  const existingTcp = status.TCP?.[String(httpsPort)];
+  const existingWebKey = Object.keys(status.Web || {}).find((k) => k.endsWith(`:${httpsPort}`));
+  const existingProxy = existingWebKey ? status.Web?.[existingWebKey]?.Handlers?.["/"]?.Proxy : null;
+  if (existingProxy === localTarget) {
+    return { reusedExisting: true };
+  }
+  if (existingTcp || existingWebKey) {
+    throw new Error(
+      `Refusing to overwrite existing Tailscale serve route on HTTPS port ${httpsPort} (currently mapped to ${existingProxy || "another service"}). Choose a different --tailscale-port.`,
+    );
+  }
+  const res = spawnSync(
+    "tailscale",
+    ["serve", "--bg", `--https=${httpsPort}`, localTarget],
+    { encoding: "utf8" },
+  );
+  if (res.status !== 0) {
+    const errText = (res.stderr || res.stdout || "").trim();
+    throw new Error(
+      `tailscale serve --bg --https=${httpsPort} ${localTarget} failed: ${errText}\n` +
+        `One-time host setup (if serve config has root-owned routes): sudo tailscale serve --bg --https=${httpsPort} ${localTarget}`,
+    );
+  }
+  return { reusedExisting: false };
+}
+
+function disableTailscaleServePort(httpsPort) {
+  spawnSync("tailscale", ["serve", `--https=${httpsPort}`, "off"], { encoding: "utf8" });
+}
+
+function startVite({ apiOrigin, port, accounts, allowedOrigin, logFile }) {
   const viteBin = join(WEB_ROOT, "node_modules/.bin", process.platform === "win32" ? "vite.cmd" : "vite");
   const configPath = join(REPO_ROOT, "scripts/dev/vite.workbench.config.mjs");
   const fd = openSync(logFile, "a", 0o600);
@@ -153,6 +221,7 @@ function startVite({ apiOrigin, port, accounts, logFile }) {
       TERMINALQ_DEV_API_TARGET: apiOrigin,
       TERMINALQ_DEV_WEB_PORT: String(port),
       TERMINALQ_DEV_ACCOUNTS: accounts ? "1" : "0",
+      ...(allowedOrigin ? { TERMINALQ_DEV_ALLOWED_ORIGIN: allowedOrigin } : {}),
     },
     stdio: ["ignore", fd, fd],
     shell: process.platform === "win32",
@@ -228,10 +297,21 @@ async function stopWorkbench(stateDir) {
       }
     }
   }
-  // Clean ephemeral storageStates & state file
+  // Clean Tailscale serve routes owned by this workbench (never touch other routes).
+  for (const tsPort of state.tailscale_ports || []) {
+    disableTailscaleServePort(tsPort);
+  }
+  // Clean ephemeral storageStates, dev logins & state file
   for (const file of Object.values(state.storage_states || {})) {
     try {
       if (file && existsSync(file)) unlinkSync(file);
+    } catch {
+      // Ignore.
+    }
+  }
+  if (state.dev_logins_file && existsSync(state.dev_logins_file)) {
+    try {
+      unlinkSync(state.dev_logins_file);
     } catch {
       // Ignore.
     }
@@ -264,10 +344,13 @@ function showStatus(stateDir, asJson) {
     process.stdout.write(
       `dev-workbench: ${running ? "running" : "degraded"}\n` +
         `  App (Vite HMR):  ${state.web_origin}\n` +
+        (state.tailscale_app_origin ? `  Tailscale App:   ${state.tailscale_app_origin} (tailnet only)\n` : "") +
         `  API (tq ${state.mode}): ${state.api_origin}\n` +
         (state.website_origin ? `  Website:         ${state.website_origin}\n` : "") +
+        (state.tailscale_website_origin ? `  Tailscale Site:  ${state.tailscale_website_origin} (tailnet only)\n` : "") +
         `  Accounts mode:   ${state.accounts ? "enabled (owner, alex_mock, sam_viewer)" : "disabled (launcher bootstrap)"}\n` +
         `  Default room:    ${state.default_room_id}\n` +
+        (state.dev_logins_file ? `  Dev logins 0600: ${state.dev_logins_file}\n` : "") +
         `  Storage states:  ${Object.entries(state.storage_states).map(([k, v]) => `${k}=${v}`).join(", ")}\n`,
     );
   }
@@ -336,11 +419,31 @@ async function runStart(opts) {
     );
   }
 
+  let tailscaleDns = null;
+  let tailscaleAppOrigin = null;
+  let tailscaleWebsiteOrigin = null;
+  const tailscalePorts = [];
+  if (opts.tailscale) {
+    tailscaleDns = resolveTailscaleDnsName();
+    tailscaleAppOrigin =
+      opts.tailscalePort === 443
+        ? `https://${tailscaleDns}`
+        : `https://${tailscaleDns}:${opts.tailscalePort}`;
+    if (opts.withWebsite) {
+      tailscaleWebsiteOrigin =
+        opts.tailscaleWebsitePort === 443
+          ? `https://${tailscaleDns}`
+          : `https://${tailscaleDns}:${opts.tailscaleWebsitePort}`;
+    }
+  }
+  const effectiveAllowedOrigin = opts.allowedOrigin || tailscaleAppOrigin;
+
   const tq = await startTq({
     homeDir,
     mode: opts.mode,
     accounts: opts.accounts,
     port: opts.apiPort,
+    allowedOrigin: effectiveAllowedOrigin,
     tqBin,
   });
 
@@ -349,6 +452,7 @@ async function runStart(opts) {
     apiOrigin: tq.origin,
     port: opts.port,
     accounts: opts.accounts,
+    allowedOrigin: effectiveAllowedOrigin,
     logFile: join(opts.stateDir, "vite.log"),
   });
 
@@ -361,12 +465,18 @@ async function runStart(opts) {
     });
   }
 
+  const devLoginsFile = opts.accounts ? join(opts.stateDir, "dev-logins.json") : null;
+
   const cleanup = async () => {
+    for (const tsPort of tailscalePorts) {
+      disableTailscaleServePort(tsPort);
+    }
     await vite.stop();
     if (website) await website.stop();
     await tq.stop();
     try {
       rmSync(storageDir, { recursive: true, force: true });
+      if (devLoginsFile && existsSync(devLoginsFile)) unlinkSync(devLoginsFile);
       const statePath = join(opts.stateDir, "state.json");
       if (existsSync(statePath)) unlinkSync(statePath);
     } catch {
@@ -422,12 +532,13 @@ async function runStart(opts) {
       });
       principals.owner = "prn_owner_human";
 
+      const alexPassword = generateStrongPassword();
       const alex = await ensureMemberAccount({
         origin: webOrigin,
         ownerCookie: ownerLogin.cookie,
         username: "alex_mock",
         displayName: "Alex (Mock Member)",
-        password: generateStrongPassword(),
+        password: alexPassword,
       });
       storageStates.alex_mock = writeStorageState({
         filePath: join(storageDir, "alex_mock.json"),
@@ -436,12 +547,13 @@ async function runStart(opts) {
       });
       principals.alex_mock = alex.principalId;
 
+      const samPassword = generateStrongPassword();
       const sam = await ensureMemberAccount({
         origin: webOrigin,
         ownerCookie: ownerLogin.cookie,
         username: "sam_viewer",
         displayName: "Sam (Mock Viewer)",
-        password: generateStrongPassword(),
+        password: samPassword,
       });
       storageStates.sam_viewer = writeStorageState({
         filePath: join(storageDir, "sam_viewer.json"),
@@ -449,6 +561,25 @@ async function runStart(opts) {
         cookieValue: sam.cookie,
       });
       principals.sam_viewer = sam.principalId;
+
+      // Save ephemeral dev logins ONLY in a private 0600 file in state-dir (deleted on stop)
+      // so the operator can sign in from another Tailscale device without ever logging passwords.
+      writePrivateFile(
+        devLoginsFile,
+        JSON.stringify(
+          {
+            note: "Ephemeral synthetic dev-workbench logins (deleted on dev-workbench stop). Never commit.",
+            origin: tailscaleAppOrigin || webOrigin,
+            accounts: {
+              owner: { username: "devowner", password: ownerPassword, role: "owner" },
+              alex_mock: { username: "alex_mock", password: alexPassword, role: "member" },
+              sam_viewer: { username: "sam_viewer", password: samPassword, role: "viewer" },
+            },
+          },
+          null,
+          2,
+        ) + "\n",
+      );
 
       // Provision a ready-to-use collaborative Dev Lounge room with bots + mock counterparts.
       const roomRes = await apiRequest({
@@ -505,6 +636,15 @@ async function runStart(opts) {
       });
     }
 
+    if (opts.tailscale) {
+      const appTs = enableTailscaleServePort(opts.tailscalePort, webOrigin);
+      if (!appTs.reusedExisting) tailscalePorts.push(opts.tailscalePort);
+      if (opts.withWebsite && websiteOrigin) {
+        const siteTs = enableTailscaleServePort(opts.tailscaleWebsitePort, websiteOrigin);
+        if (!siteTs.reusedExisting) tailscalePorts.push(opts.tailscaleWebsitePort);
+      }
+    }
+
     const state = {
       started_at: new Date().toISOString(),
       mode: opts.mode,
@@ -512,6 +652,10 @@ async function runStart(opts) {
       web_origin: webOrigin,
       api_origin: tq.origin,
       website_origin: websiteOrigin,
+      tailscale_app_origin: tailscaleAppOrigin,
+      tailscale_website_origin: tailscaleWebsiteOrigin,
+      tailscale_ports: tailscalePorts,
+      dev_logins_file: devLoginsFile,
       home_dir: homeDir,
       default_room_id: defaultRoomId,
       principals,
@@ -531,10 +675,13 @@ async function runStart(opts) {
       process.stdout.write(
         `\nTerminalQ Dev Workbench ready:\n` +
           `  App (Vite HMR):  ${webOrigin}\n` +
+          (tailscaleAppOrigin ? `  Tailscale App:   ${tailscaleAppOrigin} (tailnet only)\n` : "") +
           `  API (tq ${opts.mode}): ${tq.origin}\n` +
           (websiteOrigin ? `  Website:         ${websiteOrigin}\n` : "") +
+          (tailscaleWebsiteOrigin ? `  Tailscale Site:  ${tailscaleWebsiteOrigin} (tailnet only)\n` : "") +
           `  Accounts:        ${opts.accounts ? "enabled (owner, alex_mock, sam_viewer)" : "launcher bootstrap (owner)"}\n` +
           `  Default room:    ${defaultRoomId}\n` +
+          (devLoginsFile ? `  Dev logins 0600: ${devLoginsFile}\n` : "") +
           `  Verify UI:       ./scripts/ux-verify\n` +
           (opts.accounts
             ? `  Live mock user:  ./scripts/mock-user scenario collab --room ${defaultRoomId}\n`

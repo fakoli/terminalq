@@ -14,16 +14,20 @@ Start a persistent local `tq` backend with Vite HMR (`<200 ms` hot reload, zero 
 # Default synthetic workbench + website preview
 ./scripts/dev-workbench start --accounts --with-website --background
 
+# Expose tailnet-only HTTPS (e.g. https://host.example.ts.net:7314) for phone/laptop testing
+./scripts/dev-workbench start --accounts --with-website --tailscale --background
+
 # Inspect running URLs, default room, and 0600 session states
 ./scripts/dev-workbench status
 
-# Stop all servers and delete ephemeral session states
+# Stop all servers, remove ephemeral session states, and tear down workbench Tailscale ports
 ./scripts/dev-workbench stop
 ```
 
 - **App (Vite HMR):** `http://127.0.0.1:5173` (proxied to `tq` without rebuilding `crates/terminalq-api/assets/web/`).
+- **Tailnet HTTPS (`--tailscale`):** Publishes tailnet-only HTTPS via `tailscale serve` on port `7314` (app) and `7315` (website when `--with-website` is set), passes `--allowed-origin` to `tq` + `allowedHosts` to Vite, fails closed if a port is already mapped, and tears down only its own ports on `stop`.
 - **Public site (`website/public/`):** `http://127.0.0.1:8080` when `--with-website` is passed.
-- **Pre-seeded `--accounts` personas:** `owner` (`Dev Owner`), `alex_mock` (`Alex (Mock Member)`), and `sam_viewer` (`Sam (Mock Viewer)`), pre-joined to a collaborative **Dev Lounge** room with `@Atlas`, `@Mara`, and `@Ledger`.
+- **Pre-seeded `--accounts` personas:** `owner` (`Dev Owner`), `alex_mock` (`Alex (Mock Member)`), and `sam_viewer` (`Sam (Mock Viewer)`), pre-joined to a collaborative **Dev Lounge** room. Ephemeral dev logins are written only to the private `0600` `dev-logins.json` file inside the workbench state directory (never logged or committed; deleted on `stop`).
 
 Fast unit and type checks during iteration:
 
