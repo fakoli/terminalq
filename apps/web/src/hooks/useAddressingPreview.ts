@@ -2983,12 +2983,13 @@ export function useRoomConversationFeed({
   const hasInFlightTurn = turns.some(isTurnInFlight);
 
   useEffect(() => {
-    if (!enabled || !roomId || (!hasInFlightTurn && !nativeApi) || activePollMs <= 0) {
+    if (!enabled || !roomId || activePollMs <= 0) {
       return;
     }
+    const intervalMs = hasInFlightTurn || nativeApi ? activePollMs : Math.max(activePollMs, 2000);
     const timer = setInterval(() => {
       void refresh();
-    }, activePollMs);
+    }, intervalMs);
     return () => clearInterval(timer);
   }, [activePollMs, enabled, hasInFlightTurn, nativeApi, refresh, roomId]);
 

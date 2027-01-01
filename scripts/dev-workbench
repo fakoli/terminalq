@@ -142,7 +142,7 @@ async function waitForHttp(url, timeoutMs = 20_000) {
   throw new Error(`Timed out waiting for HTTP readiness at ${url}`);
 }
 
-function startVite({ apiOrigin, port, logFile }) {
+function startVite({ apiOrigin, port, accounts, logFile }) {
   const viteBin = join(WEB_ROOT, "node_modules/.bin", process.platform === "win32" ? "vite.cmd" : "vite");
   const configPath = join(REPO_ROOT, "scripts/dev/vite.workbench.config.mjs");
   const fd = openSync(logFile, "a", 0o600);
@@ -152,6 +152,7 @@ function startVite({ apiOrigin, port, logFile }) {
       ...process.env,
       TERMINALQ_DEV_API_TARGET: apiOrigin,
       TERMINALQ_DEV_WEB_PORT: String(port),
+      TERMINALQ_DEV_ACCOUNTS: accounts ? "1" : "0",
     },
     stdio: ["ignore", fd, fd],
     shell: process.platform === "win32",
@@ -310,7 +311,11 @@ async function runStart(opts) {
   }
 
   const tqBin = resolveTqBin();
+  const ephemeralHome = !opts.home;
   const homeDir = opts.home || join(opts.stateDir, "home");
+  if (ephemeralHome && existsSync(homeDir)) {
+    rmSync(homeDir, { recursive: true, force: true });
+  }
   ensurePrivateDir(homeDir);
   const storageDir = ensurePrivateDir(join(opts.stateDir, "sessions"));
 
@@ -343,6 +348,7 @@ async function runStart(opts) {
   const vite = startVite({
     apiOrigin: tq.origin,
     port: opts.port,
+    accounts: opts.accounts,
     logFile: join(opts.stateDir, "vite.log"),
   });
 

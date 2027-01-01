@@ -1406,6 +1406,67 @@ describe("TurnActivityBar", () => {
     expect(result.current.contributions).toHaveLength(0);
   });
 
+  it("refreshes general-room messages in launcher mode when another tab posts out of band", async () => {
+    vi.useFakeTimers();
+    try {
+      let messagesCalls = 0;
+      const outOfBand = buildCreateResult("Posted from another launcher window").contribution;
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/messages")) {
+          messagesCalls += 1;
+          return new Response(
+            JSON.stringify({
+              room_id: "room_general_1",
+              items: messagesCalls >= 2 ? [outOfBand] : [],
+              history_visible_from_seq: 0,
+              total_visible: messagesCalls >= 2 ? 1 : 0,
+              watermark: {
+                event_seq: messagesCalls >= 2 ? 1 : 0,
+                captured_at: "2026-12-31T17:00:00Z",
+              },
+              next_cursor: null,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            room_id: "room_general_1",
+            turns: [],
+            watermark: {
+              event_seq: 0,
+              captured_at: "2026-12-31T17:00:00Z",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      });
+
+      const { result } = renderHook(() =>
+        useRoomConversationFeed({
+          roomId: "room_general_1",
+          enabled: true,
+          fetchImplementation: fetchMock as unknown as typeof fetch,
+          activePollMs: 1500,
+        }),
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(result.current.contributions).toHaveLength(0);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(result.current.contributions).toHaveLength(1);
+      expect(result.current.contributions[0]?.body).toBe("Posted from another launcher window");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("lets operators choose bot characters in AddBotDialog library and custom creation", () => {
     const onSelectBotAvatar = vi.fn();
     const onCreateBot = vi.fn();

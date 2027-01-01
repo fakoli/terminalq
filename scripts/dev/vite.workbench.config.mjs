@@ -28,9 +28,19 @@ if (!Number.isInteger(webPort) || webPort < 1 || webPort > 65535) {
   throw new Error(`TERMINALQ_DEV_WEB_PORT must be an integer 1..65535; got: ${rawPort}`);
 }
 
+const accountsEnabled = process.env.TERMINALQ_DEV_ACCOUNTS === "1";
+
+const accountsHtmlPlugin = {
+  name: "terminalq-dev-accounts-html",
+  transformIndexHtml(html) {
+    if (!accountsEnabled) return html;
+    return html.replace('<div id="root"></div>', '<div id="root" data-auth="accounts"></div>');
+  },
+};
+
 export default defineConfig({
   root: WEB_ROOT,
-  plugins: [react()],
+  plugins: [react(), accountsHtmlPlugin],
   server: {
     host: "127.0.0.1",
     port: webPort,

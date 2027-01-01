@@ -105,9 +105,9 @@ function attachTrackers(page) {
   page.on("pageerror", (e) => pageErrors.push(String(e)));
   page.on("response", (res) => {
     const urlPath = res.url().split("?")[0];
-    const expectedSnapshot404 =
+    const expectedGeneralSnapshot404 =
       res.status() === 404 && /\/api\/v1\/rooms\/[^/]+\/snapshot$/.test(urlPath);
-    if (res.status() >= 400 && !expectedSnapshot404) {
+    if (res.status() >= 400 && !expectedGeneralSnapshot404) {
       unexpectedHttp.push({ status: res.status(), url: urlPath });
     }
   });
@@ -200,6 +200,14 @@ async function runRoomsScenario({ browser, AxeBuilder, mode, tqBin, tmpRoot, out
     await page.locator('.tq-rooms-composer-dock button[type="submit"]').first().click();
 
     await page.getByText(msgBody).waitFor({
+      state: "visible",
+      timeout: 12_000,
+    });
+    // Also verify out-of-band messages from a second window appear live in launcher mode without reload.
+    const outOfBandBody = "Launcher multi-window live refresh check";
+    const oobRes = await postRoomMessage({ origin: tq.origin, cookie, roomId, body: outOfBandBody });
+    if (!oobRes.ok) throw new Error(`Out-of-band post failed (${oobRes.status})`);
+    await page.getByText(outOfBandBody).waitFor({
       state: "visible",
       timeout: 12_000,
     });
