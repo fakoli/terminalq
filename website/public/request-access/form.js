@@ -67,7 +67,7 @@ form.addEventListener("submit", async (event) => {
     form.reset();
     document.querySelector(".entry").hidden = true;
     document.querySelector("main").classList.add("complete");
-    heading.querySelector("em").textContent = "received";
+    heading.textContent = "Request received";
     document.title = "Request received · TerminalQ";
     heading.focus();
   } catch {

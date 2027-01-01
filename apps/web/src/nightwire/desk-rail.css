@@ -60,6 +60,7 @@
 }
 .nightwire-rail-new-btn { margin-right: -4px; }
 :is(.nightwire-rail-tab,.nightwire-side-tab):hover { color: var(--nw-accent); }
+:is(.nightwire-rail-tab,.nightwire-side-tab):focus-visible { outline: 2px solid var(--nw-accent); outline-offset: 2px; }
 .nightwire-rail-new-btn:hover, .nightwire-agent-spec-btn:hover,
 .nightwire-agent-spec-btn[aria-pressed="true"] { background: var(--nw-canvas); color: var(--nw-accent); }
 
@@ -101,7 +102,15 @@
   flex: none;
 }
 .nightwire-dot-ready { background: var(--nw-positive-green); }
-.nightwire-dot-reading { background: var(--nw-accent); animation: nightwire-pulse 1200ms ease-in-out infinite; }
+.nightwire-dot-reading { background: var(--nw-accent); }
+@media (prefers-reduced-motion: reduce) {
+  .nightwire-rail-tab,
+  .nightwire-side-tab,
+  .nightwire-dot-reading {
+    animation: none;
+    transition: none;
+  }
+}
 .nightwire-dot-dissent { background: var(--nw-dissent-red); }
 
 .nightwire-desk-footer {

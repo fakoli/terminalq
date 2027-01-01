@@ -912,7 +912,19 @@
   justify-content: flex-start;
 }
 
+.tq-backdrop-dismiss {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
 .tq-drawer {
+  position: relative;
+  z-index: 1;
   width: min(360px, 100vw);
   max-width: 100%;
   height: 100%;
@@ -1157,6 +1169,8 @@
 }
 
 .tq-mobile-nav-menu {
+  position: relative;
+  z-index: 1;
   width: min(260px, 100%);
   background-color: var(--nw-panel-bg);
   border: 1px solid var(--nw-hairline-accent);
@@ -1609,7 +1623,7 @@
   gap: 10px;
   padding: 11px 14px 9px;
   border: 1px solid var(--nw-field-edge);
-  border-radius: 14px;
+  border-radius: 12px;
   background: var(--nw-input-bg);
 }
 .tq-composer-input-row:focus-within { border-color: var(--nw-accent); outline: 1px solid var(--nw-accent); }
@@ -1633,7 +1647,7 @@
   width: 36px;
   height: 36px;
   padding: 0;
-  border-radius: 9px;
+  border-radius: var(--nw-radius);
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 .tq-audience-toggle-btn.is-agents-on {
@@ -1657,16 +1671,11 @@
   background: color-mix(in srgb, var(--nw-dissent-red) 16%, transparent);
   border-color: var(--nw-dissent-red);
   color: var(--nw-dissent-red);
-  animation: tq-voice-pulse 1.3s ease-in-out infinite;
 }
 .tq-voice-btn.is-tidying {
   border-color: var(--nw-accent);
   color: var(--nw-accent);
   opacity: 0.85;
-}
-@keyframes tq-voice-pulse {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0.45; }
 }
 .tq-voice-banner {
   border: 1px solid var(--nw-hairline-accent);
@@ -1694,12 +1703,11 @@
   flex-wrap: wrap;
 }
 .tq-voice-live-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
+  width: 3px;
+  height: 12px;
+  border-radius: 1px;
   background: var(--nw-dissent-red);
   flex-shrink: 0;
-  animation: tq-voice-pulse 1.2s ease-in-out infinite;
 }
 .tq-voice-live-dot.is-tidying {
   background: var(--nw-accent);
@@ -1742,7 +1750,7 @@
   color: var(--nw-copy);
   line-height: 1.45;
   padding: 6px 8px;
-  border-radius: 6px;
+  border-radius: var(--nw-radius);
   background: var(--nw-panel-bg);
   border: 1px solid var(--nw-hairline);
   max-height: 88px;
@@ -1818,7 +1826,7 @@
   max-height: min(20dvh, 168px);
   background: transparent;
 }
-.tq-rooms-shell .tq-composer-textarea:focus { outline: none; }
+.tq-rooms-shell .tq-composer-textarea:focus { outline: 2px solid transparent; outline-offset: 2px; }
 .tq-composer-textarea::placeholder { color: var(--nw-placeholder); }
 .tq-composer-input-row button { flex-shrink: 0; min-width: 36px; }
 .tq-key-hint { white-space: nowrap; line-height: 36px; color: var(--nw-dim); font-size: var(--nw-size-label); margin-right: 4px; }
@@ -1828,7 +1836,7 @@
   display: grid;
   place-items: center;
   border: 0;
-  border-radius: 10px;
+  border-radius: var(--nw-radius);
   padding: 0;
   color: var(--nw-action-ink);
   background: var(--nw-accent);
@@ -1929,7 +1937,7 @@
   :is(.tq-chat-row,.tq-compact-turn-main,.tq-member) > .tq-bot-avatar { max-width: 30px; max-height: 30px; }
   .tq-rooms-composer-dock { padding: 8px 14px; padding-bottom: max(8px, env(safe-area-inset-bottom)); border-top: 1px solid var(--nw-hairline); }
   .tq-room-composer { padding: 0; gap: 6px; }
-  .tq-composer-input-row { padding: 11px 14px 9px; gap: 10px; border-radius: 14px; }
+  .tq-composer-input-row { padding: 11px 14px 9px; gap: 10px; border-radius: 12px; }
   .tq-composer-meta-row { margin-top: 6px; justify-content: space-between; gap: 4px 8px; min-width: 0; }
   .tq-composer-meta-tools { gap: 4px; }
   .tq-meta-tool-btn { width: 32px; height: 32px; min-width: 32px; min-height: 32px !important; }
@@ -2056,7 +2064,7 @@
   display: flex;
   flex: 0 0 36px;
   padding: 3px;
-  border-radius: 20px;
+  border-radius: 12px;
   background: var(--nw-dim);
 }
 .tq-bot-availability button > span::after {
@@ -2154,7 +2162,7 @@
   width: 1.25em;
   height: 1.25em;
   vertical-align: -0.22em;
-  border-radius: 5px;
+  border-radius: 4px;
   margin-inline: 1px;
   border: 1px solid transparent;
   flex-shrink: 0;
@@ -2208,7 +2216,7 @@
   list-style: none;
   margin-left: -1.1em;
 }
-.tq-message-body code { background: var(--nw-agent-hover-bg); padding: .1em .25em; border-radius: 3px; }
+.tq-message-body code { background: var(--nw-agent-hover-bg); padding: .1em .25em; border-radius: 4px; }
 .tq-message-body pre { white-space: pre-wrap; padding: .7em; background: var(--nw-agent-hover-bg); border-radius: var(--nw-radius); }
 .tq-message-body pre code { padding: 0; }
 .tq-message-body :is(code, pre) { font-size: .94em; }
@@ -2250,7 +2258,7 @@
   padding: 4px;
   background: var(--nw-card-bg);
   border: 1px solid var(--nw-hairline-subtle);
-  border-radius: 6px;
+  border-radius: var(--nw-radius);
   cursor: pointer;
 }
 .tq-emoji-picker-btn:hover {
@@ -2380,7 +2388,7 @@
   display: inline-block;
   width: 9px;
   height: 9px;
-  border-radius: 2px;
+  border-radius: 4px;
   flex-shrink: 0;
 }
 .tq-prompt-layer-tag {
@@ -2518,16 +2526,14 @@
   flex-shrink: 0;
   border-right: 1px solid var(--nw-hairline-subtle);
   font-family: var(--nw-font-ui);
-  font-size: 10px;
-  font-weight: 800;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  font-size: 11px;
+  font-weight: 700;
   color: var(--nw-dim);
 }
 .tq-ticker-status-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
+  width: 3px;
+  height: 10px;
+  border-radius: 1px;
   background: var(--nw-dim);
   flex-shrink: 0;
 }
@@ -2598,7 +2604,7 @@
   border: 0;
   background: transparent;
   padding: 4px 5px;
-  border-radius: 5px;
+  border-radius: 4px;
   font: inherit;
   cursor: pointer;
 }
@@ -2608,9 +2614,9 @@
 }
 .tq-ticker-item.is-stale { opacity: 0.72; }
 .tq-ticker-origin-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
+  width: 3px;
+  height: 9px;
+  border-radius: 1px;
   background: var(--nw-accent);
   flex-shrink: 0;
 }
@@ -2643,7 +2649,7 @@
   min-height: 24px;
   padding: 0;
   border: 0;
-  border-radius: 5px;
+  border-radius: 4px;
   background: transparent;
   color: var(--nw-dim);
   display: inline-grid;
@@ -2685,7 +2691,7 @@
   width: min(320px, calc(100% - 20px));
   background: var(--nw-card-bg);
   border: 1px solid var(--nw-field-edge);
-  border-radius: 10px;
+  border-radius: var(--nw-radius);
   padding: 12px;
   display: grid;
   gap: 10px;

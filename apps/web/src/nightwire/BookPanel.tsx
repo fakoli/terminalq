@@ -1,5 +1,4 @@
 import { ChevronIcon } from "../components/Icons";
-import type { MouseEvent } from "react";
 
 import type { components } from "../api/schema";
 import type { WireProblem } from "./mentions";
@@ -223,13 +222,6 @@ export function BookPanel({
     onSelectSymbol?.(buildBookPrefillPrompt(symbol), symbol);
   };
 
-  const handleRowClick = (event: MouseEvent<HTMLTableRowElement>, symbol: string) => {
-    if (event.target instanceof Element && event.target.closest("button")) {
-      return;
-    }
-    handleRowActivate(symbol);
-  };
-
   if (!book) {
     return (
       <section
@@ -331,7 +323,7 @@ export function BookPanel({
                   key={position.position_id}
                   className="nightwire-book-row"
                   data-symbol={position.symbol}
-                  onClick={(event) => handleRowClick(event, position.symbol)}
+                  onClick={() => handleRowActivate(position.symbol)}
                 >
                   <td className="nightwire-book-sym">
                     <button
@@ -339,7 +331,6 @@ export function BookPanel({
                       className="nightwire-book-row-btn"
                       title={rowLabel}
                       aria-label={rowLabel}
-                      onClick={() => handleRowActivate(position.symbol)}
                     >
                       {position.symbol}<ChevronIcon size={12} />
                     </button>

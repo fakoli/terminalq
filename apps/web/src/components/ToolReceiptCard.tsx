@@ -196,25 +196,25 @@ function formatProgressSummary(
   const approvalStage = approvalStatus ? APPROVAL_STATUS_LABELS[approvalStatus] : "No approval required";
   switch (status) {
     case "requested":
-      return `Request logged · ${approvalStage} · Execution pending`;
+      return `Request logged (${approvalStage}): Execution pending`;
     case "awaiting_approval":
-      return `Request logged · ${approvalStage} · Paused awaiting human approval`;
+      return `Request logged (${approvalStage}): Paused awaiting human approval`;
     case "authorized":
-      return `Request logged · ${approvalStage} · Queued for isolated worker`;
+      return `Request logged (${approvalStage}): Queued for isolated worker`;
     case "running":
-      return `Request logged · ${approvalStage} · Executing in isolated worker`;
+      return `Request logged (${approvalStage}): Executing in isolated worker`;
     case "completed":
-      return `Request logged · ${approvalStage} · Execution completed`;
+      return `Request logged (${approvalStage}): Execution completed`;
     case "denied":
-      return `Request logged · ${approvalStage} · Execution blocked`;
+      return `Request logged (${approvalStage}): Execution blocked`;
     case "failed":
-      return `Request logged · ${approvalStage} · Execution failed`;
+      return `Request logged (${approvalStage}): Execution failed`;
     case "cancelled":
-      return `Request logged · ${approvalStage} · Execution cancelled`;
+      return `Request logged (${approvalStage}): Execution cancelled`;
     case "timed_out":
-      return `Request logged · ${approvalStage} · Execution timed out`;
+      return `Request logged (${approvalStage}): Execution timed out`;
     case "uncertain":
-      return `Request logged · ${approvalStage} · Outcome uncertain after interruption`;
+      return `Request logged (${approvalStage}): Outcome uncertain after interruption`;
   }
 }
 

@@ -7,6 +7,8 @@
   background: var(--nw-scrim);
 }
 .tq-privacy {
+  position: relative;
+  z-index: 1;
   --privacy-gap: 28px;
   display: grid;
   grid-template-rows: auto auto minmax(0, 1fr);
@@ -51,6 +53,7 @@
   color: var(--nw-ink);
 }
 .tq-privacy-heading button:hover { background: var(--nw-hover-bg); }
+.tq-privacy-heading button:focus-visible { outline: 2px solid var(--nw-accent); outline-offset: 2px; }
 .tq-privacy-heading > span { max-height: 18dvh; overflow-y: auto; }
 .tq-privacy-tabs {
   flex-wrap: wrap;

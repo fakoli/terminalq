@@ -364,7 +364,7 @@ main#night-wire-main:focus-visible {
   align-items: center;
   flex-wrap: wrap;
 }
-.nw-dot { width: 6px; height: 6px; border-radius: 50%; }
+.nw-dot { width: 3px; height: 10px; border-radius: 1px; }
 .nw-dot-ready { background: var(--nw-positive-green); }
 .nw-dot-reading { background: var(--nw-accent); }
 .nw-dot-dissent { background: var(--nw-dissent-red); }

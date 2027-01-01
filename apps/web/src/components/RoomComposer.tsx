@@ -708,7 +708,7 @@ export function RoomComposerView({
                 <option value="">None (explicit @mentions only)</option>
               </select>
               <span style={{ fontSize: "var(--nw-size-label)", color: "var(--nw-dim)" }}>
-                1 per channel · owned by room owner · synthesizes @desk
+                1 per channel, owned by room owner, synthesizes @desk
               </span>
               {deskChiefError ? (
                 <span role="alert" style={{ fontSize: "var(--nw-size-label)", color: "var(--nw-dissent-ink)", width: "100%" }}>

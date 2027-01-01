@@ -462,7 +462,7 @@ describe("Night Wire keyboard navigation, focus preservation, reduced motion and
     const hintId = input.getAttribute("aria-describedby");
     expect(hintId).toBe("night-wire-ask-hint");
     const hintNode = document.getElementById(hintId!);
-    expect(hintNode?.textContent).toContain("Enter to send · / to focus · Esc to clear filter");
+    expect(hintNode?.textContent).toContain("Enter to send, / to focus, Esc to clear filter");
     expect(hintNode?.textContent).not.toContain("synthetic demo");
 
     input.focus();

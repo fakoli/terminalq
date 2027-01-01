@@ -805,7 +805,7 @@ describe("Chronological chat stream & Slack-style collapsed specialist threads (
     expect(receiptBtn.textContent).toContain("0.00 USD");
     expect(receiptBtn.textContent).not.toMatch(/\(local\)/i);
     fireEvent.click(receiptBtn);
-    expect(within(panel).getByText(/synthetic · none · read-only root/i)).toBeTruthy();
+    expect(within(panel).getByText(/synthetic, none, read-only root/i)).toBeTruthy();
 
     // Manual collapse via HIDE THREAD ▾ closes it cleanly
     fireEvent.click(finalToggle);

@@ -1149,7 +1149,7 @@ export function RoomInspectorView({
                           {item.excerpt}
                         </p>
                         <span className="tq-meta-line">
-                          {item.source_name} · {item.source_kind} · observed{" "}
+                          {item.source_name}, {item.source_kind}, observed{" "}
                           {formatUtcClock(item.observation_time)}
                         </span>
                         {item.conflict_group_id ? (
@@ -1241,8 +1241,8 @@ export function RoomInspectorView({
                         <p className="tq-status-note">Outcome: {receipt.outcome_summary}</p>
                       ) : null}
                       <span className="tq-meta-line">
-                        Bot {receipt.bot_id} v{receipt.bot_version} · {receipt.execution_mode} ·{" "}
-                        {receipt.cost.duration_ms} ms · {receipt.cost.tokens_used} tokens
+                        Bot {receipt.bot_id} v{receipt.bot_version}, {receipt.execution_mode},{" "}
+                        {receipt.cost.duration_ms} ms, {receipt.cost.tokens_used} tokens
                       </span>
                       {receipt.post_revocation_redacted ? (
                         <span className="tq-alert-badge tq-alert-badge--warn">
