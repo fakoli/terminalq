@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Run a public research case in a new local desk. Never open an existing workspace."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+from research_data import collect
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def verify_results(home, output, scenarios):
+    # API contribution IDs belong to room_bot_runs. Join runtime records by run_id.
+    query = """
+        SELECT r.execution_mode, r.actual_model_id, r.actual_harness_id, m.body, r.bot_principal_id
+        FROM bot_runs r
+        JOIN room_bot_runs b USING (run_id, turn_id, room_id, bot_principal_id)
+        JOIN room_messages m ON m.contribution_id=b.contribution_id AND m.bot_run_id=r.run_id
+            AND m.author_principal_id=r.bot_principal_id AND m.turn_id=r.turn_id AND m.room_id=r.room_id
+        WHERE r.run_id=? AND r.turn_id=? AND r.room_id=? AND b.contribution_id=?
+            AND r.status='completed' AND b.status='completed' AND r.completion_outcome='complete'
+            AND r.tool_calls_used=0 AND m.status='filed'
+    """
+    reports = [json.loads(line) for line in output.removesuffix("\n").split("\n")]
+    database = sqlite3.connect((home / "live/store.sqlite3").as_uri() + "?mode=ro", uri=True)
+    try:
+        seen = set()
+        for report, scenario in zip(reports, scenarios, strict=True):
+            if report["title"] != scenario["title"] or report["evidence"] != scenario["evidence"]:
+                raise RuntimeError("Unexpected research inputs. No report published.")
+            for reply, (bot, _) in zip(report["replies"], scenario["questions"], strict=True):
+                row = database.execute(query, (reply["run"], reply["turn"], report["room"],
+                                                reply["contribution"])).fetchone()
+                if (reply["run"] in seen or reply["analyst"].lower() != bot
+                        or row != ("live", "llm.primary", "local_anvil", reply["reply"], f"prn_{bot}_bot")):
+                    raise RuntimeError("Could not verify a live reply. No report published.")
+                seen.add(reply["run"])
+            report.update(mode="live", model="llm.primary")
+    finally:
+        database.close()
+    return reports
+
+
+def run_desk(scenarios, home, environment):
+    tq = os.environ.get("TERMINALQ_TQ_BIN", str(ROOT / "target/debug/tq"))
+    flags = ["--home", str(home), "--mode", "live"]
+    subprocess.run([tq, "setup", *flags], env=environment, check=True, stdout=subprocess.DEVNULL)
+    with (home / "live/config.toml").open("a") as config:
+        config.write('\n[live]\nmodel_id = "llm.primary"\n')
+    launcher = home / "launcher"
+    launcher.write_text('#!/bin/sh\nprintf "%s\\n" "$1" > "$TERMINALQ_HOME/pending" && mv "$TERMINALQ_HOME/pending" "$TERMINALQ_HOME/ready"\n')
+    launcher.chmod(0o700)
+    service = subprocess.Popen([tq, "start", *flags, "--port", "0"],
+                               env=dict(environment, TERMINALQ_BROWSER=str(launcher), TERMINALQ_HOME=str(home)),
+                               stdout=subprocess.DEVNULL)
+    try:
+        ready = home / "ready"
+        limit = time.monotonic() + 30
+        while not ready.is_file():
+            if service.poll() is not None or time.monotonic() > limit:
+                raise RuntimeError("Local TerminalQ failed to start")
+            time.sleep(.1)
+        handoff = Path(ready.read_text().strip())
+        if not handoff.is_relative_to(home) or not handoff.is_file():
+            raise RuntimeError("Local launcher unavailable")
+        result = subprocess.run(["node", ROOT / "apps/web/e2e/research.mjs"], stdout=subprocess.PIPE,
+                       env={k: v for k, v in environment.items() if not k.startswith("TERMINALQ_")},
+                       input=json.dumps(dict(scenarios=scenarios, handoff=handoff.as_uri())), text=True, check=True)
+    finally:
+        service.terminate()
+        try:
+            service.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            service.kill()
+            service.wait()
+        ready.unlink(missing_ok=True)
+        launcher.unlink()
+    return verify_results(home, result.stdout, scenarios)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("case", choices=["brief", "earnings", "risk", "all"])
+    parser.add_argument("--live", action="store_true", help="Fetch public data and run the local desk")
+    args = parser.parse_args()
+    if not args.live:
+        print("Preview only. No calls made. Each case creates a private room with two specialists and Atlas.")
+        for key, summary in {
+            "brief": "NVDA premarket price (Yahoo Finance) and latest 8-K acceptance (SEC)",
+            "earnings": "NVDA year-to-date profit and cash from operations (SEC 10-Q)",
+            "risk": "Model $100,000 desk, 100 NVDA and 30 AMD shares, rest cash, hypothetical 10% fall (Yahoo and SEC)",
+        }.items():
+            if args.case in (key, "all"):
+                print(key, "·", summary)
+        print("Add --live to run with a local llm.primary router and a public SEC contact.")
+        return
+    endpoint = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})", os.environ.get("TERMINALQ_LIVE_ENDPOINT", ""))
+    if os.environ.get("TERMINALQ_LIVE_OPT_IN") != "1" or not endpoint or int(endpoint.group(1)) > 65535:
+        parser.error("Opt in to an authorized local router first.")
+    contact = os.environ.get("TERMINALQ_SEC_CONTACT", "")
+    if not re.fullmatch(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]+", contact):
+        parser.error("Set TERMINALQ_SEC_CONTACT to a public email address for SEC requests.")
+    allowed = ("PATH", "HOME", "LANG", "PLAYWRIGHT_BROWSERS_PATH", "TERMINALQ_LIVE_ENDPOINT",
+               "TERMINALQ_LIVE_OPT_IN", "TERMINALQ_LIVE_ROUTER_KEY_FILE")
+    env = {name: os.environ[name] for name in allowed if name in os.environ}
+    scenarios = collect(args.case, contact)
+    base = Path.home() / ".local/share/terminalq/research"
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix="desk-", dir=base)).resolve()
+    print(f"Private desk saved in {directory}", file=sys.stderr)
+    reports = run_desk(scenarios, directory, env)
+    receipt = directory / "research.json"
+    receipt.write_text(json.dumps(reports, ensure_ascii=False, indent=2) + "\n")
+    print(f"Verified {len(reports)} live research room(s). Full replies and run IDs in {receipt}")
+    for report in reports:
+        print("\n" + report["title"], report["evidence"], "Atlas · " + report["replies"][-1]["reply"], sep="\n")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main()
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError, sqlite3.Error) as error:
+        sys.exit(str(error) if isinstance(error, RuntimeError) else "Research stopped. Check the local desk and public sources.")
