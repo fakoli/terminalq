@@ -103,12 +103,12 @@ export function useMarketTicker({
   }, [customizeOpen]);
 
   const updatePrefs = useCallback((updater: (prev: TickerPreferences) => TickerPreferences) => {
-    setPrefs((prev) => {
-      const next = updater(prev);
-      savePrefs(next);
-      return next;
-    });
+    setPrefs(updater);
   }, []);
+
+  useEffect(() => {
+    savePrefs(prefs);
+  }, [prefs]);
 
   useEffect(() => {
     if (!enabled || prefs.hidden) {
@@ -177,22 +177,25 @@ export function useMarketTicker({
       if (!SYMBOL_RE.test(symbol)) {
         return "Use uppercase letters, digits, '.', '-', '^', or '=' (max 16 chars).";
       }
-      let validationError: string | null = null;
+      const base =
+        prefs.customSymbols.length > 0 ? prefs.customSymbols : data?.default_symbols ?? [];
+      if (base.includes(symbol)) {
+        return null;
+      }
+      if (base.length >= MAX_CUSTOM_SYMBOLS) {
+        return "You can pin up to 16 symbols on the tape.";
+      }
       updatePrefs((prev) => {
-        const base =
+        const current =
           prev.customSymbols.length > 0 ? prev.customSymbols : data?.default_symbols ?? [];
-        if (base.includes(symbol)) {
+        if (current.includes(symbol) || current.length >= MAX_CUSTOM_SYMBOLS) {
           return prev;
         }
-        if (base.length >= MAX_CUSTOM_SYMBOLS) {
-          validationError = "You can pin up to 16 symbols on the tape.";
-          return prev;
-        }
-        return { ...prev, customSymbols: [...base, symbol] };
+        return { ...prev, customSymbols: [...current, symbol] };
       });
-      return validationError;
+      return null;
     },
-    [data?.default_symbols, updatePrefs],
+    [prefs.customSymbols, data?.default_symbols, updatePrefs],
   );
 
   const removeSymbol = useCallback(

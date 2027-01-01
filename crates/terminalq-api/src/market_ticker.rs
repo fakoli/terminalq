@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::middleware;
@@ -55,6 +56,9 @@ use crate::routes::{json_response, validation};
 pub(crate) const PATH: &str = "/api/v1/market/ticker";
 pub(crate) const MAX_TICKER_SYMBOLS: usize = 16;
 const MAX_CONCURRENT_UPSTREAM: usize = 4;
+const MAX_CACHE_ENTRIES: usize = 256;
+const MAX_SYMBOLS_PARAM_LEN: usize = 512;
+const MAX_ROOM_ID_LEN: usize = 128;
 const FRESH_CACHE_TTL: Duration = Duration::from_secs(60);
 const STALE_CACHE_GRACE: Duration = Duration::from_secs(5 * 60);
 const ROOM_MESSAGES_SCAN_LIMIT: i64 = 40;
@@ -127,15 +131,30 @@ struct CachedQuote {
     cached_at: Instant,
 }
 
-/// Thread-safe bounded in-memory quote cache shared across requests.
-#[derive(Default)]
+/// Thread-safe bounded in-memory quote cache and upstream concurrency limiter
+/// shared across requests.
 pub struct MarketTickerCache {
     entries: RwLock<HashMap<String, CachedQuote>>,
+    upstream_semaphore: Arc<Semaphore>,
+}
+
+impl Default for MarketTickerCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MarketTickerCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            entries: RwLock::new(HashMap::new()),
+            upstream_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM)),
+        }
+    }
+
+    #[cfg(test)]
+    async fn len(&self) -> usize {
+        self.entries.read().await.len()
     }
 
     async fn get_fresh(&self, symbol: &str, now: Instant) -> Option<CachedQuote> {
@@ -160,9 +179,20 @@ impl MarketTickerCache {
 
     async fn put(&self, symbol: String, entry: CachedQuote) {
         let mut guard = self.entries.write().await;
-        if guard.len() >= 256 && !guard.contains_key(&symbol) {
+        if guard.len() >= MAX_CACHE_ENTRIES && !guard.contains_key(&symbol) {
             let now = Instant::now();
             guard.retain(|_, v| now.duration_since(v.cached_at) <= STALE_CACHE_GRACE);
+            while guard.len() >= MAX_CACHE_ENTRIES {
+                let oldest = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.cached_at)
+                    .map(|(k, _)| k.clone());
+                if let Some(key) = oldest {
+                    guard.remove(&key);
+                } else {
+                    break;
+                }
+            }
         }
         guard.insert(symbol, entry);
     }
@@ -181,7 +211,7 @@ pub struct MarketTickerRoutesState {
 pub struct TickerQuery {
     pub symbols: Option<String>,
     pub room_id: Option<String>,
-    pub room_aware: Option<bool>,
+    pub room_aware: Option<String>,
 }
 
 pub fn router(state: MarketTickerRoutesState) -> Router {
@@ -618,16 +648,60 @@ async fn fetch_live_quote_yahoo(symbol: &str) -> Option<CachedQuote> {
 async fn get_ticker(
     State(state): State<MarketTickerRoutesState>,
     Extension(caller): Extension<AuthenticatedCaller>,
-    Query(query): Query<TickerQuery>,
+    query_result: Result<Query<TickerQuery>, QueryRejection>,
 ) -> Result<Response, Response> {
     if caller.session.principal.kind != "human" {
         return Err(ProblemDetails::forbidden(ForbiddenCode::Forbidden, PATH).into_response());
     }
 
+    let Query(query) = query_result.map_err(|_| {
+        validation(
+            PATH,
+            "query",
+            "invalid_query",
+            "Invalid query parameters for market ticker request.",
+        )
+    })?;
+
+    if let Some(raw_symbols) = query.symbols.as_deref() {
+        if raw_symbols.len() > MAX_SYMBOLS_PARAM_LEN {
+            return Err(validation(
+                PATH,
+                "symbols",
+                "too_long",
+                "Symbols query parameter must be at most 512 characters.",
+            ));
+        }
+    }
+
+    if let Some(room_id) = query.room_id.as_deref() {
+        if room_id.trim().len() > MAX_ROOM_ID_LEN {
+            return Err(validation(
+                PATH,
+                "room_id",
+                "invalid_room_id",
+                "Room identifier must be at most 128 characters.",
+            ));
+        }
+    }
+
+    let room_aware = match query.room_aware.as_deref() {
+        None => true,
+        Some("true") => true,
+        Some("false") => false,
+        Some(_) => {
+            return Err(validation(
+                PATH,
+                "room_aware",
+                "invalid_boolean",
+                "room_aware must be 'true' or 'false'.",
+            ));
+        }
+    };
+
     let now_utc: DateTime<Utc> = std::time::SystemTime::now().into();
     let now_iso = now_utc.to_rfc3339_opts(SecondsFormat::Secs, true);
     let is_owner = caller.session.principal.role == "owner";
-    let room_aware = query.room_aware.unwrap_or(true);
 
     let (default_symbols, default_origin) = resolve_default_symbols(
         state.mode,
@@ -640,9 +714,7 @@ async fn get_ticker(
     let mut targets: Vec<(String, TickerOrigin)> = Vec::new();
     let mut seen = HashSet::new();
 
-    if let Some(raw_symbols) = query.symbols.as_deref()
-        && !raw_symbols.trim().is_empty()
-    {
+    if let Some(raw_symbols) = query.symbols.as_deref().filter(|s| !s.trim().is_empty()) {
         for sym in parse_symbols_param(raw_symbols)? {
             if seen.insert(sym.clone()) {
                 targets.push((sym, TickerOrigin::Custom));
@@ -711,7 +783,7 @@ async fn get_ticker(
     }
 
     if !misses.is_empty() {
-        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_UPSTREAM));
+        let semaphore = Arc::clone(&state.cache.upstream_semaphore);
         let mut set = JoinSet::new();
         for sym in misses {
             let permit_sem = Arc::clone(&semaphore);
@@ -814,4 +886,38 @@ async fn get_ticker(
             quotes,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_quote(symbol: &str, age: Duration) -> CachedQuote {
+        CachedQuote {
+            name: Some(symbol.to_owned()),
+            currency: Some("USD".to_owned()),
+            price_display: "100.00".to_owned(),
+            change_pct_display: "+0.00%".to_owned(),
+            direction: TickerDirection::Flat,
+            observed_at: None,
+            source_label: "Synthetic tape".to_owned(),
+            delayed: false,
+            cached_at: Instant::now() - age,
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_evicts_oldest_entries_at_capacity_even_within_stale_grace() {
+        let cache = MarketTickerCache::new();
+        for idx in 0..(MAX_CACHE_ENTRIES + 40) {
+            let sym = format!("T{idx}");
+            // Keep all entries inside STALE_CACHE_GRACE (<= 300s), newest have smaller age.
+            let age = Duration::from_secs(200_u64.saturating_sub(idx.min(200) as u64));
+            cache.put(sym, sample_quote("X", age)).await;
+        }
+        assert_eq!(cache.len().await, MAX_CACHE_ENTRIES);
+        assert!(cache.get_stale("T0", Instant::now()).await.is_none());
+        let last = format!("T{}", MAX_CACHE_ENTRIES + 39);
+        assert!(cache.get_stale(&last, Instant::now()).await.is_some());
+    }
 }

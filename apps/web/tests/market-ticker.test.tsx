@@ -141,4 +141,55 @@ describe("MarketTickerRibbonView", () => {
     rerender(<MarketTickerRibbonView {...baseProps({ hidden: true, mode: "live" })} />);
     expect(screen.getByTestId("ticker-restore-btn")).toBeTruthy();
   });
+
+  it("shows stale indicator on polling failure and disables clicking '=' and '^' symbols", () => {
+    const onSelectSymbol = vi.fn();
+    const fxData: MarketTickerResponse = {
+      ...SAMPLE_DATA,
+      quotes: [
+        ...SAMPLE_DATA.quotes,
+        {
+          symbol: "EURUSD=X",
+          name: "EUR/USD",
+          currency: "USD",
+          price_display: "1.0842",
+          change_pct_display: "+0.12%",
+          direction: "up",
+          origin: "custom",
+          status: "ok",
+          observed_at: "2027-01-01T00:00:00Z",
+        },
+        {
+          symbol: "^VIX",
+          name: "CBOE Volatility Index",
+          currency: "USD",
+          price_display: "17.50",
+          change_pct_display: "+2.00%",
+          direction: "up",
+          origin: "default",
+          status: "ok",
+          observed_at: "2027-01-01T00:00:00Z",
+        },
+      ],
+    };
+    const { container } = render(
+      <MarketTickerRibbonView
+        {...baseProps({
+          data: fxData,
+          error: "Market tape temporarily unavailable.",
+          onSelectSymbol,
+        })}
+      />,
+    );
+
+    expect(screen.getByTestId("ticker-stale-badge").textContent).toBe("Stale");
+    expect(screen.queryByRole("button", { name: /EURUSD=X/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /\^VIX/i })).toBeNull();
+
+    // Primary and duplicate sequences must render identical separator counts.
+    const [primary, dup] = Array.from(container.querySelectorAll(".tq-ticker-sequence"));
+    expect(primary!.querySelectorAll(".tq-ticker-sep").length).toBe(
+      dup!.querySelectorAll(".tq-ticker-sep").length,
+    );
+  });
 });

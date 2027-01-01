@@ -2534,6 +2534,23 @@
 .tq-ticker-status-dot.is-live {
   background: var(--nw-positive-green);
 }
+.tq-ticker-status-dot.is-error {
+  background: var(--nw-dissent-red);
+}
+.tq-ticker-stale-badge,
+.tq-ticker-stale-mobile {
+  font-family: var(--nw-font-ui);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--nw-dissent-red);
+}
+.tq-ticker-stale-mobile {
+  display: none;
+  padding-inline: 6px 2px;
+  flex-shrink: 0;
+}
 .tq-ticker-viewport {
   flex: 1 1 auto;
   min-width: 0;
@@ -2562,7 +2579,7 @@
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  padding-inline: 12px 0;
+  padding-inline: 0 10px;
 }
 .tq-ticker-entry {
   display: inline-flex;
@@ -2769,6 +2786,7 @@
 @media (max-width: 768px) {
   .tq-ticker-bar { height: 28px; font-size: 11px; }
   .tq-ticker-label { display: none; }
+  .tq-ticker-stale-mobile { display: inline-flex; align-items: center; }
   .tq-ticker-controls { padding: 0 6px 0 4px; }
 }
 @media (max-height: 520px) {

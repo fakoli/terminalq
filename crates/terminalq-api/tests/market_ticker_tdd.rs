@@ -323,3 +323,52 @@ fn parses_yahoo_chart_quote_directions() {
     assert_eq!(q2.change_pct_display, "-2.00%");
     assert_eq!(q2.direction, TickerDirection::Down);
 }
+
+#[tokio::test]
+async fn ticker_returns_rfc9457_problem_on_malformed_query_params() {
+    let (app, _auth, cookie) = synthetic_ticker_app(None).await;
+
+    let long_symbols = "A,".repeat(270);
+    let long_room = "r".repeat(130);
+    for (uri, expected_field) in [
+        ("/api/v1/market/ticker?room_aware=maybe", "room_aware"),
+        (
+            &format!("/api/v1/market/ticker?symbols={long_symbols}"),
+            "symbols",
+        ),
+        (
+            &format!("/api/v1/market/ticker?room_id={long_room}"),
+            "room_id",
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .header(header::HOST, "127.0.0.1:7313")
+                    .header(header::ORIGIN, "http://127.0.0.1:7313")
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "uri={uri}");
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/problem+json"),
+            "uri={uri}"
+        );
+        let body = resp.into_body().collect().await.expect("body").to_bytes();
+        let json: Value = serde_json::from_slice(&body).expect("problem json");
+        assert_eq!(json["status"], 400, "uri={uri}");
+        assert_eq!(
+            json["errors"][0]["field"], expected_field,
+            "uri={uri} body={json}"
+        );
+    }
+}

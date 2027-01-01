@@ -120,7 +120,10 @@ function TickerStripItem({
           ? " (pinned)"
           : "";
   const titleText = `${quote.name ?? quote.symbol}${originHint}${quote.status === "stale" ? " · stale" : quote.status === "unavailable" ? " · unavailable" : ""}`;
-  const canClick = canOpenChart && Boolean(onSelectSymbol) && !quote.symbol.startsWith("^");
+  const canClick =
+    canOpenChart &&
+    Boolean(onSelectSymbol) &&
+    /^[A-Z0-9][A-Z0-9.-]{0,15}$/.test(quote.symbol);
 
   const inner = (
     <>
@@ -220,13 +223,22 @@ export function MarketTickerRibbonView({
     >
       <div
         className="tq-ticker-label"
-        title={`${sourceLabel}${updatedTime ? ` · Updated ${updatedTime}` : ""}`}
+        title={`${sourceLabel}${updatedTime ? ` · Updated ${updatedTime}` : ""}${error ? ` · ${error}` : ""}`}
       >
         <span
-          className={`tq-ticker-status-dot${(data?.mode ?? mode) === "live" ? " is-live" : ""}`}
+          className={`tq-ticker-status-dot${error ? " is-error" : (data?.mode ?? mode) === "live" ? " is-live" : ""}`}
           aria-hidden="true"
         />
         <span>Tape</span>
+        {error && quotes.length > 0 ? (
+          <span
+            className="tq-ticker-stale-badge"
+            data-testid="ticker-stale-badge"
+            title={error}
+          >
+            Stale
+          </span>
+        ) : null}
       </div>
 
       <div className="tq-ticker-viewport">
@@ -236,7 +248,7 @@ export function MarketTickerRibbonView({
             style={{ animationDuration: `${durationSec}s` }}
           >
             <div className="tq-ticker-sequence">
-              {quotes.map((quote, idx) => (
+              {quotes.map((quote) => (
                 <span key={`p-${quote.symbol}`} className="tq-ticker-entry">
                   <TickerStripItem
                     quote={quote}
@@ -244,19 +256,14 @@ export function MarketTickerRibbonView({
                     duplicate={false}
                     onSelectSymbol={onSelectSymbol}
                   />
-                  {idx < quotes.length - 1 ? (
-                    <span className="tq-ticker-sep" aria-hidden="true">
-                      ·
-                    </span>
-                  ) : null}
+                  <span className="tq-ticker-sep" aria-hidden="true">
+                    ·
+                  </span>
                 </span>
               ))}
             </div>
             <div className="tq-ticker-sequence tq-ticker-sequence--dup" aria-hidden="true">
-              <span className="tq-ticker-sep" aria-hidden="true">
-                ·
-              </span>
-              {quotes.map((quote, idx) => (
+              {quotes.map((quote) => (
                 <span key={`d-${quote.symbol}`} className="tq-ticker-entry">
                   <TickerStripItem
                     quote={quote}
@@ -264,11 +271,9 @@ export function MarketTickerRibbonView({
                     duplicate
                     onSelectSymbol={onSelectSymbol}
                   />
-                  {idx < quotes.length - 1 ? (
-                    <span className="tq-ticker-sep" aria-hidden="true">
-                      ·
-                    </span>
-                  ) : null}
+                  <span className="tq-ticker-sep" aria-hidden="true">
+                    ·
+                  </span>
                 </span>
               ))}
             </div>
@@ -279,6 +284,17 @@ export function MarketTickerRibbonView({
           </span>
         )}
       </div>
+
+      {error && quotes.length > 0 ? (
+        <span
+          className="tq-ticker-stale-mobile"
+          role="status"
+          aria-label={error}
+          title={error}
+        >
+          Stale
+        </span>
+      ) : null}
 
       <div className="tq-ticker-controls">
         <button

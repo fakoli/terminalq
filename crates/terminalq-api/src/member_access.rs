@@ -21,6 +21,7 @@ pub(crate) fn member_route_allowed(method: &str, path: &str) -> bool {
     match (method, segments.as_slice()) {
         ("GET", ["session" | "rooms" | "invitations"])
         | ("GET", ["session", "security"])
+        | ("GET", ["market", "ticker"])
         | ("POST", ["session", "passkeys", "register" | "confirm" | "remove"])
         | ("POST", ["session", "email", "start" | "confirm" | "remove"])
         | ("POST", ["session", "elevation", "start" | "confirm"])
@@ -52,6 +53,7 @@ mod tests {
         for path in [
             "/api/v1/session",
             "/api/v1/session/security",
+            "/api/v1/market/ticker",
             "/api/v1/invitations",
             "/api/v1/invitations/inv_a1",
             "/api/v1/rooms",
