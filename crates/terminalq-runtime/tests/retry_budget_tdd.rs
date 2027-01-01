@@ -922,7 +922,7 @@ async fn run_executor_retry_subtracts_cumulative_usage_and_caps_second_attempt_m
         env.stores.clone(),
     );
 
-    let total_budget_tokens = 2_000u64;
+    let total_budget_tokens = 4_000u64;
     let attempt_1_tokens = 1_200u64;
     let remaining_after_attempt_1 = total_budget_tokens - attempt_1_tokens;
     let budget = TurnBudget::new(30_000, total_budget_tokens, 2, 0).unwrap();
@@ -1025,11 +1025,11 @@ async fn run_executor_persists_failed_request_tokens_and_blocks_retry_over_budge
                                 "message": { "role": "assistant", "content": "INVALID JSON" },
                                 "finish_reason": "stop"
                             }],
-                            "usage": { "total_tokens": 800 }
+                            "usage": { "total_tokens": 3200 }
                         }),
                     )
                 } else {
-                    // Run 2, Attempt 1: RetryRequired consuming 980 / 1_000 tokens -> only 20 left,
+                    // Run 2, Attempt 1: RetryRequired consuming 3_980 / 4_000 tokens -> only 20 left,
                     // which cannot fit the retry prompt so Attempt 2 must be blocked before HTTP dispatch.
                     http_json_response(
                         "200 OK",
@@ -1045,7 +1045,7 @@ async fn run_executor_persists_failed_request_tokens_and_blocks_retry_over_budge
                                 },
                                 "finish_reason": "stop"
                             }],
-                            "usage": { "total_tokens": 980 }
+                            "usage": { "total_tokens": 3980 }
                         }),
                     )
                 };
@@ -1069,8 +1069,8 @@ async fn run_executor_persists_failed_request_tokens_and_blocks_retry_over_budge
         env.stores.clone(),
     );
 
-    // Run 1: Invalid JSON fails run, but persists exact 800 tokens consumed (not 0).
-    let budget = TurnBudget::new(30_000, 1_000, 2, 0).unwrap();
+    // Run 1: Invalid JSON fails run, but persists exact 3_200 tokens consumed (not 0).
+    let budget = TurnBudget::new(30_000, 4_000, 2, 0).unwrap();
     let (run_id_1, turn_id_1) =
         create_local_run(&env, "run_fail_tokens_01", "trn_fail_01", budget).await;
     let res_1 = executor
@@ -1080,12 +1080,12 @@ async fn run_executor_persists_failed_request_tokens_and_blocks_retry_over_budge
     assert_eq!(res_1.run.status, BotRunState::Failed);
     assert_eq!(res_1.run.failure_code.as_deref(), Some("invalid_output"));
     assert_eq!(
-        res_1.run.budget.tokens_used, 800,
-        "failed run must persist upstream tokens_used == 800"
+        res_1.run.budget.tokens_used, 3_200,
+        "failed run must persist upstream tokens_used == 3200"
     );
-    assert_eq!(res_1.run.budget.remaining_tokens, 200);
+    assert_eq!(res_1.run.budget.remaining_tokens, 800);
 
-    // Run 2: RetryRequired after burning 980/1_000 tokens must refuse Attempt 2 before HTTP dispatch
+    // Run 2: RetryRequired after burning 3_980/4_000 tokens must refuse Attempt 2 before HTTP dispatch
     // with `budget_exceeded` (never falling through to `invalid_harness_request`).
     let (run_id_2, turn_id_2) =
         create_local_run(&env, "run_retry_block_02", "trn_fail_02", budget).await;
@@ -1095,7 +1095,7 @@ async fn run_executor_persists_failed_request_tokens_and_blocks_retry_over_budge
         .expect("run 2 settles as failed");
     assert_eq!(res_2.run.status, BotRunState::Failed);
     assert_eq!(res_2.run.failure_code.as_deref(), Some("budget_exceeded"));
-    assert_eq!(res_2.run.budget.tokens_used, 980);
+    assert_eq!(res_2.run.budget.tokens_used, 3_980);
     assert_eq!(res_2.run.budget.remaining_tokens, 20);
     assert_eq!(
         captured_posts.lock().await.len(),
@@ -1147,14 +1147,14 @@ async fn run_executor_preserves_error_category_when_failed_usage_overruns_and_re
                                 "message": { "role": "assistant", "content": "NOT JSON" },
                                 "finish_reason": "stop"
                             }],
-                            "usage": { "total_tokens": 1500 }
+                            "usage": { "total_tokens": 4500 }
                         }),
                     )
                 } else {
                     // Run 2: Narrow boundary where remaining_tokens == user_tokens + system_prompt_tokens
                     // (fits user prompt alone, but leaves zero completion budget once system prompt is reserved).
                     // Must fail closed in retry budgeting with `budget_exceeded` (F-004), not `invalid_harness_request`.
-                    let total_budget = 2_000u64;
+                    let total_budget = 4_000u64;
                     let target_remaining = user_tokens + system_prompt_tokens;
                     let burned = total_budget.saturating_sub(target_remaining);
                     http_json_response(
@@ -1196,7 +1196,7 @@ async fn run_executor_preserves_error_category_when_failed_usage_overruns_and_re
     );
 
     // Run 1: Error path with over-budget usage keeps `invalid_output` (not overwritten by `budget_exceeded`).
-    let budget_1 = TurnBudget::new(30_000, 1_000, 2, 0).unwrap();
+    let budget_1 = TurnBudget::new(30_000, 4_000, 2, 0).unwrap();
     let (run_id_1, turn_id_1) =
         create_local_run(&env, "run_overrun_err_01", "trn_overrun_01", budget_1).await;
     let res_1 = executor
@@ -1209,11 +1209,11 @@ async fn run_executor_preserves_error_category_when_failed_usage_overruns_and_re
         Some("invalid_output"),
         "post-attempt budget check must not overwrite underlying InvalidOutput category"
     );
-    assert_eq!(res_1.run.budget.tokens_used, 1_000);
+    assert_eq!(res_1.run.budget.tokens_used, 4_000);
     assert_eq!(res_1.run.budget.remaining_tokens, 0);
 
     // Run 2: Narrow system-prompt boundary on retry fails closed with `budget_exceeded`, zero 2nd HTTP call.
-    let budget_2 = TurnBudget::new(30_000, 2_000, 2, 0).unwrap();
+    let budget_2 = TurnBudget::new(30_000, 4_000, 2, 0).unwrap();
     let (run_id_2, turn_id_2) =
         create_local_run(&env, "run_narrow_sys_02", "trn_narrow_02", budget_2).await;
     let res_2 = executor

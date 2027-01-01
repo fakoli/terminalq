@@ -200,6 +200,17 @@ interface SharedRoomsBridgeProps {
     options?: { readonly contributionId?: string | null; readonly markAllRead?: boolean },
   ) => Promise<unknown>;
   readonly onCreateRoom: (request: RoomCreatePayload) => Promise<{ readonly room: { readonly room_id: string } }>;
+  readonly onUpdateRoomReplyPolicy?: (
+    roomId: string,
+    replyPolicy: {
+      readonly mode: "explicit_only" | "coordinator_opt_in";
+      readonly coordinator_principal_id: string | null;
+      readonly allow_broadcast: boolean;
+      readonly allow_handoffs: boolean;
+    },
+    expectedRevision: number,
+    expectedPolicyRevision?: number,
+  ) => Promise<unknown>;
   readonly onPromoteRoom: (roomId: string, request: RoomPromotePayload) => Promise<unknown>;
   readonly onCreateInvitation: (roomId: string, request: InviteCreatePayload) => Promise<unknown>;
   readonly onSetBotPaused: (roomId: string, principalId: string, paused: boolean, revision: number) => Promise<void>;
@@ -925,6 +936,7 @@ function RoomsWorkspaceRoomView({
   botLoadoutBadgesByPrincipalId,
   onOpenPromoteRoom,
   onOpenInvite,
+  onUpdateRoomReplyPolicy,
   onActiveRoomChange,
 }: RoomsWorkspaceRoomViewProps) {
   const activeSummary = rooms.find((room) => room.room_id === activeRoomId) ?? null;
@@ -1088,6 +1100,17 @@ function RoomsWorkspaceRoomView({
       botLoadoutBadgesByPrincipalId={botLoadoutBadgesByPrincipalId}
       onOpenPromoteRoom={onOpenPromoteRoom}
       onOpenInvite={onOpenInvite}
+      onUpdateReplyPolicy={
+        onUpdateRoomReplyPolicy && activeDetail
+          ? (replyPolicy) =>
+              onUpdateRoomReplyPolicy(
+                activeDetail.room.room_id,
+                replyPolicy,
+                activeDetail.room.revision,
+                activeDetail.policy.policy_revision,
+              ).then(() => undefined)
+          : undefined
+      }
     />
   );
 }
@@ -1247,6 +1270,14 @@ function toCreateCharacterLocalInput(payload: CreateCharacterBotPayload): Create
   };
 }
 
+function toDeskChiefOptions(entries: readonly AddBotLibraryEntry[]) {
+  return entries.map((bot) => ({
+    principal_id: bot.principal_id,
+    display_name: bot.display_name,
+    role: bot.role,
+  }));
+}
+
 function MultiRoomWorkspaceView({
   productName,
   initialRoomId,
@@ -1269,6 +1300,7 @@ function MultiRoomWorkspaceView({
   onSaveReadingPosition,
   onAdvanceReadState,
   onCreateRoom,
+  onUpdateRoomReplyPolicy,
   onPromoteRoom,
   onCreateInvitation,
   onAttachBotToRoom,
@@ -1700,6 +1732,7 @@ function MultiRoomWorkspaceView({
           onSaveReadingPosition={onSaveReadingPosition}
           onAdvanceReadState={onAdvanceReadState}
           onCreateRoom={onCreateRoom}
+          onUpdateRoomReplyPolicy={onUpdateRoomReplyPolicy}
           onPromoteRoom={onPromoteRoom}
           onCreateInvitation={onCreateInvitation}
           onAttachBotToRoom={onAttachBotToRoom}
@@ -1806,6 +1839,7 @@ function MultiRoomWorkspaceView({
       <RoomCreateDialog
         open={createDialogOpen}
         mode={createDialogMode}
+        deskChiefOptions={toDeskChiefOptions(addBotLibraryEntries)}
         promotionTarget={promotionTarget}
         submitting={dialogSubmitting}
         error={dialogError}
@@ -1979,6 +2013,7 @@ function MultiRoomWorkspaceHost({
       onSaveReadingPosition={roomsState.saveReadingPosition}
       onAdvanceReadState={roomsState.advanceReadState}
       onCreateRoom={roomsState.createRoom}
+      onUpdateRoomReplyPolicy={roomsState.updateRoomReplyPolicy}
       onPromoteRoom={roomsState.promoteRoom}
       onCreateInvitation={roomsState.createInvitation}
       onAttachBotToRoom={roomsState.attachBotToRoom}

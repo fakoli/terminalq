@@ -1841,6 +1841,7 @@ impl TurnStore {
             pinned_in_room: false,
             in_collapsed_thread: None,
             linked_briefing_artifact_id: None,
+            humans_only: None,
         };
 
         Ok(CompletedRunReceipt {
@@ -3669,6 +3670,7 @@ async fn project_message_row(
         pinned_in_room: false,
         in_collapsed_thread: None,
         linked_briefing_artifact_id: None,
+        humans_only: None,
     })
 }
 

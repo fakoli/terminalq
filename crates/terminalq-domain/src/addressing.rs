@@ -97,6 +97,7 @@ pub struct AddressingSelection {
     pub mention_handles: Vec<String>,
     pub broadcast_confirmed: bool,
     pub desk_convened: bool,
+    pub humans_only: bool,
 }
 
 /// A single resolved participant in either `audience` or `responders`.
@@ -136,6 +137,7 @@ pub struct AddressingPreview {
     pub responders: Vec<ResolvedRecipient>,
     pub unknown_mentions: Vec<String>,
     pub convened_via_desk: bool,
+    pub humans_only: bool,
     pub display_filter_ignored: bool,
     pub estimated_bot_runs: u32,
 }
@@ -478,6 +480,39 @@ pub fn resolve_addressing_preview(
         }
     }
 
+    // Humans-only mode: visible exclusively to active human room members;
+    // zero bots are included in audience or scheduled as responders.
+    if request.addressing.humans_only {
+        let audience: Vec<ResolvedRecipient> = active_by_id
+            .iter()
+            .filter(|(_, member)| member.kind() == PrincipalKind::Human)
+            .map(|(id, member)| ResolvedRecipient {
+                principal_id: id.clone(),
+                kind: member.kind(),
+                display_name: member.display_name().to_owned(),
+                handle: member.handle().to_owned(),
+                role: member.role(),
+                reason: RecipientReason::RoomMember,
+                eligible_to_respond: false,
+                excluded_reason: excluded_reason_for(member),
+            })
+            .collect();
+
+        return Ok(AddressingPreview {
+            room_id: request.room_id.clone(),
+            roster_revision: policy.roster_revision(),
+            policy_revision: policy.policy_revision(),
+            addressing_mode: AddressingMode::DefaultPolicy,
+            audience,
+            responders: Vec::new(),
+            unknown_mentions: Vec::new(),
+            convened_via_desk: false,
+            humans_only: true,
+            display_filter_ignored: true,
+            estimated_bot_runs: 0,
+        });
+    }
+
     // Validate explicit selections against active roster.
     let mut explicit_selected: BTreeSet<PrincipalId> = BTreeSet::new();
     for principal_id in &request.addressing.selected_principal_ids {
@@ -706,6 +741,7 @@ pub fn resolve_addressing_preview(
         responders,
         unknown_mentions,
         convened_via_desk,
+        humans_only: false,
         display_filter_ignored: true,
         estimated_bot_runs,
     })

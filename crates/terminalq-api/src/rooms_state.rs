@@ -59,6 +59,7 @@ const INVALID_SELECTED_IDS_MARKER: &str = "selected_principal_ids must be a non-
 const INVALID_MENTION_HANDLES_MARKER: &str = "mention_handles must be a non-null array";
 const INVALID_BROADCAST_CONFIRMED_MARKER: &str = "broadcast_confirmed must be a non-null boolean";
 const INVALID_DESK_CONVENED_MARKER: &str = "desk_convened must be a non-null boolean";
+const INVALID_HUMANS_ONLY_MARKER: &str = "humans_only must be a non-null boolean";
 
 /// Shared state for per-user room read-state, draft and ephemeral presence handlers.
 #[derive(Clone)]
@@ -180,6 +181,8 @@ pub struct DraftAddressingRequest {
     pub broadcast_confirmed: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_non_null_desk_convened")]
     pub desk_convened: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_non_null_humans_only")]
+    pub humans_only: Option<bool>,
 }
 
 /// Wire request matching `components.schemas.RoomDraftUpsertRequest`.
@@ -716,6 +719,7 @@ fn parse_draft_addressing(
         mention_handles,
         broadcast_confirmed: raw.broadcast_confirmed.unwrap_or(false),
         desk_convened: raw.desk_convened.unwrap_or(false),
+        humans_only: raw.humans_only.unwrap_or(false),
     })
 }
 
@@ -960,6 +964,14 @@ fn serde_error_problem(instance: &str, error: &serde_json::Error) -> Response {
             "desk_convened must be a non-null boolean when provided.",
         );
     }
+    if text.contains(INVALID_HUMANS_ONLY_MARKER) {
+        return routes::validation(
+            instance,
+            "addressing.humans_only",
+            "invalid_type",
+            "humans_only must be a non-null boolean when provided.",
+        );
+    }
     routes::validation(
         instance,
         "$body",
@@ -1026,4 +1038,13 @@ where
     bool::deserialize(deserializer)
         .map(Some)
         .map_err(|_| serde::de::Error::custom(INVALID_DESK_CONVENED_MARKER))
+}
+
+fn deserialize_non_null_humans_only<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    bool::deserialize(deserializer)
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom(INVALID_HUMANS_ONLY_MARKER))
 }

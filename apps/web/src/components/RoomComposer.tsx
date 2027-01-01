@@ -2,9 +2,22 @@ import { useId, useState } from "react";
 import type { CSSProperties, FormEventHandler, KeyboardEventHandler } from "react";
 
 import { BotAvatar, type BotCharacterId } from "./BotAvatar";
+import { ComposerEmojiPicker } from "./MessageEmoji";
 import { MessageFormatting, type FormatPanel } from "./MessageFormatting";
-import { FormatIcon, PeopleIcon, SendIcon, SlidersIcon } from "./Icons";
+import {
+  ArrowUpIcon,
+  BotIcon,
+  FormatIcon,
+  LockIcon,
+  MicIcon,
+  PeopleIcon,
+  SlidersIcon,
+  SmileIcon,
+  StopSquareIcon,
+} from "./Icons";
 import { useRoomComposerController } from "../hooks/useAddressingPreview";
+
+export type ComposerVoiceState = "idle" | "recording" | "tidying";
 
 export type ComposerAddressingMode = "default_policy" | "explicit_selection" | "broadcast";
 
@@ -19,6 +32,8 @@ export interface ComposerAddressingSelection {
   readonly selected_principal_ids?: readonly string[];
   readonly mention_handles?: readonly string[];
   readonly broadcast_confirmed?: boolean;
+  readonly desk_convened?: boolean;
+  readonly humans_only?: boolean;
 }
 
 export interface ComposerMember {
@@ -82,6 +97,7 @@ export interface ComposerPreviewData {
   readonly broadcast_bound_exceeded: boolean;
   readonly display_filter_ignored: true;
   readonly estimated_bot_runs: number;
+  readonly humans_only?: boolean;
   readonly parent_summary?: ComposerParentSummary;
 }
 
@@ -147,6 +163,19 @@ export interface RoomComposerViewProps {
   readonly controlsPanelId: string;
   readonly mentionListboxId: string;
   readonly controlsOpen: boolean;
+  readonly emojiOpen: boolean;
+  readonly onToggleEmoji: () => void;
+  readonly onCloseEmoji: () => void;
+  readonly humansOnly: boolean;
+  readonly onToggleHumansOnly: () => void;
+  readonly voiceStatus: ComposerVoiceState;
+  readonly voiceConfigured: boolean | null;
+  readonly voiceLiveTranscript: string;
+  readonly voiceElapsedSeconds: number;
+  readonly voiceNotice: string | null;
+  readonly voiceError: string | null;
+  readonly onToggleVoice: () => void;
+  readonly onDismissVoiceFeedback: () => void;
   readonly formatPanel: FormatPanel;
   readonly onFormatPanelChange: (mode: FormatPanel) => void;
   readonly onToggleControls: () => void;
@@ -155,6 +184,14 @@ export interface RoomComposerViewProps {
   readonly activeStarterId: string | null;
   readonly mode: ComposerAddressingMode;
   readonly allowBroadcast: boolean;
+  readonly allowHandoffs: boolean;
+  readonly replyPolicyMode: "explicit_only" | "coordinator_opt_in";
+  readonly coordinatorPrincipalId: string | null;
+  readonly canManageDeskChief: boolean;
+  readonly deskChiefUpdating: boolean;
+  readonly deskChiefError: string | null;
+  readonly onUpdateDeskChief?: (principalId: string | null) => void;
+  readonly onInsertDeskMention: () => void;
   readonly maxBotReplies: number;
   readonly activeBots: readonly ComposerMember[];
   readonly selectedBotIds: readonly string[];
@@ -237,6 +274,13 @@ export interface RoomComposerProps {
    */
   readonly activeDisplayFilterPrincipalIds?: readonly string[];
   readonly disabled?: boolean;
+  readonly canManageDeskChief?: boolean;
+  readonly onUpdateReplyPolicy?: (replyPolicy: {
+    readonly mode: "explicit_only" | "coordinator_opt_in";
+    readonly coordinator_principal_id: string | null;
+    readonly allow_broadcast: boolean;
+    readonly allow_handoffs: boolean;
+  }) => Promise<void> | void;
   readonly baseUrl?: string;
   readonly transport?: ComposerPreviewTransport;
   readonly onMessageSent?: (result: ComposerMessageCreated) => void;
@@ -314,6 +358,15 @@ function invalidationHeadline(
 }
 
 function formatSelection(body: string, start: number, end: number, style: string) {
+  if (style.startsWith("insert:")) {
+    const token = style.slice("insert:".length);
+    const before = body.slice(0, start);
+    const after = body.slice(end);
+    const lead = before.length > 0 && !/\s$/.test(before) ? " " : "";
+    const inserted = lead + token;
+    const cursor = start + inserted.length;
+    return { body: before + inserted + after, start: cursor, end: cursor };
+  }
   const selected = body.slice(start, end);
   if (!style || style.endsWith(" ")) {
     const from = body.slice(0, start).lastIndexOf("\n") + 1;
@@ -349,6 +402,12 @@ function formatRecipientSummary(recipient: ComposerResolvedRecipient): string {
   return `${recipient.display_name}${handleSuffix} · ${recipient.room_role}${excludedSuffix}`;
 }
 
+function formatVoiceElapsed(totalSeconds: number): string {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${mins}:${secs < 10 ? "0" : ""}${secs}`;
+}
+
 export function RoomComposerView({
   roomTitle,
   roomKind,
@@ -357,6 +416,19 @@ export function RoomComposerView({
   controlsPanelId,
   mentionListboxId,
   controlsOpen,
+  emojiOpen,
+  onToggleEmoji,
+  onCloseEmoji,
+  humansOnly,
+  onToggleHumansOnly,
+  voiceStatus,
+  voiceConfigured,
+  voiceLiveTranscript,
+  voiceElapsedSeconds,
+  voiceNotice,
+  voiceError,
+  onToggleVoice,
+  onDismissVoiceFeedback,
   formatPanel,
   onFormatPanelChange,
   onToggleControls,
@@ -365,6 +437,13 @@ export function RoomComposerView({
   activeStarterId,
   mode,
   allowBroadcast,
+  replyPolicyMode,
+  coordinatorPrincipalId,
+  canManageDeskChief,
+  deskChiefUpdating,
+  deskChiefError,
+  onUpdateDeskChief,
+  onInsertDeskMention,
   maxBotReplies,
   activeBots,
   selectedBotIds,
@@ -420,23 +499,42 @@ export function RoomComposerView({
     });
   };
   const effectiveParentSummary = preview?.parent_summary ?? parentSummary;
-  const visibilityLabel = preview
-    ? `Visible to ${preview.audience.length} ${
-        preview.audience.length === 1 ? "member" : "members"
-      } in ${roomTitle} (${roomKind} room)`
-    : `Visible to members of ${roomTitle}`;
+  const visibilityLabel = humansOnly
+    ? preview
+      ? `Visible only to ${preview.audience.length} ${
+          preview.audience.length === 1 ? "human" : "humans"
+        } in ${roomTitle} (hidden from bots)`
+      : `Visible only to humans in ${roomTitle}`
+    : preview
+      ? `Visible to ${preview.audience.length} ${
+          preview.audience.length === 1 ? "member" : "members"
+        } in ${roomTitle} (${roomKind} room)`
+      : `Visible to members of ${roomTitle}`;
   const broadcastResponders = preview?.responders ?? [];
   const responderCount = preview?.responders.length ?? 0;
-  const compactModePill =
-    mode === "broadcast"
+  const deskChiefBot = coordinatorPrincipalId
+    ? activeBots.find((bot) => bot.principal_id === coordinatorPrincipalId) ?? null
+    : null;
+  const hasDeskMentionInDraft = /\B@desk\b/i.test(draft);
+  const compactModePill = humansOnly
+    ? "Humans only"
+    : mode === "broadcast"
       ? `Broadcast (${broadcastResponders.length})`
       : mode === "explicit_selection"
         ? parentContributionId && responderCount === 1
           ? `Asking ${broadcastResponders[0]!.display_name}`
           : `Selected (${selectedBotIds.length})`
-        : responderCount > 0
-          ? `Auto · ${responderCount} ${responderCount === 1 ? "bot" : "bots"}`
-          : "Room policy";
+        : hasDeskMentionInDraft && deskChiefBot
+          ? `@desk swarm · ${deskChiefBot.display_name} synthesizes`
+          : replyPolicyMode === "coordinator_opt_in" && deskChiefBot && responderCount <= 1
+            ? `Desk Chief · ${deskChiefBot.display_name}`
+            : responderCount > 0
+              ? `Auto · ${responderCount} ${responderCount === 1 ? "bot" : "bots"}`
+              : "Room policy";
+  const emojiPopoverId = `${textareaId}-emoji-picker`;
+  const agentsEnabled = !humansOnly;
+  const voiceRecording = voiceStatus === "recording";
+  const voiceTidying = voiceStatus === "tidying";
 
   const clampedActiveMentionIndex =
     mentionOptions.length > 0 ? Math.min(activeMentionIndex, mentionOptions.length - 1) : 0;
@@ -446,6 +544,11 @@ export function RoomComposerView({
     <section aria-label="Room addressing composer" className="tq-room-composer"
       data-room-kind={roomKind}
       onKeyDown={(event) => {
+        if (event.key === "Escape" && emojiOpen && !mentionMenuOpen && !event.defaultPrevented) {
+          event.preventDefault();
+          onCloseEmoji();
+          event.currentTarget.querySelector<HTMLButtonElement>('[data-testid="composer-emoji-btn"]')?.focus();
+        }
         if (event.key === "Escape" && formatting && !mentionMenuOpen && !event.defaultPrevented) {
           event.preventDefault();
           onFormatPanelChange("closed");
@@ -563,6 +666,57 @@ export function RoomComposerView({
               </span>
             ) : null}
           </div>
+
+          {canManageDeskChief && onUpdateDeskChief && activeBots.length > 0 ? (
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: "8px",
+                padding: "8px 10px",
+                backgroundColor: "var(--nw-panel-bg)",
+                border: "1px solid var(--nw-hairline)",
+                borderRadius: "var(--nw-radius)",
+              }}
+              data-testid="room-desk-chief-control"
+            >
+              <label
+                htmlFor={`${controlsPanelId}-desk-chief`}
+                style={{
+                  fontSize: "var(--nw-size-note)",
+                  fontWeight: 600,
+                  color: "var(--nw-ink)",
+                }}
+              >
+                Channel Desk Chief
+              </label>
+              <select
+                id={`${controlsPanelId}-desk-chief`}
+                data-testid="room-controls-desk-chief-select"
+                className="tq-room-input"
+                style={{ flex: "1 1 180px", minWidth: "160px", padding: "4px 8px" }}
+                value={coordinatorPrincipalId ?? ""}
+                disabled={disabled || isReadOnlyRoom || deskChiefUpdating}
+                onChange={(event) => onUpdateDeskChief(event.target.value || null)}
+              >
+                {activeBots.map((bot) => (
+                  <option key={bot.principal_id} value={bot.principal_id}>
+                    {bot.display_name} ({bot.handle ?? "bot"})
+                  </option>
+                ))}
+                <option value="">None (explicit @mentions only)</option>
+              </select>
+              <span style={{ fontSize: "var(--nw-size-label)", color: "var(--nw-dim)" }}>
+                1 per channel · owned by room owner · synthesizes @desk
+              </span>
+              {deskChiefError ? (
+                <span role="alert" style={{ fontSize: "var(--nw-size-label)", color: "var(--nw-dissent-ink)", width: "100%" }}>
+                  {deskChiefError}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
 
           {mode === "explicit_selection" ? (
             <div
@@ -818,49 +972,72 @@ export function RoomComposerView({
 
         {formatting && <MessageFormatting id={formatId} mode={formatPanel} draft={draft}
           disabled={disabled || isReadOnlyRoom || sending} apply={applyFormat} changeMode={onFormatPanelChange} />}
+
+        {emojiOpen ? (
+          <div
+            id={emojiPopoverId}
+            className="tq-composer-emoji-popover"
+            data-testid="composer-emoji-popover"
+          >
+            <ComposerEmojiPicker
+              disabled={disabled || isReadOnlyRoom || sending}
+              onPick={(insertText) => applyFormat(`insert:${insertText}`)}
+            />
+          </div>
+        ) : null}
+
+        {voiceRecording || voiceTidying || voiceNotice || voiceError ? (
+          <div
+            className={`tq-voice-banner${voiceRecording ? " is-recording" : ""}${voiceError ? " is-error" : ""}`}
+            data-testid="voice-live-banner"
+            role={voiceError ? "alert" : "status"}
+            aria-live="polite"
+          >
+            <div className="tq-voice-banner-head">
+              {voiceRecording ? (
+                <>
+                  <span className="tq-voice-live-dot" aria-hidden="true" />
+                  <strong className="tq-voice-banner-title">
+                    Anvil Voice · Listening ({formatVoiceElapsed(voiceElapsedSeconds)})
+                  </strong>
+                  <span className="tq-voice-banner-hint">Click Stop to tidy dictation</span>
+                </>
+              ) : voiceTidying ? (
+                <>
+                  <span className="tq-voice-live-dot is-tidying" aria-hidden="true" />
+                  <strong className="tq-voice-banner-title">
+                    Tidying dictation with Anvil Voice…
+                  </strong>
+                </>
+              ) : voiceError ? (
+                <span className="tq-voice-banner-error">{voiceError}</span>
+              ) : (
+                <span className="tq-voice-banner-notice">{voiceNotice}</span>
+              )}
+              {!voiceRecording && !voiceTidying ? (
+                <button
+                  type="button"
+                  className="tq-voice-dismiss-btn"
+                  aria-label="Dismiss voice status"
+                  onClick={onDismissVoiceFeedback}
+                >
+                  ×
+                </button>
+              ) : null}
+            </div>
+            {(voiceRecording || voiceTidying) && (
+              <div className="tq-voice-live-transcript" data-testid="voice-live-transcript">
+                {voiceLiveTranscript || "Speak now — live transcription will appear here…"}
+              </div>
+            )}
+          </div>
+        ) : null}
+
         <label htmlFor={textareaId} className="nw-sr-only">
           Draft message
         </label>
 
-        <div className="tq-composer-input-row">
-          <button
-            type="button"
-            className={`tq-icon-btn tq-composer-controls-btn${effectiveControlsOpen ? " is-active" : ""}`}
-            data-testid="room-controls-button"
-            aria-label="Room controls"
-            aria-expanded={effectiveControlsOpen}
-            aria-controls={effectiveControlsOpen ? controlsPanelId : undefined}
-            title="Room controls & responder mode"
-            data-tooltip="Room controls"
-            disabled={disabled || isReadOnlyRoom}
-            onClick={(event) => {
-              const composer = event.currentTarget.closest("section");
-              onFormatPanelChange("closed");
-              onToggleControls();
-              if (!effectiveControlsOpen) {
-                requestAnimationFrame(() => composer?.querySelector<HTMLButtonElement>(
-                  '.tq-room-controls-popover button[aria-pressed="true"]',
-                )?.focus());
-              }
-            }}
-          >
-            <SlidersIcon size={15} />
-          </button>
-
-          <button type="button" className="tq-icon-btn tq-format-trigger"
-            title="Format message" aria-label="Format message" data-tooltip="Format message"
-            aria-expanded={formatting} aria-controls={formatting ? formatId : undefined}
-            disabled={disabled || isReadOnlyRoom || sending}
-            onClick={(event) => {
-              if (controlsOpen) onToggleControls();
-              onFormatPanelChange(formatting ? "closed" : "editing");
-              if (!formatting && event.detail === 0) {
-                requestAnimationFrame(() => document.getElementById(formatId)?.querySelector("select")?.focus());
-              }
-            }}>
-            <FormatIcon />
-          </button>
-
+        <div className={`tq-composer-input-row${humansOnly ? " is-humans-only" : ""}`}>
           <textarea
             id={textareaId}
             ref={onTextareaElement}
@@ -875,7 +1052,13 @@ export function RoomComposerView({
             aria-activedescendant={activeMentionOption?.id}
             aria-autocomplete={mentionMenuOpen ? "list" : undefined}
             aria-describedby={previewRegionId}
-            placeholder="Message…"
+            placeholder={
+              humansOnly
+                ? "Message humans only (hidden from bots)…"
+                : roomTitle
+                  ? `Message ${roomTitle}…`
+                  : "Message…"
+            }
             onChange={(event) => onDraftChange(event.target.value, event.target.selectionStart)}
             onClick={(event) => onCursorActivity(event.currentTarget.selectionStart)}
             onKeyUp={(event) => onCursorActivity(event.currentTarget.selectionStart)}
@@ -889,25 +1072,164 @@ export function RoomComposerView({
             }}
           />
 
-          <span className="tq-key-hint" aria-hidden="true">Ctrl + Enter</span>
-          <button
-            type="submit"
-            className="tq-send-icon-btn tq-composer-send-btn"
-            disabled={disabled || isReadOnlyRoom || !canSend}
-            aria-label={sending ? "Sending…" : "Send"}
-            title={sending ? "Sending…" : "Send message (Ctrl+Enter)"}
-            data-tooltip={sending ? "Sending…" : "Send"}
-            aria-busy={sending || undefined}
-          >
-            <SendIcon size={18} />
-          </button>
+          <div className="tq-composer-action-rail">
+            <div className="tq-composer-action-group tq-composer-action-group--left">
+              <button
+                type="button"
+                className={`tq-icon-btn tq-composer-emoji-btn${emojiOpen ? " is-active" : ""}`}
+                data-testid="composer-emoji-btn"
+                aria-label="Emojis and trend icons"
+                aria-expanded={emojiOpen}
+                aria-controls={emojiOpen ? emojiPopoverId : undefined}
+                data-tooltip="Emojis & trend icons"
+                disabled={disabled || isReadOnlyRoom || sending}
+                onClick={() => {
+                  if (controlsOpen) onToggleControls();
+                  onFormatPanelChange("closed");
+                  onToggleEmoji();
+                }}
+              >
+                <SmileIcon size={16} />
+              </button>
+
+              <button
+                type="button"
+                className={`tq-icon-btn tq-audience-toggle-btn${agentsEnabled ? " is-agents-on" : " is-humans-only"}`}
+                data-testid="composer-audience-toggle"
+                aria-pressed={agentsEnabled}
+                aria-label={
+                  agentsEnabled
+                    ? "Talking to humans and agents — click for humans only"
+                    : "Talking to humans only — click to include agents"
+                }
+                data-tooltip={
+                  agentsEnabled
+                    ? "Humans + Agents — bots can see & reply"
+                    : "Humans only — hidden from bots"
+                }
+                disabled={disabled || isReadOnlyRoom || sending}
+                onClick={onToggleHumansOnly}
+              >
+                {agentsEnabled ? <BotIcon size={16} /> : <PeopleIcon size={16} />}
+              </button>
+            </div>
+
+            <div className="tq-composer-action-group tq-composer-action-group--right">
+              <span className="tq-key-hint" aria-hidden="true">Ctrl + Enter</span>
+
+              <button
+                type="button"
+                className={`tq-icon-btn tq-voice-btn${voiceRecording ? " is-recording" : ""}${voiceTidying ? " is-tidying" : ""}`}
+                data-testid="composer-voice-btn"
+                data-voice-state={voiceStatus}
+                aria-pressed={voiceRecording}
+                aria-busy={voiceTidying || undefined}
+                aria-label={
+                  voiceRecording
+                    ? "Stop recording and tidy dictation"
+                    : voiceTidying
+                      ? "Tidying dictation with Anvil Voice…"
+                      : "Dictate with Anvil Voice"
+                }
+                data-tooltip={
+                  voiceRecording
+                    ? "Stop & tidy dictation"
+                    : voiceTidying
+                      ? "Tidying dictation…"
+                      : voiceConfigured === false
+                        ? "Anvil Voice (live mode only)"
+                        : "Dictate with Anvil Voice"
+                }
+                disabled={disabled || isReadOnlyRoom || sending || voiceTidying}
+                onClick={onToggleVoice}
+              >
+                {voiceRecording ? <StopSquareIcon size={15} /> : <MicIcon size={16} />}
+              </button>
+
+              <button
+                type="submit"
+                className="tq-send-icon-btn tq-composer-send-btn"
+                disabled={disabled || isReadOnlyRoom || !canSend || voiceRecording || voiceTidying}
+                aria-label={sending ? "Sending…" : "Send"}
+                data-tooltip={sending ? "Sending…" : "Send (Ctrl+Enter)"}
+                aria-busy={sending || undefined}
+              >
+                <ArrowUpIcon size={16} />
+              </button>
+            </div>
+          </div>
         </div>
 
         <div className="tq-composer-meta-row">
+          <div className="tq-composer-meta-tools">
+            <button
+              type="button"
+              className={`tq-icon-btn tq-meta-tool-btn tq-composer-controls-btn${effectiveControlsOpen ? " is-active" : ""}`}
+              data-testid="room-controls-button"
+              aria-label="Room controls"
+              aria-expanded={effectiveControlsOpen}
+              aria-controls={effectiveControlsOpen ? controlsPanelId : undefined}
+              data-tooltip="Room controls & responder mode"
+              disabled={disabled || isReadOnlyRoom}
+              onClick={(event) => {
+                const composer = event.currentTarget.closest("section");
+                onCloseEmoji();
+                onFormatPanelChange("closed");
+                onToggleControls();
+                if (!effectiveControlsOpen) {
+                  requestAnimationFrame(() => composer?.querySelector<HTMLButtonElement>(
+                    '.tq-room-controls-popover button[aria-pressed="true"]',
+                  )?.focus());
+                }
+              }}
+            >
+              <SlidersIcon size={15} />
+            </button>
+
+            <button
+              type="button"
+              className={`tq-icon-btn tq-meta-tool-btn tq-format-trigger${formatting ? " is-active" : ""}`}
+              aria-label="Format message"
+              data-tooltip="Format message"
+              aria-expanded={formatting}
+              aria-controls={formatting ? formatId : undefined}
+              disabled={disabled || isReadOnlyRoom || sending}
+              onClick={(event) => {
+                if (controlsOpen) onToggleControls();
+                onCloseEmoji();
+                onFormatPanelChange(formatting ? "closed" : "editing");
+                if (!formatting && event.detail === 0) {
+                  requestAnimationFrame(() => document.getElementById(formatId)?.querySelector("select")?.focus());
+                }
+              }}
+            >
+              <FormatIcon size={15} />
+            </button>
+
+            {activeBots.length > 0 && !isReadOnlyRoom && !humansOnly ? (
+              <button
+                type="button"
+                className="tq-desk-swarm-btn"
+                data-testid="composer-desk-swarm-btn"
+                disabled={disabled || sending}
+                title={
+                  deskChiefBot
+                    ? `Ask all bots in parallel; ${deskChiefBot.display_name} synthesizes one reply`
+                    : "Ask all bots on the desk in parallel"
+                }
+                onClick={onInsertDeskMention}
+              >
+                @desk
+              </button>
+            ) : null}
+          </div>
+
           <span className="tq-composer-visibility" data-room-visibility="true">
-            <PeopleIcon size={14} /> {visibilityLabel}
+            {humansOnly ? <LockIcon size={13} /> : <PeopleIcon size={14} />} {visibilityLabel}
           </span>
-          <span className="tq-audience-mode">{compactModePill}</span>
+          <span className={`tq-audience-mode${humansOnly ? " is-humans-only" : ""}`}>
+            {compactModePill}
+          </span>
           {hasWireFilter && !effectiveControlsOpen ? (
             <span
               data-wire-filter-notice="true"
@@ -926,6 +1248,21 @@ export function RoomComposerView({
   );
 }
 
+function buildReplyPolicyPatch(
+  nextPrincipalId: string | null,
+  allowBroadcast: boolean,
+  allowHandoffs: boolean,
+) {
+  return {
+    mode: (nextPrincipalId ? "coordinator_opt_in" : "explicit_only") as
+      | "explicit_only"
+      | "coordinator_opt_in",
+    coordinator_principal_id: nextPrincipalId,
+    allow_broadcast: allowBroadcast,
+    allow_handoffs: allowHandoffs,
+  };
+}
+
 export function RoomComposer({
   roomId,
   roomTitle,
@@ -941,13 +1278,18 @@ export function RoomComposer({
   onClearParent,
   activeDisplayFilterPrincipalIds = [],
   disabled = false,
+  canManageDeskChief = false,
+  onUpdateReplyPolicy,
   baseUrl,
   transport,
   onMessageSent,
 }: RoomComposerProps) {
   const controlsPanelId = useId();
   const [controlsOpen, setControlsOpen] = useState(false);
+  const [emojiOpen, setEmojiOpen] = useState(false);
   const [formatPanel, setFormatPanel] = useState<FormatPanel>("closed");
+  const [deskChiefUpdating, setDeskChiefUpdating] = useState(false);
+  const [deskChiefError, setDeskChiefError] = useState<string | null>(null);
 
   const activeBots = members.filter(
     (member) => member.kind === "bot" && member.status === "active",
@@ -972,6 +1314,43 @@ export function RoomComposer({
     onMessageSent,
   });
 
+  const handleUpdateDeskChief = (nextPrincipalId: string | null) => {
+    if (!onUpdateReplyPolicy || deskChiefUpdating) return;
+    setDeskChiefUpdating(true);
+    setDeskChiefError(null);
+    void Promise.resolve(
+      onUpdateReplyPolicy(
+        buildReplyPolicyPatch(
+          nextPrincipalId,
+          policy.reply_policy.allow_broadcast,
+          policy.reply_policy.allow_handoffs,
+        ),
+      ),
+    )
+      .catch((err: unknown) => {
+        setDeskChiefError(
+          err instanceof Error ? err.message : "Could not update Desk Chief.",
+        );
+      })
+      .finally(() => {
+        setDeskChiefUpdating(false);
+      });
+  };
+
+  const handleInsertDeskMention = () => {
+    const current = controller.draft;
+    if (!/\B@desk\b/i.test(current)) {
+      const next = current.trim().length === 0 ? "@desk " : `@desk ${current}`;
+      controller.updateDraft(next, next.length);
+    }
+    requestAnimationFrame(() => {
+      const el = document.getElementById(controller.textareaId);
+      if (el instanceof HTMLTextAreaElement) {
+        el.focus();
+      }
+    });
+  };
+
   return (
     <RoomComposerView
       roomTitle={roomTitle}
@@ -981,6 +1360,19 @@ export function RoomComposer({
       controlsPanelId={controlsPanelId}
       mentionListboxId={controller.mentionListboxId}
       controlsOpen={controlsOpen}
+      emojiOpen={emojiOpen}
+      onToggleEmoji={() => setEmojiOpen((open) => !open)}
+      onCloseEmoji={() => setEmojiOpen(false)}
+      humansOnly={controller.humansOnly}
+      onToggleHumansOnly={controller.toggleHumansOnly}
+      voiceStatus={controller.voiceStatus}
+      voiceConfigured={controller.voiceConfigured}
+      voiceLiveTranscript={controller.voiceLiveTranscript}
+      voiceElapsedSeconds={controller.voiceElapsedSeconds}
+      voiceNotice={controller.voiceNotice}
+      voiceError={controller.voiceError}
+      onToggleVoice={controller.toggleVoiceRecording}
+      onDismissVoiceFeedback={controller.dismissVoiceFeedback}
       formatPanel={formatPanel}
       onFormatPanelChange={setFormatPanel}
       onToggleControls={() => setControlsOpen((open) => !open)}
@@ -989,6 +1381,14 @@ export function RoomComposer({
       activeStarterId={controller.activeStarterId}
       mode={controller.mode}
       allowBroadcast={policy.reply_policy.allow_broadcast}
+      allowHandoffs={policy.reply_policy.allow_handoffs}
+      replyPolicyMode={policy.reply_policy.mode}
+      coordinatorPrincipalId={policy.reply_policy.coordinator_principal_id ?? null}
+      canManageDeskChief={canManageDeskChief}
+      deskChiefUpdating={deskChiefUpdating}
+      deskChiefError={deskChiefError}
+      onUpdateDeskChief={onUpdateReplyPolicy ? handleUpdateDeskChief : undefined}
+      onInsertDeskMention={handleInsertDeskMention}
       maxBotReplies={policy.execution_limits.max_bot_replies_per_message}
       activeBots={activeBots}
       selectedBotIds={controller.selectedBotIds}

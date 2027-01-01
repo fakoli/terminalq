@@ -2,6 +2,31 @@ import type { BotCharacterId } from "../components/BotAvatar";
 
 export type EgressMode = "allowlist" | "denylist" | "unrestricted";
 export type McpTransport = "http" | "stdio";
+export type PromptLayerCategory = "mandated" | "platform" | "specialty" | "user";
+
+export interface PromptLayerRecord {
+  readonly id: string;
+  readonly category: PromptLayerCategory;
+  readonly label: string;
+  readonly locked: boolean;
+  readonly padded: boolean;
+  readonly content: string;
+  readonly bytes: number;
+  readonly estimated_tokens: number;
+}
+
+export interface PromptBudgetSummary {
+  readonly requested_context_tokens: number;
+  readonly required_layer_tokens: number;
+  readonly user_layer_tokens: number;
+  readonly total_prompt_tokens: number;
+  readonly padding_tokens_added: number;
+  readonly effective_context_tokens: number;
+  readonly available_working_tokens: number;
+  readonly max_context_tokens: number;
+  readonly clamped: boolean;
+  readonly layers: readonly PromptLayerRecord[];
+}
 
 export interface CatalogToolDescriptor {
   readonly id: string;
@@ -89,6 +114,7 @@ export interface BotLoadoutRecord {
   readonly bot_id: string;
   readonly avatar_character: BotCharacterId;
   readonly attributes: BotAttributes;
+  readonly context_window_tokens?: number;
   readonly internet_enabled: boolean;
   readonly egress_mode: EgressMode;
   readonly egress_domains: readonly string[];
@@ -114,6 +140,7 @@ export interface BotLoadoutFullResponse {
   readonly effective_tool_ids: readonly string[];
   readonly effective_skill_ids: readonly string[];
   readonly effective_mcp_ids: readonly string[];
+  readonly prompt_budget?: PromptBudgetSummary;
 }
 
 export interface PutBotLoadoutPayload {
@@ -123,6 +150,7 @@ export interface PutBotLoadoutPayload {
   readonly model_id?: string;
   readonly avatar_character?: BotCharacterId;
   readonly attributes?: BotAttributes;
+  readonly context_window_tokens?: number;
   readonly internet_enabled?: boolean;
   readonly egress_mode?: EgressMode;
   readonly egress_domains?: readonly string[];

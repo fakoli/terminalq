@@ -1029,6 +1029,12 @@ pub fn router_with_auth_and_services(
     } = services;
     let submission_dispatcher = dispatcher.handle();
     let extensions_pool = preferences.pool().clone();
+    let voice_config = crate::voice_routes::VoiceConfig::from_env(local_anvil_endpoint_url.clone());
+    let voice_router = crate::voice_routes::router(crate::voice_routes::VoiceRoutesState {
+        auth: auth.clone(),
+        mode: config.mode,
+        config: voice_config,
+    });
     let extensions_router = crate::bot_extensions_routes::router(BotExtensionsRoutesState {
         auth: auth.clone(),
         mode: config.mode,
@@ -1036,7 +1042,8 @@ pub fn router_with_auth_and_services(
         extensions: bot_extensions,
         dispatcher: submission_dispatcher.clone(),
         local_anvil_endpoint_url,
-    });
+    })
+    .merge(voice_router);
     let scheduler_wakeup = runtime_supervisor.scheduler_wakeup();
     router_with_optional_services(
         config,

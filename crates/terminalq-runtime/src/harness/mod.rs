@@ -4,7 +4,9 @@
 pub mod destination_guard;
 pub mod events;
 pub mod local_anvil;
+pub mod prompt_layers;
 pub mod registry;
+pub mod response_hygiene;
 pub mod synthetic;
 
 use std::collections::BTreeSet;
@@ -38,6 +40,14 @@ pub use local_anvil::{
     DEFAULT_LOCAL_ANVIL_HARNESS_VERSION, DEFAULT_MAX_PROMPT_BYTES, DEFAULT_MAX_RESPONSE_BODY_BYTES,
     DEFAULT_MAX_RESPONSE_HEADER_BYTES, DEFAULT_REQUEST_TIMEOUT, LocalAnvilAdapter,
     LocalAnvilConfig, LocalAnvilConfigError, estimate_chat_prompt_tokens, structured_output_schema,
+};
+pub use prompt_layers::{
+    AssembledPromptLayers, DEFAULT_CONTEXT_WINDOW_TOKENS, MANDATED_LAYER_HEADER,
+    MAX_CONTEXT_WINDOW_TOKENS, MIN_CONTEXT_WINDOW_TOKENS, PLATFORM_LAYER_HEADER,
+    PromptBudgetSummary, PromptLayerCategory, PromptLayerRecord, PromptSkillLayer,
+    SKILLS_LAYER_HEADER, SPECIALTY_LAYER_HEADER, StructuredPromptInput, USER_LAYER_HEADER,
+    assemble_prompt_layers, clamp_context_window_tokens, format_layered_system_prompt,
+    mandated_layer_content, platform_layer_content,
 };
 pub use registry::{
     AdapterStatus, ConformanceCheckResult, ConformanceReport, DispatchError, HarnessRegistry,

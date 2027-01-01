@@ -3,6 +3,9 @@ import { useEffect, useId, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 
 import { BotAvatar, type BotCharacterId } from "./BotAvatar";
+import { PromptLayersPanel } from "./PromptLayersPanel";
+
+const DEFAULT_CONTEXT_WINDOW_TOKENS = 131_072;
 import {
   CloseIcon,
   GlobeIcon,
@@ -334,6 +337,7 @@ export interface BotCharacterSheetModalViewProps {
   readonly role: string;
   readonly modelId: string;
   readonly instructions: string;
+  readonly contextWindowTokens: number;
   readonly avatarCharacter: BotCharacterId;
   readonly addToRoom: boolean;
   readonly attributes: BotAttributes;
@@ -394,6 +398,7 @@ export interface BotCharacterSheetModalViewProps {
   readonly onRoleChange: (value: string) => void;
   readonly onModelIdChange: (value: string) => void;
   readonly onInstructionsChange: (value: string) => void;
+  readonly onContextWindowTokensChange: (tokens: number) => void;
   readonly onAvatarCharacterChange: (character: BotCharacterId) => void;
   readonly onAddToRoomChange: (value: boolean) => void;
   readonly onAttributeChange: (key: keyof BotAttributes, value: number) => void;
@@ -460,6 +465,7 @@ export function BotCharacterSheetModalView({
   role,
   modelId,
   instructions,
+  contextWindowTokens,
   avatarCharacter,
   addToRoom,
   attributes,
@@ -513,6 +519,7 @@ export function BotCharacterSheetModalView({
   onRoleChange,
   onModelIdChange,
   onInstructionsChange,
+  onContextWindowTokensChange,
   onAvatarCharacterChange,
   onAddToRoomChange,
   onAttributeChange,
@@ -565,6 +572,13 @@ export function BotCharacterSheetModalView({
 
   const webTools = catalog.tools.filter(tool => tool.requires_internet && effectiveSummary.tools.has(tool.id));
   const noAllowedSites = egressMode === "allowlist" && egressDomains.length === 0;
+  const activeSkills = catalog.skills.filter((skill) => {
+    if (!skill.enabled) return false;
+    if (skillIds.includes(skill.id)) return true;
+    return catalog.plugins.some(
+      (plugin) => plugin.enabled && pluginIds.includes(plugin.id) && plugin.skill_ids.includes(skill.id),
+    );
+  });
 
   return (
     <ModalFrame
@@ -821,18 +835,33 @@ export function BotCharacterSheetModalView({
                       </div>
 
                       <label className="tq-form-field">
-                        <span>Instructions <small>{instructions.length} / 16000</small></span>
+                        <span>Your instructions (lower priority) <small>{instructions.length} / 16000</small></span>
                         <textarea
                           rows={3}
                           data-testid="sheet-system-prompt"
                           className="tq-rpg-prompt-textarea"
                           value={instructions}
-                          placeholder="Control exactly how this bot thinks, verifies sources, handles uncertainty, and formats replies."
+                          placeholder="Tone, domain focus, or reporting preferences. Cannot override mandated policy or platform formatting."
                           maxLength={16000}
                           disabled={submitting}
                           onChange={(e) => onInstructionsChange(e.target.value)}
                         />
                       </label>
+
+                      <PromptLayersPanel
+                        serverBudget={initialBot?.prompt_budget ?? null}
+                        contextWindowTokens={contextWindowTokens}
+                        onContextWindowTokensChange={onContextWindowTokensChange}
+                        displayName={displayName}
+                        role={role}
+                        instructions={instructions}
+                        attributes={attributes}
+                        internetEnabled={internetEnabled}
+                        egressMode={egressMode}
+                        egressDomains={egressDomains}
+                        activeSkills={activeSkills}
+                        disabled={submitting}
+                      />
 
                       <div className="tq-rpg-two-col">
                         <label className="tq-form-field">
@@ -1729,6 +1758,7 @@ function buildLoadoutPayload(
   modelId: string,
   avatarCharacter: BotCharacterId,
   attributes: BotAttributes,
+  contextWindowTokens: number,
   internetEnabled: boolean,
   egressMode: EgressMode,
   egressDomains: string[],
@@ -1749,6 +1779,7 @@ function buildLoadoutPayload(
     model_id: modelId,
     avatar_character: avatarCharacter,
     attributes,
+    context_window_tokens: Math.max(4096, Math.min(1048576, Math.round(contextWindowTokens || DEFAULT_CONTEXT_WINDOW_TOKENS))),
     internet_enabled: internetEnabled,
     egress_mode: egressMode,
     egress_domains: egressDomains,
@@ -1830,6 +1861,7 @@ export function BotCharacterSheetModal({
   const [role, setRole] = useState("");
   const [modelId, setModelId] = useState(defaultModelId);
   const [instructions, setInstructions] = useState("");
+  const [contextWindowTokens, setContextWindowTokens] = useState(DEFAULT_CONTEXT_WINDOW_TOKENS);
   const [avatarCharacter, setAvatarCharacter] = useState<BotCharacterId>("assistant");
   const [addToRoom, setAddToRoom] = useState(true);
 
@@ -1910,6 +1942,9 @@ export function BotCharacterSheetModal({
       setRole(initialBot.role);
       setModelId(initialBot.model_id || defaultModelId);
       setInstructions(initialBot.instructions);
+      setContextWindowTokens(
+        initialBot.loadout.context_window_tokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
+      );
       setAvatarCharacter(initialBot.loadout.avatar_character || "assistant");
       setAttributes(initialBot.loadout.attributes);
       setInternetEnabled(initialBot.loadout.internet_enabled);
@@ -1931,6 +1966,7 @@ export function BotCharacterSheetModal({
       setInstructions(
         "Answer clearly, concisely, and directly using visible room context and any equipped tools. Distinguish verified facts from interpretation and cite sources.",
       );
+      setContextWindowTokens(DEFAULT_CONTEXT_WINDOW_TOKENS);
       setAvatarCharacter("mara");
       setAddToRoom(true);
       setAttributes({ rigor: 75, depth: 70, skepticism: 60, tool_initiative: 75 });
@@ -2023,6 +2059,7 @@ export function BotCharacterSheetModal({
       cleanModel,
       avatarCharacter,
       attributes,
+      contextWindowTokens,
       internetEnabled,
       egressMode,
       egressDomains,
@@ -2363,6 +2400,7 @@ export function BotCharacterSheetModal({
       role={role}
       modelId={modelId}
       instructions={instructions}
+      contextWindowTokens={contextWindowTokens}
       avatarCharacter={avatarCharacter}
       addToRoom={addToRoom}
       attributes={attributes}
@@ -2416,6 +2454,7 @@ export function BotCharacterSheetModal({
       onRoleChange={setRole}
       onModelIdChange={setModelId}
       onInstructionsChange={setInstructions}
+      onContextWindowTokensChange={setContextWindowTokens}
       onAvatarCharacterChange={setAvatarCharacter}
       onAddToRoomChange={setAddToRoom}
       onAttributeChange={handleAttributeChange}

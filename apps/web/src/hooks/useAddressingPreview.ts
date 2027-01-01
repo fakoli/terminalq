@@ -1,5 +1,8 @@
 import { useAccountApi } from "./useNativeSession";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useVoiceDictation, type VoiceDictationState } from "./useVoiceDictation";
+
+export type { VoiceDictationState };
 
 import {
   analyzeMentionDraft,
@@ -305,7 +308,7 @@ function isRoomMessagePreviewResultShape(value: unknown): value is RoomMessagePr
         "display_filter_ignored",
         "estimated_bot_runs",
       ],
-      ["parent_summary", "unknown_mentions", "convened_via_desk"],
+      ["parent_summary", "unknown_mentions", "convened_via_desk", "humans_only"],
     ) &&
     isIdentifier(value.room_id) &&
     isSafeIntegerAtLeast(value.roster_revision, 0) &&
@@ -321,7 +324,8 @@ function isRoomMessagePreviewResultShape(value: unknown): value is RoomMessagePr
     isSafeIntegerAtLeast(value.estimated_bot_runs, 0) &&
     (value.parent_summary === undefined || isParentMessageSummaryShape(value.parent_summary)) &&
     (value.unknown_mentions === undefined || isStringArray(value.unknown_mentions)) &&
-    (value.convened_via_desk === undefined || typeof value.convened_via_desk === "boolean")
+    (value.convened_via_desk === undefined || typeof value.convened_via_desk === "boolean") &&
+    (value.humans_only === undefined || typeof value.humans_only === "boolean")
   );
 }
 
@@ -672,6 +676,7 @@ function isContributionShape(value: unknown): value is RoomContribution {
         "memory_citations",
         "in_collapsed_thread",
         "linked_briefing_artifact_id",
+        "humans_only",
       ],
     ) &&
     isIdentifier(value.contribution_id) &&
@@ -723,7 +728,8 @@ function isContributionShape(value: unknown): value is RoomContribution {
     (value.in_collapsed_thread === undefined || typeof value.in_collapsed_thread === "boolean") &&
     (value.linked_briefing_artifact_id === undefined ||
       value.linked_briefing_artifact_id === null ||
-      isIdentifier(value.linked_briefing_artifact_id))
+      isIdentifier(value.linked_briefing_artifact_id)) &&
+    (value.humans_only === undefined || typeof value.humans_only === "boolean")
   );
 }
 
@@ -996,6 +1002,7 @@ function serializeAddressing(addressing: AddressingSelection): string {
     mention_handles: addressing.mention_handles ?? [],
     broadcast_confirmed: Boolean(addressing.broadcast_confirmed),
     desk_convened: Boolean(addressing.desk_convened),
+    humans_only: Boolean(addressing.humans_only),
   });
 }
 
@@ -1195,6 +1202,9 @@ export function useAddressingPreview({
           ...(addressing.desk_convened !== undefined
             ? { desk_convened: addressing.desk_convened }
             : {}),
+          ...(addressing.humans_only !== undefined
+            ? { humans_only: addressing.humans_only }
+            : {}),
         },
         ...(filterIds && filterIds.length > 0
           ? { active_display_filter_principal_ids: [...filterIds] }
@@ -1273,6 +1283,7 @@ export function useAddressingPreview({
       addressing.selected_principal_ids,
       addressing.mention_handles,
       addressing.desk_convened,
+      addressing.humans_only,
       resolvedTransport,
     ],
   );
@@ -1408,6 +1419,9 @@ export function useAddressingPreview({
         ...(addressing.desk_convened !== undefined
           ? { desk_convened: addressing.desk_convened }
           : {}),
+        ...(addressing.humans_only !== undefined
+          ? { humans_only: addressing.humans_only }
+          : {}),
       },
       starter_id: starterId,
       expected_roster_revision: preview.roster_revision,
@@ -1487,6 +1501,7 @@ export function useAddressingPreview({
     addressing.selected_principal_ids,
     addressing.mention_handles,
     addressing.desk_convened,
+    addressing.humans_only,
     broadcastConfirmed,
     starterId,
     resolvedTransport,
@@ -1683,17 +1698,22 @@ export function useRoomComposerController({
   const [starterId, setStarterId] = useState<string | null>(null);
   const [mode, setMode] = useState<AddressingMode>("default_policy");
   const [selectedBotIds, setSelectedBotIds] = useState<readonly string[]>([]);
+  const [humansOnly, setHumansOnly] = useState<boolean>(false);
 
+  const voiceStatusRef = useRef<"idle" | "recording" | "tidying">("idle");
+  const cancelVoiceRef = useRef<(() => void) | null>(null);
   const prevRoomIdRef = useRef<string>(roomId);
   useEffect(() => {
     if (prevRoomIdRef.current !== roomId) {
       prevRoomIdRef.current = roomId;
+      cancelVoiceRef.current?.();
       if (!isControlled) {
         setUncontrolledDraft("");
       }
       setStarterId(null);
       setMode("default_policy");
       setSelectedBotIds([]);
+      setHumansOnly(false);
     }
   }, [roomId, isControlled]);
 
@@ -1706,17 +1726,26 @@ export function useRoomComposerController({
     const target = parentContributionId && replyBotId;
     setMode(target ? "explicit_selection" : "default_policy");
     setSelectedBotIds(target ? [target] : []);
+    if (target) {
+      setHumansOnly(false);
+    }
     if (parentContributionId) textareaRef.current?.focus();
   }, [parentContributionId, replyBotId]);
 
-  const mentionHandles = extractComposerMentionHandles(messageProse(draft));
-  const deskConvened = mentionHandles.some((handle) => handle.toLowerCase() === "@desk");
-  const addressing: AddressingSelection = {
-    mode,
-    ...(mode === "explicit_selection" ? { selected_principal_ids: [...selectedBotIds] } : {}),
-    ...(mentionHandles.length > 0 ? { mention_handles: mentionHandles } : {}),
-    ...(deskConvened ? { desk_convened: true } : {}),
-  };
+  const mentionHandles = humansOnly ? [] : extractComposerMentionHandles(messageProse(draft));
+  const deskConvened =
+    !humansOnly && mentionHandles.some((handle) => handle.toLowerCase() === "@desk");
+  const addressing: AddressingSelection = humansOnly
+    ? {
+        mode: "default_policy",
+        humans_only: true,
+      }
+    : {
+        mode,
+        ...(mode === "explicit_selection" ? { selected_principal_ids: [...selectedBotIds] } : {}),
+        ...(mentionHandles.length > 0 ? { mention_handles: mentionHandles } : {}),
+        ...(deskConvened ? { desk_convened: true } : {}),
+      };
 
   const isReadOnlyRoom = policy.room_status !== "active";
 
@@ -1753,11 +1782,17 @@ export function useRoomComposerController({
   const currentRoomIdRef = useRef(roomId);
   currentRoomIdRef.current = roomId;
 
+  const toggleHumansOnly = useCallback(() => {
+    setHumansOnly((prev) => !prev);
+    previewState.setBroadcastConfirmed(false);
+  }, [previewState]);
+
   const handleModeChange = useCallback(
     (nextMode: AddressingMode) => {
       if (nextMode === "broadcast" && !policy.reply_policy.allow_broadcast) {
         return;
       }
+      setHumansOnly(false);
       setMode(nextMode);
       previewState.setBroadcastConfirmed(false);
     },
@@ -1797,7 +1832,7 @@ export function useRoomComposerController({
   }, []);
 
   const submitCurrentDraft = useCallback(async () => {
-    if (disabled || isReadOnlyRoom || !previewState.canSend) {
+    if (disabled || isReadOnlyRoom || !previewState.canSend || voiceStatusRef.current !== "idle") {
       return;
     }
     const capturedRoomId = currentRoomIdRef.current;
@@ -1833,13 +1868,39 @@ export function useRoomComposerController({
 
   const mentions = useRoomComposerMentions({
     draft,
-    activeBots,
+    activeBots: humansOnly ? [] : activeBots,
     disabled,
     isReadOnlyRoom,
     onUpdateDraft: updateDraft,
     onBaseTextareaElement: handleTextareaElement,
     onBaseTextareaKeyDown: handleBaseTextareaKeyDown,
   });
+
+  const voice = useVoiceDictation({
+    disabled: disabled || isReadOnlyRoom || previewState.sending,
+    statusCheckEnabled: !transport,
+    baseUrl,
+    getDraft: () => draftRef.current,
+    getSelection: () => {
+      const el = textareaRef.current;
+      if (el) {
+        return { start: el.selectionStart, end: el.selectionEnd };
+      }
+      return null;
+    },
+    onApplyDraft: (nextDraft, cursorPos) => {
+      mentions.handleDraftChange(nextDraft, cursorPos);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(cursorPos, cursorPos);
+        }
+      });
+    },
+  });
+  voiceStatusRef.current = voice.status;
+  cancelVoiceRef.current = voice.cancelRecording;
 
   return {
     textareaId: `${instanceId}-composer-input`,
@@ -1851,6 +1912,16 @@ export function useRoomComposerController({
     draft,
     activeStarterId: starterId,
     mode,
+    humansOnly,
+    toggleHumansOnly,
+    voiceStatus: voice.status,
+    voiceConfigured: voice.configured,
+    voiceLiveTranscript: voice.liveTranscript,
+    voiceElapsedSeconds: voice.elapsedSeconds,
+    voiceNotice: voice.notice,
+    voiceError: voice.error,
+    toggleVoiceRecording: voice.toggleRecording,
+    dismissVoiceFeedback: voice.dismissFeedback,
     selectedBotIds,
     isReadOnlyRoom,
     preview: previewState.preview,

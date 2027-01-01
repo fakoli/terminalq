@@ -286,6 +286,69 @@ pub fn build_context_assembly_inputs(
     (messages, artifacts)
 }
 
+/// Converts settled specialist replies and missing-voice summaries on a
+/// coordinator synthesis turn into fenced [`SupplementalEvidenceInput`] blocks
+/// so the Desk Chief synthesizes the real specialist outputs rather than
+/// guessing from the trigger message alone.
+pub fn build_synthesis_supplemental_evidence(
+    ctx: &IsolatedRunContext,
+) -> Vec<crate::context::SupplementalEvidenceInput> {
+    if !ctx.is_coordinator_synthesis {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    for reply in &ctx.settled_contributor_replies {
+        let stance_label = reply
+            .stance
+            .as_deref()
+            .map(|s| format!(" [stance={s}]"))
+            .unwrap_or_default();
+        let content = format!(
+            "Specialist: {} ({}){}\nTitle: {}\nSummary: {}\n\n{}",
+            reply.author.display_name,
+            reply.author.principal_id,
+            stance_label,
+            reply.title,
+            reply.summary,
+            reply.body
+        );
+        items.push(crate::context::SupplementalEvidenceInput {
+            ref_id: format!("synth_reply_{}", reply.contribution_id),
+            kind: crate::context::UntrustedEvidenceKind::Document,
+            source_locator: format!("room:{}:turn:{}", ctx.room_id, ctx.turn_id),
+            content,
+            visibility: ObjectVisibility::Room {
+                room_id: ctx.room_id.clone(),
+                owner: ctx.initiator_principal_id.clone(),
+            },
+            mandatory_marker: None,
+            revoked: false,
+            recency_seq: ctx.input_cutoff_seq,
+        });
+    }
+    if !ctx.missing_contributors.is_empty() {
+        let lines: Vec<String> = ctx
+            .missing_contributors
+            .iter()
+            .map(|m| format!("- {} ({}): {}", m.display_name, m.reason, m.detail))
+            .collect();
+        items.push(crate::context::SupplementalEvidenceInput {
+            ref_id: format!("synth_missing_{}", ctx.turn_id),
+            kind: crate::context::UntrustedEvidenceKind::Document,
+            source_locator: format!("room:{}:turn:{}:missing", ctx.room_id, ctx.turn_id),
+            content: format!("Missing specialist voices:\n{}", lines.join("\n")),
+            visibility: ObjectVisibility::Room {
+                room_id: ctx.room_id.clone(),
+                owner: ctx.initiator_principal_id.clone(),
+            },
+            mandatory_marker: None,
+            revoked: false,
+            recency_seq: ctx.input_cutoff_seq,
+        });
+    }
+    items
+}
+
 /// Reply draft emitted by a [`ScheduledBotExecutor`] for pre-publication
 /// reauthorization and atomic persistence under the turn's trigger message.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -167,6 +167,7 @@ async fn post_addressed_message(
                 mention_handles: Vec::new(),
                 broadcast_confirmed: false,
                 desk_convened: false,
+                humans_only: false,
             },
             starter_id: None,
             expected_roster_revision,

@@ -21,9 +21,10 @@ use axum::routing::{get, post};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use terminalq_domain::bot::{BotId, BotVersion, HarnessId, ModelSelection};
+use terminalq_domain::bot::{BotId, BotOutputType, BotVersion, HarnessId, ModelSelection};
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::ids::Revision;
+use terminalq_runtime::harness::{PromptBudgetSummary, clamp_context_window_tokens};
 use terminalq_store::dispatch::EventDispatchHandle;
 use terminalq_store::runtime_bots::{PublishBotVersionCommand, RuntimeBotStore};
 
@@ -626,6 +627,7 @@ struct BotLoadoutFullResponse {
     effective_tool_ids: Vec<String>,
     effective_skill_ids: Vec<String>,
     effective_mcp_ids: Vec<String>,
+    prompt_budget: PromptBudgetSummary,
 }
 
 async fn list_bot_loadouts(State(state): State<BotExtensionsRoutesState>) -> Response {
@@ -658,6 +660,16 @@ async fn build_full_bot_loadout_response(
         .await
         .map_err(|e| internal_err(&e))?;
 
+    let prompt_budget = resolved
+        .assemble_prompt_layers(
+            &detail.bot.definition.display_name,
+            &detail.bot.definition.role,
+            &instructions,
+            BotOutputType::Contribution,
+            false,
+        )
+        .budget;
+
     Ok(BotLoadoutFullResponse {
         bot_id: detail.bot.bot_id,
         principal_id: detail.bot.principal_id,
@@ -676,6 +688,7 @@ async fn build_full_bot_loadout_response(
             .collect(),
         effective_mcp_ids: resolved.effective_mcps.into_iter().map(|m| m.id).collect(),
         loadout: resolved.loadout,
+        prompt_budget,
     })
 }
 
@@ -698,6 +711,7 @@ struct PutBotLoadoutRequest {
     model_id: Option<String>,
     avatar_character: Option<String>,
     attributes: Option<BotAttributes>,
+    context_window_tokens: Option<u64>,
     internet_enabled: Option<bool>,
     egress_mode: Option<EgressMode>,
     egress_domains: Option<Vec<String>>,
@@ -864,6 +878,9 @@ async fn put_bot_loadout(
     }
     if let Some(attrs) = req.attributes {
         loadout.attributes = attrs.clamped();
+    }
+    if let Some(context_tokens) = req.context_window_tokens {
+        loadout.context_window_tokens = clamp_context_window_tokens(context_tokens);
     }
     if let Some(enabled) = req.internet_enabled {
         loadout.internet_enabled = enabled;

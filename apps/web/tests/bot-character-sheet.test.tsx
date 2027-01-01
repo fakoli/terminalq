@@ -396,4 +396,41 @@ describe("BotCharacterSheetModal", () => {
     expect(onDeletePlugin).toHaveBeenCalledWith("plugin_macro_live_web");
     expect(onCreateBot).not.toHaveBeenCalled();
   });
+
+  it("displays separated prompt layers, pads the configured 131k context window, and saves updates", () => {
+    const onSaveBot = vi.fn().mockResolvedValue(undefined);
+    render(
+      <BotCharacterSheetModal
+        open
+        mode="edit"
+        roomTitle="Dev Lounge"
+        activeRoomId="rm_dev"
+        defaultModelId="llm.primary"
+        initialBot={MARA_DETAIL}
+        catalog={SAMPLE_CATALOG}
+        onClose={vi.fn()}
+        onCreateBot={vi.fn()}
+        onSaveBot={onSaveBot}
+      />,
+    );
+
+    expect(screen.getByTestId("prompt-layers-panel")).toBeTruthy();
+    expect(screen.getByTestId("prompt-layer-row-mandated")).toBeTruthy();
+    expect(screen.getByTestId("prompt-layer-row-platform")).toBeTruthy();
+    expect(screen.getByTestId("prompt-layer-row-role")).toBeTruthy();
+    expect(screen.getByTestId("prompt-layer-row-skill:skill_macro_regime")).toBeTruthy();
+    expect(screen.getByTestId("prompt-layer-row-user_instructions")).toBeTruthy();
+
+    const effectiveText = screen.getByTestId("prompt-effective-context").textContent ?? "";
+    const effectiveNum = Number(effectiveText.replace(/[^0-9]/g, ""));
+    expect(effectiveNum).toBeGreaterThan(131_072);
+
+    fireEvent.click(screen.getByTestId("context-preset-262k"));
+    expect((screen.getByTestId("sheet-context-window") as HTMLInputElement).value).toBe("262144");
+    fireEvent.click(screen.getByTestId("sheet-save-button"));
+    expect(onSaveBot).toHaveBeenCalledWith(
+      "bot_mara",
+      expect.objectContaining({ context_window_tokens: 262_144 }),
+    );
+  });
 });

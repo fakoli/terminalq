@@ -2322,7 +2322,12 @@ impl MembershipStore {
             now_epoch,
         )
         .await?;
-        load_visible_messages_tx(&mut conn, room_id, &auth.history_boundary, None).await
+        let viewer_bot = if auth.kind == PrincipalKind::Bot {
+            Some(actor_principal_id)
+        } else {
+            None
+        };
+        load_visible_messages_tx(&mut conn, room_id, &auth.history_boundary, None, viewer_bot).await
     }
 
     /// Lists history-bounded search/preview documents (`message` and `artifact`)
@@ -2476,6 +2481,7 @@ impl MembershipStore {
             room_id,
             &auth.history_boundary,
             Some(input_cutoff_seq),
+            Some(bot_principal_id),
         )
         .await?;
         let artifacts = load_visible_search_docs_tx(
@@ -2680,6 +2686,7 @@ struct MessageQueryRow {
     status: String,
     root_contribution_id: Option<String>,
     parent_contribution_id: Option<String>,
+    audience_json: String,
     created_at: String,
 }
 
@@ -2692,6 +2699,26 @@ struct ParentLookupRow {
     author_display_name: String,
     summary: String,
     body: String,
+    audience_json: String,
+}
+
+#[derive(Deserialize)]
+struct AudienceVisibilityEntry {
+    principal_id: String,
+    kind: String,
+}
+
+fn bot_can_view_audience_json(audience_json: &str, bot_principal_id: &PrincipalId) -> bool {
+    let entries: Vec<AudienceVisibilityEntry> = match serde_json::from_str(audience_json) {
+        Ok(list) => list,
+        Err(_) => return true,
+    };
+    if entries.is_empty() {
+        return true;
+    }
+    entries
+        .iter()
+        .any(|entry| entry.principal_id == bot_principal_id.as_str() || entry.kind == "bot")
 }
 
 #[derive(sqlx::FromRow)]
@@ -3852,12 +3879,13 @@ async fn load_visible_messages_tx(
     room_id: &RoomId,
     boundary: &HistoryBoundary,
     max_seq_inclusive: Option<u64>,
+    viewer_bot_principal_id: Option<&PrincipalId>,
 ) -> Result<Vec<HistoryBoundedMessageRecord>, MembershipStoreError> {
     let rows: Vec<MessageQueryRow> = sqlx::query_as(
         "SELECT m.contribution_id, m.room_id, m.room_seq, m.message_order, \
                 m.author_principal_id, p.kind AS author_kind, p.display_name AS author_display_name, \
                 m.contribution_kind, m.title, m.body, m.summary, m.status, \
-                m.root_contribution_id, m.parent_contribution_id, m.created_at \
+                m.root_contribution_id, m.parent_contribution_id, m.audience_json, m.created_at \
          FROM room_messages m \
          JOIN principals p ON p.id = m.author_principal_id \
          WHERE m.room_id = ? AND m.room_seq >= ? \
@@ -3880,6 +3908,11 @@ async fn load_visible_messages_tx(
                 continue;
             }
         }
+        if let Some(bot_id) = viewer_bot_principal_id {
+            if !bot_can_view_audience_json(&row.audience_json, bot_id) {
+                continue;
+            }
+        }
         if let Some(parent_id) = row.parent_contribution_id.as_ref() {
             parent_ids.insert(parent_id.clone());
         }
@@ -3891,7 +3924,7 @@ async fn load_visible_messages_tx(
         let parent: Option<ParentLookupRow> = sqlx::query_as(
             "SELECT m.contribution_id, m.room_seq, m.author_principal_id, \
                     p.kind AS author_kind, p.display_name AS author_display_name, \
-                    m.summary, m.body \
+                    m.summary, m.body, m.audience_json \
              FROM room_messages m \
              JOIN principals p ON p.id = m.author_principal_id \
              WHERE m.room_id = ? AND m.contribution_id = ?",
@@ -3914,7 +3947,11 @@ async fn load_visible_messages_tx(
             (Some(parent_id), Some(root_id)) => {
                 if let Some(parent) = parent_map.get(parent_id) {
                     let parent_seq = non_neg_u64(parent.room_seq, "negative parent room_seq")?;
-                    if boundary.permits_seq(parent_seq) {
+                    let visible_to_viewer = boundary.permits_seq(parent_seq)
+                        && viewer_bot_principal_id.is_none_or(|bot_id| {
+                            bot_can_view_audience_json(&parent.audience_json, bot_id)
+                        });
+                    if visible_to_viewer {
                         let raw_excerpt = if !parent.summary.trim().is_empty() {
                             parent.summary.trim()
                         } else {

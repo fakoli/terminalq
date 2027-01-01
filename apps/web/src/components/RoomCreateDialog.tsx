@@ -5,6 +5,19 @@ import type { CSSProperties, FormEvent, FormEventHandler } from "react";
 
 export type RoomCreateKind = "persistent" | "temporary";
 
+export interface RoomCreateReplyPolicy {
+  readonly mode: "explicit_only" | "coordinator_opt_in";
+  readonly coordinator_principal_id: string | null;
+  readonly allow_broadcast: boolean;
+  readonly allow_handoffs: boolean;
+}
+
+export interface DeskChiefOption {
+  readonly principal_id: string;
+  readonly display_name: string;
+  readonly role: string;
+}
+
 export interface RoomCreatePayload {
   readonly title: string;
   readonly purpose?: string | null;
@@ -12,6 +25,7 @@ export interface RoomCreatePayload {
   readonly room_kind: RoomCreateKind;
   readonly preset_id?: string | null;
   readonly initial_bot_principal_ids?: string[];
+  readonly reply_policy?: RoomCreateReplyPolicy;
   readonly ttl_hours?: number | null;
   readonly acknowledge_temporary_exceptions?: boolean;
   readonly idempotency_key: string;
@@ -42,6 +56,7 @@ export interface RoomCreateDialogProps {
   readonly open: boolean;
   readonly mode?: "create" | "promote";
   readonly presets?: readonly RoomRosterPreset[];
+  readonly deskChiefOptions?: readonly DeskChiefOption[];
   readonly promotionTarget?: RoomPromotionTarget | null;
   readonly submitting?: boolean;
   readonly error?: string | null;
@@ -58,6 +73,8 @@ export interface RoomCreateDialogViewProps {
   readonly mode: "create" | "promote";
   readonly titleId: string;
   readonly presets: readonly RoomRosterPreset[];
+  readonly deskChiefOptions: readonly DeskChiefOption[];
+  readonly deskChiefPrincipalId: string;
   readonly promotionTarget: RoomPromotionTarget | null;
   readonly submitting: boolean;
   readonly visibleError: string | null;
@@ -74,6 +91,7 @@ export interface RoomCreateDialogViewProps {
   readonly onProfileChange: (value: "night_wire" | "general") => void;
   readonly onRoomKindChange: (value: RoomCreateKind) => void;
   readonly onRosterChoiceChange: (value: string) => void;
+  readonly onDeskChiefChange: (principalId: string) => void;
   readonly onAcknowledgeTemporaryChange: (checked: boolean) => void;
   readonly onConfirmPromotionChange: (checked: boolean) => void;
   readonly onEnableDurableMemoryChange: (checked: boolean) => void;
@@ -99,6 +117,18 @@ const FIELD_STYLE: CSSProperties = {
 };
 
 const EMPTY_PRESETS: readonly RoomRosterPreset[] = [];
+const EMPTY_DESK_CHIEFS: readonly DeskChiefOption[] = [];
+
+function pickDefaultDeskChiefId(options: readonly DeskChiefOption[]): string {
+  if (options.length === 0) return "";
+  const atlas = options.find(
+    (b) =>
+      b.principal_id.toLowerCase().includes("atlas") ||
+      b.display_name.toLowerCase().includes("atlas") ||
+      b.role.toLowerCase().includes("desk chief"),
+  );
+  return (atlas ?? options[0]!).principal_id;
+}
 
 function makeIdempotencyKey(prefix: string, counter: number): string {
   return `${prefix}_${Date.now()}_${counter}`;
@@ -110,17 +140,33 @@ function buildRoomCreatePayload(params: {
   readonly profile: "night_wire" | "general";
   readonly roomKind: RoomCreateKind;
   readonly selectedPreset: RoomRosterPreset | null;
+  readonly deskChiefPrincipalId: string;
   readonly idempotencyKey: string;
 }): RoomCreatePayload {
+  const initialBots: string[] = params.selectedPreset
+    ? [...params.selectedPreset.bot_principal_ids]
+    : [];
+  const chiefId = params.deskChiefPrincipalId.trim();
+  if (chiefId && !initialBots.includes(chiefId)) {
+    initialBots.unshift(chiefId);
+  }
   return {
     title: params.title,
     purpose: params.purpose.length > 0 ? params.purpose : null,
     profile: params.profile,
     room_kind: params.roomKind,
     preset_id: params.selectedPreset ? params.selectedPreset.preset_id : null,
-    initial_bot_principal_ids: params.selectedPreset
-      ? [...params.selectedPreset.bot_principal_ids]
-      : [],
+    initial_bot_principal_ids: initialBots,
+    ...(chiefId
+      ? {
+          reply_policy: {
+            mode: "coordinator_opt_in" as const,
+            coordinator_principal_id: chiefId,
+            allow_broadcast: true,
+            allow_handoffs: true,
+          },
+        }
+      : {}),
     ...(params.roomKind === "temporary"
       ? {
           ttl_hours: 24,
@@ -136,6 +182,8 @@ export function RoomCreateDialogView({
   mode,
   titleId,
   presets,
+  deskChiefOptions,
+  deskChiefPrincipalId,
   promotionTarget,
   submitting,
   visibleError,
@@ -152,6 +200,7 @@ export function RoomCreateDialogView({
   onProfileChange,
   onRoomKindChange,
   onRosterChoiceChange,
+  onDeskChiefChange,
   onAcknowledgeTemporaryChange,
   onConfirmPromotionChange,
   onEnableDurableMemoryChange,
@@ -359,6 +408,31 @@ export function RoomCreateDialogView({
               </div>
             ) : null}
 
+            {deskChiefOptions.length > 0 ? (
+              <div style={FIELD_STYLE}>
+                <label htmlFor="nw-room-desk-chief" className="nw-micro">
+                  Channel Desk Chief (room owner’s bot · max 1)
+                </label>
+                <select
+                  id="nw-room-desk-chief"
+                  data-testid="room-desk-chief-select"
+                  value={deskChiefPrincipalId}
+                  onChange={(event) => onDeskChiefChange(event.target.value)}
+                  className="tq-room-input"
+                >
+                  {deskChiefOptions.map((bot) => (
+                    <option key={bot.principal_id} value={bot.principal_id}>
+                      {bot.display_name} — {bot.role}
+                    </option>
+                  ))}
+                  <option value="">None (explicit @mentions only)</option>
+                </select>
+                <p className="tq-modal-note" style={{ margin: "2px 0 0" }}>
+                  Speaks for the desk on unaddressed messages so bots don’t talk over each other, and synthesizes one reply whenever anyone uses @desk.
+                </p>
+              </div>
+            ) : null}
+
             {presets.length === 0 ? (
               <p className="tq-modal-note">You’ll start as the only member. Invite people or add bots after creating the room.</p>
             ) : (
@@ -424,6 +498,7 @@ export function RoomCreateDialog({
   open,
   mode = "create",
   presets = EMPTY_PRESETS,
+  deskChiefOptions = EMPTY_DESK_CHIEFS,
   promotionTarget = null,
   submitting = false,
   error = null,
@@ -443,6 +518,9 @@ export function RoomCreateDialog({
   const [profile, setProfile] = useState<"night_wire" | "general">("general");
   const [roomKind, setRoomKind] = useState<RoomCreateKind>("persistent");
   const [rosterChoice, setRosterChoice] = useState<string>("empty");
+  const [deskChiefPrincipalId, setDeskChiefPrincipalId] = useState<string>(() =>
+    pickDefaultDeskChiefId(deskChiefOptions),
+  );
   const [acknowledgeTemporary, setAcknowledgeTemporary] = useState(false);
 
   const [confirmPromotion, setConfirmPromotion] = useState(false);
@@ -479,6 +557,7 @@ export function RoomCreateDialog({
       setProfile("general");
       setRoomKind("persistent");
       setRosterChoice("empty");
+      setDeskChiefPrincipalId(pickDefaultDeskChiefId(deskChiefOptions));
       setAcknowledgeTemporary(false);
       titleInputRef.current?.focus();
     }
@@ -529,6 +608,7 @@ export function RoomCreateDialog({
       profile,
       roomKind,
       selectedPreset?.preset_id ?? null,
+      deskChiefPrincipalId,
     ]);
     const idempotencyKey = resolveStableIdempotencyKey("idem_room_create", signature);
     const submitGen = (submitGenRef.current += 1);
@@ -539,6 +619,7 @@ export function RoomCreateDialog({
       profile,
       roomKind,
       selectedPreset,
+      deskChiefPrincipalId,
       idempotencyKey,
     });
 
@@ -604,6 +685,8 @@ export function RoomCreateDialog({
       mode={mode}
       titleId={titleId}
       presets={presets}
+      deskChiefOptions={deskChiefOptions}
+      deskChiefPrincipalId={deskChiefPrincipalId}
       promotionTarget={promotionTarget}
       submitting={submitting}
       visibleError={localError ?? error}
@@ -620,6 +703,7 @@ export function RoomCreateDialog({
       onProfileChange={setProfile}
       onRoomKindChange={handleRoomKindChange}
       onRosterChoiceChange={setRosterChoice}
+      onDeskChiefChange={setDeskChiefPrincipalId}
       onAcknowledgeTemporaryChange={setAcknowledgeTemporary}
       onConfirmPromotionChange={setConfirmPromotion}
       onEnableDurableMemoryChange={setEnableDurableMemory}

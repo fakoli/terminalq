@@ -62,8 +62,9 @@ pub const DEFAULT_MAX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
 /// Default maximum HTTP response body size (2 MiB).
 pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-/// Default maximum prompt payload size accepted by `LocalAnvilAdapter` (512 KiB).
-pub const DEFAULT_MAX_PROMPT_BYTES: usize = 512 * 1024;
+/// Default maximum prompt payload size accepted by `LocalAnvilAdapter` (4 MiB,
+/// accommodating padded 131k–1M token context windows while remaining bounded).
+pub const DEFAULT_MAX_PROMPT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Errors returned when constructing [`LocalAnvilAdapter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1071,21 +1072,11 @@ async fn finish_cancelled(
     .await;
 }
 
+use super::prompt_layers::format_layered_system_prompt;
+use super::response_hygiene::deslop_structured_payload;
+
 fn format_system_prompt(bot_instructions: &str, output_type: BotOutputType) -> String {
-    match output_type {
-        BotOutputType::Contribution => format!(
-            "{bot_instructions}\nAnswer the room message marked triggering. Use earlier turns only for context. \
-             Respect the requested length. For a simple price comparison, quote the supplied dated prices, \
-             changes, source and caveats directly in a few lines. Use the figures for the requested interval.\n\
-             Return strictly valid JSON matching the required schema for {output_type}. \
-             Put the complete answer in `summary`. Keep `interpretations` null unless the user asks for analysis. \
-             Only populate `observations` and `citations` when citing explicit `ev_*` evidence IDs present in the prompt context. \
-             Otherwise set both to null. Native tool calls are disabled."
-        ),
-        _ => format!(
-            "{bot_instructions}\nReturn strictly valid JSON matching the required schema for {output_type}. Native tool calls are disabled."
-        ),
-    }
+    format_layered_system_prompt(bot_instructions, output_type)
 }
 
 /// Estimates the conservative prompt token budget consumed by the system and
@@ -1351,7 +1342,7 @@ fn parse_and_validate_completion_response(
             tokens_used,
         })?;
 
-    let payload: Value =
+    let mut payload: Value =
         serde_json::from_str(content).map_err(|err| CompletionParseError::InvalidOutput {
             reason: format!("structured output content is not valid JSON: {err}"),
             tokens_used,
@@ -1363,6 +1354,8 @@ fn parse_and_validate_completion_response(
             tokens_used,
         }
     })?;
+
+    deslop_structured_payload(&mut payload);
 
     Ok(ParsedCompletion {
         actual_model,

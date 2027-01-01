@@ -70,6 +70,7 @@ export interface ThreadContribution {
   readonly in_collapsed_thread?: boolean;
   /** Linked BriefingArtifact rendered inline as a compact Brief card inside this chat turn. */
   readonly linked_briefing_artifact_id?: string | null;
+  readonly humans_only?: boolean;
   readonly linked_approval_ids?: readonly string[];
   readonly linked_disclosure_ids?: readonly string[];
   readonly linked_tool_call_ids?: readonly string[];
@@ -1092,6 +1093,15 @@ export function MessageThreadListView({
                 >
                   {formatUtcTimestamp(item.created_at)}
                 </span>
+                {item.humans_only ? (
+                  <span
+                    className="tq-humans-only-badge"
+                    data-testid="humans-only-badge"
+                    title="Visible only to humans in this room — hidden from bots"
+                  >
+                    Humans only
+                  </span>
+                ) : null}
               </div>
               {onReply ? (
                 <button

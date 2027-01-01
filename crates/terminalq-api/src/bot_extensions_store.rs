@@ -17,6 +17,11 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use terminalq_domain::bot::BotOutputType;
+use terminalq_runtime::harness::{
+    AssembledPromptLayers, DEFAULT_CONTEXT_WINDOW_TOKENS, MAX_CONTEXT_WINDOW_TOKENS,
+    PromptSkillLayer, StructuredPromptInput, assemble_prompt_layers, clamp_context_window_tokens,
+};
 
 use crate::bot_egress::{BotEgressPolicy, EgressMode, normalize_domain_list};
 use crate::bot_tools_live::{
@@ -31,6 +36,10 @@ pub const MIN_HEARTBEAT_INTERVAL_SECONDS: u64 = 60;
 pub const MAX_HEARTBEAT_INTERVAL_SECONDS: u64 = 86_400;
 /// Default heartbeat interval for General Assistant (15 minutes).
 pub const DEFAULT_HEARTBEAT_INTERVAL_SECONDS: u64 = 900;
+
+const fn default_context_window_tokens() -> u64 {
+    DEFAULT_CONTEXT_WINDOW_TOKENS
+}
 
 /// Built-in tool descriptor exposed in the catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +199,8 @@ pub struct BotLoadoutRecord {
     pub bot_id: String,
     pub avatar_character: String,
     pub attributes: BotAttributes,
+    #[serde(default = "default_context_window_tokens")]
+    pub context_window_tokens: u64,
     pub internet_enabled: bool,
     pub egress_mode: EgressMode,
     pub egress_domains: Vec<String>,
@@ -207,6 +218,7 @@ impl BotLoadoutRecord {
             bot_id: bot_id.to_owned(),
             avatar_character: default_avatar_for_bot_id(bot_id).to_owned(),
             attributes: BotAttributes::default(),
+            context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
             internet_enabled: false,
             egress_mode: EgressMode::Denylist,
             egress_domains: Vec::new(),
@@ -248,12 +260,9 @@ pub struct ResolvedBotLoadout {
 }
 
 impl ResolvedBotLoadout {
-    /// Composes the effective system instructions by combining the bot's base
-    /// system prompt with RPG attribute calibration directives and equipped
-    /// skill operational playbooks.
-    pub fn compose_effective_instructions(&self, base_instructions: &str) -> String {
-        let mut sections = vec![base_instructions.trim().to_owned()];
-
+    /// Builds the behavioral attribute calibration and internet access posture
+    /// block used in the specialty prompt layer.
+    pub fn calibration_directive_text(&self) -> Option<String> {
         let attrs = self.loadout.attributes.clamped();
         let mut directives: Vec<String> = Vec::new();
         if attrs.rigor >= 80 {
@@ -287,29 +296,72 @@ impl ResolvedBotLoadout {
                         self.loadout.egress_domains.join(", ")
                     }
                 ),
-                EgressMode::Denylist => {
-                    "Internet Access enabled (public web with SSRF guard).".to_owned()
-                }
-                EgressMode::Unrestricted => {
+                EgressMode::Denylist | EgressMode::Unrestricted => {
                     "Internet Access enabled (public web with SSRF guard).".to_owned()
                 }
             };
             directives.push(egress_desc);
         }
+        if directives.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "Calibration — Rigor {}/100, Depth {}/100, Skepticism {}/100, Tool Initiative {}/100\n{}",
+            attrs.rigor,
+            attrs.depth,
+            attrs.skepticism,
+            attrs.tool_initiative,
+            directives
+                .iter()
+                .map(|d| format!("- {d}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ))
+    }
 
-        if !directives.is_empty() {
-            sections.push(format!(
-                "[BOT CALIBRATION — Rigor {}/100, Depth {}/100, Skepticism {}/100, Tool Initiative {}/100]\n{}",
-                attrs.rigor,
-                attrs.depth,
-                attrs.skepticism,
-                attrs.tool_initiative,
-                directives
-                    .iter()
-                    .map(|d| format!("- {d}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ));
+    /// Assembles cleanly separated prompt layers (mandated, platform, specialty
+    /// role/calibration/skills, and lower-priority user instructions) along with
+    /// the automatically padded context-window budget.
+    pub fn assemble_prompt_layers(
+        &self,
+        display_name: &str,
+        role: &str,
+        base_instructions: &str,
+        output_type: BotOutputType,
+        is_coordinator_synthesis: bool,
+    ) -> AssembledPromptLayers {
+        let skills = self
+            .effective_skills
+            .iter()
+            .map(|skill| PromptSkillLayer {
+                id: skill.id.clone(),
+                name: skill.name.clone(),
+                prompt_markdown: skill.prompt_markdown.clone(),
+            })
+            .collect();
+        assemble_prompt_layers(
+            &StructuredPromptInput {
+                display_name: Some(display_name.trim().to_owned()),
+                role: Some(role.trim().to_owned()),
+                calibration: self.calibration_directive_text(),
+                skills,
+                user_instructions: base_instructions.trim().to_owned(),
+                output_type,
+                is_coordinator_synthesis,
+            },
+            self.loadout.context_window_tokens,
+            Some(MAX_CONTEXT_WINDOW_TOKENS),
+        )
+    }
+
+    /// Composes the effective system instructions by combining the bot's base
+    /// system prompt with RPG attribute calibration directives and equipped
+    /// skill operational playbooks.
+    pub fn compose_effective_instructions(&self, base_instructions: &str) -> String {
+        let mut sections = vec![base_instructions.trim().to_owned()];
+
+        if let Some(cal) = self.calibration_directive_text() {
+            sections.push(format!("[BOT CALIBRATION]\n{cal}"));
         }
 
         if !self.effective_skills.is_empty() {
@@ -517,6 +569,7 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
     bot_id TEXT PRIMARY KEY,
     avatar_character TEXT NOT NULL DEFAULT 'assistant',
     attributes_json TEXT NOT NULL,
+    context_window_tokens INTEGER NOT NULL DEFAULT 131072,
     internet_enabled INTEGER NOT NULL DEFAULT 0,
     egress_mode TEXT NOT NULL DEFAULT 'denylist',
     egress_domains_json TEXT NOT NULL DEFAULT '[]',
@@ -546,6 +599,21 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
                 .execute(&self.pool)
                 .await
                 .map_err(|e| format!("extensions schema error: {e}"))?;
+        }
+        // Idempotently add `context_window_tokens` to pre-existing sidecar databases.
+        let has_context_col: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('bot_loadouts') WHERE name = 'context_window_tokens'",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| format!("extensions pragma check error: {e}"))?;
+        if has_context_col == 0 {
+            sqlx::query(
+                "ALTER TABLE bot_loadouts ADD COLUMN context_window_tokens INTEGER NOT NULL DEFAULT 131072",
+            )
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("extensions migration error: {e}"))?;
         }
         self.seed_defaults().await
     }
@@ -732,6 +800,7 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
                     skepticism: 50,
                     tool_initiative: 58,
                 },
+                context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
                 internet_enabled: false,
                 egress_mode: EgressMode::Denylist,
                 egress_domains: Vec::new(),
@@ -762,6 +831,7 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
                     skepticism: 72,
                     tool_initiative: 88,
                 },
+                context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
                 internet_enabled: true,
                 egress_mode: EgressMode::Denylist,
                 egress_domains: Vec::new(),
@@ -790,6 +860,7 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
                     skepticism: 66,
                     tool_initiative: 60,
                 },
+                context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
                 internet_enabled: false,
                 egress_mode: EgressMode::Denylist,
                 egress_domains: Vec::new(),
@@ -813,6 +884,7 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
                     skepticism: 95,
                     tool_initiative: 68,
                 },
+                context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
                 internet_enabled: false,
                 egress_mode: EgressMode::Denylist,
                 egress_domains: Vec::new(),
@@ -832,6 +904,7 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
                     skepticism: 78,
                     tool_initiative: 82,
                 },
+                context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
                 internet_enabled: true,
                 egress_mode: EgressMode::Allowlist,
                 egress_domains: vec![
@@ -859,6 +932,7 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
                     skepticism: 88,
                     tool_initiative: 65,
                 },
+                context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
                 internet_enabled: false,
                 egress_mode: EgressMode::Denylist,
                 egress_domains: Vec::new(),
@@ -882,15 +956,16 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
     }
 
     async fn insert_loadout_if_missing(&self, loadout: &BotLoadoutRecord) -> Result<(), String> {
+        let clamped_context = clamp_context_window_tokens(loadout.context_window_tokens);
         sqlx::query(
             "INSERT OR IGNORE INTO bot_loadouts ( \
-                bot_id, avatar_character, attributes_json, internet_enabled, egress_mode, \
+                bot_id, avatar_character, attributes_json, context_window_tokens, internet_enabled, egress_mode, \
                 egress_domains_json, tool_ids_json, skill_ids_json, plugin_ids_json, mcp_ids_json, \
                 heartbeat_enabled, heartbeat_interval_seconds, heartbeat_prompt, \
                 heartbeat_suppress_noop, heartbeat_status, heartbeat_last_checked_at, \
                 heartbeat_last_fired_at, heartbeat_last_outcome, heartbeat_fire_count, \
                 heartbeat_noop_count, updated_at \
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&loadout.bot_id)
         .bind(&loadout.avatar_character)
@@ -898,6 +973,7 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
             serde_json::to_string(&loadout.attributes.clamped())
                 .unwrap_or_else(|_| "{}".to_owned()),
         )
+        .bind(i64::try_from(clamped_context).unwrap_or(131_072))
         .bind(i64::from(loadout.internet_enabled))
         .bind(loadout.egress_mode.as_str())
         .bind(serde_json::to_string(&loadout.egress_domains).unwrap_or_else(|_| "[]".to_owned()))
@@ -1148,7 +1224,7 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
 
     pub async fn list_bot_loadouts(&self) -> Result<Vec<BotLoadoutRecord>, String> {
         let rows = sqlx::query(
-            "SELECT bot_id, avatar_character, attributes_json, internet_enabled, egress_mode, \
+            "SELECT bot_id, avatar_character, attributes_json, context_window_tokens, internet_enabled, egress_mode, \
                     egress_domains_json, tool_ids_json, skill_ids_json, plugin_ids_json, mcp_ids_json, \
                     heartbeat_enabled, heartbeat_interval_seconds, heartbeat_prompt, \
                     heartbeat_suppress_noop, heartbeat_status, heartbeat_last_checked_at, \
@@ -1164,7 +1240,7 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
 
     pub async fn get_bot_loadout(&self, bot_id: &str) -> Result<BotLoadoutRecord, String> {
         let row = sqlx::query(
-            "SELECT bot_id, avatar_character, attributes_json, internet_enabled, egress_mode, \
+            "SELECT bot_id, avatar_character, attributes_json, context_window_tokens, internet_enabled, egress_mode, \
                     egress_domains_json, tool_ids_json, skill_ids_json, plugin_ids_json, mcp_ids_json, \
                     heartbeat_enabled, heartbeat_interval_seconds, heartbeat_prompt, \
                     heartbeat_suppress_noop, heartbeat_status, heartbeat_last_checked_at, \
@@ -1191,6 +1267,7 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
         loadout: &BotLoadoutRecord,
     ) -> Result<BotLoadoutRecord, String> {
         let normalized_domains = normalize_domain_list(loadout.egress_domains.iter().cloned());
+        let clamped_context = clamp_context_window_tokens(loadout.context_window_tokens);
         let clamped_interval = loadout.heartbeat.interval_seconds.clamp(
             MIN_HEARTBEAT_INTERVAL_SECONDS,
             MAX_HEARTBEAT_INTERVAL_SECONDS,
@@ -1205,16 +1282,17 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
 
         sqlx::query(
             "INSERT INTO bot_loadouts ( \
-                bot_id, avatar_character, attributes_json, internet_enabled, egress_mode, \
+                bot_id, avatar_character, attributes_json, context_window_tokens, internet_enabled, egress_mode, \
                 egress_domains_json, tool_ids_json, skill_ids_json, plugin_ids_json, mcp_ids_json, \
                 heartbeat_enabled, heartbeat_interval_seconds, heartbeat_prompt, \
                 heartbeat_suppress_noop, heartbeat_status, heartbeat_last_checked_at, \
                 heartbeat_last_fired_at, heartbeat_last_outcome, heartbeat_fire_count, \
                 heartbeat_noop_count, updated_at \
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(bot_id) DO UPDATE SET \
                 avatar_character = excluded.avatar_character, \
                 attributes_json = excluded.attributes_json, \
+                context_window_tokens = excluded.context_window_tokens, \
                 internet_enabled = excluded.internet_enabled, \
                 egress_mode = excluded.egress_mode, \
                 egress_domains_json = excluded.egress_domains_json, \
@@ -1240,6 +1318,7 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
             serde_json::to_string(&loadout.attributes.clamped())
                 .unwrap_or_else(|_| "{}".to_owned()),
         )
+        .bind(i64::try_from(clamped_context).unwrap_or(131_072))
         .bind(i64::from(loadout.internet_enabled))
         .bind(loadout.egress_mode.as_str())
         .bind(serde_json::to_string(&normalized_domains).unwrap_or_else(|_| "[]".to_owned()))
@@ -1445,11 +1524,16 @@ fn row_to_loadout(row: sqlx::sqlite::SqliteRow) -> BotLoadoutRecord {
     let attributes = serde_json::from_str::<BotAttributes>(&attrs_raw)
         .unwrap_or_default()
         .clamped();
+    let context_window_tokens = clamp_context_window_tokens(
+        u64::try_from(row.get::<i64, _>("context_window_tokens"))
+            .unwrap_or(DEFAULT_CONTEXT_WINDOW_TOKENS),
+    );
     let egress_mode_raw: String = row.get("egress_mode");
     BotLoadoutRecord {
         bot_id: row.get("bot_id"),
         avatar_character: row.get("avatar_character"),
         attributes,
+        context_window_tokens,
         internet_enabled: row.get::<i64, _>("internet_enabled") != 0,
         egress_mode: EgressMode::parse(&egress_mode_raw).unwrap_or(EgressMode::Denylist),
         egress_domains: parse_string_vec(&row.get::<String, _>("egress_domains_json")),

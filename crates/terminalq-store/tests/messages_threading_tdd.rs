@@ -297,6 +297,7 @@ async fn preview_separates_audience_and_responders_enforces_explicit_default_and
                 mention_handles: Vec::new(),
                 broadcast_confirmed: false,
                 desk_convened: false,
+                humans_only: false,
             },
             active_display_filter_principal_ids: Vec::new(),
             now: now.to_owned(),
@@ -428,6 +429,7 @@ async fn coordinator_opt_in_replies_to_unaddressed_posts_and_explicit_selections
                 mention_handles: Vec::new(),
                 broadcast_confirmed: false,
                 desk_convened: false,
+                humans_only: false,
             },
             active_display_filter_principal_ids: Vec::new(),
             now: now.to_owned(),
@@ -472,6 +474,7 @@ async fn broadcast_preview_bounds_and_confirmation_fail_closed() {
                 mention_handles: Vec::new(),
                 broadcast_confirmed: false,
                 desk_convened: false,
+                humans_only: false,
             },
             active_display_filter_principal_ids: Vec::new(),
             now: now.to_owned(),
@@ -497,6 +500,7 @@ async fn broadcast_preview_bounds_and_confirmation_fail_closed() {
                 mention_handles: Vec::new(),
                 broadcast_confirmed: false,
                 desk_convened: false,
+                humans_only: false,
             },
             starter_id: None,
             expected_roster_revision: detail.policy.roster_revision,
@@ -541,6 +545,7 @@ async fn broadcast_preview_bounds_and_confirmation_fail_closed() {
                 mention_handles: Vec::new(),
                 broadcast_confirmed: true,
                 desk_convened: false,
+                humans_only: false,
             },
             active_display_filter_principal_ids: Vec::new(),
             now: now.to_owned(),
@@ -564,6 +569,7 @@ async fn broadcast_preview_bounds_and_confirmation_fail_closed() {
                 mention_handles: Vec::new(),
                 broadcast_confirmed: true,
                 desk_convened: false,
+                humans_only: false,
             },
             starter_id: None,
             expected_roster_revision: tightened.policy.roster_revision,
@@ -897,6 +903,7 @@ async fn one_level_threading_preserves_original_root_supports_bot_dispatches_and
                 mention_handles: Vec::new(),
                 broadcast_confirmed: false,
                 desk_convened: false,
+                humans_only: false,
             },
             starter_id: None,
             expected_roster_revision: detail.policy.roster_revision,
@@ -1317,4 +1324,176 @@ async fn history_boundary_omits_restricted_parent_and_rejects_viewer_archived_an
             .await,
         Err(MessageStoreError::RoomExpired)
     ));
+}
+
+#[tokio::test]
+async fn humans_only_messages_trigger_zero_bots_and_are_excluded_from_bot_context() {
+    let fixture = open_fixture("humans_only_isolation").await;
+    let now = "2026-01-15T11:00:00Z";
+    let room_id = create_room_with_bots(
+        &fixture,
+        "Humans Isolation Room",
+        &["prn_quill_bot"],
+        RoomKind::Persistent,
+        "idem_room_humans_iso",
+        now,
+    )
+    .await;
+
+    // Invite a second human member so we verify both humans see the message.
+    invite_and_accept(
+        &fixture.membership,
+        &room_id,
+        "prn_member_human",
+        PrincipalKind::Human,
+        RoomMembershipRole::Member,
+        HistoryBoundaryMode::ExplicitRange,
+        "peer_human_iso",
+        "2026-01-15T11:00:10Z",
+    )
+    .await;
+
+    let detail = fixture
+        .lifecycle
+        .get_room_detail(&pid("prn_owner_human"), &room_id, "2026-01-15T11:00:20Z")
+        .await
+        .expect("room detail");
+
+    // 1. Preview a humans_only message even when the body contains @quill and @desk.
+    let preview = fixture
+        .messages
+        .preview_message(PreviewMessageCommand {
+            room_id: room_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            body: "Private human note mentioning @quill and @desk: secret salary budget $123k."
+                .to_owned(),
+            parent_contribution_id: None,
+            addressing: AddressingSelection {
+                mode: AddressingMode::DefaultPolicy,
+                selected_principal_ids: Vec::new(),
+                mention_handles: Vec::new(),
+                broadcast_confirmed: false,
+                desk_convened: false,
+                humans_only: true,
+            },
+            active_display_filter_principal_ids: Vec::new(),
+            now: "2026-01-15T11:00:30Z".to_owned(),
+        })
+        .await
+        .expect("humans-only preview");
+    assert!(preview.humans_only);
+    assert_eq!(preview.estimated_bot_runs, 0);
+    assert!(preview.responders.is_empty());
+    assert!(
+        preview.audience.iter().all(|r| r.kind == "human"),
+        "humans-only audience must exclude all bots"
+    );
+    assert_eq!(preview.audience.len(), 2);
+
+    // 2. Send the humans-only message: schedules zero turns/bot runs.
+    let secret_msg = fixture
+        .messages
+        .create_message(CreateMessageCommand {
+            room_id: room_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            body: "Private human note mentioning @quill and @desk: secret salary budget $123k."
+                .to_owned(),
+            parent_contribution_id: None,
+            addressing: AddressingSelection {
+                mode: AddressingMode::DefaultPolicy,
+                selected_principal_ids: Vec::new(),
+                mention_handles: Vec::new(),
+                broadcast_confirmed: false,
+                desk_convened: false,
+                humans_only: true,
+            },
+            starter_id: None,
+            expected_roster_revision: detail.policy.roster_revision,
+            expected_policy_revision: detail.policy.policy_revision,
+            idempotency_key: idem("idem_humans_only_secret"),
+            now: "2026-01-15T11:00:40Z".to_owned(),
+        })
+        .await
+        .expect("humans-only create");
+    assert!(secret_msg.turn.is_none());
+    assert_eq!(secret_msg.contribution.humans_only, Some(true));
+    assert!(secret_msg.contribution.addressed_principal_ids.is_empty());
+    assert!(
+        secret_msg
+            .contribution
+            .audience
+            .iter()
+            .all(|p| p.kind == "human")
+    );
+    let secret_id = ContributionId::parse(&secret_msg.contribution.contribution_id).unwrap();
+
+    // 3. Send a normal (humans + bots) message replying to the humans-only message.
+    let public_msg = fixture
+        .messages
+        .create_message(CreateMessageCommand {
+            room_id: room_id.clone(),
+            actor_principal_id: pid("prn_owner_human"),
+            body: "@quill summarize what we discussed in this room.".to_owned(),
+            parent_contribution_id: Some(secret_id),
+            addressing: AddressingSelection {
+                mode: AddressingMode::DefaultPolicy,
+                selected_principal_ids: Vec::new(),
+                mention_handles: Vec::new(),
+                broadcast_confirmed: false,
+                desk_convened: false,
+                humans_only: false,
+            },
+            starter_id: None,
+            expected_roster_revision: detail.policy.roster_revision,
+            expected_policy_revision: detail.policy.policy_revision,
+            idempotency_key: idem("idem_humans_only_followup"),
+            now: "2026-01-15T11:01:00Z".to_owned(),
+        })
+        .await
+        .expect("normal follow-up create");
+    assert!(public_msg.turn.is_some());
+    assert_eq!(public_msg.contribution.humans_only, None);
+
+    // 4. Bot context assembly MUST exclude the humans-only message AND mask its parent excerpt!
+    let bot_ctx = fixture
+        .membership
+        .assemble_bounded_bot_context(&pid("prn_quill_bot"), &room_id, 100, "2026-01-15T11:01:05Z")
+        .await
+        .expect("assemble bounded bot context");
+    assert_eq!(bot_ctx.messages.len(), 1);
+    assert_eq!(
+        bot_ctx.messages[0].contribution_id,
+        public_msg.contribution.contribution_id
+    );
+    assert!(
+        !bot_ctx
+            .messages
+            .iter()
+            .any(|m| m.body.contains("secret salary budget")),
+        "bot context must never include humans-only message body"
+    );
+    let parent_summary = bot_ctx.messages[0]
+        .parent_summary
+        .as_ref()
+        .expect("restricted parent placeholder");
+    assert!(parent_summary.restricted_by_history_boundary);
+    assert!(parent_summary.excerpt.is_none());
+    assert!(parent_summary.author.is_none());
+
+    // 5. Humans still see both messages (with humans_only badge on the first).
+    let listed = fixture
+        .messages
+        .list_messages(ListMessagesQuery {
+            room_id,
+            actor_principal_id: pid("prn_member_human"),
+            root_contribution_id: None,
+            cursor: None,
+            limit: Some(50),
+            now: "2026-01-15T11:01:10Z".to_owned(),
+        })
+        .await
+        .expect("human lists messages");
+    assert_eq!(listed.items.len(), 2);
+    assert_eq!(listed.items[0].humans_only, Some(true));
+    assert_eq!(listed.items[1].humans_only, None);
 }

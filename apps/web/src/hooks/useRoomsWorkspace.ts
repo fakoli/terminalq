@@ -111,6 +111,17 @@ export interface RoomsWorkspaceState {
   readonly refreshPresence: (roomId: Identifier) => Promise<RoomPresenceSnapshot | null>;
   readonly applyBackgroundActivity: (activity: BackgroundRoomActivity) => void;
   readonly createRoom: (request: RoomCreateRequest) => Promise<RoomDetail>;
+  readonly updateRoomReplyPolicy: (
+    roomId: string,
+    replyPolicy: {
+      readonly mode: "explicit_only" | "coordinator_opt_in";
+      readonly coordinator_principal_id: string | null;
+      readonly allow_broadcast: boolean;
+      readonly allow_handoffs: boolean;
+    },
+    expectedRevision: number,
+    expectedPolicyRevision?: number,
+  ) => Promise<RoomDetail>;
   readonly promoteRoom: (
     roomId: Identifier,
     request: RoomPromoteRequest,
@@ -894,6 +905,47 @@ export function useRoomsWorkspace({
     [resolvedClient],
   );
 
+  const updateRoomReplyPolicy = useCallback(
+    async (
+      roomId: string,
+      replyPolicy: {
+        readonly mode: "explicit_only" | "coordinator_opt_in";
+        readonly coordinator_principal_id: string | null;
+        readonly allow_broadcast: boolean;
+        readonly allow_handoffs: boolean;
+      },
+      expectedRevision: number,
+      expectedPolicyRevision?: number,
+    ): Promise<RoomDetail> => {
+      const capturedPrincipal = principalIdRef.current;
+      const updated = await resolvedClient.updateRoom(roomId, {
+        reply_policy: replyPolicy,
+        expected_revision: expectedRevision,
+        ...(expectedPolicyRevision !== undefined
+          ? { expected_policy_revision: expectedPolicyRevision }
+          : {}),
+      });
+      if (principalIdRef.current !== capturedPrincipal) {
+        return updated;
+      }
+      setRoomDetailsById((prev) => ({ ...prev, [updated.room.room_id]: updated }));
+      setRooms((prev) =>
+        prev.map((room) =>
+          room.room_id === updated.room.room_id
+            ? {
+                ...room,
+                revision: updated.room.revision,
+                reply_policy: updated.policy.reply_policy,
+                updated_at: updated.updated_at,
+              }
+            : room,
+        ),
+      );
+      return updated;
+    },
+    [resolvedClient],
+  );
+
   const applyLifecycleUpdate = useCallback((result: RoomLifecycleResult) => {
     setRoomDetailsById((prev) => {
       const existing = prev[result.room.room_id];
@@ -1236,6 +1288,7 @@ export function useRoomsWorkspace({
     refreshPresence,
     applyBackgroundActivity,
     createRoom,
+    updateRoomReplyPolicy,
     promoteRoom,
     renewRoom,
     archiveRoom,

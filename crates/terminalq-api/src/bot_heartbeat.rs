@@ -27,6 +27,7 @@ use terminalq_domain::bot::BotId;
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::room::RoomId;
 use terminalq_store::dispatch::EventDispatchHandle;
+use terminalq_store::membership::MembershipStore;
 use terminalq_store::messages::{BotContributionKind, MessageStore, PersistBotMessageCommand};
 use terminalq_store::runtime_bots::RuntimeBotStore;
 use tokio::sync::watch;
@@ -252,24 +253,37 @@ pub async fn execute_bot_heartbeat_pulse(
         .record_heartbeat_tick(bot_id, &now_str, Some(&now_str), "checking", false, false)
         .await?;
 
-    // Gather last 8 messages from the room so the bot has context on open threads.
-    let recent_rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT p.display_name, m.body, m.created_at \
-         FROM room_messages m \
-         JOIN principals p ON p.id = m.author_principal_id \
-         WHERE m.room_id = ? \
-         ORDER BY m.room_seq DESC \
-         LIMIT 8",
+    // Gather last 8 bot-visible messages through MembershipStore so `humans_only`
+    // messages and pre-boundary history are strictly excluded from heartbeat prompts.
+    let parsed_bot_principal = PrincipalId::parse(&detail.bot.principal_id)
+        .map_err(|e| format!("invalid bot principal id for heartbeat: {e}"))?;
+    let parsed_room_id =
+        RoomId::parse(&room_id).map_err(|e| format!("invalid room id for heartbeat: {e}"))?;
+    let cutoff_seq = sqlx::query_scalar::<_, i64>(
+        "SELECT COALESCE(MAX(room_seq), 0) FROM room_messages WHERE room_id = ?",
     )
     .bind(&room_id)
-    .fetch_all(pool)
+    .fetch_one(pool)
     .await
-    .map_err(|e| format!("failed to read room context for heartbeat: {e}"))?;
+    .map_err(|e| format!("failed to determine room cutoff for heartbeat: {e}"))?;
+    let bounded_ctx = MembershipStore::new(pool.clone())
+        .assemble_bounded_bot_context(
+            &parsed_bot_principal,
+            &parsed_room_id,
+            u64::try_from(cutoff_seq.max(0)).unwrap_or(0),
+            &now_str,
+        )
+        .await
+        .map_err(|e| format!("failed to read bounded room context for heartbeat: {e}"))?;
 
     let mut transcript_lines = Vec::new();
-    for (author, body, ts) in recent_rows.into_iter().rev() {
-        let clipped: String = body.chars().take(400).collect();
-        transcript_lines.push(format!("[{ts}] {author}: {clipped}"));
+    let total = bounded_ctx.messages.len();
+    for msg in bounded_ctx.messages.iter().skip(total.saturating_sub(8)) {
+        let clipped: String = msg.body.chars().take(400).collect();
+        transcript_lines.push(format!(
+            "[{}] {}: {clipped}",
+            msg.created_at, msg.author.display_name
+        ));
     }
     let transcript = if transcript_lines.is_empty() {
         "(No messages in this room yet.)".to_owned()
@@ -400,12 +414,12 @@ pub async fn execute_bot_heartbeat_pulse(
         .unwrap_or("Nothing changed.")
         .trim()
         .to_owned();
-    let message_text = decision
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
+    let message_text = terminalq_runtime::harness::response_hygiene::deslop_response_text(
+        decision
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    );
 
     let should_post =
         (actionable || !resolved.loadout.heartbeat.suppress_noop) && !message_text.is_empty();
