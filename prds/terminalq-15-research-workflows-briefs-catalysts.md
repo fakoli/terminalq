@@ -53,8 +53,8 @@ Even with strong primary-source, quant, and document engines, repeating daily re
 - R004: Provide `$0` offline **Export Markdown** download and clean print-stylesheet **Export PDF** (`@media print` layout matching broadsheet editorial clarity, zero external rendering service) that automatically exclude or redact owner-private portfolio positions and `owner_private` document excerpts on shared rooms unless explicitly approved via `04-memory-services`.
 - R005: Create a local SQLite **Thesis & Decision Journal** (`thesis_entries`) recording dated stance (`Watch`, `Hold`, `Trim`, `Pass`), ticker/topic, server-verified reference price/date, thesis summary, explicit invalidation trigger, target review date (RFC3339 UTC), and linked room/brief artifact ID. Expose strictly additive CRUD/list endpoints under `/api/v1/rooms/{room_id}/theses` with `member_access.rs` scoping.
 - R006: Display due-for-review thesis entries in the Inspector **Overview** tab and allow authorized bots to recall prior room theses via `04-memory-services` when executing `/brief` or `/earnings` for the same ticker—highlighting what changed since the prior stance.
-- R007: Build a local **Upcoming Catalysts** feed combining official Federal Reserve FOMC and BLS release schedules (PRD 12), estimated next-filing windows derived from historical SEC EDGAR 10-Q/10-K/8-K filing cadences (explicitly labeled `"estimated_from_filing_history"`), and optional opt-in BYO calendar dates for watched/held tickers.
-- R008: Wire the **Upcoming Catalysts** feed into TerminalQ's existing per-bot **Heartbeat** scheduler—**auto-enabled on owner-private rooms** with **`22:00–07:00` quiet hours** (owner local timezone) and upstream daily budget guards, and **opt-in (disabled by default) on shared rooms**. Enforce deduplication per catalyst event, graceful `deferred_quiet_hours` / `deferred_budget` recording, and `$0` paid-spend enforcement.
+- R007: Build a local **Upcoming Catalysts** feed combining official Federal Reserve FOMC and BLS release schedules (PRD 12), estimated next-filing windows derived from historical SEC EDGAR 10-Q/10-K/8-K filing cadences (explicitly labeled `"estimated_from_filing_history"`), and optional opt-in BYO calendar dates for room-explicitly watched tickers—and for portfolio-held tickers **only** after the room's PRD 13 **Allow bots to read portfolio** `ServiceBinding` grant is explicitly enabled.
+- R008: Wire the **Upcoming Catalysts** feed into TerminalQ's existing per-bot **Heartbeat** scheduler—**auto-enabled for newly created owner-private rooms** using only public/macro schedules and room-explicitly watched tickers until portfolio bot-read access is granted, with **`22:00–07:00` quiet hours** evaluated in a persisted, IANA-validated owner timezone setting (defaulting to `UTC` when unset, handling DST spring-forward/fall-back transitions deterministically against UTC catalyst timestamps) and upstream daily budget guards. Keep Catalyst Heartbeats **opt-in (disabled by default) on newly created shared rooms and on pre-existing rooms during upgrade migration** so background runs never start unexpectedly. Enforce deduplication per catalyst event, graceful `deferred_quiet_hours` / `deferred_budget` recording, and `$0` paid-spend enforcement.
 
 ## Architecture & Technical Constraints
 
@@ -80,7 +80,7 @@ Even with strong primary-source, quant, and document engines, repeating daily re
 - When recording or updating a thesis entry, then timestamps normalize to RFC3339 UTC, artifact references are validated, and viewer roles are denied mutations.
 - When a thesis's `target_review_at` is reached, then the Inspector surfaces it verbatim and authorized `/brief` runs cite the prior stance without leaking private-room entries.
 - When deriving an estimated earnings window from prior filings, then output explicitly carries `confidence: "estimated_from_filing_history"` and never asserts a confirmed issuer date.
-- When creating an owner-private room, Catalyst Heartbeats default enabled with `22:00–07:00` quiet hours and budget guards; when creating a shared room, Catalyst Heartbeats default disabled (opt-in).
+- When creating a **new** owner-private room, Catalyst Heartbeats default enabled (public/macro + watched tickers only until portfolio grant is enabled) with `22:00–07:00` quiet hours evaluated against the persisted IANA timezone (`UTC` fallback, deterministic DST handling); when creating a shared room or upgrading pre-existing rooms, Catalyst Heartbeats default disabled (opt-in).
 - When a catalyst window opens during quiet hours or with an exhausted daily quota, then the run records `deferred_quiet_hours` or `deferred_budget` with zero outbound requests and deduplicates across restarts.
 
 ## Risks
@@ -101,7 +101,7 @@ Even with strong primary-source, quant, and document engines, repeating daily re
 - D002: **Print stylesheet over headless PDF daemons:** Client-side `@media print` plus deterministic server-generated Markdown download delivers publication-grade offline exports with `$0` infrastructure.
 - D003: **Honest filing-cadence estimates:** Without a paid earnings-calendar feed, next-earnings windows derived from prior SEC filing dates are explicitly tagged `estimated_from_filing_history`—never presented as confirmed issuer dates.
 - D004: **Fail-closed redaction-by-default exports:** Every brief compiled or exported from a shared room strips owner-private holdings and `owner_private` document quotes automatically unless explicitly disclosure-approved.
-- D005: **Owner-private vs. shared Catalyst Heartbeat defaults:** Auto-enable Catalyst Heartbeats on **owner-private rooms** with **`22:00–07:00` quiet hours** and upstream daily budget guards; keep Catalyst Heartbeats **opt-in (disabled by default)** on **shared rooms**.
+- D005: **Owner-private vs. shared Catalyst Heartbeat defaults:** Auto-enable Catalyst Heartbeats on **newly created owner-private rooms** (public/macro + room-explicitly watched tickers only until PRD 13's portfolio grant is enabled) with **`22:00–07:00` quiet hours** evaluated in a persisted IANA timezone (`UTC` fallback, deterministic DST handling) and upstream daily budget guards; keep Catalyst Heartbeats **opt-in (disabled by default)** on **newly created shared rooms and pre-existing rooms on upgrade migration**.
 
 ## Features
 
@@ -154,6 +154,7 @@ Add keyboard-navigable `/` autocomplete (`ArrowUp`/`ArrowDown`/`Enter`/`Escape`)
 **Feature:** F001
 **Priority:** high
 **Type:** feature
+**Dependencies:** T1503
 **Likely files:** crates/terminalq-runtime/src/research_workflows.rs, crates/terminalq-runtime/src/lib.rs, crates/terminalq-api/src/research_workflows_api.rs, crates/terminalq-api/src/lib.rs
 
 Translate validated slash invocations into explicit specialist sweep plans (`Mara`, `Quill`, `Ledger`, `Vigil` → `Atlas` synthesis) invoking PRD 12–14 tools in live mode and deterministic fixtures in synthetic mode.
@@ -168,14 +169,14 @@ Translate validated slash invocations into explicit specialist sweep plans (`Mar
 - `cargo test --locked -p terminalq-runtime research_workflows` (covers 1)
 - `cargo test --locked -p terminalq-api research_workflows_api` (covers 1, 2)
 
-### T1503: Add additive OpenAPI contracts for compiled briefs and thesis journal
+### T1503: Add additive OpenAPI contracts for workflows, briefs, theses, catalysts, and Heartbeat config
 
 **Feature:** F002
 **Priority:** critical
 **Type:** feature
-**Likely files:** contracts/openapi.yaml, contracts/examples/compiled-brief.json, contracts/examples/thesis-entry.json, apps/web/src/api/schema.d.ts
+**Likely files:** contracts/openapi.yaml, contracts/examples/compiled-brief.json, contracts/examples/thesis-entry.json, contracts/examples/catalysts.json, apps/web/src/api/schema.d.ts
 
-Declare strictly additive REST routes for compiling/exporting `CompiledBrief` artifacts and CRUD/list endpoints under `/api/v1/rooms/{room_id}/theses` with `Cache-Control: no-store`, RFC 9457 errors, golden examples, and regenerated browser types.
+Declare strictly additive REST routes for slash-workflow invocation, compiling/exporting `CompiledBrief` artifacts, CRUD/list endpoints under `/api/v1/rooms/{room_id}/theses`, upcoming catalyst reads, and room Catalyst Heartbeat/timezone configuration with `Cache-Control: no-store`, RFC 9457 errors, golden examples, and regenerated browser types.
 
 **Acceptance criteria:**
 
@@ -254,6 +255,7 @@ Display due-for-review theses in Inspector **Overview** and feed authorized prio
 **Feature:** F004
 **Priority:** medium
 **Type:** feature
+**Dependencies:** T1503
 **Likely files:** crates/terminalq-live/src/catalysts.rs, crates/terminalq-live/src/lib.rs, crates/terminalq-api/src/catalysts_api.rs
 
 Aggregate FOMC/BLS schedule dates (PRD 12), estimated next-filing windows computed from historical SEC 10-Q/10-K/8-K filing cadences (explicitly labeled as estimates), and optional opt-in BYO dates for watched/held tickers.
@@ -272,15 +274,15 @@ Aggregate FOMC/BLS schedule dates (PRD 12), estimated next-filing windows comput
 **Feature:** F004
 **Priority:** medium
 **Type:** feature
-**Dependencies:** T1507
-**Likely files:** crates/terminalq-runtime/src/scheduler.rs, crates/terminalq-api/src/heartbeat_catalysts.rs, crates/terminalq-api/src/lib.rs
+**Dependencies:** T1503, T1507
+**Likely files:** crates/terminalq-runtime/src/scheduler.rs, crates/terminalq-api/src/heartbeat_catalysts.rs, crates/terminalq-api/src/member_access.rs, crates/terminalq-api/src/lib.rs
 
-Auto-enable Catalyst Heartbeats on **owner-private rooms** with **`22:00–07:00` quiet hours** (owner local timezone) and upstream daily budget guards; keep Catalyst Heartbeats **opt-in (disabled by default) on shared rooms**. Enforce deduplication keys per catalyst event and `$0` paid-spend checks.
+Auto-enable Catalyst Heartbeats on **newly created owner-private rooms** (public/macro + watched tickers only until PRD 13's portfolio bot-read grant is enabled) with **`22:00–07:00` quiet hours** evaluated against a persisted IANA timezone preference (`UTC` fallback, deterministic DST spring-forward/fall-back conversion); keep Catalyst Heartbeats **opt-in (disabled by default) on newly created shared rooms and pre-existing rooms on upgrade migration**. Enforce deduplication keys per catalyst event and `$0` paid-spend checks.
 
 **Acceptance criteria:**
 
-- When creating an owner-private room, Catalyst Heartbeats default enabled with `22:00–07:00` quiet hours; when creating a shared room, Catalyst Heartbeats default disabled.
-- When a catalyst window opens during quiet hours or while an upstream daily quota is exhausted, then the run records `deferred_quiet_hours` or `deferred_budget` and makes zero outbound requests.
+- When creating a new owner-private room, Catalyst Heartbeats default enabled (never reading portfolio holdings without PRD 13's grant); when creating a shared room or migrating pre-existing rooms, Catalyst Heartbeats default disabled.
+- When a catalyst window opens during `22:00–07:00` quiet hours (including DST transitions in the configured IANA timezone) or while an upstream daily quota is exhausted, then the run records `deferred_quiet_hours` or `deferred_budget` and makes zero outbound requests.
 - When a catalyst event has already fired for a room and bot, then restart/retry never posts duplicate briefs.
 
 **Verification:**

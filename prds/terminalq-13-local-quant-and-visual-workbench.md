@@ -48,7 +48,7 @@ After PRD 12 supplies authoritative primary financial data locally, three produc
 - R001: Implement pure-Rust, deterministic technical indicators (SMA, EMA, Wilder RSI, MACD, Bollinger Bands, ATR) and portfolio/return risk metrics (realized annualized volatility, beta vs. benchmark, Sharpe/Sortino with explicit risk-free input, maximum drawdown, pairwise Pearson correlation matrix) in `crates/terminalq-finance/`. Validate finite inputs, require minimum window lengths (emitting `insufficient_data` rather than fabricated numbers), and record formula parameters, window dates, currency, and price-return disclaimers verbatim.
 - R002: Implement pure-Rust multi-ticker normalized comparison (2–5 symbols aligned strictly on intersecting trading sessions, indexed to `100.0` at session zero with explicit omitted-session counts) and Treasury breakeven inflation calculations (`nominal_par − tips_real` per matching tenor). Expose live bot tools `quant_metrics` and `compare_tickers` returning verifiable `EvidenceEnvelope` outputs.
 - R003: Extend `contracts/openapi.yaml` strictly additively with `GET /api/v1/market/compare` and `GET /api/v1/macro/yield-curve` under `cookieAuth` with `Cache-Control: no-store`, RFC 9457 `400 ValidationProblem` on invalid symbols/ranges, golden examples, and regenerated `apps/web/src/api/schema.d.ts`.
-- R004: Extend `contracts/openapi.yaml` strictly additively with owner-only `GET /api/v1/portfolio/positions` and `PUT /api/v1/portfolio/positions` (reusing `POST /api/v1/portfolio/imports` for CSV uploads) backed by `terminalq-live`'s isolated live SQLite store and `terminalq-finance` cap/drift engines. Enforce explicit owner-only checks in handlers and `crates/terminalq-api/src/member_access.rs`.
+- R004: Extend `contracts/openapi.yaml` strictly additively with owner-only `GET /api/v1/portfolio/positions` and `PUT /api/v1/portfolio/positions` (requiring `expected_revision` optimistic concurrency and returning a registered HTTP `409` conflict problem variant on stale writes; reusing `POST /api/v1/portfolio/imports` for CSV uploads) backed by `terminalq-live`'s isolated live SQLite store and `terminalq-finance` cap/drift engines. Enforce explicit owner-only checks in handlers and `crates/terminalq-api/src/member_access.rs`.
 - R005: Build an owner-only **Portfolio & Caps** drawer/modal in `apps/web/` featuring CSV drag-and-drop import (displaying field-level server validation errors verbatim), manual position/target-mix/cap-limit editing (e.g., `15%` single-name cap), and live server-rendered weight/drift/cap-breach bars with zero frontend math.
 - R006: Add an explicit per-room **Allow bots to read portfolio** toggle inside Portfolio & Caps (defaulting **off** for every room, fail-closed) wired to `04-memory-services` `ServiceBinding` grants, preserving separate invocation-bound disclosure approval before any private holding figure enters a shared room message.
 - R007: Upgrade the existing `MarketChart` modal into a flat, tabbed **Visual Workbench** with four views: **Price & Technicals** (candles/line + optional SMA/EMA/Bollinger/RSI/MACD overlays), **Compare** (2–5 tickers base-100 overlay + risk/correlation summary table), **Yield Curve & Macro** (`today` vs. `1M` vs. `1Y` nominal + TIPS + breakeven + recent macro prints), and **Book vs. Caps** (owner-only). Maintain strict `DESIGN.md` flatness, full keyboard navigation, `320px`/`200%` zoom reflow, and RTL mirroring.
@@ -113,7 +113,7 @@ Contract-first REST endpoints for peer comparison, yield curves, and owner-scope
 
 **Requirements:** R003, R004
 
-### F003: Interactive Owner-Only Portfolio, Watchlist & Cap Policy Desk UI
+### F003: Interactive Owner-Only Portfolio & Cap Policy Desk UI
 
 Browser UI for drag-and-drop CSV import, manual holdings/cap editing, server-rendered cap-breach bars, and fail-closed per-room bot read toggles respecting disclosure approvals.
 
@@ -188,13 +188,13 @@ Wire `quant_metrics` and `compare_tickers` into the live bot tool planner/execut
 **Feature:** F002
 **Priority:** critical
 **Type:** feature
-**Likely files:** contracts/openapi.yaml, contracts/examples/market-compare.json, contracts/examples/yield-curve.json, contracts/examples/portfolio-positions.json, apps/web/src/api/schema.d.ts
+**Likely files:** contracts/openapi.yaml, contracts/validate.py, contracts/examples/market-compare.json, contracts/examples/yield-curve.json, contracts/examples/portfolio-positions.json, contracts/examples/chart-snapshot.json, apps/web/src/api/schema.d.ts
 
-Declare `GET /api/v1/market/compare`, `GET /api/v1/macro/yield-curve`, `GET /api/v1/portfolio/positions`, and `PUT /api/v1/portfolio/positions` strictly additively with `Cache-Control: no-store`, RFC 9457 error shapes, golden examples, and regenerated `schema.d.ts`.
+Declare `GET /api/v1/market/compare`, `GET /api/v1/macro/yield-curve`, `GET /api/v1/portfolio/positions`, `PUT /api/v1/portfolio/positions` (with `expected_revision` optimistic concurrency and registered HTTP `409` conflict problem variant in `contracts/validate.py`), and `POST /api/v1/rooms/{room_id}/chart-snapshots` (with `chart_snapshot` payload/message-card schema) strictly additively with `Cache-Control: no-store`, RFC 9457 error shapes, golden examples, and regenerated `schema.d.ts`.
 
 **Acceptance criteria:**
 
-- When contract validators and compatibility checks run, then all checks pass with `contracts/v1-baseline.json` unchanged.
+- When contract validators and compatibility checks run, then all checks pass with `contracts/v1-baseline.json` unchanged, including the registered `409` conflict variant and `chart_snapshot` schema.
 - When `check:types` runs, then generated declarations match `contracts/openapi.yaml` byte-for-byte.
 
 **Verification:**
@@ -211,13 +211,13 @@ Declare `GET /api/v1/market/compare`, `GET /api/v1/macro/yield-curve`, `GET /api
 **Dependencies:** T1302, T1304
 **Likely files:** crates/terminalq-api/src/member_access.rs, crates/terminalq-api/src/market_compare.rs, crates/terminalq-api/src/portfolio_positions.rs, crates/terminalq-api/src/lib.rs
 
-Wire REST handlers combining PRD 12 archival engines with `terminalq-finance` calculators, returning deterministic synthetic fixtures in synthetic mode and isolated live records in live mode while denying non-owner access to `/api/v1/portfolio/positions`.
+Wire REST handlers combining PRD 12 archival engines with `terminalq-finance` calculators, returning deterministic synthetic fixtures in synthetic mode and isolated live records in live mode while enforcing `expected_revision` optimistic concurrency (HTTP `409` on stale write) and denying non-owner access to `/api/v1/portfolio/positions`.
 
 **Acceptance criteria:**
 
 - When `member_route_allowed` evaluates `/api/v1/portfolio/positions` for a non-owner member, then GET and PUT are denied.
 - When synthetic mode handles `compare` or `yield-curve`, then zero outbound HTTP requests occur and identical responses return deterministically.
-- When a live portfolio PUT contains invalid currencies, negative weights, or conflicting target sums, then it fails closed with HTTP `400 ValidationProblem` without partial writes.
+- When a live portfolio PUT contains invalid currencies, negative weights, conflicting target sums, or a stale `expected_revision`, then it fails closed with HTTP `400 ValidationProblem` or HTTP `409` conflict without partial writes.
 
 **Verification:**
 
@@ -270,8 +270,8 @@ Add `Price & Technicals`, `Compare`, `Yield Curve & Macro`, and owner-only `Book
 **Feature:** F004
 **Priority:** medium
 **Type:** feature
-**Dependencies:** T1305, T1307
-**Likely files:** crates/terminalq-api/src/chart_snapshot.rs, crates/terminalq-api/src/lib.rs, apps/web/src/components/ChartSnapshotCard.tsx, apps/web/src/components/MessageBody.tsx, apps/web/tests/chart-snapshot.test.tsx
+**Dependencies:** T1304, T1305, T1307
+**Likely files:** crates/terminalq-api/src/chart_snapshot.rs, crates/terminalq-api/src/member_access.rs, crates/terminalq-api/src/lib.rs, apps/web/src/components/ChartSnapshotCard.tsx, apps/web/src/components/MessageBody.tsx, apps/web/tests/chart-snapshot.test.tsx
 
 Add **Pin to Room** calling a server endpoint that computes and attaches exact dated snapshot figures, formulas, source licenses, and disclaimers—blocking unapproved owner-private `Book vs. Caps` pins in shared rooms.
 

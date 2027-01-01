@@ -46,11 +46,11 @@ After PRDs 07 and 09, TerminalQ can fetch live Yahoo Finance quotes/daily bars, 
 
 ## Requirements
 
-- R001: Enforce polite outbound transport across all live adapters in `crates/terminalq-live/` via a per-host token-bucket `EgressRateLimiter` with conservative defaults strictly below published limits (`sec.gov` default `4 req/s`, hard ceiling `8 req/s`, strictly below SEC's `10 req/s` fair-access rule; RSS/Atom minimum poll floor `15m`), strict `Retry-After` honoring on HTTP `429`/`503`, jittered exponential backoff with bounded retries, and per-host circuit breakers. Require a real operator-configured `TERMINALQ_SEC_USER_AGENT` containing application name and contact in live mode; fail closed if missing, malformed, or containing `example.test`.
-- R002: Implement a persistent, bounded local archival cache under `workspace/live/cache/` (SQLite metadata index + content-addressed compressed payloads, configurable byte cap defaulting to `10 GiB`) storing HTTP `ETag` and `Last-Modified` validators for conditional GET (`304 Not Modified`). Separate immutable historical payloads (historical filings, dated Treasury/FX/BLS vintages — write-once, never re-fetched) from volatile entries (quotes/RSS indices — TTL-bounded LRU eviction). Persist UTC-day API quota counters (for example BLS `<= 20/day` keyless, `<= 450/day` registered) in SQLite so restarts never reset upstream quotas.
+- R001: Enforce polite outbound transport across all live adapters in `crates/terminalq-live/` via a domain-family token-bucket `EgressRateLimiter` with conservative defaults strictly below published limits (a single shared bucket for the entire `*.sec.gov` family — `data.sec.gov`, `www.sec.gov`, `efts.sec.gov` — defaulting to `4 req/s` with hard ceiling `8 req/s`, strictly below SEC's `10 req/s` fair-access rule; separate buckets for other domains), strict `Retry-After` honoring on HTTP `429`/`503`, jittered exponential backoff with bounded retries, and per-host circuit breakers. Require a real operator-configured `TERMINALQ_SEC_USER_AGENT` containing application name and contact in live mode; fail closed if missing, malformed, or containing `example.test`.
+- R002: Implement a persistent, bounded local archival cache under `workspace/live/cache/` (SQLite metadata index + content-addressed compressed payloads, configurable byte cap defaulting to `10 GiB`) storing HTTP `ETag` and `Last-Modified` validators for conditional GET (`304 Not Modified`). Separate **immutable write-once entries** (per-accession filings under `/Archives/edgar/data/...`, past-date Treasury curves, historical FX dates, superseded BLS vintages — never re-fetched) from **volatile conditional-GET entries** (rolling per-CIK `companyfacts/CIK{cik}.json`, quotes, RSS indices — TTL-bounded LRU eviction with `ETag`/`If-Modified-Since` revalidation). When immutable entries alone fill the `10 GiB` cap, reject new archival/bulk writes fail-closed with a typed `cache_cap_exceeded` error while continuing to serve existing cached reads. Persist UTC-day API quota counters (for example BLS `<= 20/day` keyless, `<= 450/day` registered) in SQLite so restarts never reset upstream quotas.
 - R003: Build pure-Rust SEC EDGAR XBRL `companyfacts` normalizer (`data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json`) emitting canonical Income Statement, Balance Sheet, Cash Flow, derived margins, FCF, cash/debt, diluted shares, and YoY/TTM series—preserving exact accession number, form, fiscal period/end date, unit, taxonomy tag, and restatement/filing date. Expose opt-in offline bulk sync command (`tq edgar sync-bulk`) that streams and indexes SEC's nightly `companyfacts.zip` into local SQLite for `$0` unlimited US fundamental screening within the configured disk cap.
-- R004: Build pure-Rust XML/HTML parsers for SEC Form 4 (insider acquisitions/dispositions, transaction codes, derivative flags), 13F-HR (institutional holdings, CUSIP/issuer, shares, value, amendment flags), 8-K Item 2.02 earnings releases (including Exhibit 99.1 text extraction), and 10-K/10-Q section excerpts (Item 1A Risk Factors, Item 7 MD&A). Enforce strict byte caps, XML entity-expansion rejection (zero XXE risk), and bounded section output. Expose live bot tools `sec_financials`, `sec_insiders`, and `sec_filing_section` with verifiable `EvidenceEnvelope` provenance.
-- R005: Implement pure-Rust US Treasury daily XML adapters (`1M–30Y` nominal par yields and TIPS real yields, explicitly marking missing tenors) and Frankfurter ECB reference FX adapters (latest and historical range lookups) emitting explicit `"reference rate — not a tradable quote"` attribution. Archive past business days immutably on local disk.
+- R004: Build pure-Rust XML/HTML parsers for SEC Form 4 (insider acquisitions/dispositions, transaction codes, derivative flags), 13F-HR (institutional holdings, CUSIP/issuer, shares, value, amendment flags), 8-K Item 2.02 earnings releases (including Exhibit 99.1 text extraction), and distinct per-form narrative section excerpts: **Form 10-K** Part I Item 1A (Risk Factors) and Part II Item 7 (MD&A), and **Form 10-Q** Part I Item 2 (MD&A) and Part II Item 1A (Risk Factors). Enforce strict byte caps, XML entity-expansion rejection (zero XXE risk), and bounded section output. Expose live bot tools `sec_financials`, `sec_insiders`, and `sec_filing_section` with verifiable `EvidenceEnvelope` provenance.
+- R005: Implement pure-Rust US Treasury daily XML adapters (**nominal par yields `1M–30Y`** and **TIPS real yields `5Y–30Y`: `5Y, 7Y, 10Y, 20Y, 30Y`**, explicitly marking missing tenors) and Frankfurter ECB reference FX adapters (latest and historical range lookups) emitting explicit `"reference rate — not a tradable quote"` attribution. Archive past business days immutably on local disk.
 - R006: Implement pure-Rust BLS macro series adapter (CPI, PPI, Nonfarm Payrolls, Unemployment) with revision/vintage tracking and persistent daily SQLite quota enforcement, plus optional free-key BEA (GDP/PCE) and EIA (energy) adapters (disabled when unconfigured). Parse official Federal Reserve FOMC meeting and BLS release schedules into a structured local release-calendar store for downstream catalyst views.
 - R007: Implement a pure-Rust polite RSS/Atom feed reader supporting SEC 8-K Atom feeds, Federal Reserve press releases, and owner-configured company IR feeds—enforcing conditional GET, `>= 15m` minimum polling interval per feed, strict XML entity limits, URL allowlist/egress checks, and local deduplication by canonical GUID/hash.
 - R008: Add an optional loopback-only SearXNG JSON search adapter (`http://127.0.0.1:<port>`, strictly opt-in via explicit configuration) providing `$0` structured web search as an alternative to DuckDuckGo HTML scraping while keeping existing egress allowlist, content sanitization, and synthetic-mode isolation intact.
@@ -71,7 +71,7 @@ After PRDs 07 and 09, TerminalQ can fetch live Yahoo Finance quotes/daily bars, 
 - Malformed XML, DTD entity-expansion payloads (`billion laughs`), truncated ZIP archives, or oversize HTTP bodies must fail closed cleanly with bounded memory allocation.
 - HTTP `429` or `503` responses with numeric or HTTP-date `Retry-After` headers must pause requests past the stated window and open the per-host circuit breaker after repeated faults.
 - Missing Treasury tenors on holidays/auctions, XBRL fiscal-year-end shifts, amended 13F-HR filings, and revised BLS historical prints must never be silently interpolated or zero-filled.
-- Reaching the `10 GiB` cache cap must evict only volatile entries by LRU first and never delete immutable archival filings silently or crash startup.
+- Reaching the `10 GiB` cache cap must evict only volatile entries by LRU first; if immutable archival entries alone fill the `10 GiB` cap, reject new archival/bulk writes fail-closed with a typed `cache_cap_exceeded` error surfaced in `providers/status` and CLI while continuing to serve existing cached reads. Never delete immutable archives silently or crash startup.
 - Presence of ambient `FINNHUB_API_KEY`, `TWELVEDATA_API_KEY`, `BEA_API_KEY`, or `EIA_API_KEY` environment variables must leave optional adapters disabled unless explicitly bound by the operator.
 - Configuring SearXNG with a non-loopback host or credentials in URL must fail validation closed.
 
@@ -79,7 +79,7 @@ After PRDs 07 and 09, TerminalQ can fetch live Yahoo Finance quotes/daily bars, 
 
 - When outbound bursts target `data.sec.gov` or `www.sec.gov`, then token-bucket pacing keeps requests at or below `4 req/s` by default and never exceeds `8 req/s` even if configured higher.
 - When `TERMINALQ_SEC_USER_AGENT` is unset, malformed, or contains `example.test` in live mode, then SEC calls fail closed with a typed configuration error before opening a socket.
-- When an immutable historical SEC filing, XBRL snapshot, or past-date Treasury curve is cached locally, then subsequent queries across restarts serve from `workspace/live/cache/` with zero outbound HTTP calls.
+- When an immutable per-accession SEC filing (`/Archives/edgar/data/...`) or past-date Treasury curve is cached locally, then subsequent queries across restarts serve from `workspace/live/cache/` with zero outbound HTTP calls; rolling per-CIK `companyfacts` aggregates revalidate via conditional GET (`ETag`/`If-Modified-Since`).
 - When a volatile cache entry expires with an `ETag` and the upstream returns `304 Not Modified`, then cached metadata refreshes without re-downloading the response body.
 - When recorded XBRL, Form 4, 13F-HR, 8-K, 10-K/10-Q, Treasury XML, Frankfurter FX, BLS, and RSS/Atom fixtures are parsed, then every emitted figure preserves exact primary provenance and license metadata while rejecting XXE/oversize inputs.
 - When `tq edgar sync-bulk` runs against a local test ZIP archive, then facts index idempotently into SQLite within bounded memory without touching external hosts.
@@ -106,7 +106,7 @@ After PRDs 07 and 09, TerminalQ can fetch live Yahoo Finance quotes/daily bars, 
 
 - D001: **Primary sources over resellers:** Default to authoritative government and open-reference feeds (SEC EDGAR, US Treasury, Frankfurter, BLS, BEA, EIA, Fed RSS/Atom) parsed natively in Rust rather than paid repackagers.
 - D002: **Fail-closed SEC identity and conservative pacing:** Live SEC requests enforce a real operator-configured `TERMINALQ_SEC_USER_AGENT` (rejecting unset or `example.test` values) with `4 req/s` default pacing and an `8 req/s` hard ceiling strictly below SEC's `10 req/s` fair-access limit.
-- D003: **Two-tier `10 GiB` local archival cache:** Separate immutable historical artifacts (write-once, never re-fetched) from TTL-bounded volatile responses under a configurable **`10 GiB`** default disk cap (accommodating bulk EDGAR sync), with SQLite-persisted daily quotas and `304 Not Modified` revalidation.
+- D003: **Two-tier `10 GiB` local archival cache:** Separate immutable per-accession historical artifacts (`/Archives/edgar/data/...`, past-date Treasury/FX/BLS vintages — write-once, never re-fetched) from TTL-bounded conditional-GET volatile responses (including rolling per-CIK `companyfacts` aggregates, quotes, and RSS indices) under a configurable **`10 GiB`** default disk cap (accommodating bulk EDGAR sync), failing closed with `cache_cap_exceeded` if immutable entries alone fill the cap, with SQLite-persisted daily quotas and `304 Not Modified` revalidation.
 - D004: **Opt-in offline bulk EDGAR sync:** Include `tq edgar sync-bulk` on explicit operator invocation (never automatically at startup) to enable `$0` unlimited US fundamental screening locally while keeping ordinary workspaces small.
 - D005: **Opt-in loopback SearXNG adapter:** Include an explicit `127.0.0.1` SearXNG JSON search adapter alongside existing DuckDuckGo/Wikipedia fallbacks for operators running local search infrastructure.
 - D006: **Explicit licensing transparency and disabled-by-default BYO boundary:** Never read ambient `*_API_KEY` env vars; attach `license_class`, `redistribution_allowed`, and `attribution_text` directly to `EvidenceEnvelope` records and render them verbatim in the UI.
@@ -145,18 +145,18 @@ Fail-closed opt-in trait boundary for proprietary personal/commercial feeds plus
 
 ## Tasks
 
-### T1201: Implement per-host rate limiter, circuit breaker, and fail-closed SEC User-Agent guard
+### T1201: Implement domain-family rate limiter, circuit breaker, and fail-closed SEC User-Agent guard
 
 **Feature:** F001
 **Priority:** critical
 **Type:** feature
 **Likely files:** crates/terminalq-live/src/rate_limit.rs, crates/terminalq-live/src/http_client.rs, crates/terminalq-live/src/lib.rs
 
-Implement `EgressRateLimiter` (token bucket per host with `sec.gov` default `4 req/s` and hard cap `8 req/s`, RSS `>= 15m` floor), `Retry-After` parsing (seconds and HTTP-date), jittered backoff, per-host circuit breakers, and mandatory `TERMINALQ_SEC_USER_AGENT` validation helper.
+Implement `EgressRateLimiter` (domain-family token bucket sharing one bucket across all `*.sec.gov` subdomains — `data.sec.gov`, `www.sec.gov`, `efts.sec.gov` — with default `4 req/s` and hard cap `8 req/s`; per-host buckets for other domains), `Retry-After` parsing (seconds and HTTP-date), jittered backoff, per-host circuit breakers, and mandatory `TERMINALQ_SEC_USER_AGENT` validation helper.
 
 **Acceptance criteria:**
 
-- When bursts target `data.sec.gov` or `www.sec.gov`, then outbound pacing stays within configured token-bucket limits and never exceeds `8 req/s` even if configured higher.
+- When concurrent bursts target both `data.sec.gov` and `www.sec.gov`, then combined outbound SEC-family pacing stays within the single shared bucket (`4 req/s` default, never exceeding `8 req/s` even if configured higher).
 - When `TERMINALQ_SEC_USER_AGENT` is missing, malformed, or contains `example.test`, then SEC validation fails closed with a typed configuration error before opening a socket.
 - When an upstream returns HTTP `429` or `503` with `Retry-After`, then retries honor the delay and open the host circuit breaker after repeated faults.
 
@@ -171,13 +171,13 @@ Implement `EgressRateLimiter` (token bucket per host with `sec.gov` default `4 r
 **Type:** feature
 **Likely files:** crates/terminalq-live/src/archival_cache.rs, crates/terminalq-live/src/quota_store.rs, crates/terminalq-live/src/lib.rs
 
-Add a SQLite-backed archival cache under `workspace/live/cache/` supporting `ETag`/`If-Modified-Since` conditional GET (`304 Not Modified`), write-once immutable tiers for historical filings/dates, TTL-bounded LRU eviction for volatile entries within a configurable disk cap (`10 GiB` default), and persistent UTC-day quota counters (BLS `20/day` keyless, `450/day` registered).
+Add a SQLite-backed archival cache under `workspace/live/cache/` supporting `ETag`/`If-Modified-Since` conditional GET (`304 Not Modified`), write-once immutable tiers (per-accession filings and past-date historical snapshots), TTL-bounded LRU eviction for volatile entries (including rolling per-CIK `companyfacts` aggregates, quotes, and RSS indices) within a configurable disk cap (`10 GiB` default), fail-closed `cache_cap_exceeded` when immutable entries alone fill the cap, and persistent UTC-day quota counters (BLS `20/day` keyless, `450/day` registered).
 
 **Acceptance criteria:**
 
-- When an immutable historical artifact is already cached, then subsequent requests return it locally with zero outbound HTTP traffic even after process restart.
-- When a volatile entry expires with a stored `ETag` and upstream responds `304`, then cached metadata refreshes without re-downloading the body.
-- When daily quota reaches the configured ceiling or cache size exceeds the configured cap, then quota-limited calls fail closed until UTC rollover and only volatile entries are evicted first.
+- When an immutable per-accession historical artifact is already cached, then subsequent requests return it locally with zero outbound HTTP traffic even after process restart.
+- When a volatile entry (including rolling per-CIK `companyfacts`) expires with a stored `ETag` and upstream responds `304`, then cached metadata refreshes without re-downloading the body.
+- When daily quota reaches the configured ceiling or immutable entries alone fill the `10 GiB` cap after volatile eviction, then new quota-limited calls or archival writes fail closed (`quota_exceeded` / `cache_cap_exceeded`) while existing cached reads continue succeeding.
 
 **Verification:**
 
@@ -228,7 +228,7 @@ Add explicit opt-in CLI verb `tq edgar sync-bulk` supporting `--archive <path>` 
 **Dependencies:** T1201
 **Likely files:** crates/terminalq-live/src/adapters/sec_filings.rs, crates/terminalq-live/src/adapters/mod.rs
 
-Implement bounded, XXE-safe pure-Rust XML/HTML extractors for Form 4 insider transactions, 13F-HR institutional holdings, 8-K Item 2.02 earnings releases (including Exhibit 99.1), and 10-K/10-Q Item 1A/7 narrative excerpts.
+Implement bounded, XXE-safe pure-Rust XML/HTML extractors for Form 4 insider transactions, 13F-HR institutional holdings, 8-K Item 2.02 earnings releases (including Exhibit 99.1), **Form 10-K** (Part I Item 1A Risk Factors, Part II Item 7 MD&A), and **Form 10-Q** (Part I Item 2 MD&A, Part II Item 1A Risk Factors).
 
 **Acceptance criteria:**
 
@@ -266,7 +266,7 @@ Wire `sec_financials`, `sec_insiders`, and `sec_filing_section` into the live bo
 **Dependencies:** T1201, T1202
 **Likely files:** crates/terminalq-live/src/adapters/treasury.rs, crates/terminalq-live/src/adapters/frankfurter_fx.rs, crates/terminalq-live/src/adapters/mod.rs
 
-Implement bounded XML parsing for US Treasury daily nominal par yield curves and TIPS real yield curves (`1M–30Y`) plus JSON parsing for Frankfurter ECB reference FX rates (latest and historical ranges), storing past business days immutably in the archival cache.
+Implement bounded XML parsing for US Treasury daily nominal par yield curves (`1M–30Y`) and TIPS real yield curves (`5Y–30Y`: `5Y, 7Y, 10Y, 20Y, 30Y`) plus JSON parsing for Frankfurter ECB reference FX rates (latest and historical ranges), storing past business days immutably in the archival cache.
 
 **Acceptance criteria:**
 

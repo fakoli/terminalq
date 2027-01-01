@@ -44,11 +44,11 @@ Public feeds alone never contain every document a research team uses: broker PDF
 
 ## Requirements
 
-- R001: Persist uploaded files locally under `workspace/{mode}/data/documents/` addressed by SHA-256 digest (separate per `synthetic`/`live` mode), enforcing magic-byte MIME verification (`application/pdf`, `text/csv`, `text/markdown`, `text/plain`), strict caps (`25 MiB`/file default and `2 GiB` configurable workspace vault cap), symlink-safe atomic writes, and path-traversal rejection. Never execute uploaded content or shell out to external parsers.
+- R001: Persist uploaded files locally under `workspace/{mode}/data/documents/` addressed by SHA-256 digest (separate per `synthetic`/`live` mode), enforcing magic-byte verification (`%PDF-`) for `application/pdf`, and strict UTF-8 decoding, NUL-byte and known-executable magic-byte rejection, plus RFC 4180 structural validation for `text/csv`, `text/markdown`, and `text/plain`. Enforce strict caps (`25 MiB`/file default and `2 GiB` configurable workspace vault cap), symlink-safe atomic writes, and path-traversal rejection. Never execute uploaded content or shell out to external parsers.
 - R002: Extract text natively in safe Rust preserving exact provenance: 1-based page numbers for text PDFs (explicitly returning `image_only_no_text` for scanned PDFs with zero extractable text, with zero OCR), header-aware 1-based row numbers for RFC 4180 CSVs, and heading/section offsets for Markdown/plain text. Chunk passages deterministically within bounded character budgets.
 - R003: Index document chunks in a local SQLite FTS5 virtual table with BM25 ranking storing `(document_id, room_id, scope, owner_principal_id, chunk_seq, page_or_row, char_start, char_end, text)`. Require explicit scope (`owner_private` | `room_shared`) on every upload; enforce zero cross-principal or cross-room leakage at the SQL query boundary.
-- R004: Integrate document blobs and FTS5 index rows into `terminalq-04-memory-services` retention and the 7-surface privacy purge grid: deleting a document, revoking access, or purging a room atomically removes FTS5 rows, metadata, and unreferenced SHA-256 blobs (safely reference-counted when deduplicated across distinct scopes).
-- R005: Wire live bot tool `document_retrieve` in `crates/terminalq-api/src/bot_tools_live.rs` to search only documents authorized for the invoking room, principal, and join-forward history boundary—returning bounded verbatim passages as `EvidenceEnvelope` items (`doc_<id>#p<N>` or `doc_<id>#r<N>`) with `license_class: "user_supplied"`.
+- R004: Separate ACL revocation from atomic content deletion: revoking a member's room access or a bot's tool grant must immediately block that principal from querying or reading documents **without** deleting `room_shared` FTS5 rows, metadata, or blobs needed by the owner and remaining authorized members. Deleting a document or purging a room integrates into `terminalq-04-memory-services` retention and the 7-surface privacy purge grid to atomically remove FTS5 rows, metadata, and unreferenced SHA-256 blobs (safely reference-counted across distinct scopes).
+- R005: Wire live bot tool `document_retrieve` in `crates/terminalq-api/src/bot_tools_live.rs` to search only documents authorized for the invoking room, principal, and join-forward history boundary—and inside **shared rooms** (any room with non-owner members or shared visibility), restrict queries strictly to `scope = 'room_shared'` even when the owner invokes the bot, unless an explicit `04-memory-services` disclosure approval gate is triggered—returning bounded verbatim passages as `EvidenceEnvelope` items (`doc_<id>#p<N>` or `doc_<id>#r<N>`) with `license_class: "user_supplied"`.
 - R006: Extend `contracts/openapi.yaml` strictly additively with document upload, list, chunk/excerpt read, and delete endpoints under `/api/v1/rooms/{room_id}/documents` (with `Cache-Control: no-store`, RFC 9457 error shapes, `member_access.rs` scoping, and golden examples) plus durable SSE event `document.attached` in `contracts/events.yaml`. Regenerate `apps/web/src/api/schema.d.ts`.
 - R007: Add a composer attachment control (icon-only paperclip button with hover tooltip per `DESIGN.md` + drag-and-drop dropzone) in `RoomComposer.tsx` requiring explicit scope selection (`Owner private` vs. `Shared in room`) with zero silent default to shared, displaying byte/type hints, upload progress, and verbatim server errors.
 - R008: Convert inline citation chips (`[ev_...]`, `doc_... p.14`, filing/source tags) into keyboard-accessible buttons across `MessageBody.tsx` and brief cards that expand the Inspector if collapsed, switch to **Sources**, scroll and focus directly to the exact excerpt, and display source metadata, license badge, and any associated Conflict Ledger row.
@@ -135,7 +135,7 @@ Drag-and-drop and button upload UX with explicit scope selection plus interactiv
 **Type:** feature
 **Likely files:** crates/terminalq-store/src/documents.rs, crates/terminalq-store/src/lib.rs, crates/terminalq-store/migrations/
 
-Create SQLite tables for `documents` and `document_blobs` (SHA-256 ref-counted), magic-byte validation, `25 MiB` per-file cap, `2 GiB` default vault quota enforcement, symlink-safe writes under `workspace/{mode}/data/documents/`, and atomic blob GC on refcount zero.
+Create SQLite tables for `documents` and `document_blobs` (SHA-256 ref-counted), PDF `%PDF-` magic-byte verification, UTF-8 / NUL-byte / executable-signature rejection for CSV/Markdown/plain text, `25 MiB` per-file cap, `2 GiB` default vault quota enforcement, symlink-safe writes under `workspace/{mode}/data/documents/`, and atomic blob GC on refcount zero.
 
 **Acceptance criteria:**
 
@@ -212,11 +212,11 @@ Declare strictly additive upload/list/excerpt/delete routes under `/api/v1/rooms
 **Dependencies:** T1401, T1402, T1403, T1404
 **Likely files:** crates/terminalq-api/src/documents_api.rs, crates/terminalq-api/src/bot_tools_live.rs, crates/terminalq-api/src/member_access.rs, crates/terminalq-api/src/lib.rs
 
-Wire upload/list/excerpt/delete handlers with `spawn_blocking` extraction, explicit scope enforcement in `member_access.rs`, and live bot tool `document_retrieve` emitting `doc_<id>#p<N>` `EvidenceEnvelope` items with `license_class: "user_supplied"`.
+Wire upload/list/excerpt/delete handlers with `spawn_blocking` extraction, explicit scope enforcement in `member_access.rs`, and live bot tool `document_retrieve` emitting `doc_<id>#p<N>` `EvidenceEnvelope` items with `license_class: "user_supplied"` (restricting shared-room bot queries strictly to `scope = 'room_shared'` even when invoked by the owner).
 
 **Acceptance criteria:**
 
-- When a non-owner member attempts to read or delete an `owner_private` document, then handlers deny access closed.
+- When a non-owner member attempts to read or delete an `owner_private` document, or when the owner invokes a bot inside a shared room without disclosure approval, then handlers and `document_retrieve` deny `owner_private` access closed.
 - When an authorized bot invokes `document_retrieve`, then quotes cite exact document IDs, page/row numbers, and `license_class: "user_supplied"`.
 
 **Verification:**
