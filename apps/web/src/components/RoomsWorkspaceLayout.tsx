@@ -1179,7 +1179,7 @@ export function RoomsWorkspaceLayoutView({
                   type="button"
                   className="tq-bots-cta-btn"
                   data-testid="header-add-bot-button"
-                  aria-label="Bots — add or manage"
+                  aria-label="Bots: add or manage"
                   title="Add or create a bot"
                   onClick={onOpenAddBot}
                 >
@@ -1263,15 +1263,15 @@ export function RoomsWorkspaceLayoutView({
       </header>
 
       {effectiveViewport === "mobile" && mobileMenuOpen ? (
-        <div
-          className="tq-mobile-nav-backdrop"
-          data-testid="mobile-nav-backdrop"
-          onClick={(event) => {
-            if (event.target === event.currentTarget) {
-              onCloseMobileMenu();
-            }
-          }}
-        >
+        <div className="tq-mobile-nav-backdrop">
+          <button
+            type="button"
+            className="tq-backdrop-dismiss"
+            aria-label="Close mobile navigation menu"
+            data-testid="mobile-nav-backdrop"
+            tabIndex={-1}
+            onClick={onCloseMobileMenu}
+          />
           <nav
             id={`${baseId}-mobile-nav-menu`}
             className="tq-mobile-nav-menu"
@@ -1581,13 +1581,15 @@ export function RoomsWorkspaceLayoutView({
               ? "tq-drawer-backdrop--left"
               : "tq-drawer-backdrop--right"
           }`}
-          data-testid={`mobile-drawer-backdrop-${openMobileDrawer}`}
-          onClick={(event) => {
-            if (event.target === event.currentTarget) {
-              onCloseDrawer();
-            }
-          }}
         >
+          <button
+            type="button"
+            className="tq-backdrop-dismiss"
+            aria-label={openMobileDrawer === "rooms" ? "Close rooms drawer" : "Close inspector drawer"}
+            data-testid={`mobile-drawer-backdrop-${openMobileDrawer}`}
+            tabIndex={-1}
+            onClick={onCloseDrawer}
+          />
           <div
             ref={onDrawerContainerElement}
             id={`${baseId}-drawer-${openMobileDrawer}`}

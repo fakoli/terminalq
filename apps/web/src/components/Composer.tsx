@@ -49,7 +49,7 @@ export function ComposerView({
       </form>
       <div className="nw-ask-hint">
         <span id="night-wire-ask-hint">
-          {canSend ? "Enter to send · / to focus · Esc to clear filter" : "Draft only · Sending is unavailable in this view."}
+          {canSend ? "Enter to send, / to focus, Esc to clear filter" : "Draft only. Sending is unavailable in this view."}
         </span>
         <span className="nw-sr-only">{statusLabel}</span>
       </div>

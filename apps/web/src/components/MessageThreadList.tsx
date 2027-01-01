@@ -721,9 +721,9 @@ export function MessageThreadListView({
                 <dl style={RECEIPT_DL_STYLE}>
                   <dt style={{ color: "var(--nw-dim)" }}>Isolation</dt>
                   <dd style={{ margin: 0, color: "var(--nw-copy)", overflowWrap: "anywhere" }}>
-                    {receipt.isolation.backend} · {receipt.isolation.network_egress} · read-only root
+                    {receipt.isolation.backend}, {receipt.isolation.network_egress}, read-only root
                     {receipt.isolation.limit_exceeded
-                      ? ` · limit exceeded: ${receipt.isolation.limit_exceeded}`
+                      ? `, limit exceeded: ${receipt.isolation.limit_exceeded}`
                       : ""}
                   </dd>
                   <dt style={{ color: "var(--nw-dim)" }}>Safe Args</dt>
@@ -1097,7 +1097,7 @@ export function MessageThreadListView({
                   <span
                     className="tq-humans-only-badge"
                     data-testid="humans-only-badge"
-                    title="Visible only to humans in this room — hidden from bots"
+                    title="Visible only to humans in this room (hidden from bots)"
                   >
                     Humans only
                   </span>

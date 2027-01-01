@@ -296,16 +296,6 @@ export function WrenchIcon({ size = 13, className, style }: IconProps) {
   );
 }
 
-/** Sparkles icon for skills. */
-export function SparklesIcon({ size = 13, className, style }: IconProps) {
-  return (
-    <svg {...baseProps(size, className, style)}>
-      <path d="M8 2.25L9.2 6.1L13 7.25L9.2 8.4L8 12.25L6.8 8.4L3 7.25L6.8 6.1L8 2.25Z" />
-      <path d="M12.5 10.75L13 12.25L14.5 12.75L13 13.25L12.5 14.75L12 13.25L10.5 12.75L12 12.25L12.5 10.75Z" />
-    </svg>
-  );
-}
-
 /** Plug / connector icon for plugins and MCP servers. */
 export function PlugIcon({ size = 13, className, style }: IconProps) {
   return (

@@ -5,7 +5,6 @@ import emoji23f1 from "../assets/emoji/23f1.svg";
 import emoji2696 from "../assets/emoji/2696.svg";
 import emoji26a0 from "../assets/emoji/26a0.svg";
 import emoji2705 from "../assets/emoji/2705.svg";
-import emoji2728 from "../assets/emoji/2728.svg";
 import emoji274c from "../assets/emoji/274c.svg";
 import emoji2753 from "../assets/emoji/2753.svg";
 import emoji1f310 from "../assets/emoji/1f310.svg";
@@ -81,7 +80,6 @@ const BUNDLED_EMOJIS: readonly BundledEmojiEntry[] = [
   { id: "scale", label: "Balance", unicode: "⚖️", shortcodes: [":scale:"], src: emoji2696, group: "markets" },
   { id: "compass", label: "Direction", unicode: "🧭", shortcodes: [":compass:"], src: emoji1f9ed, group: "markets" },
   { id: "fire", label: "Momentum", unicode: "🔥", shortcodes: [":fire:"], src: emoji1f525, group: "markets" },
-  { id: "sparkles", label: "Highlight", unicode: "✨", shortcodes: [":sparkles:"], src: emoji2728, group: "markets" },
   { id: "rocket", label: "Breakout", unicode: "🚀", shortcodes: [":rocket:"], src: emoji1f680, group: "markets" },
 
   // Collaboration & reactions

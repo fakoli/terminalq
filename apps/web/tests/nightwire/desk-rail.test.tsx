@@ -370,7 +370,8 @@ describe("Night Wire DeskRail component & flat CSS contract (AC 2 & AC 3 / R013)
     expect(cssSource).not.toMatch(/box-shadow|text-shadow|drop-shadow/i);
     expect(cssSource).not.toMatch(/(?:linear|radial|conic)-gradient\s*\(/i);
     expect(cssSource).not.toMatch(/backdrop-filter/i);
-    expect(cssSource).toContain("animation: nightwire-pulse");
+    expect(cssSource).not.toContain("animation: nightwire-pulse");
+    expect(cssSource).toContain("@media (prefers-reduced-motion: reduce)");
     // Responsive <= 880px and <= 350px overrides stay consolidated in layout.css
     expect(cssSource).not.toContain("@media (max-width: 880px)");
     expect(cssSource).not.toContain("@media (max-width: 350px)");

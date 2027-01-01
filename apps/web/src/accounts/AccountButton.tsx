@@ -15,7 +15,7 @@ function AccountBadge({ account, roomId }: { account: AccountContextValue | null
       aria-label={`${initials} · Account for ${name}${count ? `, ${count} pending invitation${count === 1 ? "" : "s"}` : ""}`}
       onClick={() => account.open(roomId ?? undefined)}>
       <span aria-hidden="true">{initials}</span>
-      {count > 0 && <span className="account-dot" />}
+      {count > 0 && <span className="account-dot" aria-hidden="true">{count > 9 ? "9+" : count}</span>}
     </button>
   );
 }

@@ -246,10 +246,10 @@
   display: inline-block;
   vertical-align: middle;
   background: var(--nw-accent);
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  margin-right: 7px;
+  width: 3px;
+  height: 10px;
+  border-radius: 1px;
+  margin-right: 6px;
 }
 [data-mode="live"] .nightwire-badge { color: var(--nw-positive-green); font-weight: 700; }
 [data-mode="live"] .nightwire-badge::before { background: currentColor; }

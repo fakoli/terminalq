@@ -661,7 +661,7 @@ export function RoomSearchPinsPanelView({
                     </span>
                   </div>
                   <span className="tq-meta-line">
-                    {pin.target_kind} · seq #{pin.target_seq} · {formatUtcTimestamp(pin.created_at)}
+                    {pin.target_kind}, seq #{pin.target_seq}, {formatUtcTimestamp(pin.created_at)}
                   </span>
                   <div className="tq-chip-row">
                     {canJump ? (
@@ -732,7 +732,7 @@ export function RoomSearchPinsPanelView({
                     </span>
                   </div>
                   <span className="tq-meta-line">
-                    {pin.target_kind} · seq #{pin.target_seq} · {formatUtcTimestamp(pin.created_at)}
+                    {pin.target_kind}, seq #{pin.target_seq}, {formatUtcTimestamp(pin.created_at)}
                   </span>
                   <div className="tq-chip-row">
                     {canJump ? (

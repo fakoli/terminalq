@@ -148,6 +148,9 @@
 .nightwire-field-select:disabled { color: var(--nw-dim); cursor: default; }
 .nightwire-mandate-status-wrap { line-height: 1.36; margin-top: 10px; }
 .nightwire-mandate-status.is-flash { animation: nightwire-flash 600ms ease-out; }
+@media (prefers-reduced-motion: reduce) {
+  .nightwire-mandate-status.is-flash { animation: none; }
+}
 .nightwire-panel-note, .nightwire-synth-note {
   color: var(--nw-dim);
   text-wrap: pretty;
@@ -162,6 +165,7 @@
   padding: 2px 0 4px;
 }
 .nightwire-book-row {
+  position: relative;
   border-top: 1px solid var(--nw-hairline);
   cursor: pointer;
 }
@@ -181,6 +185,17 @@
   padding: 0;
 }
 .nightwire-book-row-btn svg { visibility: hidden; }
+.nightwire-book-cell-btn {
+  display: block;
+  width: 100%;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  cursor: pointer;
+}
 .nightwire-book-row:first-child .nightwire-book-row-btn,
 .nightwire-book-row:hover button, .nightwire-book-row-btn:focus-visible { color: var(--nw-accent); }
 .nightwire-book-row:first-child svg,

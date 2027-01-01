@@ -1654,7 +1654,7 @@ export function MemoryPanelView({
                 <div style={{ minWidth: 0 }}>
                   <h3 style={SUBHEAD_STYLE}>{selectedMemory.subject}</h3>
                   <p style={SUBTITLE_STYLE}>
-                    {selectedMemory.memory_id} · Version v{selectedMemory.version} · Revision{" "}
+                    {selectedMemory.memory_id}, Version v{selectedMemory.version}, Revision{" "}
                     {selectedMemory.revision}
                   </p>
                 </div>
@@ -1803,7 +1803,7 @@ export function MemoryPanelView({
                               textTransform: "none",
                             }}
                           >
-                            v{versionItem.version} · {versionItem.memory_id} ·{" "}
+                            v{versionItem.version}, {versionItem.memory_id},{" "}
                             {LIFECYCLE_LABELS[versionItem.status]}
                             {isCurrentSelected ? " (inspecting)" : ""}
                           </button>
@@ -2075,8 +2075,8 @@ export function MemoryPanelView({
                 ) : null}
               </div>
               <p style={{ margin: 0, color: "var(--nw-copy)", fontSize: "var(--nw-size-compact)" }}>
-                Exported {lastExport.memory_count} memories · {lastExport.lineage.length} lineage
-                edges · {lastExport.excluded_forgotten_count} forgotten items excluded ·{" "}
+                Exported {lastExport.memory_count} memories, {lastExport.lineage.length} lineage
+                edges, {lastExport.excluded_forgotten_count} forgotten items excluded,{" "}
                 {lastExport.exported_at}
               </p>
               {lastExport.markdown_companion ? (

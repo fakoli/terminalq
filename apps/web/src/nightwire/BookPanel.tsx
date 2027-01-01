@@ -1,5 +1,4 @@
 import { ChevronIcon } from "../components/Icons";
-import type { MouseEvent } from "react";
 
 import type { components } from "../api/schema";
 import type { WireProblem } from "./mentions";
@@ -223,13 +222,6 @@ export function BookPanel({
     onSelectSymbol?.(buildBookPrefillPrompt(symbol), symbol);
   };
 
-  const handleRowClick = (event: MouseEvent<HTMLTableRowElement>, symbol: string) => {
-    if (event.target instanceof Element && event.target.closest("button")) {
-      return;
-    }
-    handleRowActivate(symbol);
-  };
-
   if (!book) {
     return (
       <section
@@ -331,7 +323,6 @@ export function BookPanel({
                   key={position.position_id}
                   className="nightwire-book-row"
                   data-symbol={position.symbol}
-                  onClick={(event) => handleRowClick(event, position.symbol)}
                 >
                   <td className="nightwire-book-sym">
                     <button
@@ -345,10 +336,35 @@ export function BookPanel({
                     </button>
                   </td>
                   <td className="nightwire-book-num">
-                    {position.weight_display || EM_DASH}
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      className="nightwire-book-cell-btn"
+                      onClick={() => handleRowActivate(position.symbol)}
+                    >
+                      {position.weight_display || EM_DASH}
+                    </button>
                   </td>
-                  <td className="nightwire-book-num">{lastText}</td>
-                  <td className={chgClassName}>{chgText}</td>
+                  <td className="nightwire-book-num">
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      className="nightwire-book-cell-btn"
+                      onClick={() => handleRowActivate(position.symbol)}
+                    >
+                      {lastText}
+                    </button>
+                  </td>
+                  <td className={chgClassName}>
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      className="nightwire-book-cell-btn"
+                      onClick={() => handleRowActivate(position.symbol)}
+                    >
+                      {chgText}
+                    </button>
+                  </td>
                 </tr>
               );
             })}

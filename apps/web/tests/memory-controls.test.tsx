@@ -855,8 +855,8 @@ describe("useMemoryControls hook + MemoryPanel end-to-end workflows", () => {
       }),
     );
     const lineage = screen.getByTestId("memory-lineage-section");
-    expect(lineage.textContent).toContain("v1 · mem_pref_0001");
-    expect(lineage.textContent).toContain("v2 · mem_pref_0002");
+    expect(lineage.textContent).toContain("v1, mem_pref_0001");
+    expect(lineage.textContent).toContain("v2, mem_pref_0002");
 
     // 6. Exclude from recall (wait for inspectMemory to settle)
     const detail = screen.getByTestId("memory-detail-card");

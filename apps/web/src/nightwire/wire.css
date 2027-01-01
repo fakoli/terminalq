@@ -556,6 +556,12 @@
 .nightwire-dispatch-empty { color: var(--nw-dim); padding: 12px 0; }
 .nightwire-lede.is-rebriefing { animation: nightwire-rebrief 300ms ease-out; }
 .nightwire-dispatch-stack[data-stagger-mode="convene"] .nightwire-dispatch { animation: nightwire-file-in 240ms ease-out var(--d) backwards; }
+@media (prefers-reduced-motion: reduce) {
+  .nightwire-lede.is-rebriefing,
+  .nightwire-dispatch-stack[data-stagger-mode="convene"] .nightwire-dispatch {
+    animation: none;
+  }
+}
 
 
 /* One composer with the same suggestions at every width. */
@@ -589,7 +595,7 @@
   padding: 0;
   min-height: var(--nw-touch-min);
 }
-.nightwire-app .nightwire-ask-input:focus { outline: 0; }
+.nightwire-app .nightwire-ask-input:focus { outline: 2px solid transparent; outline-offset: 2px; }
 .nightwire-ask-input::placeholder { color: var(--nw-placeholder); }
 .nightwire-ask-kbd { color: var(--nw-dim); font-size: var(--nw-size-label); }
 .nightwire-ask-send {

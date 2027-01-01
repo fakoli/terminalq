@@ -380,13 +380,15 @@ function AppPrivacyDrawerInner({
     <aside
       aria-label="Privacy and memory controls"
       className="tq-privacy-backdrop"
-      data-testid="privacy-drawer-backdrop"
-      onClick={(event) => {
-        if (event.target === event.currentTarget) {
-          onCloseDrawer();
-        }
-      }}
     >
+      <button
+        type="button"
+        className="tq-backdrop-dismiss"
+        aria-label="Close privacy and memory controls"
+        data-testid="privacy-drawer-backdrop"
+        tabIndex={-1}
+        onClick={onCloseDrawer}
+      />
       <div
         ref={onDrawerContainerRef}
         id={drawerPanelId}
@@ -721,7 +723,7 @@ function AppPrivacyDrawerInner({
                         color: "var(--nw-ink)",
                       }}
                     >
-                      Export {lastExport.export_id} · {lastExport.memory_count} items · Vault values
+                      Export {lastExport.export_id} ({lastExport.memory_count} items), Vault values
                       excluded: {lastExport.vault_values_excluded ? "Yes" : "No"}
                     </div>
                   ) : null}

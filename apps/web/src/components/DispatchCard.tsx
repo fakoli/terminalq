@@ -214,9 +214,10 @@ export function DispatchCardView({
           </div>
           <p className="nw-provenance-excerpt">{expandedEvidence.excerpt}</p>
           <span className="nw-evidence-meta">
-            {expandedEvidence.source_name} · {expandedEvidence.locator} · observed{" "}
-            {formatUtcClock(expandedEvidence.observation_time, true)} · retrieved{" "}
-            {formatUtcClock(expandedEvidence.retrieved_at, true)}
+            <span>{expandedEvidence.source_name}</span>{" "}
+            <span>{expandedEvidence.locator}</span>{" "}
+            <span>observed {formatUtcClock(expandedEvidence.observation_time, true)}</span>{" "}
+            <span>retrieved {formatUtcClock(expandedEvidence.retrieved_at, true)}</span>
           </span>
         </div>
       ) : expandedMissingId ? (

@@ -533,7 +533,7 @@ export function RoomsRailView({
                 className="tq-bots-cta-btn"
                 onClick={onOpenAddBot}
                 data-testid="open-add-bot-button"
-                aria-label="Bots — add or manage"
+                aria-label="Bots: add or manage"
                 title="Add or create a bot"
               >
                 <BotIcon size={14} />
