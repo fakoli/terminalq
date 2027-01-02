@@ -56,8 +56,6 @@ const DEFAULT_RISK_FREE_RATE_ANNUAL: f64 = 0.0425;
 const DEFAULT_RISK_FREE_RATE_PCT: f64 = 4.25;
 const SYNTHETIC_AS_OF_RFC3339: &str = "2026-12-31T22:00:00Z";
 const SYNTHETIC_AS_OF_DATE: &str = "2026-12-31";
-const SYNTHETIC_1M_AGO_DATE: &str = "2026-11-30";
-const SYNTHETIC_1Y_AGO_DATE: &str = "2025-12-31";
 const MAX_SYMBOLS_PARAM_LEN: usize = 90;
 const PRICE_RETURN_DISCLAIMER_TEXT: &str = "Price-return comparison excludes dividends and splits not reflected in adjusted closes. Aligned strictly on intersecting sessions.";
 const DEFAULT_YAHOO_CHART_BASE: &str = "https://query1.finance.yahoo.com/v8/finance/chart";
@@ -782,25 +780,30 @@ fn build_synthetic_yield_curve(
             .expect("valid synthetic base date")
     });
     let today_date = base_date.format("%Y-%m-%d").to_string();
-    let one_m_date = if requested_as_of.is_some() {
-        (base_date - Duration::days(30))
-            .format("%Y-%m-%d")
-            .to_string()
+    let one_m_date = (base_date - Duration::days(30))
+        .format("%Y-%m-%d")
+        .to_string();
+    let one_y_date = (base_date - Duration::days(365))
+        .format("%Y-%m-%d")
+        .to_string();
+    let as_of_rfc3339 = format!("{today_date}T22:00:00Z");
+    let (prior_year, prior_month) = if base_date.month() == 1 {
+        (base_date.year() - 1, 12)
     } else {
-        SYNTHETIC_1M_AGO_DATE.to_owned()
+        (base_date.year(), base_date.month() - 1)
     };
-    let one_y_date = if requested_as_of.is_some() {
-        (base_date - Duration::days(365))
-            .format("%Y-%m-%d")
-            .to_string()
-    } else {
-        SYNTHETIC_1Y_AGO_DATE.to_owned()
-    };
-    let as_of_rfc3339 = if requested_as_of.is_some() {
-        format!("{today_date}T22:00:00Z")
-    } else {
-        SYNTHETIC_AS_OF_RFC3339.to_owned()
-    };
+    let prior_month_label = NaiveDate::from_ymd_opt(prior_year, prior_month, 1)
+        .expect("valid prior month date")
+        .format("%b %Y")
+        .to_string();
+    let cpi_released_at = format!(
+        "{}T13:30:00Z",
+        (base_date - Duration::days(21)).format("%Y-%m-%d")
+    );
+    let unrate_released_at = format!(
+        "{}T13:30:00Z",
+        (base_date - Duration::days(27)).format("%Y-%m-%d")
+    );
 
     let nominal_today = vec![
         YieldPoint::new("2Y", 24, 4.24).unwrap(),
@@ -831,7 +834,7 @@ fn build_synthetic_yield_curve(
 
     Ok(YieldCurveResponse {
         mode: "synthetic".to_owned(),
-        as_of: as_of_rfc3339,
+        as_of: as_of_rfc3339.clone(),
         nominal_today: build_yield_snapshot("Today", Some(today_date.clone()), &nominal_today),
         nominal_1m_ago: build_yield_snapshot("1M Ago", Some(one_m_date), &nominal_1m),
         nominal_1y_ago: build_yield_snapshot("1Y Ago", Some(one_y_date), &nominal_1y),
@@ -843,8 +846,8 @@ fn build_synthetic_yield_curve(
                 label: "CPI All Items (YoY)".to_owned(),
                 value_display: "2.7%".to_owned(),
                 delta_display: Some("+0.1 pp".to_owned()),
-                period_label: "Nov 2026".to_owned(),
-                released_at: "2026-12-10T13:30:00Z".to_owned(),
+                period_label: prior_month_label.clone(),
+                released_at: cpi_released_at,
                 source_name: "FRED / BLS (Synthetic fixture)".to_owned(),
                 status: QuantMetricStatus::Ok,
             },
@@ -853,8 +856,8 @@ fn build_synthetic_yield_curve(
                 label: "Unemployment Rate".to_owned(),
                 value_display: "4.1%".to_owned(),
                 delta_display: Some("0.0 pp".to_owned()),
-                period_label: "Nov 2026".to_owned(),
-                released_at: "2026-12-04T13:30:00Z".to_owned(),
+                period_label: prior_month_label,
+                released_at: unrate_released_at,
                 source_name: "FRED / BLS (Synthetic fixture)".to_owned(),
                 status: QuantMetricStatus::Ok,
             },
@@ -867,7 +870,7 @@ fn build_synthetic_yield_curve(
             attribution_text: "Public-domain U.S. Treasury and FRED benchmark fixture series."
                 .to_owned(),
             source_url: Some("https://fred.stlouisfed.org/".to_owned()),
-            observed_at: SYNTHETIC_AS_OF_RFC3339.to_owned(),
+            observed_at: as_of_rfc3339,
         }],
     })
 }
@@ -1500,7 +1503,7 @@ mod tests {
     #[tokio::test]
     async fn synthetic_yield_curve_as_of_keeps_all_snapshot_dates_consistent() {
         let (auth, cookie) = test_auth(Mode::Synthetic);
-        let app = router(MarketCompareRoutesState::new(auth, Mode::Synthetic));
+        let app = router(MarketCompareRoutesState::new(auth.clone(), Mode::Synthetic));
         let (status, cc, body) =
             send_get(app, "/api/v1/macro/yield-curve?as_of=2025-06-15", &cookie).await;
         assert_eq!(status, StatusCode::OK);
@@ -1511,6 +1514,34 @@ mod tests {
         assert_eq!(yc.nominal_1m_ago.as_of_date.as_deref(), Some("2025-05-16"));
         assert_eq!(yc.nominal_1y_ago.as_of_date.as_deref(), Some("2024-06-15"));
         assert_eq!(yc.tips_real.as_of_date.as_deref(), Some("2025-06-15"));
+        assert_eq!(yc.recent_macro_prints[0].period_label, "May 2025");
+        assert_eq!(
+            yc.recent_macro_prints[0].released_at,
+            "2025-05-25T13:30:00Z"
+        );
+        assert_eq!(yc.recent_macro_prints[1].period_label, "May 2025");
+        assert_eq!(
+            yc.recent_macro_prints[1].released_at,
+            "2025-05-19T13:30:00Z"
+        );
+        assert_eq!(
+            yc.source_attributions[0].observed_at,
+            "2025-06-15T22:00:00Z"
+        );
+
+        let app_default = router(MarketCompareRoutesState::new(auth.clone(), Mode::Synthetic));
+        let (s_def, _, body_def) =
+            send_get(app_default, "/api/v1/macro/yield-curve", &cookie).await;
+        let app_explicit = router(MarketCompareRoutesState::new(auth, Mode::Synthetic));
+        let (s_exp, _, body_exp) = send_get(
+            app_explicit,
+            "/api/v1/macro/yield-curve?as_of=2026-12-31",
+            &cookie,
+        )
+        .await;
+        assert_eq!(s_def, StatusCode::OK);
+        assert_eq!(s_exp, StatusCode::OK);
+        assert_eq!(body_def, body_exp);
     }
 
     #[tokio::test]
