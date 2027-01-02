@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use terminalq_live::adapters::sec_xbrl::{
     DEFAULT_MAX_COMPANYFACTS_BYTES, normalize_companyfacts_json_bounded,
@@ -53,6 +54,8 @@ const MAX_EOCD_SCAN_BYTES: u64 = 65_535 + 22;
 const EOCD_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
 const CD_SIGNATURE: u32 = 0x0201_4b50;
 const LFH_SIGNATURE: u32 = 0x0403_4b50;
+const MAX_CENTRAL_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
+const DEFLATE_FRAMING_HEADROOM_BYTES: u64 = 65_536;
 
 /// Machine-readable report emitted by `tq edgar sync-bulk`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,9 +72,15 @@ pub struct BulkSyncReport {
 }
 
 #[derive(Debug)]
+enum SyncSource {
+    Archive(PathBuf),
+    Download,
+}
+
+#[derive(Debug)]
 struct ParsedArgs {
-    archive: Option<PathBuf>,
-    download: bool,
+    source: SyncSource,
+    mode_explicit_live: bool,
     home: Option<PathBuf>,
     cache_cap_bytes: u64,
     json: bool,
@@ -80,20 +89,17 @@ struct ParsedArgs {
 /// Drop guard removing temporary download files inside the workspace cache dir.
 struct TempFileGuard {
     path: PathBuf,
-    armed: bool,
 }
 
 impl TempFileGuard {
     fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
+        Self { path }
     }
 }
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
-        }
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -126,6 +132,14 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     };
 
+    if let Err(msg) = resolve_live_mode_from_raw(
+        parsed.mode_explicit_live,
+        std::env::var("TERMINALQ_MODE").ok().as_deref(),
+    ) {
+        eprintln!("error: {msg}");
+        return 2;
+    }
+
     let home = match parsed.home {
         Some(h) => h,
         None => match std::env::var("TERMINALQ_HOME") {
@@ -152,36 +166,36 @@ pub fn run_cli(args: &[String]) -> i32 {
     };
 
     let res = rt.block_on(async {
-        if parsed.download {
-            // Fail closed BEFORE touching disk or network when SEC identity is missing/invalid.
-            let sec_ua = SecUserAgent::from_env().map_err(|err| {
-                format!("{SEC_USER_AGENT_ENV_VAR} required for --download: {err}")
-            })?;
-            let cache_dir = home.join("live").join("cache");
-            fs::create_dir_all(&cache_dir)
-                .map_err(|e| format!("cannot create {}: {e}", cache_dir.display()))?;
-            let tmp_path = cache_dir.join(format!(
-                "companyfacts-{}-{}.zip.part",
-                std::process::id(),
-                now_nanos()
-            ));
-            let _tmp_guard = TempFileGuard::new(tmp_path.clone());
-            download_bulk_archive(
-                SEC_BULK_COMPANYFACTS_URL,
-                &tmp_path,
-                &sec_ua,
-                parsed.cache_cap_bytes.min(DEFAULT_MAX_ARCHIVE_BYTES),
-            )
-            .await?;
-            sync_archive_to_sqlite(&tmp_path, &cache_dir, parsed.cache_cap_bytes, "download").await
-        } else {
-            let archive_path = parsed
-                .archive
-                .as_ref()
-                .ok_or_else(|| "either --archive <PATH> or --download is required".to_owned())?;
-            let cache_dir = home.join("live").join("cache");
-            sync_archive_to_sqlite(archive_path, &cache_dir, parsed.cache_cap_bytes, "archive")
-                .await
+        match &parsed.source {
+            SyncSource::Download => {
+                // Fail closed BEFORE touching disk or network when SEC identity is missing/invalid.
+                let sec_ua = SecUserAgent::from_env().map_err(|err| {
+                    format!("{SEC_USER_AGENT_ENV_VAR} required for --download: {err}")
+                })?;
+                let cache_dir = home.join("live").join("cache");
+                fs::create_dir_all(&cache_dir)
+                    .map_err(|e| format!("cannot create {}: {e}", cache_dir.display()))?;
+                let tmp_path = cache_dir.join(format!(
+                    "companyfacts-{}-{}.zip.part",
+                    std::process::id(),
+                    now_nanos()
+                ));
+                let _tmp_guard = TempFileGuard::new(tmp_path.clone());
+                download_bulk_archive(
+                    SEC_BULK_COMPANYFACTS_URL,
+                    &tmp_path,
+                    &sec_ua,
+                    parsed.cache_cap_bytes.min(DEFAULT_MAX_ARCHIVE_BYTES),
+                )
+                .await?;
+                sync_archive_to_sqlite(&tmp_path, &cache_dir, parsed.cache_cap_bytes, "download")
+                    .await
+            }
+            SyncSource::Archive(archive_path) => {
+                let cache_dir = home.join("live").join("cache");
+                sync_archive_to_sqlite(archive_path, &cache_dir, parsed.cache_cap_bytes, "archive")
+                    .await
+            }
         }
     });
 
@@ -214,9 +228,28 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 }
 
+fn resolve_live_mode_from_raw(
+    mode_explicit_live: bool,
+    env_mode: Option<&str>,
+) -> Result<(), String> {
+    if mode_explicit_live {
+        return Ok(());
+    }
+    match env_mode.map(str::trim) {
+        None | Some("") | Some("live") => Ok(()),
+        Some("synthetic") => Err(
+            "TERMINALQ_MODE=synthetic is forbidden for tq edgar sync-bulk; pass --mode live (zero writes or network requests performed)".to_owned(),
+        ),
+        Some(other) => Err(format!(
+            "invalid TERMINALQ_MODE value {other:?}; use live or pass --mode live"
+        )),
+    }
+}
+
 fn parse_sync_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut archive: Option<PathBuf> = None;
     let mut download = false;
+    let mut mode_explicit_live = false;
     let mut home: Option<PathBuf> = None;
     let mut cache_cap_bytes = DEFAULT_ARCHIVAL_CACHE_CAP_BYTES;
     let mut json = false;
@@ -275,22 +308,27 @@ fn parse_sync_args(args: &[String]) -> Result<ParsedArgs, String> {
                             .to_owned(),
                     );
                 }
+                mode_explicit_live = true;
                 idx += 2;
             }
             other => return Err(format!("unknown option {other:?}")),
         }
     }
 
-    if archive.is_some() && download {
-        return Err("specify either --archive <PATH> or --download, not both".to_owned());
-    }
-    if archive.is_none() && !download {
-        return Err("either --archive <PATH> or --download is required".to_owned());
-    }
+    let source = match (archive, download) {
+        (Some(_), true) => {
+            return Err("specify either --archive <PATH> or --download, not both".to_owned());
+        }
+        (Some(path), false) => SyncSource::Archive(path),
+        (None, true) => SyncSource::Download,
+        (None, false) => {
+            return Err("either --archive <PATH> or --download is required".to_owned());
+        }
+    };
 
     Ok(ParsedArgs {
-        archive,
-        download,
+        source,
+        mode_explicit_live,
         home,
         cache_cap_bytes,
         json,
@@ -459,7 +497,22 @@ pub async fn sync_archive_to_sqlite(
     let mut companies_indexed = 0u64;
     let mut companies_skipped = 0u64;
     let mut total_decompressed = 0u64;
-    let mut total_normalized_bytes = 0u64;
+    let existing_stored_bytes: i64 = sqlx::query(
+        "SELECT COALESCE(SUM(LENGTH(CAST(normalized_json AS BLOB))), 0) AS b FROM edgar_bulk_companies",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| format!("failed to measure existing bulk index bytes: {e}"))?
+    .try_get("b")
+    .map_err(|e| format!("failed to decode existing bulk index bytes: {e}"))?;
+    let mut total_normalized_bytes = u64::try_from(existing_stored_bytes).unwrap_or(0);
+    let existing_disk_bytes = sqlite_family_bytes(&db_path);
+    if existing_disk_bytes > cache_cap_bytes {
+        let _ = tx.rollback().await;
+        return Err(format!(
+            "existing bulk SQLite storage ({existing_disk_bytes} bytes) already exceeds cache cap ({cache_cap_bytes} bytes)"
+        ));
+    }
 
     for entry in &entries {
         if !entry.name.to_ascii_lowercase().ends_with(".json") {
@@ -626,6 +679,11 @@ fn read_zip_central_directory(file: &mut File, archive_len: u64) -> Result<Vec<Z
             "ZIP entry count ({total_entries}) exceeds limit ({MAX_BULK_ENTRIES})"
         ));
     }
+    if cd_size > MAX_CENTRAL_DIRECTORY_BYTES {
+        return Err(format!(
+            "ZIP central directory size ({cd_size}) exceeds limit ({MAX_CENTRAL_DIRECTORY_BYTES})"
+        ));
+    }
     if cd_offset
         .checked_add(cd_size)
         .is_none_or(|end| end > archive_len)
@@ -707,14 +765,8 @@ fn validate_zip_entry_name(name: &str) -> Result<(), String> {
         return Err(format!("unsafe ZIP entry name '{name}'"));
     }
     // Allow at most a clean single basename or safe relative subdir without traversal.
-    if name.contains('/') {
-        let parts: Vec<&str> = name.split('/').collect();
-        if parts
-            .iter()
-            .any(|p| p.is_empty() || *p == "." || *p == "..")
-        {
-            return Err(format!("unsafe ZIP entry path '{name}'"));
-        }
+    if name.contains('/') && name.split('/').any(|p| p.is_empty() || p == ".") {
+        return Err(format!("unsafe ZIP entry path '{name}'"));
     }
     Ok(())
 }
@@ -748,6 +800,29 @@ fn read_zip_entry_bytes(
         return Err("compressed entry data extends past end of archive".to_owned());
     }
 
+    let max_out_u64 = max_output_bytes as u64;
+    match entry.method {
+        0 => {
+            if entry.compressed_size != entry.uncompressed_size
+                || entry.compressed_size > max_out_u64
+            {
+                return Err("stored entry exceeds size cap or has mismatched sizes".to_owned());
+            }
+        }
+        8 => {
+            let max_deflated = max_out_u64
+                .saturating_add(DEFLATE_FRAMING_HEADROOM_BYTES)
+                .min(
+                    (MAX_ENTRY_DECOMPRESSED_BYTES as u64)
+                        .saturating_add(DEFLATE_FRAMING_HEADROOM_BYTES),
+                );
+            if entry.compressed_size > max_deflated {
+                return Err("deflated entry compressed size exceeds bound".to_owned());
+            }
+        }
+        other => return Err(format!("unsupported ZIP compression method {other}")),
+    }
+
     let comp_len = usize::try_from(entry.compressed_size)
         .map_err(|_| "compressed entry too large".to_owned())?;
     file.seek(SeekFrom::Start(data_offset))
@@ -756,16 +831,11 @@ fn read_zip_entry_bytes(
     file.read_exact(&mut compressed)
         .map_err(|_| "truncated compressed entry data".to_owned())?;
 
-    let decompressed = match entry.method {
-        0 => {
-            if compressed.len() > max_output_bytes {
-                return Err("stored entry exceeds size cap".to_owned());
-            }
-            compressed
-        }
-        8 => miniz_oxide::inflate::decompress_to_vec_with_limit(&compressed, max_output_bytes)
-            .map_err(|e| format!("deflate decompression failed or hit size cap: {e:?}"))?,
-        other => return Err(format!("unsupported ZIP compression method {other}")),
+    let decompressed = if entry.method == 0 {
+        compressed
+    } else {
+        miniz_oxide::inflate::decompress_to_vec_with_limit(&compressed, max_output_bytes)
+            .map_err(|e| format!("deflate decompression failed or hit size cap: {e:?}"))?
     };
 
     if decompressed.len() as u64 != entry.uncompressed_size {
@@ -783,6 +853,17 @@ fn read_zip_entry_bytes(
         ));
     }
     Ok(decompressed)
+}
+
+fn sqlite_family_bytes(db_path: &Path) -> u64 {
+    let base = db_path.as_os_str().to_string_lossy();
+    ["", "-wal", "-shm"]
+        .iter()
+        .map(|suffix| {
+            let p = PathBuf::from(format!("{base}{suffix}"));
+            fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0)
+        })
+        .fold(0u64, u64::saturating_add)
 }
 
 fn read_u16(buf: &[u8], off: usize) -> u16 {
@@ -1010,21 +1091,55 @@ mod tests {
         );
 
         let db_file = cache_dir.join("edgar_bulk.sqlite3");
-        if db_file.exists() {
-            let pool = SqlitePoolOptions::new()
-                .connect_with(SqliteConnectOptions::new().filename(&db_file))
-                .await
-                .expect("open db");
-            let count: i64 = sqlx::query("SELECT COUNT(*) AS c FROM edgar_bulk_companies")
-                .fetch_one(&pool)
-                .await
-                .expect("count")
-                .try_get("c")
-                .expect("c");
-            assert_eq!(count, 0);
-        }
+        assert!(
+            db_file.exists(),
+            "expected SQLite index to be initialized before entry 2 CRC failure"
+        );
+        let pool = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::new().filename(&db_file))
+            .await
+            .expect("open db");
+        let count: i64 = sqlx::query("SELECT COUNT(*) AS c FROM edgar_bulk_companies")
+            .fetch_one(&pool)
+            .await
+            .expect("count")
+            .try_get("c")
+            .expect("c");
+        assert_eq!(count, 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deflated_entry_exceeding_decompressed_cap_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("tq-edgar-deflate-cap-{}", now_nanos()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let cache_dir = dir.join("cache");
+        // Compress repetitive JSON so archive file size is smaller than cap while
+        // decompressed size exceeds cap.
+        let mut padded = SAMPLE_FACTS_A.to_vec();
+        padded.extend_from_slice(&[b' '; 4096]);
+        let zip_bytes = build_test_zip(&[("CIK0000320193.json", &padded, true)]);
+        assert!(
+            zip_bytes.len() < 1024,
+            "expected compressed archive < 1024 bytes"
+        );
+        let cap_path = dir.join("bomb.zip");
+        fs::write(&cap_path, &zip_bytes).expect("write bomb");
+        assert!(
+            sync_archive_to_sqlite(&cap_path, &cache_dir, 1024, "archive")
+                .await
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn synthetic_env_mode_is_rejected_without_explicit_live_override() {
+        assert!(resolve_live_mode_from_raw(false, Some("synthetic")).is_err());
+        assert!(resolve_live_mode_from_raw(true, Some("synthetic")).is_ok());
+        assert!(resolve_live_mode_from_raw(false, Some("live")).is_ok());
+        assert!(resolve_live_mode_from_raw(false, None).is_ok());
     }
 
     #[test]
@@ -1049,6 +1164,6 @@ mod tests {
         let ok =
             parse_sync_args(&["--archive".into(), "a.zip".into(), "--json".into()]).expect("valid");
         assert!(ok.json);
-        assert!(!ok.download);
+        assert!(matches!(ok.source, SyncSource::Archive(_)));
     }
 }

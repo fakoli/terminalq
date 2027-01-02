@@ -178,7 +178,7 @@ fn main() {
         }
         other => {
             eprintln!(
-                "unknown command {other:?}; usage: tq <setup|start|diagnose|portfolio|admin>"
+                "unknown command {other:?}; usage: tq <setup|start|diagnose|portfolio|edgar|admin>"
             );
             std::process::exit(2);
         }
