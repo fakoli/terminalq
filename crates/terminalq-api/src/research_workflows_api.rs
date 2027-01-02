@@ -10,13 +10,15 @@
 //! - Requires active `owner` or `member` room membership (`viewer`, `invited`,
 //!   `removed`, and non-members receive `403 Forbidden`; bots receive `403`).
 //! - Executes deterministic offline fixtures in `Mode::Synthetic` (zero
-//!   outbound network requests) and local/read-only PRD 12–14 tool plans in
-//!   `Mode::Live` (zero paid API keys).
-//! - Persists trigger contribution, specialist contributions (`Mara`, `Quill`,
-//!   `Ledger`, `Vigil` -> `Atlas` synthesis), `room_turns`, `resources`,
-//!   `resource_states`, `idempotency_records`, and `durable_events`
-//!   (`message.created`, `turn.updated`) atomically inside a single
-//!   `BEGIN IMMEDIATE` SQLite transaction with zero schema changes.
+//!   outbound network requests, zero `SystemTime::now()` reads) and fails closed
+//!   with HTTP `503 Unavailable` in `Mode::Live` rather than substituting
+//!   synthetic fixtures as live primary-source evidence.
+//! - Persists trigger contribution, `room_turns`, `room_bot_runs`, specialist
+//!   contributions (`Mara`, `Quill`, `Ledger`, `Vigil` -> `Atlas` synthesis),
+//!   workflow `artifact_ids` (`resources`/`resource_states`), `idempotency_records`,
+//!   and contract-valid `durable_events` (`message.created`, `turn.updated`)
+//!   atomically inside a single `BEGIN IMMEDIATE` `sqlx::Transaction` with zero
+//!   schema changes.
 
 #![forbid(unsafe_code)]
 
@@ -30,7 +32,7 @@ use axum::{Extension, Router, middleware};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqlitePool};
 use terminalq_finance::NightWireAgent;
 use terminalq_runtime::research_workflows::{
     ExecutedWorkflowStep, RecalledPriorThesis, ResearchWorkflowCommand, ResearchWorkflowMode,
@@ -38,7 +40,6 @@ use terminalq_runtime::research_workflows::{
     SYNTHETIC_WORKFLOW_TIMESTAMP_RFC3339, SyntheticWorkflowExecution, execute_synthetic_workflow,
     plan_research_workflow, validate_workflow_invocation,
 };
-use terminalq_store::document_search::{DocumentSearchQuery, search_document_chunks};
 use terminalq_store::room_lifecycle::{RoomConflictCode, is_contract_identifier};
 
 use crate::auth::AuthState;
@@ -56,6 +57,8 @@ use crate::submission::valid_idempotency_key;
 pub const ROOM_WORKFLOWS_RUN_PATH: &str = "/api/v1/rooms/{room_id}/workflows/run";
 const MAX_WORKFLOW_BODY_BYTES: usize = 16 * 1024;
 const WORKFLOW_IDEMPOTENCY_OPERATION: &str = "roomWorkflowRun";
+const TURN_SETTLED_REVISION: i64 = 2;
+const ROOM_TURN_MAX_BOT_REPLIES: i64 = 3;
 
 #[derive(Clone)]
 pub struct ResearchWorkflowsRoutesState {
@@ -151,10 +154,6 @@ pub struct RoomWorkflowRunResultWire {
 // ============================================================================
 // HTTP Handler
 // ============================================================================
-
-async fn rollback_quietly(conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>) {
-    let _ = sqlx::query("ROLLBACK").execute(&mut **conn).await;
-}
 
 fn sha256_bytes(input: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -261,21 +260,30 @@ async fn run_room_workflow(
     let plan = plan_research_workflow(&invocation);
     let request_fingerprint = sha256_bytes(&raw_bytes);
     let caller_id = caller.session.principal.principal_id.as_str();
-    let now_dt: DateTime<Utc> = std::time::SystemTime::now().into();
-    let now_utc = match state.mode {
-        Mode::Synthetic => SYNTHETIC_WORKFLOW_TIMESTAMP_RFC3339.to_owned(),
-        Mode::Live => now_dt.to_rfc3339_opts(SecondsFormat::Secs, true),
+
+    // Synthetic mode must never read wall-clock `SystemTime::now()`; derive
+    // both `now_utc` and `now_dt` from the deterministic synthetic timestamp.
+    let (now_utc, now_dt) = match state.mode {
+        Mode::Synthetic => {
+            let dt = parse_utc_timestamp(SYNTHETIC_WORKFLOW_TIMESTAMP_RFC3339)
+                .ok_or_else(|| internal_problem(&instance))?;
+            (SYNTHETIC_WORKFLOW_TIMESTAMP_RFC3339.to_owned(), dt)
+        }
+        Mode::Live => {
+            let dt: DateTime<Utc> = std::time::SystemTime::now().into();
+            (dt.to_rfc3339_opts(SecondsFormat::Secs, true), dt)
+        }
     };
 
-    // Preflight access, expiry, revision, and idempotency before running any
-    // live local vault queries or opening BEGIN IMMEDIATE.
-    let preflight = {
+    // Truthful-evidence fail-closed gate: never execute or relabel synthetic
+    // offline fixtures as live primary-source results in `Mode::Live`.
+    if state.mode == Mode::Live {
         let mut pre_conn = state
             .pool
             .acquire()
             .await
             .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
-        preflight_room_and_idempotency(
+        let _ = preflight_room_and_idempotency(
             &mut pre_conn,
             &room_id,
             caller_id,
@@ -284,45 +292,18 @@ async fn run_room_workflow(
             now_dt,
             &instance,
         )
-        .await?
-    };
+        .await?;
+        return Err(ProblemDetails::unavailable(&instance).into_response());
+    }
 
-    let access = match preflight {
-        PreflightOutcome::Replay(existing) => {
-            return Ok(json_response(StatusCode::CREATED, *existing));
-        }
-        PreflightOutcome::Proceed(access) => access,
-    };
-
-    // Execute live local-vault enrichment strictly before opening BEGIN IMMEDIATE.
-    let live_vault_hits = match state.mode {
-        Mode::Synthetic => Vec::new(),
-        Mode::Live => {
-            collect_live_vault_context(
-                &state.pool,
-                &room_id,
-                caller_id,
-                access.room_role == "owner",
-                access.history_visible_from_seq,
-                &plan,
-            )
-            .await
-        }
-    };
-
-    let mut conn = state
+    let mut tx = state
         .pool
-        .acquire()
-        .await
-        .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
-    sqlx::query("BEGIN IMMEDIATE")
-        .execute(&mut *conn)
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
 
-    let commit_result = commit_workflow_tx(
-        &mut conn,
-        &state,
+    let result = commit_workflow_tx(
+        &mut tx,
         &caller,
         &room_id,
         &req,
@@ -330,29 +311,18 @@ async fn run_room_workflow(
         &request_fingerprint,
         &now_utc,
         now_dt,
-        &live_vault_hits,
         &instance,
     )
-    .await;
+    .await?;
 
-    match commit_result {
-        Ok(result) => {
-            sqlx::query("COMMIT")
-                .execute(&mut *conn)
-                .await
-                .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
-            Ok(json_response(StatusCode::CREATED, result))
-        }
-        Err(err) => {
-            rollback_quietly(&mut conn).await;
-            Err(err)
-        }
-    }
+    tx.commit()
+        .await
+        .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
+
+    Ok(json_response(StatusCode::CREATED, result))
 }
 
 struct RoomAccessInfo {
-    room_role: String,
-    history_visible_from_seq: u64,
     roster_revision: i64,
     policy_revision: i64,
     current_revision: u64,
@@ -366,7 +336,7 @@ enum PreflightOutcome {
 }
 
 async fn preflight_room_and_idempotency(
-    conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>,
+    conn: &mut SqliteConnection,
     room_id: &str,
     caller_id: &str,
     req: &RoomWorkflowRunRequestWire,
@@ -385,7 +355,7 @@ async fn preflight_room_and_idempotency(
          WHERE r.id = ?1",
     )
     .bind(room_id)
-    .fetch_optional(&mut **conn)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
@@ -409,7 +379,7 @@ async fn preflight_room_and_idempotency(
         .map_err(|_| internal_problem(instance))?;
 
     let member_row = sqlx::query(
-        "SELECT rmd.room_role, rmd.status, rmd.history_visible_from_seq
+        "SELECT rmd.room_role, rmd.status
          FROM room_members rm
          JOIN room_member_details rmd
            ON rmd.room_id = rm.room_id AND rmd.principal_id = rm.principal_id
@@ -418,7 +388,7 @@ async fn preflight_room_and_idempotency(
     )
     .bind(room_id)
     .bind(caller_id)
-    .fetch_optional(&mut **conn)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
@@ -431,13 +401,6 @@ async fn preflight_room_and_idempotency(
     let member_status: String = member_row
         .try_get("status")
         .map_err(|_| internal_problem(instance))?;
-    let history_visible_from_seq = u64::try_from(
-        member_row
-            .try_get::<i64, _>("history_visible_from_seq")
-            .map_err(|_| internal_problem(instance))?,
-    )
-    .map_err(|_| internal_problem(instance))?
-    .max(1);
 
     if member_status != "active" || !matches!(room_role.as_str(), "owner" | "member") {
         return Err(ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response());
@@ -478,7 +441,7 @@ async fn preflight_room_and_idempotency(
         .bind(caller_id)
         .bind(WORKFLOW_IDEMPOTENCY_OPERATION)
         .bind(key)
-        .fetch_optional(&mut **conn)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
@@ -503,7 +466,7 @@ async fn preflight_room_and_idempotency(
             )
             .bind(&resource_id)
             .bind(room_id)
-            .fetch_optional(&mut **conn)
+            .fetch_optional(&mut *conn)
             .await
             .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
             let Some(state_row) = state_row else {
@@ -522,7 +485,7 @@ async fn preflight_room_and_idempotency(
         "SELECT revision, last_event_sequence FROM room_mutation_heads WHERE room_id = ?1",
     )
     .bind(room_id)
-    .fetch_optional(&mut **conn)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
@@ -553,8 +516,6 @@ async fn preflight_room_and_idempotency(
     }
 
     Ok(PreflightOutcome::Proceed(RoomAccessInfo {
-        room_role,
-        history_visible_from_seq,
         roster_revision,
         policy_revision,
         current_revision,
@@ -563,42 +524,9 @@ async fn preflight_room_and_idempotency(
     }))
 }
 
-async fn collect_live_vault_context(
-    pool: &SqlitePool,
-    room_id: &str,
-    caller_id: &str,
-    allow_owner_private: bool,
-    history_visible_from_seq: u64,
-    plan: &ResearchWorkflowPlan,
-) -> Vec<String> {
-    let query_text = if plan.tickers.is_empty() {
-        "macro inflation treasury".to_owned()
-    } else {
-        plan.tickers.join(" OR ")
-    };
-    let query = DocumentSearchQuery {
-        room_id: room_id.to_owned(),
-        caller_principal_id: caller_id.to_owned(),
-        allow_owner_private,
-        history_visible_from_seq,
-        query: query_text,
-        document_id: None,
-        page_or_row: None,
-        limit: 3,
-    };
-    match search_document_chunks(pool, &query).await {
-        Ok(hits) => hits
-            .into_iter()
-            .map(|h| format!("{} (unit {})", h.filename, h.page_or_row))
-            .collect(),
-        Err(_) => Vec::new(),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn commit_workflow_tx(
-    conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>,
-    state: &ResearchWorkflowsRoutesState,
+    conn: &mut SqliteConnection,
     caller: &AuthenticatedCaller,
     room_id: &str,
     req: &RoomWorkflowRunRequestWire,
@@ -606,7 +534,6 @@ async fn commit_workflow_tx(
     request_fingerprint: &[u8; 32],
     now_utc: &str,
     now_dt: DateTime<Utc>,
-    live_vault_hits: &[String],
     instance: &str,
 ) -> Result<RoomWorkflowRunResultWire, Response> {
     let caller_id = caller.session.principal.principal_id.as_str();
@@ -626,7 +553,7 @@ async fn commit_workflow_tx(
     };
 
     // Ensure the 5 Night Wire specialist bot principals exist so foreign keys
-    // on `room_messages` and `durable_events` always hold.
+    // on `room_messages`, `room_bot_runs`, and `durable_events` always hold.
     for agent in NightWireAgent::ALL {
         sqlx::query(
             "INSERT OR IGNORE INTO principals (id, kind, display_name, created_at)
@@ -635,46 +562,33 @@ async fn commit_workflow_tx(
         .bind(agent.principal_id())
         .bind(agent.callsign())
         .bind(now_utc)
-        .execute(&mut **conn)
+        .execute(&mut *conn)
         .await
         .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
     }
 
     let first_seq = access.last_event_seq + 1;
-    let mut execution = execute_synthetic_workflow(
+    let execution = execute_synthetic_workflow(
         room_id,
         plan,
         first_seq,
         Vec::<RecalledPriorThesis>::new(),
         Some(now_utc),
     );
-    if state.mode == Mode::Live {
-        execution.mode = ResearchWorkflowMode::Live;
-        if live_vault_hits.is_empty() {
-            execution.warnings.push(
-                "No matching local vault excerpts found; specialist sweep used read-only primary-source plan.".to_owned(),
-            );
-        } else {
-            execution.warnings.push(format!(
-                "Vault citations grounded in local documents: {}",
-                live_vault_hits.join(", ")
-            ));
-        }
-    }
 
     let next_order_base: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(message_order), 0) + 1 FROM room_messages WHERE room_id = ?1",
     )
     .bind(room_id)
-    .fetch_one(&mut **conn)
+    .fetch_one(&mut *conn)
     .await
     .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
     let mut cur_seq = access.last_event_seq;
     let mut cur_order = next_order_base;
 
-    // 1. Trigger message (authored by the calling human principal; `turn_id`
-    // starts NULL until `room_turns` is inserted, then linked cleanly).
+    // 1. Insert trigger message row (`turn_id` starts NULL until `room_turns`
+    // exists, then linked BEFORE emitting the trigger `message.created` event).
     cur_seq += 1;
     let trigger_seq = cur_seq;
     let trigger_order = cur_order;
@@ -684,19 +598,19 @@ async fn commit_workflow_tx(
     let addressed_json =
         serde_json::to_string(&addressed_bot_ids).map_err(|_| internal_problem(instance))?;
 
-    insert_room_message_and_event(
+    insert_room_message_row(
         conn,
         room_id,
         &execution.trigger_contribution_id,
         trigger_seq,
         trigger_order,
         caller_id,
-        "human",
         &caller.session.principal.display_name,
         "message",
         &execution.trigger_title,
         &execution.trigger_body,
         &execution.trigger_title,
+        None,
         None,
         None,
         None,
@@ -707,12 +621,14 @@ async fn commit_workflow_tx(
     )
     .await?;
 
-    // 2. Insert `room_turns` row in `running` state so specialist `room_messages`
-    // can reference `turn_id` cleanly against the BEFORE INSERT trigger.
+    // 2. Insert `room_turns` row in `running` state so trigger linkage,
+    // `room_bot_runs`, and specialist `room_messages` satisfy all triggers/FKs.
     let new_revision = access.current_revision + 1;
-    let tool_calls_used = i64::try_from(execution.receipts.len()).unwrap_or(0).min(64);
     let planned_bots_json =
         serde_json::to_string(&addressed_bot_ids).map_err(|_| internal_problem(instance))?;
+    let planned_runs_cap = i64::try_from(execution.steps.len())
+        .unwrap_or(5)
+        .clamp(1, 12);
 
     sqlx::query(
         "INSERT INTO room_turns (
@@ -732,11 +648,11 @@ async fn commit_workflow_tx(
              ?6, ?7, ?8,
              NULL, NULL,
              ?9, '[]',
-             3, 1, 5, 64,
+             ?10, 1, ?11, 64,
              32000, 30,
              0, 0, 0, 0,
              0, 0, NULL,
-             ?10, ?10, NULL
+             ?12, ?12, NULL
          )",
     )
     .bind(&execution.turn_id)
@@ -748,8 +664,10 @@ async fn commit_workflow_tx(
     .bind(access.policy_revision)
     .bind(access.roster_revision)
     .bind(&planned_bots_json)
+    .bind(ROOM_TURN_MAX_BOT_REPLIES)
+    .bind(planned_runs_cap)
     .bind(now_utc)
-    .execute(&mut **conn)
+    .execute(&mut *conn)
     .await
     .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
@@ -759,32 +677,90 @@ async fn commit_workflow_tx(
     .bind(&execution.turn_id)
     .bind(&execution.trigger_contribution_id)
     .bind(room_id)
-    .execute(&mut **conn)
+    .execute(&mut *conn)
     .await
     .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
-    // 3. Specialist contributions (Mara, Quill, Ledger, Vigil -> Atlas synthesis).
+    // Emit trigger `message.created` durable event with populated `turn_id`.
+    emit_message_created_event(
+        conn,
+        room_id,
+        &execution.trigger_contribution_id,
+        trigger_seq,
+        trigger_order,
+        caller_id,
+        "human",
+        "message",
+        None,
+        None,
+        Some(&execution.turn_id),
+        &addressed_json,
+        now_utc,
+        instance,
+    )
+    .await?;
+
+    // 3. Persist `room_bot_runs` and specialist contributions (`Mara`, `Quill`,
+    // `Ledger`, `Vigil` -> `Atlas` synthesis).
+    let run_hex = execution
+        .workflow_run_id
+        .strip_prefix("wfr_")
+        .unwrap_or(&execution.workflow_run_id);
     let mut atlas_contribution_id: Option<String> = None;
+    let mut runs_recorded: i64 = 0;
+    let mut dispatch_replies_recorded: i64 = 0;
+    let mut total_tool_calls: i64 = 0;
+
     for step in &execution.steps {
         let Some(contrib_id) = step.contribution_id.as_deref() else {
             continue;
         };
         if step.contribution_kind == "synthesis" {
             atlas_contribution_id = Some(contrib_id.to_owned());
+        } else {
+            dispatch_replies_recorded += 1;
         }
+        let step_tool_calls = i64::try_from(step.receipt_ids.len()).unwrap_or(0);
+        total_tool_calls += step_tool_calls;
+
+        let run_id = format!("run_wf_{run_hex}_s{}", step.step_order);
+        sqlx::query(
+            "INSERT INTO room_bot_runs (
+                 run_id, turn_id, room_id, bot_principal_id, status,
+                 revision, execution_generation, queue_position,
+                 parent_run_id, hop_depth, input_cutoff_seq,
+                 contribution_id, failure_reason, tool_calls_used,
+                 tokens_used, started_at, completed_at, created_at
+             ) VALUES (
+                 ?1, ?2, ?3, ?4, 'running',
+                 1, 1, NULL,
+                 NULL, 0, ?5,
+                 NULL, NULL, 0,
+                 0, ?6, NULL, ?6
+             )",
+        )
+        .bind(&run_id)
+        .bind(&execution.turn_id)
+        .bind(room_id)
+        .bind(&step.bot_id)
+        .bind(i64::try_from(trigger_seq).unwrap_or(1))
+        .bind(now_utc)
+        .execute(&mut *conn)
+        .await
+        .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
+
         cur_seq += 1;
         let step_seq = cur_seq;
         let step_order = cur_order;
         cur_order += 1;
 
-        insert_room_message_and_event(
+        insert_room_message_row(
             conn,
             room_id,
             contrib_id,
             step_seq,
             step_order,
             &step.bot_id,
-            "bot",
             &step.role_label,
             &step.contribution_kind,
             &step.message_title,
@@ -794,35 +770,79 @@ async fn commit_workflow_tx(
             Some(&execution.trigger_contribution_id),
             Some(&execution.trigger_contribution_id),
             Some(&execution.turn_id),
+            Some(&run_id),
             "[]",
             now_utc,
             instance,
         )
         .await?;
+
+        sqlx::query(
+            "UPDATE room_bot_runs
+             SET status = 'completed',
+                 revision = 2,
+                 contribution_id = ?1,
+                 tool_calls_used = ?2,
+                 completed_at = ?3
+             WHERE run_id = ?4 AND room_id = ?5",
+        )
+        .bind(contrib_id)
+        .bind(step_tool_calls)
+        .bind(now_utc)
+        .bind(&run_id)
+        .bind(room_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
+
+        emit_message_created_event(
+            conn,
+            room_id,
+            contrib_id,
+            step_seq,
+            step_order,
+            &step.bot_id,
+            "bot",
+            &step.contribution_kind,
+            Some(&execution.trigger_contribution_id),
+            Some(&execution.trigger_contribution_id),
+            Some(&execution.turn_id),
+            "[]",
+            now_utc,
+            instance,
+        )
+        .await?;
+
+        runs_recorded += 1;
     }
 
-    // 4. Settle `room_turns` to `complete` + emit `turn.updated` durable event.
+    // 4. Settle `room_turns` to `complete` + emit contract-valid `turn.updated`.
     cur_seq += 1;
     let turn_seq = cur_seq;
+    let bot_replies_used = dispatch_replies_recorded.min(ROOM_TURN_MAX_BOT_REPLIES);
+    let tool_calls_used = total_tool_calls.min(64);
 
     sqlx::query(
         "UPDATE room_turns
          SET status = 'complete',
-             revision = 2,
-             bot_replies_used = 3,
-             runs_used = 5,
-             tool_calls_used = ?1,
-             coordinator_synthesis_contribution_id = ?2,
-             updated_at = ?3,
-             settled_at = ?3
-         WHERE turn_id = ?4 AND room_id = ?5",
+             revision = ?1,
+             bot_replies_used = ?2,
+             runs_used = ?3,
+             tool_calls_used = ?4,
+             coordinator_synthesis_contribution_id = ?5,
+             updated_at = ?6,
+             settled_at = ?6
+         WHERE turn_id = ?7 AND room_id = ?8",
     )
+    .bind(TURN_SETTLED_REVISION)
+    .bind(bot_replies_used)
+    .bind(runs_recorded)
     .bind(tool_calls_used)
     .bind(atlas_contribution_id.as_deref())
     .bind(now_utc)
     .bind(&execution.turn_id)
     .bind(room_id)
-    .execute(&mut **conn)
+    .execute(&mut *conn)
     .await
     .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
@@ -833,18 +853,20 @@ async fn commit_workflow_tx(
     .bind(&execution.turn_id)
     .bind(room_id)
     .bind(now_utc)
-    .execute(&mut **conn)
+    .execute(&mut *conn)
     .await
     .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
-    let turn_event_id = format!("evt_wft_{}", &execution.workflow_run_id[4..]);
+    let turn_event_id = format!("evt_wft_{run_hex}");
     let turn_event_payload = serde_json::json!({
         "turn_id": &execution.turn_id,
         "trigger_contribution_id": &execution.trigger_contribution_id,
         "status": "complete",
-        "revision": new_revision,
-        "planned_bot_principal_ids": addressed_bot_ids,
+        "revision": TURN_SETTLED_REVISION,
+        "input_cutoff_seq": trigger_seq,
+        "missing_count": 0,
         "coordinator_synthesis_contribution_id": atlas_contribution_id,
+        "default_collapsed": false,
         "wall_time_ms": 0,
     });
     let turn_event_payload_json =
@@ -859,15 +881,72 @@ async fn commit_workflow_tx(
     .bind(room_id)
     .bind(i64::try_from(turn_seq).unwrap_or(1))
     .bind(&execution.turn_id)
-    .bind(i64::try_from(new_revision).unwrap_or(1))
+    .bind(TURN_SETTLED_REVISION)
     .bind(caller_id)
     .bind(now_utc)
     .bind(&turn_event_payload_json)
-    .execute(&mut **conn)
+    .execute(&mut *conn)
     .await
     .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
-    // 4. Advance room_mutation_heads.
+    // 5. Persist workflow artifacts (`artifact_ids`) into `resources` and
+    // `resource_states` so downstream consumers never see dangling IDs.
+    for artifact_id in &execution.artifact_ids {
+        let artifact_state = if artifact_id.starts_with("art_wf_ledger_") {
+            serde_json::json!({
+                "artifact_id": artifact_id,
+                "artifact_kind": "workflow_ledger",
+                "workflow_run_id": &execution.workflow_run_id,
+                "room_id": room_id,
+                "command": execution.command.as_str(),
+                "tickers": &execution.tickers,
+                "conflict_count": execution.conflict_count,
+                "conflicts": &execution.conflicts,
+                "receipts": &execution.receipts,
+                "created_at": now_utc,
+            })
+        } else {
+            serde_json::json!({
+                "artifact_id": artifact_id,
+                "artifact_kind": "workflow_brief",
+                "workflow_run_id": &execution.workflow_run_id,
+                "room_id": room_id,
+                "command": execution.command.as_str(),
+                "tickers": &execution.tickers,
+                "dissent_present": execution.dissent_present,
+                "conflict_count": execution.conflict_count,
+                "turn_id": &execution.turn_id,
+                "created_at": now_utc,
+            })
+        };
+        let artifact_json =
+            serde_json::to_string(&artifact_state).map_err(|_| internal_problem(instance))?;
+
+        sqlx::query(
+            "INSERT OR IGNORE INTO resources (id, owner_principal_id, room_id, created_at)
+             VALUES (?1, NULL, ?2, ?3)",
+        )
+        .bind(artifact_id)
+        .bind(room_id)
+        .bind(now_utc)
+        .execute(&mut *conn)
+        .await
+        .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
+
+        sqlx::query(
+            "INSERT INTO resource_states (resource_id, room_id, revision, state_json, updated_at)
+             VALUES (?1, ?2, 1, ?3, ?4)",
+        )
+        .bind(artifact_id)
+        .bind(room_id)
+        .bind(&artifact_json)
+        .bind(now_utc)
+        .execute(&mut *conn)
+        .await
+        .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
+    }
+
+    // 6. Advance room_mutation_heads.
     if access.head_exists {
         sqlx::query(
             "UPDATE room_mutation_heads
@@ -877,7 +956,7 @@ async fn commit_workflow_tx(
         .bind(i64::try_from(new_revision).unwrap_or(1))
         .bind(i64::try_from(cur_seq).unwrap_or(1))
         .bind(room_id)
-        .execute(&mut **conn)
+        .execute(&mut *conn)
         .await
         .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
     } else {
@@ -888,12 +967,12 @@ async fn commit_workflow_tx(
         .bind(room_id)
         .bind(i64::try_from(new_revision).unwrap_or(1))
         .bind(i64::try_from(cur_seq).unwrap_or(1))
-        .execute(&mut **conn)
+        .execute(&mut *conn)
         .await
         .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
     }
 
-    // 5. Persist workflow_run resource_states + optional idempotency record.
+    // 7. Persist workflow_run resource_states + optional idempotency record.
     let wire = build_wire_result(execution, new_revision);
     let wire_json = serde_json::to_string(&wire).map_err(|_| internal_problem(instance))?;
 
@@ -904,7 +983,7 @@ async fn commit_workflow_tx(
     .bind(&wire.workflow_run_id)
     .bind(room_id)
     .bind(now_utc)
-    .execute(&mut **conn)
+    .execute(&mut *conn)
     .await
     .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
@@ -917,7 +996,7 @@ async fn commit_workflow_tx(
     .bind(i64::try_from(new_revision).unwrap_or(1))
     .bind(&wire_json)
     .bind(now_utc)
-    .execute(&mut **conn)
+    .execute(&mut *conn)
     .await
     .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
@@ -939,7 +1018,7 @@ async fn commit_workflow_tx(
         .bind(i64::try_from(trigger_seq).unwrap_or(1))
         .bind(i64::try_from(cur_seq).unwrap_or(1))
         .bind(now_utc)
-        .execute(&mut **conn)
+        .execute(&mut *conn)
         .await
         .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
     }
@@ -948,14 +1027,13 @@ async fn commit_workflow_tx(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn insert_room_message_and_event(
-    conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>,
+async fn insert_room_message_row(
+    conn: &mut SqliteConnection,
     room_id: &str,
     contribution_id: &str,
     room_seq: u64,
     message_order: i64,
     author_principal_id: &str,
-    author_kind: &str,
     author_display_name: &str,
     contribution_kind: &str,
     title: &str,
@@ -965,6 +1043,7 @@ async fn insert_room_message_and_event(
     root_contribution_id: Option<&str>,
     parent_contribution_id: Option<&str>,
     turn_id: Option<&str>,
+    bot_run_id: Option<&str>,
     addressed_json: &str,
     now_utc: &str,
     instance: &str,
@@ -980,8 +1059,8 @@ async fn insert_room_message_and_event(
              ?1, ?2, ?3, ?4, 1,
              ?5, ?6, ?7, ?8, ?9, 'filed',
              ?10, ?11, ?12, 'explicit_selection',
-             '[]', ?13, ?14, NULL,
-             NULL, NULL, ?15
+             '[]', ?13, ?14, ?15,
+             NULL, NULL, ?16
          )",
     )
     .bind(contribution_id)
@@ -998,8 +1077,9 @@ async fn insert_room_message_and_event(
     .bind(parent_contribution_id)
     .bind(addressed_json)
     .bind(turn_id)
+    .bind(bot_run_id)
     .bind(now_utc)
-    .execute(&mut **conn)
+    .execute(&mut *conn)
     .await
     .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
@@ -1017,9 +1097,9 @@ async fn insert_room_message_and_event(
     .bind(author_principal_id)
     .bind(author_display_name)
     .bind(title)
-    .bind(summary)
+    .bind(body)
     .bind(now_utc)
-    .execute(&mut **conn)
+    .execute(&mut *conn)
     .await
     .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
@@ -1030,10 +1110,30 @@ async fn insert_room_message_and_event(
     .bind(contribution_id)
     .bind(room_id)
     .bind(now_utc)
-    .execute(&mut **conn)
+    .execute(&mut *conn)
     .await
     .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_message_created_event(
+    conn: &mut SqliteConnection,
+    room_id: &str,
+    contribution_id: &str,
+    room_seq: u64,
+    message_order: i64,
+    author_principal_id: &str,
+    author_kind: &str,
+    contribution_kind: &str,
+    root_contribution_id: Option<&str>,
+    parent_contribution_id: Option<&str>,
+    turn_id: Option<&str>,
+    addressed_json: &str,
+    now_utc: &str,
+    instance: &str,
+) -> Result<(), Response> {
     let event_id = format!("evt_m_{contribution_id}");
     let addressed_val: serde_json::Value =
         serde_json::from_str(addressed_json).unwrap_or_else(|_| serde_json::json!([]));
@@ -1064,7 +1164,7 @@ async fn insert_room_message_and_event(
     .bind(author_principal_id)
     .bind(now_utc)
     .bind(&payload_json)
-    .execute(&mut **conn)
+    .execute(&mut *conn)
     .await
     .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
@@ -1131,7 +1231,10 @@ mod tests {
     use terminalq_store::startup::open_local;
     use tower::ServiceExt;
 
-    async fn setup_test_app(role: &'static str) -> (Router, SqlitePool, String, String, String) {
+    async fn setup_test_app_with_mode(
+        role: &'static str,
+        mode: Mode,
+    ) -> (Router, SqlitePool, String, String, String) {
         static TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let seq = TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -1233,18 +1336,11 @@ mod tests {
             role: if role == "owner" { "owner" } else { "member" },
             owner_principal_id: None,
         };
-        let auth = AuthState::from_bootstrap_secret_for_principal(
-            "test-secret-1234",
-            Mode::Synthetic,
-            principal,
-        );
+        let auth =
+            AuthState::from_bootstrap_secret_for_principal("test-secret-1234", mode, principal);
         let established = auth.exchange("test-secret-1234").expect("exchange");
         let cookie = format!("tq_session={}", established.credential);
-        let app = router(ResearchWorkflowsRoutesState::new(
-            auth,
-            Mode::Synthetic,
-            pool.clone(),
-        ));
+        let app = router(ResearchWorkflowsRoutesState::new(auth, mode, pool.clone()));
         (
             app,
             pool,
@@ -1252,6 +1348,10 @@ mod tests {
             cookie,
             dir.to_string_lossy().into_owned(),
         )
+    }
+
+    async fn setup_test_app(role: &'static str) -> (Router, SqlitePool, String, String, String) {
+        setup_test_app_with_mode(role, Mode::Synthetic).await
     }
 
     async fn post_workflow(
@@ -1288,6 +1388,7 @@ mod tests {
             "command": "brief",
             "tickers": ["AAPL"],
             "raw_input": "/brief AAPL",
+            "focus_note": "check services margin trajectory",
             "idempotency_key": "idem_wf_brief_0001",
             "expected_revision": 0
         })
@@ -1312,6 +1413,79 @@ mod tests {
         assert!(result.dissent_present);
         assert!(result.steps.iter().all(|s| !s.receipt_ids.is_empty()));
         assert_eq!(result.revision, 1);
+
+        // Verify trigger `message.created` durable event carries populated `turn_id` (F005).
+        let trigger_evt_json: String = sqlx::query_scalar(
+            "SELECT payload_json FROM durable_events
+             WHERE room_id = ?1 AND event_type = 'message.created' AND entity_id = ?2",
+        )
+        .bind(&room_id)
+        .bind(&result.trigger_contribution_id)
+        .fetch_one(&pool)
+        .await
+        .expect("trigger event");
+        let trigger_evt: serde_json::Value =
+            serde_json::from_str(&trigger_evt_json).expect("trigger evt json");
+        assert_eq!(
+            trigger_evt["turn_id"].as_str(),
+            Some(result.turn_id.as_str())
+        );
+
+        // Verify `turn.updated` durable event matches `contracts/events.yaml` (F002).
+        let turn_evt_row = sqlx::query(
+            "SELECT entity_revision, payload_json FROM durable_events
+             WHERE room_id = ?1 AND event_type = 'turn.updated' AND entity_id = ?2",
+        )
+        .bind(&room_id)
+        .bind(&result.turn_id)
+        .fetch_one(&pool)
+        .await
+        .expect("turn event");
+        let turn_evt_rev: i64 = turn_evt_row.try_get("entity_revision").expect("rev");
+        let turn_evt_json: String = turn_evt_row.try_get("payload_json").expect("payload");
+        let turn_evt: serde_json::Value =
+            serde_json::from_str(&turn_evt_json).expect("turn evt json");
+        assert_eq!(turn_evt_rev, TURN_SETTLED_REVISION);
+        assert_eq!(turn_evt["revision"].as_i64(), Some(TURN_SETTLED_REVISION));
+        assert!(turn_evt["input_cutoff_seq"].as_u64().is_some());
+        assert_eq!(turn_evt["missing_count"].as_u64(), Some(0));
+        assert!(turn_evt.get("planned_bot_principal_ids").is_none());
+
+        // Verify 5 `room_bot_runs` rows persisted and linked (F006).
+        let bot_run_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM room_bot_runs WHERE room_id = ?1 AND turn_id = ?2 AND status = 'completed'",
+        )
+        .bind(&room_id)
+        .bind(&result.turn_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count bot runs");
+        assert_eq!(bot_run_count, 5);
+
+        // Verify every returned `artifact_id` is persisted to `resource_states` (F007).
+        assert!(!result.artifact_ids.is_empty());
+        for artifact_id in &result.artifact_ids {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM resource_states WHERE resource_id = ?1 AND room_id = ?2",
+            )
+            .bind(artifact_id)
+            .bind(&room_id)
+            .fetch_one(&pool)
+            .await
+            .expect("artifact exists");
+            assert_eq!(exists, 1, "artifact {artifact_id} must be persisted");
+        }
+
+        // Verify `room_search_documents` indexes full body including `focus_note` (F009).
+        let indexed_body: String = sqlx::query_scalar(
+            "SELECT body FROM room_search_documents WHERE room_id = ?1 AND entity_id = ?2",
+        )
+        .bind(&room_id)
+        .bind(&result.trigger_contribution_id)
+        .fetch_one(&pool)
+        .await
+        .expect("search doc");
+        assert!(indexed_body.contains("check services margin trajectory"));
 
         // Idempotency replay returns identical result with no extra messages.
         let (replay_status, _, replay_str) =
@@ -1355,6 +1529,61 @@ mod tests {
         assert_eq!(cmp_res.conflict_count, 2);
         assert!(cmp_res.dissent_present);
         assert_eq!(cmp_res.revision, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_mode_fails_closed_without_substituting_synthetic_fixtures() {
+        let (app, pool, room_id, cookie, dir) = setup_test_app_with_mode("owner", Mode::Live).await;
+
+        let body = serde_json::json!({
+            "command": "brief",
+            "tickers": ["AAPL"]
+        })
+        .to_string();
+        let (status, headers, _) = post_workflow(&app, &room_id, &cookie, &body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let turn_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM room_turns WHERE room_id = ?1")
+                .bind(&room_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count turns");
+        assert_eq!(turn_count, 0, "live fail-closed must spawn zero turns");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn synthetic_temporary_room_expiry_uses_deterministic_synthetic_timestamp() {
+        let (app, pool, room_id, cookie, dir) = setup_test_app("owner").await;
+
+        // Expire strictly before SYNTHETIC_WORKFLOW_TIMESTAMP_RFC3339 (2026-12-31T22:10:00Z).
+        sqlx::query(
+            "UPDATE room_settings
+             SET room_kind = 'temporary',
+                 expires_at = '2026-12-31T22:09:00Z',
+                 backup_excluded = 1,
+                 durable_memory_enabled = 0
+             WHERE room_id = ?1",
+        )
+        .bind(&room_id)
+        .execute(&pool)
+        .await
+        .expect("set temp room expired");
+
+        let body = serde_json::json!({"command": "macro"}).to_string();
+        let (status, _, resp_body) = post_workflow(&app, &room_id, &cookie, &body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "body: {resp_body}");
+        assert!(resp_body.contains("room_expired"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
