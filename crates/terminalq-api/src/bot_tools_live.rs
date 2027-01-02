@@ -2016,11 +2016,7 @@ async fn execute_sec_insiders_with_bases(
     }
 
     if fetched == 0 {
-        let code = if attempted > 0 {
-            last_failure_code.unwrap_or("http_status_error")
-        } else {
-            "form4_not_found"
-        };
+        let code = last_failure_code.unwrap_or("form4_not_found");
         return failed_outcome(
             LIVE_TOOL_SEC_INSIDERS,
             code,
@@ -2077,8 +2073,12 @@ fn is_exhibit_99_1_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     PATTERNS.iter().any(|pat| {
         lower.match_indices(pat).any(|(start, _)| {
+            let before = start
+                .checked_sub(1)
+                .and_then(|i| lower.as_bytes().get(i).copied());
             let after = lower.as_bytes().get(start + pat.len()).copied();
-            !after.is_some_and(|b| b.is_ascii_digit())
+            !before.is_some_and(|b| b.is_ascii_digit())
+                && !after.is_some_and(|b| b.is_ascii_digit())
         })
     })
 }
@@ -3041,6 +3041,10 @@ mod tests {
             "ex9912.htm",
             "ex99-11.html",
             "primary-8k.htm",
+            "tm24199-1_8k.htm",
+            "199-1.htm",
+            "199_1.html",
+            "r199.1.htm",
         ] {
             assert!(!is_exhibit_99_1_filename(bad), "must reject {bad}");
         }
