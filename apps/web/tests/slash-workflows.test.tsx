@@ -226,6 +226,29 @@ describe("RoomComposer slash-command workflows", () => {
     fireEvent.click(briefOption);
     expect(textarea.value).toBe("  /brief ");
     expect(screen.queryByTestId("composer-slash-popover")).toBeNull();
+
+    // Selecting before existing whitespace does not insert a duplicate space
+    typeInto(textarea, "/br NVDA", 3);
+    const briefBeforeSpace = within(screen.getByTestId("composer-slash-popover")).getByRole("option");
+    fireEvent.click(briefBeforeSpace);
+    expect(textarea.value).toBe("/brief NVDA");
+    expect(screen.queryByTestId("composer-slash-popover")).toBeNull();
+  });
+
+  it("does not intercept Shift+Tab or Shift+Enter when the slash menu is open", () => {
+    const { textarea } = renderComposer();
+    typeInto(textarea, "/");
+    expect(screen.getByTestId("composer-slash-popover")).toBeTruthy();
+
+    const shiftTabNotCancelled = fireEvent.keyDown(textarea, { key: "Tab", shiftKey: true });
+    expect(shiftTabNotCancelled).toBe(true);
+    expect(textarea.value).toBe("/");
+    expect(screen.getByTestId("composer-slash-popover")).toBeTruthy();
+
+    const shiftEnterNotCancelled = fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true });
+    expect(shiftEnterNotCancelled).toBe(true);
+    expect(textarea.value).toBe("/");
+    expect(screen.getByTestId("composer-slash-popover")).toBeTruthy();
   });
 
   it("dismisses the slash menu on Escape without erasing the draft", () => {

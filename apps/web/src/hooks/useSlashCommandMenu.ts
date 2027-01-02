@@ -1,17 +1,11 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
-export interface SlashCommandOption {
-  readonly id: string;
-  readonly command: string;
-  readonly syntax: string;
-  readonly description: string;
-  readonly example: string;
-}
+import type {
+  SlashCommandOption,
+  SlashCommandValidation,
+} from "../components/SlashCommandMenu";
 
-export interface SlashCommandValidation {
-  readonly severity: "hint" | "error";
-  readonly message: string;
-}
+export type { SlashCommandOption, SlashCommandValidation };
 
 export interface UseSlashCommandMenuOptions {
   readonly draft: string;
@@ -25,6 +19,8 @@ export interface UseSlashCommandMenuOptions {
     readonly key: string;
     readonly ctrlKey: boolean;
     readonly metaKey: boolean;
+    readonly shiftKey?: boolean;
+    readonly altKey?: boolean;
     readonly nativeEvent?: { readonly isComposing?: boolean };
     preventDefault(): void;
     stopPropagation(): void;
@@ -46,6 +42,8 @@ export interface UseSlashCommandMenuResult {
     readonly key: string;
     readonly ctrlKey: boolean;
     readonly metaKey: boolean;
+    readonly shiftKey?: boolean;
+    readonly altKey?: boolean;
     readonly nativeEvent?: { readonly isComposing?: boolean };
     preventDefault(): void;
     stopPropagation(): void;
@@ -322,8 +320,11 @@ export function useSlashCommandMenu({
         return;
       }
       const after = draft.slice(activeSlashQuery.replaceEnd);
+      const trimmedAfter = definition.insertText.endsWith(" ")
+        ? after.replace(/^[ \t]+/, "")
+        : after;
       const inserted = `${activeSlashQuery.leadingWhitespace}${definition.insertText}`;
-      const nextText = `${inserted}${after}`;
+      const nextText = `${inserted}${trimmedAfter}`;
       const nextCursor = inserted.length;
       lastInternalDraftRef.current = nextText;
       setSlashDismissedAtText(nextText);
@@ -348,6 +349,8 @@ export function useSlashCommandMenu({
       readonly key: string;
       readonly ctrlKey: boolean;
       readonly metaKey: boolean;
+      readonly shiftKey?: boolean;
+      readonly altKey?: boolean;
       readonly nativeEvent?: { readonly isComposing?: boolean };
       preventDefault(): void;
       stopPropagation(): void;
@@ -366,7 +369,13 @@ export function useSlashCommandMenu({
           setActiveSlashIndex((prev) => (prev - 1 + slashOptions.length) % slashOptions.length);
           return;
         }
-        if ((event.key === "Enter" || event.key === "Tab") && !event.ctrlKey && !event.metaKey) {
+        if (
+          (event.key === "Enter" || event.key === "Tab") &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.shiftKey &&
+          !event.altKey
+        ) {
           event.preventDefault();
           const chosen = slashOptions[Math.min(activeSlashIndex, slashOptions.length - 1)];
           if (chosen) {
