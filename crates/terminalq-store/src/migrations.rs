@@ -20,6 +20,7 @@ const PRIVACY_SERVICES_MEMORY_MIGRATION: &str =
     include_str!("../migrations/0040_privacy_services_memory.sql");
 const PORTFOLIO_AND_CHART_SNAPSHOTS_MIGRATION: &str =
     include_str!("../migrations/0041_portfolio_and_chart_snapshots.sql");
+const DOCUMENT_VAULT_MIGRATION: &str = include_str!("../migrations/0042_document_vault.sql");
 
 #[derive(Clone, Copy)]
 pub(crate) struct Migration {
@@ -63,6 +64,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         version: 7,
         name: "portfolio_and_chart_snapshots",
         sql: PORTFOLIO_AND_CHART_SNAPSHOTS_MIGRATION,
+    },
+    Migration {
+        version: 8,
+        name: "document_vault",
+        sql: DOCUMENT_VAULT_MIGRATION,
     },
 ];
 
@@ -157,6 +163,7 @@ struct ExpectedSchemas {
     version_five: Vec<SchemaObject>,
     version_six: Vec<SchemaObject>,
     version_seven: Vec<SchemaObject>,
+    version_eight: Vec<SchemaObject>,
 }
 
 /// Validates a supported schema without migrating or writing to it.
@@ -225,7 +232,8 @@ static FRESH_SCHEMA_SQL: LazyLock<String> = LazyLock::new(|| {
             + RUNTIME_SCHEMA_MIGRATION.len()
             + PRIVACY_SERVICES_MEMORY_MIGRATION.len()
             + PORTFOLIO_AND_CHART_SNAPSHOTS_MIGRATION.len()
-            + 9,
+            + DOCUMENT_VAULT_MIGRATION.len()
+            + 10,
     );
     for sql in [
         INITIAL_MIGRATION,
@@ -236,6 +244,7 @@ static FRESH_SCHEMA_SQL: LazyLock<String> = LazyLock::new(|| {
         RUNTIME_SCHEMA_MIGRATION,
         PRIVACY_SERVICES_MEMORY_MIGRATION,
         PORTFOLIO_AND_CHART_SNAPSHOTS_MIGRATION,
+        DOCUMENT_VAULT_MIGRATION,
     ] {
         script.push_str(sql);
         script.push('\n');
@@ -492,6 +501,17 @@ async fn detect_version(
     }
 
     if actual == expected.version_seven {
+        if declared != 7 {
+            return Err(incompatible(
+                declared,
+                "version 7 schema must declare user_version 7",
+            ));
+        }
+        validate_migration_history_up_to(connection, 7).await?;
+        return Ok(7);
+    }
+
+    if actual == expected.version_eight {
         if declared != i64::from(STORE_SCHEMA_VERSION) {
             return Err(incompatible(
                 declared,
@@ -732,6 +752,10 @@ async fn build_expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
         .execute(&pool)
         .await?;
     let version_seven = schema_objects_from_pool(&pool).await?;
+    sqlx::raw_sql(DOCUMENT_VAULT_MIGRATION)
+        .execute(&pool)
+        .await?;
+    let version_eight = schema_objects_from_pool(&pool).await?;
     pool.close().await;
 
     let dispatch_pool = SqlitePoolOptions::new()
@@ -757,6 +781,7 @@ async fn build_expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
         version_five,
         version_six,
         version_seven,
+        version_eight,
     })
 }
 
