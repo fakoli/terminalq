@@ -221,20 +221,7 @@ function isCompiledBriefListResponse(value: unknown): value is CompiledBriefList
 
 async function throwResponseError(response: Response, fallbackMessage: string): Promise<never> {
   if (hasMediaType(response.headers.get("content-type"), "application/problem+json")) {
-    const text = await readBoundedResponseText(response, MAX_BRIEFS_RESPONSE_BYTES);
-    try {
-      const raw = parseStrictJsonPayload(text, MAX_BRIEFS_RESPONSE_BYTES, {
-        integerKeys: new Set<string>(),
-      }).parsed;
-      if (isRecord(raw) && typeof raw.detail === "string" && raw.detail.length > 0) {
-        throw new CompiledBriefsApiError(response.status, raw.detail);
-      }
-    } catch (err) {
-      if (err instanceof CompiledBriefsApiError) throw err;
-    }
-    throw await parseProblemResponse(
-      new Response(text, { status: response.status, headers: response.headers }),
-    );
+    throw await parseProblemResponse(response);
   }
   throw new CompiledBriefsApiError(response.status, fallbackMessage);
 }

@@ -535,6 +535,12 @@ fn decode_compiled_brief_row(row: &sqlx::sqlite::SqliteRow) -> Option<CompiledBr
 }
 
 fn brief_visible_to_member(brief: &CompiledBrief, access: &RoomAccessContext) -> bool {
+    if access.room_role != "owner"
+        && (brief.room_visibility == RoomVisibility::OwnerPrivate
+            || brief.redaction_mode == CompiledBriefRedactionMode::OwnerRoomUnredacted)
+    {
+        return false;
+    }
     if access.room_role == "owner" || access.history_visible_from_seq <= 1 {
         return true;
     }
@@ -2114,6 +2120,106 @@ mod tests {
         assert_eq!(
             app.clone().oneshot(exp_post).await.unwrap().status(),
             StatusCode::CONFLICT
+        );
+    }
+
+    #[tokio::test]
+    async fn sharing_owner_private_room_never_exposes_prior_unredacted_briefs_to_non_owners() {
+        let pool = setup_test_pool().await;
+        let (owner_app, owner_cookie) =
+            app_and_cookie(pool.clone(), "prn_owner_human", "human", "owner");
+
+        // 1. Compile an unredacted brief while room_owner_desk is strictly owner-private.
+        let compile_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/rooms/room_owner_desk/briefs")
+            .header("host", "127.0.0.1:7313")
+            .header("origin", "http://127.0.0.1:7313")
+            .header("cookie", &owner_cookie)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"subject_tickers":["NVDA"]}"#))
+            .unwrap();
+        let compile_resp = owner_app.clone().oneshot(compile_req).await.unwrap();
+        assert_eq!(compile_resp.status(), StatusCode::CREATED);
+        let unredacted: CompiledBrief =
+            serde_json::from_slice(&compile_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(unredacted.room_visibility, RoomVisibility::OwnerPrivate);
+        assert_eq!(
+            unredacted.redaction_mode,
+            CompiledBriefRedactionMode::OwnerRoomUnredacted
+        );
+
+        // 2. Later invite a non-owner member & viewer to room_owner_desk (with full history seq=1).
+        for (pid, room_role) in [
+            ("prn_member_human", "member"),
+            ("prn_viewer_human", "viewer"),
+        ] {
+            sqlx::query(
+                "INSERT OR IGNORE INTO room_members (room_id, principal_id, role)
+                 VALUES ('room_owner_desk', ?1, 'member')",
+            )
+            .bind(pid)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT OR REPLACE INTO room_member_details
+                     (room_id, principal_id, room_role, status, handle, joined_at, history_visible_from_seq)
+                 VALUES ('room_owner_desk', ?1, ?2, 'active', ?3, '2026-12-31T22:15:00Z', 1)",
+            )
+            .bind(pid)
+            .bind(room_role)
+            .bind(format!("@{pid}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // 3. Neither invited member nor viewer can list or export the prior unredacted brief.
+        for pid in ["prn_member_human", "prn_viewer_human"] {
+            let (member_app, member_cookie) = app_and_cookie(pool.clone(), pid, "human", "member");
+            let list_req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/rooms/room_owner_desk/briefs")
+                .header("host", "127.0.0.1:7313")
+                .header("cookie", &member_cookie)
+                .body(Body::empty())
+                .unwrap();
+            let list_resp = member_app.clone().oneshot(list_req).await.unwrap();
+            assert_eq!(list_resp.status(), StatusCode::OK);
+            let list_bytes = list_resp.into_body().collect().await.unwrap().to_bytes();
+            let list_val: serde_json::Value = serde_json::from_slice(&list_bytes).unwrap();
+            assert_eq!(list_val["total"], 0);
+            assert!(list_val["items"].as_array().unwrap().is_empty());
+
+            let md_req = Request::builder()
+                .method(Method::GET)
+                .uri(&unredacted.markdown_url)
+                .header("host", "127.0.0.1:7313")
+                .header("cookie", &member_cookie)
+                .body(Body::empty())
+                .unwrap();
+            let md_resp = member_app.clone().oneshot(md_req).await.unwrap();
+            assert_eq!(md_resp.status(), StatusCode::NOT_FOUND);
+        }
+
+        // 4. Owner still sees and exports their prior brief.
+        let owner_md_req = Request::builder()
+            .method(Method::GET)
+            .uri(&unredacted.markdown_url)
+            .header("host", "127.0.0.1:7313")
+            .header("cookie", &owner_cookie)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            owner_app
+                .clone()
+                .oneshot(owner_md_req)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
         );
     }
 }

@@ -183,6 +183,10 @@ export interface RoomsWorkspaceLayoutProps {
   readonly compiledBriefProps?: CompiledBriefViewProps | null;
   readonly compiledBriefOpen?: boolean;
   readonly onOpenCompiledBrief?: () => void;
+  readonly onCloseCompiledBrief?: () => void;
+  readonly onCompiledBriefTriggerElement?: (element: HTMLButtonElement | null) => void;
+  readonly onCompiledBriefDialogElement?: (element: HTMLElement | null) => void;
+  readonly onCompiledBriefDialogKeyDown?: KeyboardEventHandler<HTMLElement>;
   readonly composerPolicy?: ComposerPolicy | null;
   readonly composerMembers?: readonly ComposerMember[];
   readonly composerStarters?: readonly ComposerScenarioStarter[];
@@ -781,6 +785,10 @@ export function RoomsWorkspaceLayoutView({
   compiledBriefProps = null,
   compiledBriefOpen = false,
   onOpenCompiledBrief,
+  onCloseCompiledBrief,
+  onCompiledBriefTriggerElement,
+  onCompiledBriefDialogElement,
+  onCompiledBriefDialogKeyDown,
   composerPolicy = null,
   composerMembers,
   composerStarters = [],
@@ -1210,12 +1218,17 @@ export function RoomsWorkspaceLayoutView({
             <div className="tq-rooms-main-actions">
               {activeRoomId && onOpenCompiledBrief && (
                 <button
+                  ref={onCompiledBriefTriggerElement}
                   type="button"
                   className="tq-button"
                   data-testid="open-compiled-brief-button"
                   onClick={onOpenCompiledBrief}
                 >
-                  {effectiveViewport === "mobile" ? "Briefs" : "Compile brief"}
+                  {effectiveViewport === "mobile"
+                    ? "Briefs"
+                    : sharedRole === "viewer"
+                      ? "View briefs"
+                      : "Compile brief"}
                 </button>
               )}
               {!sharedRole && (
@@ -1732,14 +1745,29 @@ export function RoomsWorkspaceLayoutView({
       ) : null}
 
       {compiledBriefOpen && compiledBriefProps ? (
-        <div
-          className="tq-compiled-brief-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Compiled investment briefs"
-          data-testid="compiled-brief-dialog"
-        >
-          <CompiledBriefView {...compiledBriefProps} />
+        <div className="tq-compiled-brief-backdrop">
+          <button
+            type="button"
+            className="tq-backdrop-dismiss tq-print-hidden"
+            aria-label="Close compiled briefs"
+            tabIndex={-1}
+            onClick={onCloseCompiledBrief}
+          />
+          <div
+            ref={onCompiledBriefDialogElement}
+            className="tq-compiled-brief-dialog-host"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Compiled investment briefs"
+            data-testid="compiled-brief-dialog"
+            tabIndex={-1}
+            onKeyDown={onCompiledBriefDialogKeyDown}
+          >
+            <CompiledBriefView
+              {...compiledBriefProps}
+              onClose={onCloseCompiledBrief ?? compiledBriefProps.onClose}
+            />
+          </div>
         </div>
       ) : null}
 
@@ -1781,6 +1809,21 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     enabled: false,
     canMutate: props.sharedRole !== "viewer",
   });
+  const [compiledBriefOpenState, setCompiledBriefOpenState] = useState(false);
+  const handleOpenCompiledBrief = () => {
+    if (props.onOpenCompiledBrief) {
+      props.onOpenCompiledBrief();
+    } else {
+      setCompiledBriefOpenState(true);
+    }
+  };
+  const handleCloseCompiledBrief = () => {
+    if (props.onCloseCompiledBrief) {
+      props.onCloseCompiledBrief();
+    } else {
+      setCompiledBriefOpenState(false);
+    }
+  };
   const compiledBrief = useCompiledBrief({
     roomId: props.activeRoomId,
     canCompile: props.sharedRole !== "viewer",
@@ -1843,6 +1886,9 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const drawerCloseRef = useRef<HTMLButtonElement | null>(null);
   const drawerRestoreFocusRef = useRef<HTMLButtonElement | null>(null);
   const drawerNeedsInitialFocusRef = useRef(false);
+  const compiledBriefTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const compiledBriefDialogRef = useRef<HTMLElement | null>(null);
+  const wasCompiledBriefOpenRef = useRef(false);
   const prevViewportRef = useRef<WorkspaceViewportMode>(props.viewportMode ?? detectViewportMode());
   const prevRoomIdRef = useRef<string | null>(props.activeRoomId);
   const prevRoomProfileRef = useRef<RoomsWorkspaceLayoutProps["activeRoomProfile"]>(
@@ -2282,6 +2328,40 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     wrapDialogTab(event, drawerContainerRef.current);
   };
 
+  const handleCompiledBriefTriggerElement = (element: HTMLButtonElement | null) => {
+    compiledBriefTriggerRef.current = element;
+  };
+  const handleCompiledBriefDialogElement = (element: HTMLElement | null) => {
+    compiledBriefDialogRef.current = element;
+  };
+  const handleCompiledBriefDialogKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      handleCloseCompiledBrief();
+      return;
+    }
+    wrapDialogTab(event, compiledBriefDialogRef.current);
+  };
+
+  useEffect(() => {
+    const isBriefOpen =
+      props.compiledBriefOpen !== undefined ? props.compiledBriefOpen : compiledBriefOpenState;
+    compiledBrief.setActive(props.compiledBriefProps === undefined && isBriefOpen);
+    if (isBriefOpen && !wasCompiledBriefOpenRef.current) {
+      const dialog = compiledBriefDialogRef.current;
+      if (dialog) {
+        const focusable = dialog.querySelector<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        );
+        (focusable ?? dialog).focus();
+      }
+    } else if (!isBriefOpen && wasCompiledBriefOpenRef.current) {
+      compiledBriefTriggerRef.current?.focus();
+    }
+    wasCompiledBriefOpenRef.current = isBriefOpen;
+  });
+
   useEffect(() => {
     setSelectedPrincipalId(current => current && props.members?.some(member =>
       member.principal_id === current && member.status !== "removed") ? current : null);
@@ -2612,13 +2692,13 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
           : compiledBrief.viewProps
       }
       compiledBriefOpen={
-        props.compiledBriefOpen !== undefined ? props.compiledBriefOpen : compiledBrief.open
+        props.compiledBriefOpen !== undefined ? props.compiledBriefOpen : compiledBriefOpenState
       }
-      onOpenCompiledBrief={
-        props.onOpenCompiledBrief !== undefined
-          ? props.onOpenCompiledBrief
-          : compiledBrief.openView
-      }
+      onOpenCompiledBrief={handleOpenCompiledBrief}
+      onCloseCompiledBrief={handleCloseCompiledBrief}
+      onCompiledBriefTriggerElement={handleCompiledBriefTriggerElement}
+      onCompiledBriefDialogElement={handleCompiledBriefDialogElement}
+      onCompiledBriefDialogKeyDown={handleCompiledBriefDialogKeyDown}
       highlightedContributionId={highlightedContributionId}
       highlightedArtifactId={highlightedArtifactId}
       contributionFocusRequest={contributionFocusRequest}

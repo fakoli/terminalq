@@ -210,10 +210,69 @@ describe("CompiledBriefView & broadsheet print stylesheet", () => {
     expect(exported.markdown).toContain("# NVDA Quarterly Research Brief");
   });
 
-  it("defines @media print rules hiding nav chrome, composer, and rails while keeping sheet crisp", () => {
+  it("ignores stale compileBrief responses after switching rooms", async () => {
+    let resolveRoomA: ((brief: CompiledBrief) => void) | null = null;
+    const roomABrief = makeBrief({
+      brief_id: "brief_rooma_0001",
+      room_id: "room_alpha",
+      title: "Room Alpha Brief",
+      markdown_url: "/api/v1/rooms/room_alpha/briefs/brief_rooma_0001/markdown",
+    });
+
+    const client: CompiledBriefsApiClient = {
+      list: vi.fn(async (roomId: string) => ({
+        room_id: roomId,
+        items: [],
+        total: 0,
+      })),
+      compile: vi.fn(
+        () =>
+          new Promise<CompiledBrief>((resolve) => {
+            resolveRoomA = resolve;
+          }),
+      ),
+      downloadMarkdown: vi.fn(async () => ({
+        filename: "brief.md",
+        markdown: "# Brief\n",
+      })),
+    };
+
+    function RoomSwitchHarness({ roomId }: { readonly roomId: string }) {
+      const controller = useCompiledBrief({
+        roomId,
+        canCompile: true,
+        enabled: true,
+        client,
+      });
+      return <CompiledBriefView {...controller.viewProps} />;
+    }
+
+    const { rerender } = render(<RoomSwitchHarness roomId="room_alpha" />);
+    await waitFor(() => {
+      expect(client.list).toHaveBeenCalledWith("room_alpha", expect.any(AbortSignal));
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Compile brief" }));
+    expect(client.compile).toHaveBeenCalledTimes(1);
+
+    // Switch to Room Beta before Room Alpha's compile resolves.
+    rerender(<RoomSwitchHarness roomId="room_beta" />);
+    await waitFor(() => {
+      expect(client.list).toHaveBeenCalledWith("room_beta", expect.any(AbortSignal));
+    });
+
+    resolveRoomA!(roomABrief);
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(screen.queryByText("Room Alpha Brief")).toBeNull();
+  });
+
+  it("defines @media print rules hiding masthead, nav chrome, transcript, composer, and rails while keeping sheet crisp", () => {
     const cssPath = resolve(process.cwd(), "src/nightwire/print.css");
     const css = readFileSync(cssPath, "utf8");
     expect(css).toContain("@media print");
+    expect(css).toContain(".tq-rooms-masthead");
+    expect(css).toContain(".tq-rooms-wire-scroll");
     expect(css).toContain(".tq-rooms-rail");
     expect(css).toContain(".tq-rooms-inspector");
     expect(css).toContain(".tq-rooms-composer");

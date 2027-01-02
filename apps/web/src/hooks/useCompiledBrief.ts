@@ -23,6 +23,7 @@ export interface UseCompiledBriefOptions {
   readonly enabled?: boolean;
   readonly client?: CompiledBriefsApiClient;
   readonly onPrint?: () => void;
+  readonly onClose?: () => void;
 }
 
 export interface CompiledBriefController {
@@ -35,6 +36,7 @@ export interface CompiledBriefController {
   readonly error: string | null;
   readonly openView: () => void;
   readonly closeView: () => void;
+  readonly setActive: (active: boolean) => void;
   readonly refresh: () => void;
   readonly selectBrief: (briefId: string) => void;
   readonly compileBrief: (request?: CompiledBriefCompileRequest) => Promise<void>;
@@ -113,7 +115,9 @@ function triggerOfflineMarkdownSave(filename: string, markdown: string): void {
   document.body.appendChild(link);
   link.click();
   link.remove();
-  URL.revokeObjectURL(objectUrl);
+  setTimeout(() => {
+    URL.revokeObjectURL(objectUrl);
+  }, 1000);
 }
 
 export function useCompiledBrief({
@@ -122,6 +126,7 @@ export function useCompiledBrief({
   enabled = false,
   client: providedClient,
   onPrint: providedOnPrint,
+  onClose: providedOnClose,
 }: UseCompiledBriefOptions): CompiledBriefController {
   const accountApi = useAccountApi() ?? launcherAccountApi;
   const client = useMemo(
@@ -130,6 +135,7 @@ export function useCompiledBrief({
   );
 
   const [open, setOpen] = useState(enabled);
+  const isActive = enabled || open;
   const [briefs, setBriefs] = useState<readonly CompiledBriefViewArtifact[]>([]);
   const [selectedBriefId, setSelectedBriefId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -138,23 +144,39 @@ export function useCompiledBrief({
   const [error, setError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const mountedRef = useRef(true);
+  const activeRoomIdRef = useRef<string | null>(roomId);
+  const compileSeqRef = useRef(0);
+  const downloadSeqRef = useRef(0);
+  const compileAbortRef = useRef<AbortController | null>(null);
+  const downloadAbortRef = useRef<AbortController | null>(null);
+  activeRoomIdRef.current = roomId;
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      compileAbortRef.current?.abort();
+      downloadAbortRef.current?.abort();
     };
   }, []);
 
-  // Reset room-scoped state when switching rooms.
+  // Reset room-scoped state and cancel in-flight mutations when switching rooms.
   useEffect(() => {
+    compileAbortRef.current?.abort();
+    compileAbortRef.current = null;
+    downloadAbortRef.current?.abort();
+    downloadAbortRef.current = null;
+    compileSeqRef.current += 1;
+    downloadSeqRef.current += 1;
     setBriefs([]);
     setSelectedBriefId(null);
+    setCompiling(false);
+    setDownloading(false);
     setError(null);
   }, [roomId]);
 
   useEffect(() => {
-    if (!open || !roomId) {
+    if (!isActive || !roomId) {
       return;
     }
     const controller = new AbortController();
@@ -190,7 +212,7 @@ export function useCompiledBrief({
     return () => {
       controller.abort();
     };
-  }, [client, open, roomId, refreshTick]);
+  }, [client, isActive, roomId, refreshTick]);
 
   const openView = useCallback(() => {
     setOpen(true);
@@ -198,6 +220,11 @@ export function useCompiledBrief({
 
   const closeView = useCallback(() => {
     setOpen(false);
+    providedOnClose?.();
+  }, [providedOnClose]);
+
+  const setActive = useCallback((active: boolean) => {
+    setOpen(active);
   }, []);
 
   const refresh = useCallback(() => {
@@ -213,11 +240,22 @@ export function useCompiledBrief({
       if (!roomId || !canCompile) {
         return;
       }
+      const requestRoomId = roomId;
+      compileAbortRef.current?.abort();
+      const controller = new AbortController();
+      compileAbortRef.current = controller;
+      const requestSeq = ++compileSeqRef.current;
+
       setCompiling(true);
       setError(null);
       try {
-        const created = await client.compile(roomId, request);
-        if (!mountedRef.current) {
+        const created = await client.compile(requestRoomId, request, controller.signal);
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          activeRoomIdRef.current !== requestRoomId ||
+          compileSeqRef.current !== requestSeq
+        ) {
           return;
         }
         const artifact = toViewArtifact(created);
@@ -227,11 +265,20 @@ export function useCompiledBrief({
         ]);
         setSelectedBriefId(artifact.brief_id);
       } catch (cause: unknown) {
-        if (mountedRef.current) {
+        if (
+          mountedRef.current &&
+          !controller.signal.aborted &&
+          activeRoomIdRef.current === requestRoomId &&
+          compileSeqRef.current === requestSeq
+        ) {
           setError(describeBriefError(cause));
         }
       } finally {
-        if (mountedRef.current) {
+        if (
+          mountedRef.current &&
+          activeRoomIdRef.current === requestRoomId &&
+          compileSeqRef.current === requestSeq
+        ) {
           setCompiling(false);
         }
       }
@@ -244,20 +291,44 @@ export function useCompiledBrief({
       if (!roomId) {
         return;
       }
+      const requestRoomId = roomId;
+      downloadAbortRef.current?.abort();
+      const controller = new AbortController();
+      downloadAbortRef.current = controller;
+      const requestSeq = ++downloadSeqRef.current;
+
       setDownloading(true);
       setError(null);
       try {
-        const result = await client.downloadMarkdown(roomId, brief.brief_id);
-        if (!mountedRef.current) {
+        const result = await client.downloadMarkdown(
+          requestRoomId,
+          brief.brief_id,
+          controller.signal,
+        );
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          activeRoomIdRef.current !== requestRoomId ||
+          downloadSeqRef.current !== requestSeq
+        ) {
           return;
         }
         triggerOfflineMarkdownSave(result.filename, result.markdown);
       } catch (cause: unknown) {
-        if (mountedRef.current) {
+        if (
+          mountedRef.current &&
+          !controller.signal.aborted &&
+          activeRoomIdRef.current === requestRoomId &&
+          downloadSeqRef.current === requestSeq
+        ) {
           setError(describeBriefError(cause));
         }
       } finally {
-        if (mountedRef.current) {
+        if (
+          mountedRef.current &&
+          activeRoomIdRef.current === requestRoomId &&
+          downloadSeqRef.current === requestSeq
+        ) {
           setDownloading(false);
         }
       }
@@ -320,6 +391,7 @@ export function useCompiledBrief({
     error,
     openView,
     closeView,
+    setActive,
     refresh,
     selectBrief,
     compileBrief,
