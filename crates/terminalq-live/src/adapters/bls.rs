@@ -27,7 +27,9 @@ use crate::archival_cache::{
 use crate::http_client::{BoundedHttpClient, HttpTransportError, ReadOnlyRequest};
 use crate::optional_provider::{LicenseClass, SourceLicensingMetadata};
 use crate::portfolio_ingest::{hex_lower, reject_duplicate_json_keys};
-use crate::quota_store::{BLS_KEYLESS_DAILY_LIMIT, QuotaError, SqliteQuotaStore};
+use crate::quota_store::{
+    BLS_KEYLESS_DAILY_LIMIT, BLS_REGISTERED_DAILY_LIMIT, QuotaError, SqliteQuotaStore,
+};
 
 /// Canonical BLS Public Data API v2 base URL.
 pub const BLS_API_V2_BASE_URL: &str = "https://api.bls.gov/publicAPI/v2/timeseries/data";
@@ -336,6 +338,9 @@ fn merge_bls_vintages_with_flag(
 /// Fetches a BLS series over HTTP `GET`, enforcing persistent SQLite daily
 /// quotas on cache miss, caching volatile responses in [`ArchivalCache`], and
 /// retaining immutable superseded revision vintages whenever historical values change.
+///
+/// Keyless mode only; use [`fetch_bls_series_cached_with_key`] when supplying an
+/// explicit vault/file-backed BLS registration key.
 #[allow(clippy::too_many_arguments)]
 pub async fn fetch_bls_series_cached(
     base_url: &str,
@@ -346,6 +351,44 @@ pub async fn fetch_bls_series_cached(
     start_year: i32,
     end_year: i32,
     registered_key_configured: bool,
+    now: DateTime<Utc>,
+) -> Result<(BlsSeriesSnapshot, bool), BlsError> {
+    if registered_key_configured {
+        return Err(BlsError::InvalidRequest(
+            "registered BLS API key transport requires fetch_bls_series_cached_with_key".to_owned(),
+        ));
+    }
+    fetch_bls_series_cached_with_key(
+        base_url,
+        http,
+        cache,
+        quota_store,
+        series_id,
+        start_year,
+        end_year,
+        None,
+        now,
+    )
+    .await
+}
+
+/// Fetches a BLS series over HTTP `GET` with an optional explicit BLS
+/// registration key (never read from ambient environment variables).
+///
+/// When `registration_key` is `Some(key)`, validates the key fail-closed before
+/// charging quota or opening a socket, charges against
+/// [`BLS_REGISTERED_DAILY_LIMIT`], and attaches `registrationkey` as a
+/// sensitive query parameter redacted from locators and diagnostics.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_bls_series_cached_with_key(
+    base_url: &str,
+    http: &BoundedHttpClient,
+    cache: &ArchivalCache,
+    quota_store: &SqliteQuotaStore,
+    series_id: &str,
+    start_year: i32,
+    end_year: i32,
+    registration_key: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<(BlsSeriesSnapshot, bool), BlsError> {
     let valid_series = validate_bls_series_id(series_id)?;
@@ -372,22 +415,29 @@ pub async fn fetch_bls_series_cached(
         previous_observations = Some(cached_snap.observations);
     }
 
-    if registered_key_configured {
-        return Err(BlsError::InvalidRequest(
-            "registered BLS API key transport is not enabled; keyless mode only".to_owned(),
-        ));
-    }
-    let daily_limit = BLS_KEYLESS_DAILY_LIMIT;
+    let (daily_limit, validated_key) = match registration_key {
+        Some(raw) => {
+            if raw.is_empty() || raw.len() > 128 || !raw.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(BlsError::InvalidRequest(
+                    "invalid BLS registration key format".to_owned(),
+                ));
+            }
+            (BLS_REGISTERED_DAILY_LIMIT, Some(raw))
+        }
+        None => (BLS_KEYLESS_DAILY_LIMIT, None),
+    };
     quota_store
         .try_consume(BLS_PROVIDER_ID, 1, daily_limit, now)
         .await?;
 
-    let url = format!(
-        "{}/{}?startyear={start_year}&endyear={end_year}",
-        base_url.trim_end_matches('/'),
-        valid_series
-    );
-    let req = ReadOnlyRequest::get(&url).with_header("Accept", "application/json");
+    let url = format!("{}/{}", base_url.trim_end_matches('/'), valid_series);
+    let mut req = ReadOnlyRequest::get(&url)
+        .with_query_param("startyear", start_year.to_string())
+        .with_query_param("endyear", end_year.to_string())
+        .with_header("Accept", "application/json");
+    if let Some(key) = validated_key {
+        req = req.with_sensitive_query_param("registrationkey", key);
+    }
     let resp = http.execute(&req).await?;
     let mut parsed = parse_bls_v2_json(&resp.body, now)?;
     let mut snapshot = parsed
@@ -641,6 +691,100 @@ mod tests {
             .await
             .expect("remaining");
         assert_eq!(remaining, BLS_KEYLESS_DAILY_LIMIT - 1);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn registered_key_uses_registered_quota_and_redacts_invalid_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "tq-bls-reg-test-{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .expect("epoch")
+                .as_nanos()
+        ));
+        let cache = ArchivalCache::open(&dir.join("cache"), 8 * 1024 * 1024)
+            .await
+            .expect("cache");
+        let quota_path = dir.join("quotas.sqlite");
+        let store = SqliteQuotaStore::open(&quota_path).await.expect("store");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let saw_key = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hits_srv = Arc::clone(&hits);
+        let saw_key_srv = Arc::clone(&saw_key);
+        let body = sample_bls_v1().to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&buf[..n]);
+                if req_line.contains("registrationkey=bls_synthetic_reg_key_01") {
+                    saw_key_srv.store(true, Ordering::SeqCst);
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let http = BoundedHttpClient::new(HttpClientConfig {
+            max_response_bytes: MAX_BLS_JSON_BYTES,
+            ..HttpClientConfig::default()
+        })
+        .expect("http");
+        let base_url = format!("http://{addr}/publicAPI/v2/timeseries/data");
+        let now = test_now();
+
+        for bad in ["", "bad key", "a\nb"] {
+            let err = fetch_bls_series_cached_with_key(
+                &base_url,
+                &http,
+                &cache,
+                &store,
+                "CES0000000001",
+                2026,
+                2026,
+                Some(bad),
+                now,
+            )
+            .await
+            .expect_err("invalid key must fail closed");
+            assert!(matches!(err, BlsError::InvalidRequest(_)));
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let (snap, from_cache) = fetch_bls_series_cached_with_key(
+            &base_url,
+            &http,
+            &cache,
+            &store,
+            "CES0000000001",
+            2026,
+            2026,
+            Some("bls_synthetic_reg_key_01"),
+            now,
+        )
+        .await
+        .expect("registered fetch");
+        assert!(!from_cache);
+        assert_eq!(snap.observations.len(), 1);
+        assert!(saw_key.load(Ordering::SeqCst));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store
+                .remaining(BLS_PROVIDER_ID, BLS_REGISTERED_DAILY_LIMIT, now)
+                .await
+                .expect("remaining"),
+            BLS_REGISTERED_DAILY_LIMIT - 1
+        );
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);

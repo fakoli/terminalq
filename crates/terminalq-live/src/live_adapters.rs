@@ -67,6 +67,12 @@ pub struct LiveObservationAdaptersConfig {
     /// Optional explicit FRED authentication (loaded from a private `0600` file,
     /// never from ambient `*_API_KEY` environment variables).
     pub fred_auth: ProviderAuth,
+    /// Optional explicit BLS registered-key authentication (private `0600` file).
+    pub bls_auth: ProviderAuth,
+    /// Optional explicit BEA API key authentication (private `0600` file).
+    pub bea_auth: ProviderAuth,
+    /// Optional explicit EIA API key authentication (private `0600` file).
+    pub eia_auth: ProviderAuth,
     /// Optional FRED macro series list (defaults to [`DEFAULT_FRED_SERIES`]).
     pub fred_series: Vec<String>,
     /// Optional read-only SEC EDGAR filings & consensus base URL.
@@ -105,10 +111,32 @@ impl LiveObservationAdaptersConfig {
     /// Returns the explicit FRED `api_key` value when configured via
     /// `ProviderAuth::QueryParam { name: "api_key", .. }`.
     pub fn fred_api_key(&self) -> Option<&str> {
-        match &self.fred_auth {
-            ProviderAuth::QueryParam { name, value } if name == "api_key" => Some(value.as_str()),
-            _ => None,
-        }
+        query_param_auth_value(&self.fred_auth, "api_key")
+    }
+
+    /// Returns the explicit BLS `registrationkey` value when configured via
+    /// `ProviderAuth::QueryParam { name: "registrationkey", .. }`.
+    pub fn bls_api_key(&self) -> Option<&str> {
+        query_param_auth_value(&self.bls_auth, "registrationkey")
+    }
+
+    /// Returns the explicit BEA `UserID` value when configured via
+    /// `ProviderAuth::QueryParam { name: "UserID", .. }`.
+    pub fn bea_api_key(&self) -> Option<&str> {
+        query_param_auth_value(&self.bea_auth, "UserID")
+    }
+
+    /// Returns the explicit EIA `api_key` value when configured via
+    /// `ProviderAuth::QueryParam { name: "api_key", .. }`.
+    pub fn eia_api_key(&self) -> Option<&str> {
+        query_param_auth_value(&self.eia_auth, "api_key")
+    }
+}
+
+fn query_param_auth_value<'a>(auth: &'a ProviderAuth, expected_name: &str) -> Option<&'a str> {
+    match auth {
+        ProviderAuth::QueryParam { name, value } if name == expected_name => Some(value.as_str()),
+        _ => None,
     }
 }
 

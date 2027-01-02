@@ -1196,6 +1196,9 @@ pub fn load_live_adapters_config(
     };
 
     let mut fred_explicitly_disabled = false;
+    let mut bls_explicitly_disabled = false;
+    let mut bea_explicitly_disabled = false;
+    let mut eia_explicitly_disabled = false;
     let toml_path = config.live_root.join("config.toml");
     if let Ok(contents) = std::fs::read_to_string(&toml_path) {
         if let Ok(root) = contents.parse::<toml::Value>() {
@@ -1274,6 +1277,24 @@ pub fn load_live_adapters_config(
                                 .map(ToOwned::to_owned);
                         }
                     }
+                    bls_explicitly_disabled = providers
+                        .get("bls")
+                        .and_then(toml::Value::as_table)
+                        .and_then(|t| t.get("enabled"))
+                        .and_then(toml::Value::as_bool)
+                        == Some(false);
+                    bea_explicitly_disabled = providers
+                        .get("bea")
+                        .and_then(toml::Value::as_table)
+                        .and_then(|t| t.get("enabled"))
+                        .and_then(toml::Value::as_bool)
+                        == Some(false);
+                    eia_explicitly_disabled = providers
+                        .get("eia")
+                        .and_then(toml::Value::as_table)
+                        .and_then(|t| t.get("enabled"))
+                        .and_then(toml::Value::as_bool)
+                        == Some(false);
                 }
             }
         }
@@ -1292,6 +1313,18 @@ pub fn load_live_adapters_config(
         fred_explicitly_disabled,
         raw_fred_url.as_deref(),
         raw_fred_key_path.as_deref().map(Path::new),
+    );
+    let raw_bls_key_path = std::env::var_os("TERMINALQ_BLS_KEY_FILE");
+    let raw_bea_key_path = std::env::var_os("TERMINALQ_BEA_KEY_FILE");
+    let raw_eia_key_path = std::env::var_os("TERMINALQ_EIA_KEY_FILE");
+    apply_gov_macro_key_overrides(
+        &mut out,
+        bls_explicitly_disabled,
+        bea_explicitly_disabled,
+        eia_explicitly_disabled,
+        raw_bls_key_path.as_deref().map(Path::new),
+        raw_bea_key_path.as_deref().map(Path::new),
+        raw_eia_key_path.as_deref().map(Path::new),
     );
     if out.sec_edgar_base_url.is_none() {
         out.sec_edgar_base_url = std::env::var("TERMINALQ_LIVE_SEC_URL")
@@ -1332,7 +1365,7 @@ fn apply_fred_env_overrides(
             .map(ToOwned::to_owned);
     }
     if let Some(key_path) = raw_fred_key_path {
-        match load_fred_auth_from_path(key_path) {
+        match load_query_param_auth_from_path(key_path, "api_key") {
             Ok(auth) => {
                 out.fred_auth = auth;
                 if out.fred_base_url.is_none() {
@@ -1349,12 +1382,52 @@ fn apply_fred_env_overrides(
     }
 }
 
-fn load_fred_auth_from_path(path: &Path) -> Result<ProviderAuth, &'static str> {
+fn apply_gov_macro_key_overrides(
+    out: &mut LiveObservationAdaptersConfig,
+    bls_explicitly_disabled: bool,
+    bea_explicitly_disabled: bool,
+    eia_explicitly_disabled: bool,
+    raw_bls_key_path: Option<&Path>,
+    raw_bea_key_path: Option<&Path>,
+    raw_eia_key_path: Option<&Path>,
+) {
+    out.bls_auth = if bls_explicitly_disabled {
+        ProviderAuth::None
+    } else {
+        raw_bls_key_path
+            .and_then(|p| load_query_param_auth_from_path(p, "registrationkey").ok())
+            .unwrap_or(ProviderAuth::None)
+    };
+    out.bea_auth = if bea_explicitly_disabled {
+        ProviderAuth::None
+    } else {
+        raw_bea_key_path
+            .and_then(|p| load_query_param_auth_from_path(p, "UserID").ok())
+            .unwrap_or(ProviderAuth::None)
+    };
+    out.eia_auth = if eia_explicitly_disabled {
+        ProviderAuth::None
+    } else {
+        raw_eia_key_path
+            .and_then(|p| load_query_param_auth_from_path(p, "api_key").ok())
+            .unwrap_or(ProviderAuth::None)
+    };
+}
+
+fn load_query_param_auth_from_path(
+    path: &Path,
+    param_name: &str,
+) -> Result<ProviderAuth, &'static str> {
     let value = crate::router_access::read_private_secret(path)?;
     Ok(ProviderAuth::QueryParam {
-        name: "api_key".to_owned(),
+        name: param_name.to_owned(),
         value,
     })
+}
+
+#[cfg(test)]
+fn load_fred_auth_from_path(path: &Path) -> Result<ProviderAuth, &'static str> {
+    load_query_param_auth_from_path(path, "api_key")
 }
 
 fn build_default_provider_inputs(
@@ -4397,6 +4470,82 @@ mod fred_key_file_tests {
             Some("https://api.stlouisfed.org")
         );
         assert_eq!(cfg.fred_api_key(), Some("fred_synthetic_test_value_123456"));
+
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn bls_bea_eia_key_files_load_redacted_and_respect_explicit_disable() {
+        let dir = std::env::temp_dir().join(format!(
+            "tq-gov-macro-keys-{}",
+            crate::auth::random_token(12).expect("token")
+        ));
+        fs::create_dir(&dir).expect("mkdir");
+
+        let make_key = |filename: &str, val: &str| {
+            let p = dir.join(filename);
+            let mut f = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&p)
+                .expect("create key");
+            writeln!(f, "{val}").expect("write key");
+            p
+        };
+        let bls_path = make_key("bls.key", "bls_synthetic_key_01");
+        let bea_path = make_key("bea.key", "bea_synthetic_key_01");
+        let eia_path = make_key("eia.key", "eia_synthetic_key_01");
+
+        let mut cfg = LiveObservationAdaptersConfig {
+            opt_in: true,
+            ..Default::default()
+        };
+        apply_gov_macro_key_overrides(
+            &mut cfg,
+            true,
+            true,
+            true,
+            Some(&bls_path),
+            Some(&bea_path),
+            Some(&eia_path),
+        );
+        assert_eq!(cfg.bls_api_key(), None);
+        assert_eq!(cfg.bea_api_key(), None);
+        assert_eq!(cfg.eia_api_key(), None);
+
+        apply_gov_macro_key_overrides(
+            &mut cfg,
+            false,
+            false,
+            false,
+            Some(&bls_path),
+            Some(&bea_path),
+            Some(&eia_path),
+        );
+        assert_eq!(cfg.bls_api_key(), Some("bls_synthetic_key_01"));
+        assert_eq!(cfg.bea_api_key(), Some("bea_synthetic_key_01"));
+        assert_eq!(cfg.eia_api_key(), Some("eia_synthetic_key_01"));
+
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("bls_synthetic_key_01"));
+        assert!(!dbg.contains("bea_synthetic_key_01"));
+        assert!(!dbg.contains("eia_synthetic_key_01"));
+
+        // Bad permissions fail closed without affecting valid peers.
+        fs::set_permissions(&bea_path, fs::Permissions::from_mode(0o644)).expect("chmod");
+        apply_gov_macro_key_overrides(
+            &mut cfg,
+            false,
+            false,
+            false,
+            Some(&bls_path),
+            Some(&bea_path),
+            Some(&eia_path),
+        );
+        assert_eq!(cfg.bls_api_key(), Some("bls_synthetic_key_01"));
+        assert_eq!(cfg.bea_api_key(), None);
+        assert_eq!(cfg.eia_api_key(), Some("eia_synthetic_key_01"));
 
         fs::remove_dir_all(&dir).expect("cleanup");
     }
