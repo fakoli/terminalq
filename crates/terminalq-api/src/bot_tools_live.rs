@@ -1832,14 +1832,22 @@ fn format_xbrl_metric(label: &str, metric: &XbrlMetricValue) -> String {
             citations,
             ..
         } => {
-            let cite = citations.first().map(|c| {
-                let restated = if c.restated { " [restated]" } else { "" };
-                format!(
-                    " ({}:{} accn {}{restated})",
-                    c.taxonomy, c.tag, c.accession_number
-                )
-            });
-            format!("  - {label}: {value:.2} {unit}{}", cite.unwrap_or_default())
+            let cite = if citations.is_empty() {
+                String::new()
+            } else {
+                let parts: Vec<String> = citations
+                    .iter()
+                    .map(|c| {
+                        let restated = if c.restated { " [restated]" } else { "" };
+                        format!(
+                            "{}:{} accn {}{restated}",
+                            c.taxonomy, c.tag, c.accession_number
+                        )
+                    })
+                    .collect();
+                format!(" ({})", parts.join("; "))
+            };
+            format!("  - {label}: {value:.2} {unit}{cite}")
         }
         XbrlMetricValue::Unavailable { reason } => {
             format!("  - {label}: unavailable ({reason})")
@@ -1910,10 +1918,10 @@ fn format_normalized_companyfacts(
     if let Some(ref ttm) = facts.ttm {
         lines.extend(format_xbrl_period("TTM", ttm));
     }
-    for annual in facts.annual.iter().rev().take(3) {
+    for annual in facts.annual.iter().take(3) {
         lines.extend(format_xbrl_period("Annual", annual));
     }
-    for qtr in facts.quarterly.iter().rev().take(4) {
+    for qtr in facts.quarterly.iter().take(4) {
         lines.extend(format_xbrl_period("Quarterly", qtr));
     }
     lines.join("\n")
@@ -3417,5 +3425,90 @@ mod tests {
         assert!(!out.ok);
         assert_eq!(out.status_code, "parse_error");
         server.abort();
+    }
+
+    #[test]
+    fn format_normalized_companyfacts_keeps_newest_periods_and_all_citations() {
+        let companyfacts = r#"{
+          "cik": 320193,
+          "entityName": "Acme Corp",
+          "facts": {
+            "us-gaap": {
+              "Revenues": {
+                "units": {
+                  "USD": [
+                    {"start":"2020-01-01","end":"2020-12-31","val":1000,"accn":"0000320193-21-000001","fy":2020,"fp":"FY","form":"10-K","filed":"2021-02-01"},
+                    {"start":"2021-01-01","end":"2021-12-31","val":2000,"accn":"0000320193-22-000001","fy":2021,"fp":"FY","form":"10-K","filed":"2022-02-01"},
+                    {"start":"2022-01-01","end":"2022-12-31","val":3000,"accn":"0000320193-23-000001","fy":2022,"fp":"FY","form":"10-K","filed":"2023-02-01"},
+                    {"start":"2023-01-01","end":"2023-12-31","val":4000,"accn":"0000320193-24-000001","fy":2023,"fp":"FY","form":"10-K","filed":"2024-02-01"},
+                    {"start":"2024-01-01","end":"2024-12-31","val":5000,"accn":"0000320193-25-000001","fy":2024,"fp":"FY","form":"10-K","filed":"2025-02-01"},
+                    {"start":"2024-04-01","end":"2024-06-30","val":1100,"accn":"0000320193-24-000010","fy":2024,"fp":"Q2","form":"10-Q","filed":"2024-08-01"},
+                    {"start":"2024-07-01","end":"2024-09-30","val":1200,"accn":"0000320193-24-000011","fy":2024,"fp":"Q3","form":"10-Q","filed":"2024-11-01"},
+                    {"start":"2025-01-01","end":"2025-03-31","val":1300,"accn":"0000320193-25-000010","fy":2025,"fp":"Q1","form":"10-Q","filed":"2025-05-01"},
+                    {"start":"2025-04-01","end":"2025-06-30","val":1400,"accn":"0000320193-25-000011","fy":2025,"fp":"Q2","form":"10-Q","filed":"2025-08-01"},
+                    {"start":"2025-07-01","end":"2025-09-30","val":1500,"accn":"0000320193-25-000012","fy":2025,"fp":"Q3","form":"10-Q","filed":"2025-11-01"},
+                    {"start":"2025-10-01","end":"2025-12-31","val":1600,"accn":"0000320193-26-000010","fy":2025,"fp":"Q4","form":"10-Q","filed":"2026-02-01"}
+                  ]
+                }
+              },
+              "NetCashProvidedByUsedInOperatingActivities": {
+                "units": {
+                  "USD": [
+                    {"start":"2024-01-01","end":"2024-12-31","val":1200,"accn":"0000320193-25-000001","fy":2024,"fp":"FY","form":"10-K","filed":"2025-02-01"}
+                  ]
+                }
+              },
+              "PaymentsToAcquirePropertyPlantAndEquipment": {
+                "units": {
+                  "USD": [
+                    {"start":"2024-01-01","end":"2024-12-31","val":200,"accn":"0000320193-25-000001","fy":2024,"fp":"FY","form":"10-K","filed":"2025-02-01"}
+                  ]
+                }
+              }
+            }
+          }
+        }"#;
+        let facts = normalize_companyfacts_json(companyfacts).expect("normalize");
+        let rendered = format_normalized_companyfacts("ACME", "Acme Corp", &facts);
+
+        // Must render the 3 newest annual periods in newest-first order and omit FY2020/FY2021.
+        let fy2024_pos = rendered
+            .find("Annual | FY2024 FY | end 2024-12-31")
+            .expect("FY2024 present");
+        let fy2023_pos = rendered
+            .find("Annual | FY2023 FY | end 2023-12-31")
+            .expect("FY2023 present");
+        let fy2022_pos = rendered
+            .find("Annual | FY2022 FY | end 2022-12-31")
+            .expect("FY2022 present");
+        assert!(fy2024_pos < fy2023_pos && fy2023_pos < fy2022_pos);
+        assert!(!rendered.contains("Annual | FY2020"));
+        assert!(!rendered.contains("Annual | FY2021"));
+
+        // Must render the 4 newest quarters and omit the 2 oldest quarters.
+        assert!(rendered.contains("Quarterly | FY2025 Q4 | end 2025-12-31"));
+        assert!(rendered.contains("Quarterly | FY2025 Q3 | end 2025-09-30"));
+        assert!(rendered.contains("Quarterly | FY2025 Q2 | end 2025-06-30"));
+        assert!(rendered.contains("Quarterly | FY2025 Q1 | end 2025-03-31"));
+        assert!(!rendered.contains("end 2024-09-30"));
+        assert!(!rendered.contains("end 2024-06-30"));
+
+        // Derived Free Cash Flow must include BOTH operating cash flow and CapEx citations.
+        let fcf_line = rendered
+            .lines()
+            .find(|l| l.contains("Free Cash Flow: 1000.00 USD"))
+            .expect("FCF line present");
+        assert!(
+            fcf_line.contains("us-gaap:NetCashProvidedByUsedInOperatingActivities"),
+            "missing operating cash flow citation in: {fcf_line}"
+        );
+        assert!(
+            fcf_line.contains("us-gaap:PaymentsToAcquirePropertyPlantAndEquipment"),
+            "missing CapEx citation in: {fcf_line}"
+        );
+        assert!(
+            fcf_line.contains("; "),
+            "citations must be joined with '; ': {fcf_line}"
+        );
     }
 }
