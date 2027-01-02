@@ -133,21 +133,23 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     };
 
-    let raw_env_mode = match std::env::var_os("TERMINALQ_MODE") {
-        None => None,
-        Some(os) => match os.into_string() {
-            Ok(s) => Some(s),
-            Err(_) if parsed.mode_explicit_live => None,
-            Err(_) => {
-                eprintln!("error: TERMINALQ_MODE is not valid UTF-8; use live or pass --mode live");
-                return 2;
-            }
-        },
-    };
-    if let Err(msg) = resolve_live_mode_from_raw(parsed.mode_explicit_live, raw_env_mode.as_deref())
-    {
-        eprintln!("error: {msg}");
-        return 2;
+    if !parsed.mode_explicit_live {
+        let raw_env_mode = match std::env::var_os("TERMINALQ_MODE") {
+            None => None,
+            Some(os) => match os.into_string() {
+                Ok(s) => Some(s),
+                Err(_) => {
+                    eprintln!(
+                        "error: TERMINALQ_MODE is not valid UTF-8; use live or pass --mode live"
+                    );
+                    return 2;
+                }
+            },
+        };
+        if let Err(msg) = resolve_live_mode_from_raw(false, raw_env_mode.as_deref()) {
+            eprintln!("error: {msg}");
+            return 2;
+        }
     }
 
     let home = match parsed.home {
@@ -642,17 +644,33 @@ pub async fn sync_archive_to_sqlite(
             "normalized index bytes ({post_stored_u64}) exceeded cache cap ({cache_cap_bytes})"
         ));
     }
-    let pre_commit_disk_bytes = sqlite_family_bytes(&db_path);
-    if pre_commit_disk_bytes > cache_cap_bytes {
+    let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| format!("failed to read SQLite page_count: {e}"))?;
+    let page_size: i64 = sqlx::query_scalar("PRAGMA page_size")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| format!("failed to read SQLite page_size: {e}"))?;
+    let logical_db_bytes = u64::try_from(page_count)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(u64::try_from(page_size).unwrap_or(u64::MAX));
+    if logical_db_bytes > cache_cap_bytes {
         let _ = tx.rollback().await;
         return Err(format!(
-            "bulk SQLite storage ({pre_commit_disk_bytes} bytes) exceeded cache cap ({cache_cap_bytes} bytes)"
+            "bulk SQLite logical size ({logical_db_bytes} bytes) exceeded cache cap ({cache_cap_bytes} bytes)"
         ));
     }
 
     tx.commit()
         .await
         .map_err(|e| format!("failed to commit bulk sync transaction: {e}"))?;
+
+    // Truncate idle WAL frames after commit so repeated syncs do not leave
+    // stale WAL overhead that could trigger the startup disk-cap check.
+    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&pool)
+        .await;
 
     Ok(BulkSyncReport {
         ok: true,
