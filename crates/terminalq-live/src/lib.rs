@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adapters;
+pub mod archival_cache;
 pub mod cache;
 pub mod conflict_ledger;
 pub mod disclosure;
@@ -21,6 +22,7 @@ pub mod portfolio_ingest;
 pub mod portfolio_store;
 pub mod prompts;
 pub mod provider_health;
+pub mod quota_store;
 pub mod rate_limit;
 pub mod revocation;
 pub mod watchlist_ingest;
@@ -39,6 +41,10 @@ pub use adapters::{
     LiveProviderKind, LiveProviderStatus, MarketQuote, MarketQuoteComparison, MarketQuoteError,
     MarketQuoteParseError, MarketQuotesAdapter, MarketQuotesProviderConfig, OhlcvBar, OhlcvSeries,
     ProviderAuth, parse_ohlcv_1y_json, parse_quote_json,
+};
+pub use archival_cache::{
+    ArchivalCache, ArchivalCacheError, ArchivalCacheStats, ArchivalEntryMeta, ArchivalLookup,
+    CacheTier, DEFAULT_ARCHIVAL_CACHE_CAP_BYTES, MAX_SINGLE_CACHE_ENTRY_BYTES, PutOptions,
 };
 pub use cache::{
     AdapterCacheKey, AuthPartitionedCache, CacheError, CacheLookup, DEFAULT_MAX_CACHE_ENTRIES,
@@ -128,6 +134,9 @@ pub use provider_health::{
     MAX_DIAGNOSTIC_SUMMARY_LEN, ProviderHealthError, ProviderHealthInput, ProviderHealthSummary,
     ProviderObservationSignal, build_live_providers_status, evaluate_live_providers,
     evaluate_provider_health,
+};
+pub use quota_store::{
+    BLS_KEYLESS_DAILY_LIMIT, BLS_REGISTERED_DAILY_LIMIT, QuotaError, QuotaStatus, SqliteQuotaStore,
 };
 pub use rate_limit::{
     AcquireSlotError, CircuitBreakerError, CircuitState, DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
