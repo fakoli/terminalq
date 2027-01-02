@@ -602,18 +602,15 @@ pub fn parse_13f_info_table_xml(
             .child_text("sshPrnamtType")
             .unwrap_or_else(|| "SH".to_string());
         let voting = row.child("votingAuthority");
-        let voting_sole = voting
-            .and_then(|v| v.child_text("Sole"))
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-        let voting_shared = voting
-            .and_then(|v| v.child_text("Shared"))
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-        let voting_none = voting
-            .and_then(|v| v.child_text("None"))
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
+        let voting_sole =
+            parse_optional_voting_u64(voting, "Sole", "13F-HR <votingAuthority> invalid <Sole>")?;
+        let voting_shared = parse_optional_voting_u64(
+            voting,
+            "Shared",
+            "13F-HR <votingAuthority> invalid <Shared>",
+        )?;
+        let voting_none =
+            parse_optional_voting_u64(voting, "None", "13F-HR <votingAuthority> invalid <None>")?;
 
         holdings.push(Form13FHolding {
             name_of_issuer: row
@@ -644,6 +641,31 @@ pub fn parse_13f_info_table_xml(
             .filter(|s| !s.is_empty()),
         holdings,
     })
+}
+
+fn parse_optional_voting_u64(
+    voting: Option<&XmlElement>,
+    field: &str,
+    err_reason: &'static str,
+) -> Result<u64, SecFilingsError> {
+    let Some(node) = voting.and_then(|v| v.child(field)) else {
+        return Ok(0);
+    };
+    node.text
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| SecFilingsError::MalformedXml { reason: err_reason })
+}
+
+fn validate_filing_date(filing_date: &str) -> Result<String, SecFilingsError> {
+    let trimmed = filing_date.trim();
+    NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|_| {
+        SecFilingsError::InvalidIdentifier {
+            field: "filing_date",
+            reason: "must be YYYY-MM-DD",
+        }
+    })?;
+    Ok(trimmed.to_string())
 }
 
 /// Supported SEC narrative filing sections preserving distinct per-form numbering.
@@ -726,21 +748,37 @@ pub(crate) fn strip_html_safe(raw_html: &str, max_bytes: usize) -> Result<String
     let mut out = String::with_capacity(raw_html.len().min(65_536));
     let mut pos = 0usize;
     let bytes = raw_html.as_bytes();
-    let mut skip_until_tag: Option<&str> = None;
+    let mut skip_until_tag: Option<&'static str> = None;
 
     while pos < bytes.len() {
         if let Some(close_name) = skip_until_tag {
             let needle = format!("</{close_name}");
-            let Some(found_rel) = lower[pos..].find(&needle) else {
-                break;
-            };
-            let after_start = pos + found_rel;
-            let Some(gt_rel) = raw_html[after_start..].find('>') else {
-                break;
-            };
-            pos = after_start + gt_rel + 1;
-            skip_until_tag = None;
-            continue;
+            let mut search_pos = pos;
+            let mut closed_end = None;
+            while let Some(found_rel) = lower[search_pos..].find(&needle) {
+                let after_start = search_pos + found_rel;
+                let boundary_pos = after_start + needle.len();
+                let next_byte = bytes.get(boundary_pos).copied();
+                let is_boundary = matches!(next_byte, Some(b'>' | b'/'))
+                    || next_byte.is_some_and(|b| b.is_ascii_whitespace());
+                if is_boundary {
+                    let Some(gt_rel) = raw_html[boundary_pos..].find('>') else {
+                        closed_end = None;
+                        break;
+                    };
+                    closed_end = Some(boundary_pos + gt_rel + 1);
+                    break;
+                }
+                search_pos = boundary_pos;
+            }
+            match closed_end {
+                Some(next_pos) => {
+                    pos = next_pos;
+                    skip_until_tag = None;
+                    continue;
+                }
+                None => break,
+            }
         }
 
         let Some(lt_rel) = raw_html[pos..].find('<') else {
@@ -766,12 +804,16 @@ pub(crate) fn strip_html_safe(raw_html: &str, max_bytes: usize) -> Result<String
         let tag_lower = tag_inner.to_ascii_lowercase();
         pos += 1 + gt_rel + 1;
 
-        if tag_lower.starts_with("script") && !tag_lower.ends_with('/') {
-            skip_until_tag = Some("script");
-        } else if tag_lower.starts_with("style") && !tag_lower.ends_with('/') {
-            skip_until_tag = Some("style");
-        } else if tag_lower.starts_with("noscript") && !tag_lower.ends_with('/') {
-            skip_until_tag = Some("noscript");
+        let tag_name = tag_lower
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        if matches!(tag_name, "script" | "style" | "noscript") && !tag_lower.ends_with('/') {
+            skip_until_tag = Some(match tag_name {
+                "script" => "script",
+                "style" => "style",
+                _ => "noscript",
+            });
         } else if is_block_boundary_tag(&tag_lower) && !out.ends_with('\n') && !out.is_empty() {
             out.push('\n');
         }
@@ -797,7 +839,7 @@ fn append_html_text(out: &mut String, chunk: &str) {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';').filter(|&i| i <= 12) {
+        if let Some(semi) = after.as_bytes().iter().take(13).position(|&b| b == b';') {
             let ent = &after[..semi];
             match ent {
                 "amp" => out.push('&'),
@@ -881,6 +923,7 @@ pub fn extract_exhibit_99_1(
             reason: "must match SEC accession format",
         }
     })?;
+    let validated_date = validate_filing_date(filing_date)?;
     let text = strip_html_safe(raw_html, MAX_SEC_HTML_BYTES)?;
     if text.trim().is_empty() {
         return Err(SecFilingsError::SectionNotFound {
@@ -892,7 +935,7 @@ pub fn extract_exhibit_99_1(
     Ok(ExtractedFilingExcerpt {
         accession_number: accn,
         form: SecNarrativeSection::Form8KExhibit991.form().to_string(),
-        filing_date: filing_date.trim().to_string(),
+        filing_date: validated_date,
         section: SecNarrativeSection::Form8KExhibit991,
         section_label: SecNarrativeSection::Form8KExhibit991.label().to_string(),
         excerpt,
@@ -956,6 +999,45 @@ pub fn extract_10k_10q_section(
     }
 }
 
+const SUBSTANTIVE_MIN_CHARS: usize = 120;
+
+fn detect_part_heading(lower_line: &str) -> Option<u8> {
+    if let Some(rest) = lower_line.strip_prefix("part ii") {
+        let boundary = rest
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if boundary && !lower_line.contains("part i,") {
+            return Some(2);
+        }
+    }
+    if let Some(rest) = lower_line.strip_prefix("part i") {
+        let boundary = rest
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if boundary {
+            return Some(1);
+        }
+    }
+    None
+}
+
+fn push_bounded_chars(buf: &mut String, text: &str, count: &mut usize, cap: usize) {
+    if *count >= cap {
+        return;
+    }
+    let remaining = cap - *count;
+    let mut iter = text.char_indices();
+    if let Some((byte_idx, _)) = iter.nth(remaining) {
+        buf.push_str(&text[..byte_idx]);
+        *count = cap;
+    } else {
+        buf.push_str(text);
+        *count += text.chars().count();
+    }
+}
+
 fn extract_section_from_html(
     raw_html: &str,
     accession_number: &str,
@@ -971,62 +1053,87 @@ fn extract_section_from_html(
             reason: "must match SEC accession format",
         }
     })?;
+    let validated_date = validate_filing_date(filing_date)?;
     let text = strip_html_safe(raw_html, MAX_SEC_HTML_BYTES)?;
     let all_lines: Vec<&str> = text.lines().collect();
 
-    // Disambiguate Form 10-Q Part I vs Part II sections so Item 2 never matches
-    // Part II Unregistered Sales and Part II Item 1A searches after Part II when present.
-    let part_ii_idx = all_lines.iter().position(|l| {
-        let ll = l.to_ascii_lowercase();
-        ll.starts_with("part ii") && !ll.contains("part i,")
-    });
-    let lines: &[&str] = match (section, part_ii_idx) {
-        (SecNarrativeSection::Form10QItem2Mdna, Some(p2)) => &all_lines[..p2],
-        (SecNarrativeSection::Form10QItem1ARiskFactors, Some(p2)) => &all_lines[p2..],
-        _ => &all_lines[..],
-    };
-
-    let mut candidates: Vec<String> = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        let lower_line = line.to_ascii_lowercase();
-        let matched = start_markers.iter().any(|m| lower_line.starts_with(m));
-        if !matched {
-            continue;
-        }
-        let mut end_idx = lines.len();
-        for (j, next_line) in lines.iter().enumerate().skip(idx + 1) {
-            let nl = next_line.to_ascii_lowercase();
-            if end_markers.iter().any(|em| nl.starts_with(em)) {
-                end_idx = j;
-                break;
-            }
-        }
-        let body = lines[idx..end_idx].join("\n");
-        candidates.push(body);
-    }
-
-    if candidates.is_empty() {
-        return Err(SecFilingsError::SectionNotFound {
-            section: section.label().to_string(),
-        });
-    }
-
-    // Skip Table-of-Contents matches (< 120 chars) whenever a substantive body exists.
-    let chosen = candidates
+    // Identify the last standalone Part II heading so Form 10-Q disambiguation
+    // does not anchor on the Table of Contents entry when a body Part II exists.
+    let last_part_ii_idx = all_lines
         .iter()
-        .find(|c| c.chars().count() >= 120)
-        .or_else(|| candidates.last())
-        .cloned()
-        .unwrap_or_default();
+        .rposition(|l| detect_part_heading(&l.to_ascii_lowercase()) == Some(2));
 
     let limit = max_chars.min(MAX_SECTION_EXCERPT_CHARS);
-    let (excerpt, truncated) = truncate_utf8_chars(&chosen, limit);
+    // Collect at least SUBSTANTIVE_MIN_CHARS (and limit + 1 when limit is larger)
+    // so small max_chars values still skip TOC matches and truncation is exact.
+    let collect_cap = limit.saturating_add(1).max(SUBSTANTIVE_MIN_CHARS);
+
+    let mut current_part: Option<u8> = None;
+    let mut chosen: Option<String> = None;
+    let mut fallback: Option<String> = None;
+
+    for (idx, line) in all_lines.iter().enumerate() {
+        let lower_line = line.to_ascii_lowercase();
+        if let Some(part) = detect_part_heading(&lower_line) {
+            current_part = Some(part);
+        }
+        let skip_for_part = match section {
+            SecNarrativeSection::Form10QItem2Mdna => {
+                current_part == Some(2)
+                    && !(last_part_ii_idx.is_some_and(|p2| idx < p2)
+                        && lower_line.contains("management"))
+            }
+            SecNarrativeSection::Form10QItem1ARiskFactors => current_part == Some(1),
+            _ => false,
+        };
+        if skip_for_part || !start_markers.iter().any(|m| lower_line.starts_with(m)) {
+            continue;
+        }
+
+        let mut buf = String::with_capacity(collect_cap.min(4096));
+        let mut char_count = 0usize;
+        push_bounded_chars(&mut buf, line, &mut char_count, collect_cap);
+
+        for next_line in all_lines.iter().skip(idx + 1) {
+            if char_count >= collect_cap {
+                break;
+            }
+            let nl = next_line.to_ascii_lowercase();
+            let hit_end = end_markers.iter().any(|em| {
+                if *em == "part ii" {
+                    detect_part_heading(&nl) == Some(2)
+                } else {
+                    nl.starts_with(em)
+                }
+            });
+            if hit_end {
+                break;
+            }
+            buf.push('\n');
+            char_count += 1;
+            push_bounded_chars(&mut buf, next_line, &mut char_count, collect_cap);
+        }
+
+        if char_count >= SUBSTANTIVE_MIN_CHARS {
+            chosen = Some(buf);
+            break;
+        }
+        fallback = Some(buf);
+    }
+
+    let selected = chosen
+        .or(fallback)
+        .ok_or_else(|| SecFilingsError::SectionNotFound {
+            section: section.label().to_string(),
+        })?;
+
+    let (excerpt, truncated) = truncate_utf8_chars(&selected, limit);
     let char_len = excerpt.chars().count();
 
     Ok(ExtractedFilingExcerpt {
         accession_number: accn,
         form: section.form().to_string(),
-        filing_date: filing_date.trim().to_string(),
+        filing_date: validated_date,
         section,
         section_label: section.label().to_string(),
         excerpt,
@@ -1267,5 +1374,149 @@ mod tests {
         let ex = extract_exhibit_99_1(html_8k, "0000320193-26-000088", "2026-10-30", 4096)
             .expect("Ex 99.1");
         assert_eq!(ex.section, SecNarrativeSection::Form8KExhibit991);
+    }
+
+    #[test]
+    fn repeated_start_markers_and_ampersands_stay_bounded_linear() {
+        let repeated = "<p>Item 1A.</p>".repeat(5_000);
+        let excerpt = extract_10k_10q_section(
+            &repeated,
+            "0000320193-26-000012",
+            "2026-02-12",
+            SecNarrativeSection::Form10KItem1ARiskFactors,
+            256,
+        )
+        .expect("bounded extract");
+        assert_eq!(excerpt.char_len, 256);
+        assert!(excerpt.truncated);
+
+        let amps = format!("<p>{}</p>", "&".repeat(100_000));
+        let stripped = strip_html_safe(&amps, MAX_SEC_HTML_BYTES).expect("strip amps");
+        assert_eq!(stripped.len(), 100_000);
+        assert!(stripped.bytes().all(|b| b == b'&'));
+    }
+
+    #[test]
+    fn form10q_with_toc_extracts_body_part_i_and_part_ii() {
+        let html_10q_toc = r#"<html><body>
+<p>PART I — FINANCIAL INFORMATION</p>
+<p>Item 2. Management's Discussion and Analysis 2</p>
+<p>Item 3. Quantitative and Qualitative Disclosures 10</p>
+<p>PART II — OTHER INFORMATION</p>
+<p>Item 1A. Risk Factors 12</p>
+<p>Item 2. Unregistered Sales 14</p>
+<p>PART I — FINANCIAL INFORMATION</p>
+<p>Item 2. Management's Discussion and Analysis</p>
+<p>Quarterly revenue grew 9 percent sequentially as software renewals accelerated and hardware inventory normalized across regional distribution partners worldwide.</p>
+<p>Item 3. Quantitative and Qualitative Disclosures</p>
+<p>PART II — OTHER INFORMATION</p>
+<p>Item 1A. Risk Factors</p>
+<p>No material changes to the risk factors disclosed in Part I, Item 1A of the prior annual Form 10-K report during this interim quarterly reporting period.</p>
+<p>Item 2. Unregistered Sales</p>
+</body></html>"#;
+
+        let mdna = extract_10k_10q_section(
+            html_10q_toc,
+            "0000320193-26-000044",
+            "2026-05-02",
+            SecNarrativeSection::Form10QItem2Mdna,
+            4096,
+        )
+        .expect("10-Q body Item 2");
+        assert!(mdna.excerpt.contains("Quarterly revenue grew 9 percent"));
+        assert!(!mdna.excerpt.contains("Unregistered Sales"));
+
+        let rf = extract_10k_10q_section(
+            html_10q_toc,
+            "0000320193-26-000044",
+            "2026-05-02",
+            SecNarrativeSection::Form10QItem1ARiskFactors,
+            4096,
+        )
+        .expect("10-Q body Part II Item 1A");
+        assert!(
+            rf.excerpt
+                .contains("No material changes to the risk factors")
+        );
+        assert!(!rf.excerpt.contains("Quarterly revenue grew 9 percent"));
+    }
+
+    #[test]
+    fn html_suppression_respects_tag_name_boundaries() {
+        let html = r#"<html><body>
+<stylesheet>meta</stylesheet>
+<p>Keep me</p>
+<script type="text/javascript">var s = "</scriptx>"; secret_payload();</script>
+<p>Also keep</p>
+</body></html>"#;
+        let text = strip_html_safe(html, MAX_SEC_HTML_BYTES).expect("strip html");
+        assert!(text.contains("Keep me"));
+        assert!(text.contains("Also keep"));
+        assert!(!text.contains("secret_payload"));
+    }
+
+    #[test]
+    fn form13f_rejects_malformed_voting_authority_and_defaults_omitted() {
+        let bad_xml = r#"<informationTable>
+  <infoTable>
+    <nameOfIssuer>ACME</nameOfIssuer>
+    <titleOfClass>COM</titleOfClass>
+    <cusip>037833100</cusip>
+    <value>1000</value>
+    <shrsOrPrnAmt><sshPrnamt>10</sshPrnamt><sshPrnamtType>SH</sshPrnamtType></shrsOrPrnAmt>
+    <votingAuthority><Sole>1,000</Sole></votingAuthority>
+  </infoTable>
+</informationTable>"#;
+        assert!(matches!(
+            parse_13f_info_table_xml(bad_xml, "0001000001-26-000055", "2026-11-14", false, None),
+            Err(SecFilingsError::MalformedXml { .. })
+        ));
+
+        let omitted_xml = r#"<informationTable>
+  <infoTable>
+    <nameOfIssuer>ACME</nameOfIssuer>
+    <titleOfClass>COM</titleOfClass>
+    <cusip>037833100</cusip>
+    <value>1000</value>
+    <shrsOrPrnAmt><sshPrnamt>10</sshPrnamt><sshPrnamtType>SH</sshPrnamtType></shrsOrPrnAmt>
+    <votingAuthority><Sole>10</Sole></votingAuthority>
+  </infoTable>
+</informationTable>"#;
+        let ok = parse_13f_info_table_xml(
+            omitted_xml,
+            "0001000001-26-000055",
+            "2026-11-14",
+            false,
+            None,
+        )
+        .expect("omitted shared/none");
+        assert_eq!(ok.holdings[0].voting_sole, 10);
+        assert_eq!(ok.holdings[0].voting_shared, 0);
+        assert_eq!(ok.holdings[0].voting_none, 0);
+    }
+
+    #[test]
+    fn narrative_extractors_validate_filing_date() {
+        let html = "<p>Item 2.02 Results of Operations.</p><p>Net income rose.</p>";
+        assert!(matches!(
+            extract_exhibit_99_1(html, "0000320193-26-000088", "2026/10/30", 4096),
+            Err(SecFilingsError::InvalidIdentifier {
+                field: "filing_date",
+                ..
+            })
+        ));
+        assert!(matches!(
+            extract_10k_10q_section(
+                html,
+                "0000320193-26-000088",
+                "not-a-date",
+                SecNarrativeSection::Form8KItem202,
+                4096,
+            ),
+            Err(SecFilingsError::InvalidIdentifier {
+                field: "filing_date",
+                ..
+            })
+        ));
     }
 }
