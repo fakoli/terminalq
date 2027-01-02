@@ -26,7 +26,8 @@ use terminalq_runtime::harness::{
 use crate::bot_egress::{BotEgressPolicy, EgressMode, normalize_domain_list};
 use crate::bot_tools_live::{
     LIVE_TOOL_CALC, LIVE_TOOL_FRED_MACRO, LIVE_TOOL_MARKET_HISTORY, LIVE_TOOL_MARKET_QUOTES,
-    LIVE_TOOL_SEC_EDGAR, LIVE_TOOL_WEB_FETCH, LIVE_TOOL_WEB_SEARCH,
+    LIVE_TOOL_SEC_EDGAR, LIVE_TOOL_SEC_FILING_SECTION, LIVE_TOOL_SEC_FINANCIALS,
+    LIVE_TOOL_SEC_INSIDERS, LIVE_TOOL_WEB_FETCH, LIVE_TOOL_WEB_SEARCH,
 };
 use crate::mcp_bridge::{MAX_MCP_TIMEOUT_MS, MIN_MCP_TIMEOUT_MS, McpServerConfig, McpTransport};
 
@@ -433,6 +434,30 @@ pub fn builtin_tool_descriptors() -> Vec<CatalogToolDescriptor> {
             builtin: true,
         },
         CatalogToolDescriptor {
+            id: LIVE_TOOL_SEC_FINANCIALS.to_owned(),
+            name: "SEC XBRL Financials".to_owned(),
+            category: "finance".to_owned(),
+            summary: "Normalize SEC EDGAR XBRL companyfacts statements, margins, FCF, debt, and diluted shares with accession citations.".to_owned(),
+            requires_internet: true,
+            builtin: true,
+        },
+        CatalogToolDescriptor {
+            id: LIVE_TOOL_SEC_INSIDERS.to_owned(),
+            name: "SEC Form 4 Insiders".to_owned(),
+            category: "finance".to_owned(),
+            summary: "Parse recent SEC Form 4 insider acquisitions and dispositions with transaction codes and derivative flags.".to_owned(),
+            requires_internet: true,
+            builtin: true,
+        },
+        CatalogToolDescriptor {
+            id: LIVE_TOOL_SEC_FILING_SECTION.to_owned(),
+            name: "SEC Filing Section Excerpt".to_owned(),
+            category: "finance".to_owned(),
+            summary: "Extract bounded 8-K Item 2.02/Ex 99.1, 10-K Item 1A/7, and 10-Q Item 2/1A narrative sections directly from SEC filings.".to_owned(),
+            requires_internet: true,
+            builtin: true,
+        },
+        CatalogToolDescriptor {
             id: LIVE_TOOL_CALC.to_owned(),
             name: "Deterministic Calculator".to_owned(),
             category: "local".to_owned(),
@@ -722,6 +747,9 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
                 "Equips SEC EDGAR filing lookups, HTTPS page reader, local documents, and SEC Deep Read skill.",
                 vec![
                     LIVE_TOOL_SEC_EDGAR,
+                    LIVE_TOOL_SEC_FINANCIALS,
+                    LIVE_TOOL_SEC_INSIDERS,
+                    LIVE_TOOL_SEC_FILING_SECTION,
                     LIVE_TOOL_WEB_FETCH,
                     "document_retrieve",
                 ],
@@ -914,6 +942,9 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
                 ],
                 tool_ids: vec![
                     LIVE_TOOL_SEC_EDGAR.to_owned(),
+                    LIVE_TOOL_SEC_FINANCIALS.to_owned(),
+                    LIVE_TOOL_SEC_INSIDERS.to_owned(),
+                    LIVE_TOOL_SEC_FILING_SECTION.to_owned(),
                     LIVE_TOOL_WEB_FETCH.to_owned(),
                     "document_retrieve".to_owned(),
                 ],

@@ -1,6 +1,7 @@
 //! Live read-only bot tools (`web_search`, `web_fetch`, `market_quotes`, `market_history`,
-//! `fred_macro`, `sec_edgar`, `deterministic_calculate`, plus equipped MCPs)
-//! and bounded local LLM tool-call planning for `Mode::Live`.
+//! `fred_macro`, `sec_edgar`, `sec_financials`, `sec_insiders`, `sec_filing_section`,
+//! `deterministic_calculate`, plus equipped MCPs) and bounded local LLM tool-call planning
+//! for `Mode::Live`.
 //!
 //! Zero paid API keys required: all web and financial lookups use free public
 //! read-only endpoints gated strictly by [`crate::bot_egress`].
@@ -8,15 +9,30 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime};
 
+use chrono::{DateTime, Utc};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::policy::ObjectVisibility;
 use terminalq_domain::room::RoomId;
+use terminalq_live::adapters::sec_filings::{
+    MAX_SEC_HTML_BYTES, MAX_SEC_XML_BYTES, SecNarrativeSection, extract_8k_item_202,
+    extract_10k_10q_section, extract_exhibit_99_1, parse_form4_xml,
+};
+use terminalq_live::adapters::sec_xbrl::{
+    DEFAULT_MAX_COMPANYFACTS_BYTES, NormalizedCompanyFacts, NormalizedFinancialPeriod,
+    XbrlMetricValue, normalize_companyfacts_json,
+};
+use terminalq_live::rate_limit::{
+    EgressRateLimiter, RateLimitConfig, SEC_USER_AGENT_ENV_VAR, SecUserAgent, is_sec_gov_host,
+    parse_retry_after,
+};
 use terminalq_runtime::context::{SupplementalEvidenceInput, UntrustedEvidenceKind};
+use tokio::time::Instant as TokioInstant;
 
 use crate::bot_egress::{
     BotEgressPolicy, DEFAULT_EGRESS_TOTAL_TIMEOUT, EgressDenial, build_hardened_client_for_target,
@@ -30,7 +46,34 @@ pub const LIVE_TOOL_MARKET_QUOTES: &str = "market_quotes";
 pub const LIVE_TOOL_MARKET_HISTORY: &str = "market_history";
 pub const LIVE_TOOL_FRED_MACRO: &str = "fred_macro";
 pub const LIVE_TOOL_SEC_EDGAR: &str = "sec_edgar";
+pub const LIVE_TOOL_SEC_FINANCIALS: &str = "sec_financials";
+pub const LIVE_TOOL_SEC_INSIDERS: &str = "sec_insiders";
+pub const LIVE_TOOL_SEC_FILING_SECTION: &str = "sec_filing_section";
 pub const LIVE_TOOL_CALC: &str = "deterministic_calculate";
+
+/// Default base URLs for live SEC EDGAR requests.
+const SEC_WWW_BASE_URL: &str = "https://www.sec.gov";
+const SEC_DATA_BASE_URL: &str = "https://data.sec.gov";
+/// Maximum byte size for SEC JSON metadata endpoints (`company_tickers.json`, `submissions`).
+const MAX_SEC_METADATA_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum byte size for SEC filing directory `index.json`.
+const MAX_SEC_INDEX_JSON_BYTES: usize = 1024 * 1024;
+/// Default and bounded `max_chars` for `sec_filing_section` excerpts.
+const DEFAULT_FILING_SECTION_MAX_CHARS: usize = 4_000;
+const MIN_FILING_SECTION_MAX_CHARS: usize = 256;
+const MAX_FILING_SECTION_MAX_CHARS: usize = 12_000;
+/// Default and max number of Form 4 filings fetched per `sec_insiders` call.
+const DEFAULT_INSIDER_LIMIT: usize = 5;
+const MAX_INSIDER_LIMIT: usize = 10;
+
+/// Process-wide conservative rate limiter shared across all `*.sec.gov` calls (`4 req/s` default).
+fn sec_rate_limiter() -> &'static EgressRateLimiter {
+    static LIMITER: OnceLock<EgressRateLimiter> = OnceLock::new();
+    LIMITER.get_or_init(|| {
+        EgressRateLimiter::new(RateLimitConfig::default())
+            .expect("default RateLimitConfig must validate")
+    })
+}
 
 /// Hard upper bound on tool calls executed per live turn.
 pub const MAX_LIVE_TOOL_CALLS_PER_TURN: usize = 3;
@@ -173,6 +216,21 @@ pub async fn plan_live_tool_calls(
     if has_internet && enabled_tools.contains(LIVE_TOOL_SEC_EDGAR) {
         descriptors.push(
             r#"- sec_edgar: Fetch recent SEC EDGAR filings (10-K, 10-Q, 8-K) for a public US company ticker. Args: {"ticker": "AAPL"}"#.to_owned(),
+        );
+    }
+    if has_internet && enabled_tools.contains(LIVE_TOOL_SEC_FINANCIALS) {
+        descriptors.push(
+            r#"- sec_financials: Fetch normalized SEC EDGAR XBRL companyfacts financial statements (annual, quarterly, TTM revenue, margins, FCF, cash/debt, diluted shares with accession citations). Args: {"ticker": "AAPL"}"#.to_owned(),
+        );
+    }
+    if has_internet && enabled_tools.contains(LIVE_TOOL_SEC_INSIDERS) {
+        descriptors.push(
+            r#"- sec_insiders: Fetch and parse recent SEC Form 4 insider acquisition/disposition filings (transaction codes, derivative flags, shares, prices). Args: {"ticker": "AAPL", "limit": 5}"#.to_owned(),
+        );
+    }
+    if has_internet && enabled_tools.contains(LIVE_TOOL_SEC_FILING_SECTION) {
+        descriptors.push(
+            r#"- sec_filing_section: Extract a bounded narrative section from the latest matching SEC filing. section must be one of 8k_item_202, 8k_exhibit_99_1, 10k_item_1a, 10k_item_7, 10q_item_2, 10q_item_1a. Args: {"ticker": "AAPL", "section": "10k_item_7", "max_chars": 4000}"#.to_owned(),
         );
     }
     if enabled_tools.contains(LIVE_TOOL_CALC) {
@@ -430,6 +488,15 @@ pub async fn execute_live_tool(
         }
         LIVE_TOOL_FRED_MACRO => execute_fred_macro(&call.arguments, egress_policy, started).await,
         LIVE_TOOL_SEC_EDGAR => execute_sec_edgar(&call.arguments, egress_policy, started).await,
+        LIVE_TOOL_SEC_FINANCIALS => {
+            execute_sec_financials(&call.arguments, egress_policy, started).await
+        }
+        LIVE_TOOL_SEC_INSIDERS => {
+            execute_sec_insiders(&call.arguments, egress_policy, started).await
+        }
+        LIVE_TOOL_SEC_FILING_SECTION => {
+            execute_sec_filing_section(&call.arguments, egress_policy, started).await
+        }
         LIVE_TOOL_CALC => execute_deterministic_calc(&call.arguments, started),
         _ => failed_outcome(
             tool,
@@ -995,11 +1062,241 @@ async fn execute_fred_macro(
     }
 }
 
-async fn execute_sec_edgar(
-    args: &Value,
-    policy: &BotEgressPolicy,
+fn resolve_sec_user_agent_from_raw(
+    raw: Option<&str>,
+    tool_id: &str,
     started: Instant,
-) -> LiveToolExecutionOutcome {
+) -> Result<SecUserAgent, Box<LiveToolExecutionOutcome>> {
+    let Some(raw_val) = raw else {
+        return Err(Box::new(failed_outcome(
+            tool_id,
+            "sec_user_agent_missing",
+            "SEC EDGAR",
+            SEC_WWW_BASE_URL,
+            format!(
+                "{SEC_USER_AGENT_ENV_VAR} is not set. Configure an operator identity \
+                 (e.g. \"AppName/1.0 contact@your-domain.org\") before calling live SEC tools."
+            ),
+            started,
+        )));
+    };
+    SecUserAgent::parse(raw_val).map_err(|err| {
+        let code = if raw_val.trim().is_empty() {
+            "sec_user_agent_missing"
+        } else {
+            "sec_user_agent_invalid"
+        };
+        Box::new(failed_outcome(
+            tool_id,
+            code,
+            "SEC EDGAR",
+            SEC_WWW_BASE_URL,
+            format!(
+                "{SEC_USER_AGENT_ENV_VAR} rejected: {err}. Configure a real application name \
+                 and contact email or https:// URL without placeholder domains."
+            ),
+            started,
+        ))
+    })
+}
+
+fn resolve_sec_user_agent(
+    tool_id: &str,
+    started: Instant,
+) -> Result<SecUserAgent, Box<LiveToolExecutionOutcome>> {
+    let raw = std::env::var(SEC_USER_AGENT_ENV_VAR).ok();
+    resolve_sec_user_agent_from_raw(raw.as_deref(), tool_id, started)
+}
+
+/// Hardened, rate-limited SEC GET helper that:
+/// - enforces `BotEgressPolicy` on every hop
+/// - enforces `is_sec_gov_host` on every hop when `!allow_loopback` so `SecUserAgent` never leaks
+/// - shares the process-wide `*.sec.gov` GCRA rate limiter and circuit breaker
+/// - fails closed when payload exceeds `max_bytes` or contains invalid UTF-8
+async fn hardened_sec_get(
+    raw_url: &str,
+    policy: &BotEgressPolicy,
+    accept: &str,
+    sec_ua: &SecUserAgent,
+    max_bytes: usize,
+    allow_loopback: bool,
+) -> Result<(String, String), EgressDenial> {
+    let limiter = sec_rate_limiter();
+    let mut current_url = raw_url.to_owned();
+
+    for _hop in 0..=MAX_VALIDATED_REDIRECTS {
+        let target = evaluate_url_against_policy(&current_url, policy, allow_loopback)?;
+        if !allow_loopback && !is_sec_gov_host(&target.host) {
+            return Err(EgressDenial::new(
+                "sec_host_disallowed",
+                format!(
+                    "Refusing to send SEC identity header to non-sec.gov host '{}'.",
+                    target.host
+                ),
+            ));
+        }
+
+        let deadline = TokioInstant::now() + DEFAULT_EGRESS_TOTAL_TIMEOUT;
+        limiter.acquire(&target.host, deadline).await.map_err(|e| {
+            EgressDenial::new(
+                "sec_rate_limited",
+                format!("SEC request slot unavailable for {}: {e}", target.host),
+            )
+        })?;
+
+        let client = build_hardened_client_for_target(
+            &target,
+            DEFAULT_EGRESS_TOTAL_TIMEOUT,
+            Some(sec_ua.as_str()),
+        )
+        .await;
+        let client = match client {
+            Ok(c) => c,
+            Err(denial) => {
+                limiter.cancel_half_open_probe(&target.host);
+                return Err(denial);
+            }
+        };
+
+        let resp = match client
+            .get(target.url.clone())
+            .header("Accept", accept)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                limiter.record_failure(&target.host, None, None, TokioInstant::now());
+                return Err(EgressDenial::new(
+                    "http_transport_error",
+                    format!("Request to {} failed or timed out.", target.host),
+                ));
+            }
+        };
+
+        let status = resp.status();
+        let status_code = status.as_u16();
+        if status.is_redirection() {
+            limiter.record_success(&target.host);
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Err(EgressDenial::new(
+                    "redirect_missing_location",
+                    "Redirect response had no Location header.",
+                ));
+            };
+            let next = target.url.join(loc).map_err(|_| {
+                EgressDenial::new("invalid_redirect", "Redirect target URL was invalid.")
+            })?;
+            current_url = next.to_string();
+            continue;
+        }
+
+        if status_code == 429 || status.is_server_error() {
+            let now_utc = DateTime::<Utc>::from(SystemTime::now());
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|raw| parse_retry_after(raw, now_utc));
+            limiter.record_failure(
+                &target.host,
+                Some(status_code),
+                retry_after,
+                TokioInstant::now(),
+            );
+            return Err(EgressDenial::new(
+                if status_code == 429 {
+                    "sec_rate_limited"
+                } else {
+                    "http_status_error"
+                },
+                format!("{} returned HTTP {status_code}.", target.host),
+            ));
+        }
+
+        if !status.is_success() {
+            limiter.record_success(&target.host);
+            return Err(EgressDenial::new(
+                "http_status_error",
+                format!("{} returned HTTP {status_code}.", target.host),
+            ));
+        }
+
+        let mut resp = resp;
+        let mut buf = Vec::new();
+        while let Some(chunk) = match resp.chunk().await {
+            Ok(c) => c,
+            Err(_) => {
+                limiter.record_failure(&target.host, None, None, TokioInstant::now());
+                return Err(EgressDenial::new(
+                    "http_read_error",
+                    "Failed reading upstream SEC response body.",
+                ));
+            }
+        } {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                limiter.record_success(&target.host);
+                return Err(EgressDenial::new(
+                    "response_too_large",
+                    format!(
+                        "SEC response from {} exceeded maximum allowed {max_bytes} bytes.",
+                        target.host
+                    ),
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+
+        limiter.record_success(&target.host);
+        let text = String::from_utf8(buf).map_err(|_| {
+            EgressDenial::new(
+                "invalid_utf8",
+                format!("SEC response from {} was not valid UTF-8.", target.host),
+            )
+        })?;
+        return Ok((target.url.to_string(), text));
+    }
+
+    Err(EgressDenial::new(
+        "too_many_redirects",
+        "Exceeded maximum validated redirect hops.",
+    ))
+}
+
+enum SecCompanyTarget {
+    Cik(u64),
+    Ticker(String),
+}
+
+fn parse_sec_company_target(
+    args: &Value,
+    tool_id: &str,
+    started: Instant,
+) -> Result<SecCompanyTarget, Box<LiveToolExecutionOutcome>> {
+    if let Some(raw_cik) = args.get("cik").and_then(Value::as_str) {
+        let trimmed = raw_cik.trim();
+        if !trimmed.is_empty() && trimmed.len() <= 10 && trimmed.bytes().all(|b| b.is_ascii_digit())
+        {
+            if let Ok(cik) = trimmed.parse::<u64>() {
+                if cik > 0 {
+                    return Ok(SecCompanyTarget::Cik(cik));
+                }
+            }
+        }
+        return Err(Box::new(failed_outcome(
+            tool_id,
+            "invalid_cik",
+            "SEC EDGAR",
+            SEC_WWW_BASE_URL,
+            format!("{tool_id} received an invalid CIK; supply 1-10 ASCII digits."),
+            started,
+        )));
+    }
+
     let ticker = args
         .get("ticker")
         .or_else(|| args.get("symbol"))
@@ -1013,78 +1310,212 @@ async fn execute_sec_edgar(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
     {
-        return failed_outcome(
-            LIVE_TOOL_SEC_EDGAR,
+        return Err(Box::new(failed_outcome(
+            tool_id,
             "invalid_ticker",
             "SEC EDGAR",
-            "https://www.sec.gov",
-            "sec_edgar requires a valid US stock ticker (e.g. AAPL, MSFT, PINS).".to_owned(),
+            SEC_WWW_BASE_URL,
+            format!(
+                "{tool_id} requires a valid US stock ticker (e.g. AAPL, MSFT) or 10-digit cik."
+            ),
             started,
-        );
+        )));
     }
+    Ok(SecCompanyTarget::Ticker(ticker))
+}
 
-    let sec_ua = Some("TerminalQ-Research/0.1 (research@example.test)");
-    let tickers_url = "https://www.sec.gov/files/company_tickers.json";
-    let tickers_body =
-        match hardened_https_get(tickers_url, policy, "application/json", sec_ua).await {
-            Ok((_u, body)) => body,
-            Err(denial) => {
-                return failed_outcome(
-                    LIVE_TOOL_SEC_EDGAR,
+#[allow(clippy::too_many_arguments)]
+async fn resolve_sec_cik(
+    target: &SecCompanyTarget,
+    www_base: &str,
+    policy: &BotEgressPolicy,
+    sec_ua: &SecUserAgent,
+    allow_loopback: bool,
+    tool_id: &str,
+    started: Instant,
+) -> Result<(u64, String, String), Box<LiveToolExecutionOutcome>> {
+    match target {
+        SecCompanyTarget::Cik(cik) => Ok((*cik, format!("CIK {cik:010}"), format!("CIK{cik:010}"))),
+        SecCompanyTarget::Ticker(ticker) => {
+            let tickers_url = format!("{www_base}/files/company_tickers.json");
+            let (_u, tickers_body) = hardened_sec_get(
+                &tickers_url,
+                policy,
+                "application/json",
+                sec_ua,
+                MAX_SEC_METADATA_BYTES,
+                allow_loopback,
+            )
+            .await
+            .map_err(|denial| {
+                Box::new(failed_outcome(
+                    tool_id,
                     denial.code,
                     "SEC EDGAR",
-                    tickers_url,
+                    &tickers_url,
                     denial.message,
                     started,
-                );
-            }
-        };
+                ))
+            })?;
 
-    let Ok(tickers_json) = serde_json::from_str::<Value>(&tickers_body) else {
-        return failed_outcome(
-            LIVE_TOOL_SEC_EDGAR,
-            "parse_error",
-            "SEC EDGAR",
-            tickers_url,
-            "Could not parse SEC company_tickers.json.".to_owned(),
-            started,
-        );
-    };
+            let Ok(tickers_json) = serde_json::from_str::<Value>(&tickers_body) else {
+                return Err(Box::new(failed_outcome(
+                    tool_id,
+                    "parse_error",
+                    "SEC EDGAR",
+                    &tickers_url,
+                    "Could not parse SEC company_tickers.json.".to_owned(),
+                    started,
+                )));
+            };
 
-    let mut found_cik: Option<(u64, String)> = None;
-    if let Some(map) = tickers_json.as_object() {
-        for entry in map.values() {
-            if entry
-                .get("ticker")
-                .and_then(Value::as_str)
-                .is_some_and(|t| t.eq_ignore_ascii_case(&ticker))
-            {
-                if let Some(cik) = entry.get("cik_str").and_then(Value::as_u64) {
-                    let title = entry
-                        .get("title")
+            if let Some(map) = tickers_json.as_object() {
+                for entry in map.values() {
+                    if entry
+                        .get("ticker")
                         .and_then(Value::as_str)
-                        .unwrap_or(&ticker)
-                        .to_owned();
-                    found_cik = Some((cik, title));
-                    break;
+                        .is_some_and(|t| t.eq_ignore_ascii_case(ticker))
+                    {
+                        if let Some(cik) = entry.get("cik_str").and_then(Value::as_u64) {
+                            let title = entry
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or(ticker)
+                                .to_owned();
+                            return Ok((cik, title, ticker.clone()));
+                        }
+                    }
                 }
             }
+            Err(Box::new(failed_outcome(
+                tool_id,
+                "ticker_not_found",
+                "SEC EDGAR",
+                &tickers_url,
+                format!("Ticker '{ticker}' was not found in SEC EDGAR company_tickers.json."),
+                started,
+            )))
         }
     }
+}
 
-    let Some((cik, company_title)) = found_cik else {
-        return failed_outcome(
-            LIVE_TOOL_SEC_EDGAR,
-            "ticker_not_found",
-            "SEC EDGAR",
-            tickers_url,
-            format!("Ticker '{ticker}' was not found in SEC EDGAR company_tickers.json."),
-            started,
-        );
+/// Validates a single SEC archive document filename, optionally stripping a single
+/// leading XSLT viewer directory prefix (such as `xslF345X05/form4.xml`).
+fn sanitize_sec_archive_filename(raw: &str, required_ext: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+    let filename = match trimmed.split_once('/') {
+        Some((prefix, rest)) => {
+            if !prefix.to_ascii_lowercase().starts_with("xsl") || rest.contains('/') {
+                return None;
+            }
+            rest
+        }
+        None => trimmed,
+    };
+    if filename.is_empty()
+        || filename.len() > 160
+        || filename.starts_with('.')
+        || !filename
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return None;
+    }
+    let lower = filename.to_ascii_lowercase();
+    let ext_ok = match required_ext {
+        "xml" => lower.ends_with(".xml"),
+        "htm" => lower.ends_with(".htm") || lower.ends_with(".html"),
+        _ => false,
+    };
+    if ext_ok {
+        Some(filename.to_owned())
+    } else {
+        None
+    }
+}
+
+fn validate_accession_nodashes(accession: &str) -> Option<String> {
+    let trimmed = accession.trim();
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.len() != 3
+        || parts[0].len() != 10
+        || parts[1].len() != 2
+        || parts[2].len() != 6
+        || !parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(parts.concat())
+}
+
+async fn execute_sec_edgar(
+    args: &Value,
+    policy: &BotEgressPolicy,
+    started: Instant,
+) -> LiveToolExecutionOutcome {
+    let sec_ua = match resolve_sec_user_agent(LIVE_TOOL_SEC_EDGAR, started) {
+        Ok(ua) => ua,
+        Err(outcome) => return *outcome,
+    };
+    execute_sec_edgar_with_bases(
+        args,
+        policy,
+        &sec_ua,
+        SEC_WWW_BASE_URL,
+        SEC_DATA_BASE_URL,
+        false,
+        started,
+    )
+    .await
+}
+
+async fn execute_sec_edgar_with_bases(
+    args: &Value,
+    policy: &BotEgressPolicy,
+    sec_ua: &SecUserAgent,
+    www_base: &str,
+    data_base: &str,
+    allow_loopback: bool,
+    started: Instant,
+) -> LiveToolExecutionOutcome {
+    let target = match parse_sec_company_target(args, LIVE_TOOL_SEC_EDGAR, started) {
+        Ok(t) => t,
+        Err(outcome) => return *outcome,
+    };
+    let (cik, company_title, label) = match resolve_sec_cik(
+        &target,
+        www_base,
+        policy,
+        sec_ua,
+        allow_loopback,
+        LIVE_TOOL_SEC_EDGAR,
+        started,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(outcome) => return *outcome,
     };
 
-    let sub_url = format!("https://data.sec.gov/submissions/CIK{cik:010}.json");
-    match hardened_https_get(&sub_url, policy, "application/json", sec_ua).await {
+    let sub_url = format!("{data_base}/submissions/CIK{cik:010}.json");
+    match hardened_sec_get(
+        &sub_url,
+        policy,
+        "application/json",
+        sec_ua,
+        MAX_SEC_METADATA_BYTES,
+        allow_loopback,
+    )
+    .await
+    {
         Ok((final_url, sub_body)) => {
             let Ok(sub_json) = serde_json::from_str::<Value>(&sub_body) else {
                 return failed_outcome(
@@ -1107,7 +1538,7 @@ async fn execute_sec_edgar(
                 .and_then(Value::as_array);
 
             let mut lines = vec![format!(
-                "SEC EDGAR recent filings for {company_title} ({ticker}, CIK {cik:010}):"
+                "SEC EDGAR recent filings for {company_title} ({label}, CIK {cik:010}):"
             )];
             if let (Some(fs), Some(ds)) = (forms, dates) {
                 let mut shown = 0usize;
@@ -1132,9 +1563,9 @@ async fn execute_sec_edgar(
                 tool_id: LIVE_TOOL_SEC_EDGAR.to_owned(),
                 ok: true,
                 status_code: "ok".to_owned(),
-                source_name: format!("SEC EDGAR ({ticker})"),
+                source_name: format!("SEC EDGAR ({label})"),
                 source_locator: final_url,
-                summary: format!("Retrieved recent SEC filings for {company_title} ({ticker})."),
+                summary: format!("Retrieved recent SEC filings for {company_title} ({label})."),
                 content: lines.join("\n"),
                 elapsed_ms,
             }
@@ -1145,6 +1576,750 @@ async fn execute_sec_edgar(
             "SEC EDGAR",
             &sub_url,
             denial.message,
+            started,
+        ),
+    }
+}
+
+async fn execute_sec_financials(
+    args: &Value,
+    policy: &BotEgressPolicy,
+    started: Instant,
+) -> LiveToolExecutionOutcome {
+    let sec_ua = match resolve_sec_user_agent(LIVE_TOOL_SEC_FINANCIALS, started) {
+        Ok(ua) => ua,
+        Err(outcome) => return *outcome,
+    };
+    execute_sec_financials_with_bases(
+        args,
+        policy,
+        &sec_ua,
+        SEC_WWW_BASE_URL,
+        SEC_DATA_BASE_URL,
+        false,
+        started,
+    )
+    .await
+}
+
+async fn execute_sec_financials_with_bases(
+    args: &Value,
+    policy: &BotEgressPolicy,
+    sec_ua: &SecUserAgent,
+    www_base: &str,
+    data_base: &str,
+    allow_loopback: bool,
+    started: Instant,
+) -> LiveToolExecutionOutcome {
+    let target = match parse_sec_company_target(args, LIVE_TOOL_SEC_FINANCIALS, started) {
+        Ok(t) => t,
+        Err(outcome) => return *outcome,
+    };
+    let (cik, company_title, label) = match resolve_sec_cik(
+        &target,
+        www_base,
+        policy,
+        sec_ua,
+        allow_loopback,
+        LIVE_TOOL_SEC_FINANCIALS,
+        started,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(outcome) => return *outcome,
+    };
+
+    let url = format!("{data_base}/api/xbrl/companyfacts/CIK{cik:010}.json");
+    let (final_url, body) = match hardened_sec_get(
+        &url,
+        policy,
+        "application/json",
+        sec_ua,
+        DEFAULT_MAX_COMPANYFACTS_BYTES,
+        allow_loopback,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(denial) => {
+            return failed_outcome(
+                LIVE_TOOL_SEC_FINANCIALS,
+                denial.code,
+                "SEC EDGAR XBRL",
+                &url,
+                denial.message,
+                started,
+            );
+        }
+    };
+
+    let facts = match normalize_companyfacts_json(&body) {
+        Ok(f) => f,
+        Err(err) => {
+            return failed_outcome(
+                LIVE_TOOL_SEC_FINANCIALS,
+                "xbrl_parse_error",
+                "SEC EDGAR XBRL",
+                &final_url,
+                format!("Could not normalize SEC XBRL companyfacts: {err}"),
+                started,
+            );
+        }
+    };
+
+    let content = format_normalized_companyfacts(&label, &company_title, &facts);
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    LiveToolExecutionOutcome {
+        tool_id: LIVE_TOOL_SEC_FINANCIALS.to_owned(),
+        ok: true,
+        status_code: "ok".to_owned(),
+        source_name: format!("SEC EDGAR XBRL ({label})"),
+        source_locator: final_url,
+        summary: format!(
+            "Normalized SEC XBRL companyfacts for {} (CIK {}): {} annual, {} quarterly{}.",
+            facts.entity_name,
+            facts.cik,
+            facts.annual.len(),
+            facts.quarterly.len(),
+            if facts.ttm.is_some() { ", TTM" } else { "" }
+        ),
+        content,
+        elapsed_ms,
+    }
+}
+
+fn format_xbrl_metric(label: &str, metric: &XbrlMetricValue) -> String {
+    match metric {
+        XbrlMetricValue::Available {
+            value,
+            unit,
+            citations,
+            ..
+        } => {
+            let cite = citations.first().map(|c| {
+                let restated = if c.restated { " [restated]" } else { "" };
+                format!(
+                    " ({}:{} accn {}{restated})",
+                    c.taxonomy, c.tag, c.accession_number
+                )
+            });
+            format!("  - {label}: {value:.2} {unit}{}", cite.unwrap_or_default())
+        }
+        XbrlMetricValue::Unavailable { reason } => {
+            format!("  - {label}: unavailable ({reason})")
+        }
+    }
+}
+
+fn format_xbrl_period(heading: &str, p: &NormalizedFinancialPeriod) -> Vec<String> {
+    let fp = p.fiscal_period.as_deref().unwrap_or("-");
+    let fy = p
+        .fiscal_year
+        .map(|y| y.to_string())
+        .unwrap_or_else(|| "-".to_owned());
+    let mut lines = vec![format!("{heading} | FY{fy} {fp} | end {}", p.period_end)];
+    lines.push(format_xbrl_metric("Revenue", &p.income_statement.revenue));
+    lines.push(format_xbrl_metric(
+        "Gross Margin %",
+        &p.derived.gross_margin_pct,
+    ));
+    lines.push(format_xbrl_metric(
+        "Operating Income",
+        &p.income_statement.operating_income,
+    ));
+    lines.push(format_xbrl_metric(
+        "Operating Margin %",
+        &p.derived.operating_margin_pct,
+    ));
+    lines.push(format_xbrl_metric(
+        "Net Income",
+        &p.income_statement.net_income,
+    ));
+    lines.push(format_xbrl_metric(
+        "Net Margin %",
+        &p.derived.net_margin_pct,
+    ));
+    lines.push(format_xbrl_metric(
+        "Diluted EPS",
+        &p.income_statement.eps_diluted,
+    ));
+    lines.push(format_xbrl_metric(
+        "Free Cash Flow",
+        &p.cash_flow.free_cash_flow,
+    ));
+    lines.push(format_xbrl_metric(
+        "Cash & ST Investments",
+        &p.balance_sheet.total_cash_and_short_term_investments,
+    ));
+    lines.push(format_xbrl_metric(
+        "Total Debt",
+        &p.balance_sheet.total_debt,
+    ));
+    lines.push(format_xbrl_metric(
+        "Diluted Shares",
+        &p.balance_sheet.diluted_shares,
+    ));
+    lines
+}
+
+fn format_normalized_companyfacts(
+    label: &str,
+    company_title: &str,
+    facts: &NormalizedCompanyFacts,
+) -> String {
+    let mut lines = vec![format!(
+        "SEC EDGAR XBRL companyfacts for {} ({label}, CIK {}, source: {}):",
+        facts.entity_name, facts.cik, company_title
+    )];
+    if let Some(ref ttm) = facts.ttm {
+        lines.extend(format_xbrl_period("TTM", ttm));
+    }
+    for annual in facts.annual.iter().rev().take(3) {
+        lines.extend(format_xbrl_period("Annual", annual));
+    }
+    for qtr in facts.quarterly.iter().rev().take(4) {
+        lines.extend(format_xbrl_period("Quarterly", qtr));
+    }
+    lines.join("\n")
+}
+
+async fn execute_sec_insiders(
+    args: &Value,
+    policy: &BotEgressPolicy,
+    started: Instant,
+) -> LiveToolExecutionOutcome {
+    let sec_ua = match resolve_sec_user_agent(LIVE_TOOL_SEC_INSIDERS, started) {
+        Ok(ua) => ua,
+        Err(outcome) => return *outcome,
+    };
+    execute_sec_insiders_with_bases(
+        args,
+        policy,
+        &sec_ua,
+        SEC_WWW_BASE_URL,
+        SEC_DATA_BASE_URL,
+        false,
+        started,
+    )
+    .await
+}
+
+async fn execute_sec_insiders_with_bases(
+    args: &Value,
+    policy: &BotEgressPolicy,
+    sec_ua: &SecUserAgent,
+    www_base: &str,
+    data_base: &str,
+    allow_loopback: bool,
+    started: Instant,
+) -> LiveToolExecutionOutcome {
+    let target = match parse_sec_company_target(args, LIVE_TOOL_SEC_INSIDERS, started) {
+        Ok(t) => t,
+        Err(outcome) => return *outcome,
+    };
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .map(|v| v.clamp(1, MAX_INSIDER_LIMIT))
+        .unwrap_or(DEFAULT_INSIDER_LIMIT);
+
+    let (cik, company_title, label) = match resolve_sec_cik(
+        &target,
+        www_base,
+        policy,
+        sec_ua,
+        allow_loopback,
+        LIVE_TOOL_SEC_INSIDERS,
+        started,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(outcome) => return *outcome,
+    };
+
+    let sub_url = format!("{data_base}/submissions/CIK{cik:010}.json");
+    let (final_sub_url, sub_body) = match hardened_sec_get(
+        &sub_url,
+        policy,
+        "application/json",
+        sec_ua,
+        MAX_SEC_METADATA_BYTES,
+        allow_loopback,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(denial) => {
+            return failed_outcome(
+                LIVE_TOOL_SEC_INSIDERS,
+                denial.code,
+                "SEC Form 4",
+                &sub_url,
+                denial.message,
+                started,
+            );
+        }
+    };
+
+    let Ok(sub_json) = serde_json::from_str::<Value>(&sub_body) else {
+        return failed_outcome(
+            LIVE_TOOL_SEC_INSIDERS,
+            "parse_error",
+            "SEC Form 4",
+            &final_sub_url,
+            "Could not parse SEC submissions JSON.".to_owned(),
+            started,
+        );
+    };
+
+    let (Some(forms), Some(dates), Some(accessions), Some(docs)) = (
+        sub_json
+            .pointer("/filings/recent/form")
+            .and_then(Value::as_array),
+        sub_json
+            .pointer("/filings/recent/filingDate")
+            .and_then(Value::as_array),
+        sub_json
+            .pointer("/filings/recent/accessionNumber")
+            .and_then(Value::as_array),
+        sub_json
+            .pointer("/filings/recent/primaryDocument")
+            .and_then(Value::as_array),
+    ) else {
+        return failed_outcome(
+            LIVE_TOOL_SEC_INSIDERS,
+            "parse_error",
+            "SEC Form 4",
+            &final_sub_url,
+            "SEC submissions JSON missing recent filings arrays.".to_owned(),
+            started,
+        );
+    };
+
+    let mut lines = vec![format!(
+        "SEC Form 4 insider filings for {company_title} ({label}, CIK {cik:010}):"
+    )];
+    let mut fetched = 0usize;
+    let mut first_doc_url: Option<String> = None;
+
+    for (idx, form_val) in forms.iter().enumerate() {
+        let form = form_val.as_str().unwrap_or("");
+        if !matches!(form, "4" | "4/A") {
+            continue;
+        }
+        let filing_date = dates.get(idx).and_then(Value::as_str).unwrap_or("unknown");
+        let accn = accessions.get(idx).and_then(Value::as_str).unwrap_or("");
+        let primary_doc = docs.get(idx).and_then(Value::as_str).unwrap_or("");
+        let Some(accn_nodashes) = validate_accession_nodashes(accn) else {
+            continue;
+        };
+        let Some(filename) = sanitize_sec_archive_filename(primary_doc, "xml") else {
+            continue;
+        };
+        let doc_url = format!("{www_base}/Archives/edgar/data/{cik}/{accn_nodashes}/{filename}");
+        match hardened_sec_get(
+            &doc_url,
+            policy,
+            "application/xml, text/xml",
+            sec_ua,
+            MAX_SEC_XML_BYTES,
+            allow_loopback,
+        )
+        .await
+        {
+            Ok((resolved_url, xml)) => match parse_form4_xml(&xml, accn) {
+                Ok(report) => {
+                    if first_doc_url.is_none() {
+                        first_doc_url = Some(resolved_url);
+                    }
+                    let owner_names = if report.owners.is_empty() {
+                        "unknown owner".to_owned()
+                    } else {
+                        report
+                            .owners
+                            .iter()
+                            .map(|o| {
+                                let role = o.officer_title.as_deref().unwrap_or(if o.is_director {
+                                    "Director"
+                                } else if o.is_ten_percent_owner {
+                                    "10% Owner"
+                                } else {
+                                    "Insider"
+                                });
+                                format!("{} ({role})", o.name)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    lines.push(format!(
+                        "- {form} filed {filing_date} | accn {} | {owner_names}",
+                        report.accession_number
+                    ));
+                    for tx in report.transactions.iter().take(6) {
+                        let code = tx.transaction_code.as_deref().unwrap_or("?");
+                        let ad = tx.acquired_disposed_code.as_deref().unwrap_or("?");
+                        let shares = tx
+                            .shares
+                            .map(|v| format!("{v:.2}"))
+                            .unwrap_or_else(|| "n/a".to_owned());
+                        let price = tx
+                            .price_per_share
+                            .map(|v| format!("${v:.2}"))
+                            .unwrap_or_else(|| "n/a".to_owned());
+                        let deriv = if tx.is_derivative {
+                            " [derivative]"
+                        } else {
+                            ""
+                        };
+                        let dt = tx.transaction_date.as_deref().unwrap_or(filing_date);
+                        lines.push(format!(
+                            "    * {dt} | code {code} ({ad}) | {} | shares {shares} @ {price}{deriv}",
+                            tx.security_title
+                        ));
+                    }
+                    fetched += 1;
+                    if fetched >= limit {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    lines.push(format!("- {form} {accn}: XML parse rejected ({err})"));
+                }
+            },
+            Err(denial) => {
+                lines.push(format!(
+                    "- {form} {accn}: fetch failed ({}: {})",
+                    denial.code, denial.message
+                ));
+            }
+        }
+    }
+
+    if fetched == 0 {
+        return failed_outcome(
+            LIVE_TOOL_SEC_INSIDERS,
+            "form4_not_found",
+            "SEC Form 4",
+            &final_sub_url,
+            lines.join("\n"),
+            started,
+        );
+    }
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    LiveToolExecutionOutcome {
+        tool_id: LIVE_TOOL_SEC_INSIDERS.to_owned(),
+        ok: true,
+        status_code: "ok".to_owned(),
+        source_name: format!("SEC Form 4 ({label})"),
+        source_locator: first_doc_url.unwrap_or(final_sub_url),
+        summary: format!(
+            "Parsed {fetched} recent SEC Form 4 filing(s) for {company_title} ({label})."
+        ),
+        content: lines.join("\n"),
+        elapsed_ms,
+    }
+}
+
+fn parse_narrative_section_arg(raw: &str) -> Option<(SecNarrativeSection, &'static str)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "8k_item_202" => Some((SecNarrativeSection::Form8KItem202, "8-K")),
+        "8k_exhibit_99_1" => Some((SecNarrativeSection::Form8KExhibit991, "8-K")),
+        "10k_item_1a" => Some((SecNarrativeSection::Form10KItem1ARiskFactors, "10-K")),
+        "10k_item_7" => Some((SecNarrativeSection::Form10KItem7Mdna, "10-K")),
+        "10q_item_2" => Some((SecNarrativeSection::Form10QItem2Mdna, "10-Q")),
+        "10q_item_1a" => Some((SecNarrativeSection::Form10QItem1ARiskFactors, "10-Q")),
+        _ => None,
+    }
+}
+
+fn is_exhibit_99_1_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("ex99-1")
+        || lower.contains("ex99_1")
+        || lower.contains("ex991")
+        || lower.contains("ex-99-1")
+        || lower.contains("ex_99_1")
+        || lower.contains("exhibit99")
+        || lower.contains("99-1")
+        || lower.contains("99_1")
+        || lower.contains("99.1")
+}
+
+async fn execute_sec_filing_section(
+    args: &Value,
+    policy: &BotEgressPolicy,
+    started: Instant,
+) -> LiveToolExecutionOutcome {
+    let sec_ua = match resolve_sec_user_agent(LIVE_TOOL_SEC_FILING_SECTION, started) {
+        Ok(ua) => ua,
+        Err(outcome) => return *outcome,
+    };
+    execute_sec_filing_section_with_bases(
+        args,
+        policy,
+        &sec_ua,
+        SEC_WWW_BASE_URL,
+        SEC_DATA_BASE_URL,
+        false,
+        started,
+    )
+    .await
+}
+
+async fn execute_sec_filing_section_with_bases(
+    args: &Value,
+    policy: &BotEgressPolicy,
+    sec_ua: &SecUserAgent,
+    www_base: &str,
+    data_base: &str,
+    allow_loopback: bool,
+    started: Instant,
+) -> LiveToolExecutionOutcome {
+    let target = match parse_sec_company_target(args, LIVE_TOOL_SEC_FILING_SECTION, started) {
+        Ok(t) => t,
+        Err(outcome) => return *outcome,
+    };
+    let section_raw = args.get("section").and_then(Value::as_str).unwrap_or("");
+    let Some((section, form_type)) = parse_narrative_section_arg(section_raw) else {
+        return failed_outcome(
+            LIVE_TOOL_SEC_FILING_SECTION,
+            "invalid_section",
+            "SEC EDGAR Filings",
+            SEC_WWW_BASE_URL,
+            "sec_filing_section requires section in: 8k_item_202, 8k_exhibit_99_1, 10k_item_1a, 10k_item_7, 10q_item_2, 10q_item_1a.".to_owned(),
+            started,
+        );
+    };
+    let max_chars = args
+        .get("max_chars")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .map(|v| v.clamp(MIN_FILING_SECTION_MAX_CHARS, MAX_FILING_SECTION_MAX_CHARS))
+        .unwrap_or(DEFAULT_FILING_SECTION_MAX_CHARS);
+
+    let (cik, company_title, label) = match resolve_sec_cik(
+        &target,
+        www_base,
+        policy,
+        sec_ua,
+        allow_loopback,
+        LIVE_TOOL_SEC_FILING_SECTION,
+        started,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(outcome) => return *outcome,
+    };
+
+    let sub_url = format!("{data_base}/submissions/CIK{cik:010}.json");
+    let (final_sub_url, sub_body) = match hardened_sec_get(
+        &sub_url,
+        policy,
+        "application/json",
+        sec_ua,
+        MAX_SEC_METADATA_BYTES,
+        allow_loopback,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(denial) => {
+            return failed_outcome(
+                LIVE_TOOL_SEC_FILING_SECTION,
+                denial.code,
+                "SEC EDGAR Filings",
+                &sub_url,
+                denial.message,
+                started,
+            );
+        }
+    };
+
+    let Ok(sub_json) = serde_json::from_str::<Value>(&sub_body) else {
+        return failed_outcome(
+            LIVE_TOOL_SEC_FILING_SECTION,
+            "parse_error",
+            "SEC EDGAR Filings",
+            &final_sub_url,
+            "Could not parse SEC submissions JSON.".to_owned(),
+            started,
+        );
+    };
+
+    let (Some(forms), Some(dates), Some(accessions), Some(docs)) = (
+        sub_json
+            .pointer("/filings/recent/form")
+            .and_then(Value::as_array),
+        sub_json
+            .pointer("/filings/recent/filingDate")
+            .and_then(Value::as_array),
+        sub_json
+            .pointer("/filings/recent/accessionNumber")
+            .and_then(Value::as_array),
+        sub_json
+            .pointer("/filings/recent/primaryDocument")
+            .and_then(Value::as_array),
+    ) else {
+        return failed_outcome(
+            LIVE_TOOL_SEC_FILING_SECTION,
+            "parse_error",
+            "SEC EDGAR Filings",
+            &final_sub_url,
+            "SEC submissions JSON missing recent filings arrays.".to_owned(),
+            started,
+        );
+    };
+
+    let mut matched: Option<(String, String, String, String)> = None;
+    for (idx, form_val) in forms.iter().enumerate() {
+        let form = form_val.as_str().unwrap_or("");
+        if form != form_type {
+            continue;
+        }
+        let filing_date = dates.get(idx).and_then(Value::as_str).unwrap_or("");
+        let accn = accessions.get(idx).and_then(Value::as_str).unwrap_or("");
+        let primary_doc = docs.get(idx).and_then(Value::as_str).unwrap_or("");
+        let Some(accn_nodashes) = validate_accession_nodashes(accn) else {
+            continue;
+        };
+        let Some(filename) = sanitize_sec_archive_filename(primary_doc, "htm") else {
+            continue;
+        };
+        matched = Some((
+            accn.to_owned(),
+            accn_nodashes,
+            filing_date.to_owned(),
+            filename,
+        ));
+        break;
+    }
+
+    let Some((accn, accn_nodashes, filing_date, primary_filename)) = matched else {
+        return failed_outcome(
+            LIVE_TOOL_SEC_FILING_SECTION,
+            "filing_not_found",
+            "SEC EDGAR Filings",
+            &final_sub_url,
+            format!("No recent {form_type} filing found for {company_title} ({label})."),
+            started,
+        );
+    };
+
+    let target_filename = if section == SecNarrativeSection::Form8KExhibit991 {
+        let index_url = format!("{www_base}/Archives/edgar/data/{cik}/{accn_nodashes}/index.json");
+        let from_index = hardened_sec_get(
+            &index_url,
+            policy,
+            "application/json",
+            sec_ua,
+            MAX_SEC_INDEX_JSON_BYTES,
+            allow_loopback,
+        )
+        .await
+        .ok()
+        .and_then(|(_, idx_body)| serde_json::from_str::<Value>(&idx_body).ok())
+        .and_then(|v| {
+            v.pointer("/directory/item")
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    items.iter().find_map(|item| {
+                        let name = item.get("name").and_then(Value::as_str)?;
+                        if is_exhibit_99_1_filename(name) {
+                            sanitize_sec_archive_filename(name, "htm")
+                        } else {
+                            None
+                        }
+                    })
+                })
+        });
+
+        match from_index {
+            Some(ex_name) => ex_name,
+            None if is_exhibit_99_1_filename(&primary_filename) => primary_filename,
+            None => {
+                return failed_outcome(
+                    LIVE_TOOL_SEC_FILING_SECTION,
+                    "section_not_found",
+                    "SEC EDGAR Filings",
+                    &index_url,
+                    format!(
+                        "No Exhibit 99.1 HTML document found for {form_type} accession {accn}."
+                    ),
+                    started,
+                );
+            }
+        }
+    } else {
+        primary_filename
+    };
+
+    let doc_url = format!("{www_base}/Archives/edgar/data/{cik}/{accn_nodashes}/{target_filename}");
+    let (final_doc_url, html) = match hardened_sec_get(
+        &doc_url,
+        policy,
+        "text/html, application/xhtml+xml",
+        sec_ua,
+        MAX_SEC_HTML_BYTES,
+        allow_loopback,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(denial) => {
+            return failed_outcome(
+                LIVE_TOOL_SEC_FILING_SECTION,
+                denial.code,
+                "SEC EDGAR Filings",
+                &doc_url,
+                denial.message,
+                started,
+            );
+        }
+    };
+
+    let extracted = match section {
+        SecNarrativeSection::Form8KItem202 => {
+            extract_8k_item_202(&html, &accn, &filing_date, max_chars)
+        }
+        SecNarrativeSection::Form8KExhibit991 => {
+            extract_exhibit_99_1(&html, &accn, &filing_date, max_chars)
+        }
+        _ => extract_10k_10q_section(&html, &accn, &filing_date, section, max_chars),
+    };
+
+    match extracted {
+        Ok(ex) => {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let truncated_note = if ex.truncated { " [truncated]" } else { "" };
+            let content = format!(
+                "{} | {} | filed {} | accn {}{truncated_note}\n\n{}",
+                company_title, ex.section_label, ex.filing_date, ex.accession_number, ex.excerpt
+            );
+            LiveToolExecutionOutcome {
+                tool_id: LIVE_TOOL_SEC_FILING_SECTION.to_owned(),
+                ok: true,
+                status_code: "ok".to_owned(),
+                source_name: format!("SEC {} ({label})", ex.form),
+                source_locator: final_doc_url,
+                summary: format!(
+                    "Extracted {} ({} chars{truncated_note}) for {company_title} ({label}).",
+                    ex.section_label, ex.char_len
+                ),
+                content,
+                elapsed_ms,
+            }
+        }
+        Err(err) => failed_outcome(
+            LIVE_TOOL_SEC_FILING_SECTION,
+            "section_not_found",
+            "SEC EDGAR Filings",
+            &final_doc_url,
+            format!("Failed to extract {}: {err}", section.label()),
             started,
         ),
     }
@@ -1563,5 +2738,224 @@ mod tests {
         .await;
         assert!(!outcome.ok);
         assert_eq!(outcome.status_code, "domain_not_allowlisted");
+    }
+
+    #[test]
+    fn sec_user_agent_fails_closed_for_missing_empty_and_placeholder() {
+        let missing =
+            resolve_sec_user_agent_from_raw(None, LIVE_TOOL_SEC_FINANCIALS, Instant::now())
+                .expect_err("missing UA must fail closed");
+        assert_eq!(missing.status_code, "sec_user_agent_missing");
+        assert!(missing.summary.contains("TERMINALQ_SEC_USER_AGENT"));
+
+        let empty =
+            resolve_sec_user_agent_from_raw(Some("   "), LIVE_TOOL_SEC_INSIDERS, Instant::now())
+                .expect_err("empty UA must fail closed");
+        assert_eq!(empty.status_code, "sec_user_agent_missing");
+
+        let placeholder = resolve_sec_user_agent_from_raw(
+            Some("TerminalQ-Research/0.1 (research@example.test)"),
+            LIVE_TOOL_SEC_FILING_SECTION,
+            Instant::now(),
+        )
+        .expect_err("placeholder UA must fail closed");
+        assert_eq!(placeholder.status_code, "sec_user_agent_invalid");
+        assert!(!placeholder.summary.contains("research@example.test"));
+    }
+
+    #[test]
+    fn sec_archive_filename_sanitizer_strips_xsl_and_blocks_traversal() {
+        assert_eq!(
+            sanitize_sec_archive_filename("xslF345X05/form4.xml", "xml").as_deref(),
+            Some("form4.xml")
+        );
+        assert_eq!(
+            sanitize_sec_archive_filename("acme-20261231.htm", "htm").as_deref(),
+            Some("acme-20261231.htm")
+        );
+        for bad in [
+            "../secret.xml",
+            "foo/bar/doc.xml",
+            "doc.xml?token=1",
+            "doc.xml#frag",
+            "doc\\evil.xml",
+            "doc.txt",
+        ] {
+            assert!(
+                sanitize_sec_archive_filename(bad, "xml").is_none(),
+                "must reject {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sec_tools_reject_unequipped_calls() {
+        let tools = BTreeSet::from([LIVE_TOOL_SEC_EDGAR.to_owned()]);
+        let policy = BotEgressPolicy::local_only();
+        for tool in [
+            LIVE_TOOL_SEC_FINANCIALS,
+            LIVE_TOOL_SEC_INSIDERS,
+            LIVE_TOOL_SEC_FILING_SECTION,
+        ] {
+            let call = PlannedLiveToolCall {
+                tool: tool.to_owned(),
+                arguments: json!({"ticker": "ACME", "section": "10k_item_7"}),
+            };
+            let out = execute_live_tool(&call, &tools, &policy, &[]).await;
+            assert!(!out.ok);
+            assert_eq!(out.status_code, "tool_not_equipped");
+        }
+    }
+
+    #[tokio::test]
+    async fn sec_financials_insiders_and_filing_section_work_against_loopback_fixture() {
+        use axum::{Router, routing::get};
+        use tokio::net::TcpListener;
+
+        let tickers = r#"{"0":{"cik_str":320193,"ticker":"ACME","title":"Acme Corp"}}"#;
+        let submissions = r#"{
+          "filings": {
+            "recent": {
+              "form": ["4", "10-K"],
+              "filingDate": ["2026-12-16", "2026-02-12"],
+              "accessionNumber": ["0000320193-26-000101", "0000320193-26-000012"],
+              "primaryDocument": ["xslF345X05/form4.xml", "acme-20260131.htm"]
+            }
+          }
+        }"#;
+        let companyfacts = r#"{
+          "cik": 320193,
+          "entityName": "Acme Corp",
+          "facts": {
+            "us-gaap": {
+              "Revenues": {
+                "units": {
+                  "USD": [
+                    {"start":"2025-01-01","end":"2025-12-31","val":100000000,"accn":"0000320193-26-000012","fy":2025,"fp":"FY","form":"10-K","filed":"2026-02-12"}
+                  ]
+                }
+              },
+              "NetIncomeLoss": {
+                "units": {
+                  "USD": [
+                    {"start":"2025-01-01","end":"2025-12-31","val":20000000,"accn":"0000320193-26-000012","fy":2025,"fp":"FY","form":"10-K","filed":"2026-02-12"}
+                  ]
+                }
+              }
+            }
+          }
+        }"#;
+        let form4_xml = r#"<?xml version="1.0"?>
+<ownershipDocument>
+  <periodOfReport>2026-12-15</periodOfReport>
+  <issuer><issuerCik>0000320193</issuerCik><issuerName>Acme Corp</issuerName><issuerTradingSymbol>ACME</issuerTradingSymbol></issuer>
+  <reportingOwner>
+    <reportingOwnerId><rptOwnerName>Jane Doe</rptOwnerName></reportingOwnerId>
+    <reportingOwnerRelationship><isOfficer>1</isOfficer><officerTitle>CFO</officerTitle></reportingOwnerRelationship>
+  </reportingOwner>
+  <nonDerivativeTable>
+    <nonDerivativeTransaction>
+      <securityTitle><value>Common Stock</value></securityTitle>
+      <transactionDate><value>2026-12-15</value></transactionDate>
+      <transactionCoding><transactionCode>P</transactionCode></transactionCoding>
+      <transactionAmounts>
+        <transactionShares><value>1000</value></transactionShares>
+        <transactionPricePerShare><value>150.25</value></transactionPricePerShare>
+        <transactionAcquiredDisposedCode><value>A</value></transactionAcquiredDisposedCode>
+      </transactionAmounts>
+    </nonDerivativeTransaction>
+  </nonDerivativeTable>
+</ownershipDocument>"#;
+        let html_10k = r#"<html><body>
+<p>Item 7. Management's Discussion and Analysis</p>
+<p>Consolidated revenue increased 14 percent year over year driven by recurring enterprise subscriptions, disciplined operating expense management, and improved gross margin expansion across all reporting segments.</p>
+<p>Item 7A. Quantitative and Qualitative Disclosures</p>
+</body></html>"#;
+
+        let app = Router::new()
+            .route(
+                "/files/company_tickers.json",
+                get(move || async move { tickers }),
+            )
+            .route(
+                "/submissions/CIK0000320193.json",
+                get(move || async move { submissions }),
+            )
+            .route(
+                "/api/xbrl/companyfacts/CIK0000320193.json",
+                get(move || async move { companyfacts }),
+            )
+            .route(
+                "/Archives/edgar/data/320193/000032019326000101/form4.xml",
+                get(move || async move { form4_xml }),
+            )
+            .route(
+                "/Archives/edgar/data/320193/000032019326000012/acme-20260131.htm",
+                get(move || async move { html_10k }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let policy = BotEgressPolicy::local_only();
+        let ua = SecUserAgent::parse("TerminalQ-UnitTest/1.0 (ops@terminalq.org)").expect("ua");
+
+        let fin = execute_sec_financials_with_bases(
+            &json!({"ticker": "ACME"}),
+            &policy,
+            &ua,
+            &base,
+            &base,
+            true,
+            Instant::now(),
+        )
+        .await;
+        assert!(fin.ok, "fin failed: {}", fin.summary);
+        assert!(fin.content.contains("0000320193-26-000012"));
+        assert!(fin.content.contains("us-gaap:Revenues"));
+
+        let ins = execute_sec_insiders_with_bases(
+            &json!({"ticker": "ACME", "limit": 2}),
+            &policy,
+            &ua,
+            &base,
+            &base,
+            true,
+            Instant::now(),
+        )
+        .await;
+        assert!(ins.ok, "ins failed: {}", ins.summary);
+        assert!(ins.content.contains("Jane Doe"));
+        assert!(ins.content.contains("code P (A)"));
+
+        let sec = execute_sec_filing_section_with_bases(
+            &json!({"ticker": "ACME", "section": "10k_item_7", "max_chars": 1000}),
+            &policy,
+            &ua,
+            &base,
+            &base,
+            true,
+            Instant::now(),
+        )
+        .await;
+        assert!(sec.ok, "sec failed: {}", sec.summary);
+        assert!(
+            sec.content
+                .contains("Consolidated revenue increased 14 percent")
+        );
+        let env = sec.to_supplemental_evidence(
+            0,
+            1,
+            RoomId::parse("room_test").expect("room"),
+            PrincipalId::parse("owner_test").expect("owner"),
+        );
+        assert_eq!(env.kind, UntrustedEvidenceKind::ToolResult);
+        assert!(env.content.contains("LIVE TOOL RESULT: sec_filing_section"));
+
+        server.abort();
     }
 }
