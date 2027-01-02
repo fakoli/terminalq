@@ -1,8 +1,13 @@
 import { useAccountApi } from "./useNativeSession";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  useSlashCommandMenu,
+  type SlashCommandOption,
+  type SlashCommandValidation,
+} from "./useSlashCommandMenu";
 import { useVoiceDictation, type VoiceDictationState } from "./useVoiceDictation";
 
-export type { VoiceDictationState };
+export type { SlashCommandOption, SlashCommandValidation, VoiceDictationState };
 
 import {
   analyzeMentionDraft,
@@ -1876,6 +1881,17 @@ export function useRoomComposerController({
     onBaseTextareaKeyDown: handleBaseTextareaKeyDown,
   });
 
+  const slash = useSlashCommandMenu({
+    draft,
+    disabled,
+    isReadOnlyRoom,
+    mentionMenuOpen: mentions.mentionMenuOpen,
+    onUpdateDraft: mentions.handleDraftChange,
+    onBaseTextareaElement: mentions.handleTextareaElement,
+    onBaseCursorActivity: mentions.handleCursorActivity,
+    onBaseTextareaKeyDown: mentions.handleTextareaKeyDown,
+  });
+
   const voice = useVoiceDictation({
     disabled: disabled || isReadOnlyRoom || previewState.sending,
     statusCheckEnabled: !transport,
@@ -1889,7 +1905,7 @@ export function useRoomComposerController({
       return null;
     },
     onApplyDraft: (nextDraft, cursorPos) => {
-      mentions.handleDraftChange(nextDraft, cursorPos);
+      slash.handleDraftChange(nextDraft, cursorPos);
       requestAnimationFrame(() => {
         const el = textareaRef.current;
         if (el) {
@@ -1909,6 +1925,12 @@ export function useRoomComposerController({
     mentionMenuOpen: mentions.mentionMenuOpen,
     mentionOptions: mentions.mentionOptions,
     activeMentionIndex: mentions.activeMentionIndex,
+    slashListboxId: slash.slashListboxId,
+    slashValidationId: slash.slashValidationId,
+    slashMenuOpen: slash.slashMenuOpen,
+    slashOptions: slash.slashOptions,
+    activeSlashIndex: slash.activeSlashIndex,
+    slashValidation: slash.slashValidation,
     draft,
     activeStarterId: starterId,
     mode,
@@ -1933,10 +1955,11 @@ export function useRoomComposerController({
     confirmationRequired: previewState.confirmationRequired,
     broadcastConfirmed: previewState.broadcastConfirmed,
     canSend: previewState.canSend,
-    handleTextareaElement: mentions.handleTextareaElement,
-    updateDraft: mentions.handleDraftChange,
-    handleCursorActivity: mentions.handleCursorActivity,
+    handleTextareaElement: slash.handleTextareaElement,
+    updateDraft: slash.handleDraftChange,
+    handleCursorActivity: slash.handleCursorActivity,
     handleSelectMention: mentions.handleSelectMention,
+    handleSelectSlashCommand: slash.handleSelectSlashCommand,
     handleStarterClick,
     toggleBotSelection,
     handleModeChange,
@@ -1944,7 +1967,7 @@ export function useRoomComposerController({
     confirmPreview: previewState.confirmPreview,
     submitCurrentDraft,
     handleSubmit,
-    handleTextareaKeyDown: mentions.handleTextareaKeyDown,
+    handleTextareaKeyDown: slash.handleTextareaKeyDown,
   };
 }
 
