@@ -297,10 +297,23 @@ impl DocumentVault {
                 "room_seq must be >= 1".to_owned(),
             ));
         }
+        let unit_count_i64 = i64::try_from(req.unit_count).map_err(|_| {
+            DocumentVaultError::UnsafePath("unit_count exceeds i64::MAX".to_owned())
+        })?;
+        let chunk_count_i64 = i64::try_from(req.chunk_count).map_err(|_| {
+            DocumentVaultError::UnsafePath("chunk_count exceeds i64::MAX".to_owned())
+        })?;
+        let room_seq_i64 = i64::try_from(req.room_seq)
+            .map_err(|_| DocumentVaultError::UnsafePath("room_seq exceeds i64::MAX".to_owned()))?;
         validate_document_id(&req.document_id)?;
         validate_filename(&req.filename)?;
         let kind = validate_content(&req.mime_type, &req.bytes)?;
         let byte_size = req.bytes.len() as u64;
+        let byte_size_i64 =
+            i64::try_from(byte_size).map_err(|_| DocumentVaultError::FileTooLarge {
+                byte_size,
+                max_bytes: MAX_DOCUMENT_BYTES,
+            })?;
         let sha256 = sha256_hex(&req.bytes);
         let rel_path = blob_relative_path(&sha256)?;
         let warnings_json =
@@ -378,13 +391,13 @@ impl DocumentVault {
             .bind(kind.as_str())
             .bind(req.scope.as_str())
             .bind(&sha256)
-            .bind(i64::try_from(byte_size).unwrap_or(i64::MAX))
+            .bind(byte_size_i64)
             .bind(req.extraction_status.as_str())
-            .bind(i64::try_from(req.unit_count).unwrap_or(0))
-            .bind(i64::try_from(req.chunk_count).unwrap_or(0))
+            .bind(unit_count_i64)
+            .bind(chunk_count_i64)
             .bind(USER_SUPPLIED_LICENSE)
             .bind(&warnings_json)
-            .bind(i64::try_from(req.room_seq).unwrap_or(1))
+            .bind(room_seq_i64)
             .bind(&req.created_at)
             .execute(&mut *conn)
             .await?;
@@ -495,7 +508,7 @@ impl DocumentVault {
                 .bind(document_id)
                 .execute(&mut *conn)
                 .await?;
-            let gc_sha = decrement_blob_ref_tx(&mut conn, &sha256).await?;
+            let gc_sha = decrement_blob_ref_rows_tx(&mut conn, &sha256).await?;
             Ok(Some(gc_sha.unwrap_or_default()))
         }
         .await;
@@ -563,15 +576,6 @@ pub(crate) async fn purge_room_document_rows_tx(
     Ok(gc_shas)
 }
 
-async fn decrement_blob_ref_tx(
-    conn: &mut SqliteConnection,
-    sha256: &str,
-) -> Result<Option<String>, DocumentVaultError> {
-    decrement_blob_ref_rows_tx(conn, sha256)
-        .await
-        .map_err(DocumentVaultError::Database)
-}
-
 async fn decrement_blob_ref_rows_tx(
     conn: &mut SqliteConnection,
     sha256: &str,
@@ -630,7 +634,11 @@ fn row_to_stored_document(
 }
 
 pub fn validate_document_id(id: &str) -> Result<(), DocumentVaultError> {
-    if id.len() < 4 || id.len() > 128 || !id.starts_with("doc_") {
+    if id.len() < 5 || id.len() > 128 || !id.starts_with("doc_") {
+        return Err(DocumentVaultError::InvalidDocumentId);
+    }
+    let first_suffix = id.as_bytes()[4];
+    if !first_suffix.is_ascii_lowercase() && !first_suffix.is_ascii_digit() {
         return Err(DocumentVaultError::InvalidDocumentId);
     }
     if !id.bytes().all(|b| {
@@ -881,12 +889,12 @@ fn write_blob_atomic_nofollow(
 }
 
 fn read_blob_nofollow(root_dir: &Path, sha256: &str) -> Result<Vec<u8>, DocumentVaultError> {
+    let rel = blob_relative_path(sha256)?;
     ensure_dir_nofollow(root_dir)?;
     let blobs_dir = root_dir.join("blobs");
     ensure_dir_nofollow(&blobs_dir)?;
     let prefix_dir = blobs_dir.join(&sha256[..2]);
     ensure_dir_nofollow(&prefix_dir)?;
-    let rel = blob_relative_path(sha256)?;
     let path = root_dir.join(rel);
     let meta = fs::symlink_metadata(&path).map_err(|err| {
         if err.kind() == io::ErrorKind::NotFound {
@@ -918,6 +926,18 @@ fn unlink_blob_nofollow(root_dir: &Path, sha256: &str) -> Result<(), DocumentVau
         return Err(DocumentVaultError::UnsafePath(
             "invalid sha256 digest".to_owned(),
         ));
+    }
+    for dir in [root_dir.to_path_buf(), root_dir.join("blobs")] {
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                return Err(DocumentVaultError::UnsafePath(
+                    "vault directory must be a real directory, not a symlink".to_owned(),
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(DocumentVaultError::Io(err)),
+            _ => {}
+        }
     }
     let blobs_dir = root_dir.join("blobs");
     let prefix_dir = blobs_dir.join(&sha256[..2]);
@@ -1112,9 +1132,15 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, DocumentVaultError::ExecutableContentRejected));
 
-        // Path traversal filename fails closed.
+        // Path traversal filename and invalid document IDs fail closed.
         let err = validate_filename("../secret.txt").unwrap_err();
         assert!(matches!(err, DocumentVaultError::InvalidFilename));
+        for bad_id in ["doc_", "doc_.a", "doc_-a", "doc__a"] {
+            assert!(matches!(
+                validate_document_id(bad_id),
+                Err(DocumentVaultError::InvalidDocumentId)
+            ));
+        }
 
         // Bad CSV quote / NUL byte / invalid UTF-8 fail closed.
         assert!(matches!(
@@ -1193,6 +1219,17 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(sym_err, DocumentVaultError::UnsafePath(_)));
+            // Unlink must also refuse symlinked root_dir without removing files.
+            let victim = real.join("blobs").join("aa");
+            fs::create_dir_all(&victim).unwrap();
+            let sha_fake = "aa".repeat(32);
+            let victim_file = victim.join(&sha_fake);
+            fs::write(&victim_file, b"keep").unwrap();
+            assert!(matches!(
+                sym_vault.unlink_blobs(&[sha_fake]),
+                Err(DocumentVaultError::UnsafePath(_))
+            ));
+            assert!(victim_file.exists());
         }
 
         pool.close().await;

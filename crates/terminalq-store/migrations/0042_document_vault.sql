@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS document_blobs (
 CREATE TABLE IF NOT EXISTS documents (
     document_id TEXT NOT NULL PRIMARY KEY
         CHECK (
-            length(document_id) BETWEEN 4 AND 128
+            length(document_id) BETWEEN 5 AND 128
             AND instr(document_id, char(0)) = 0
             AND document_id GLOB 'doc_[a-z0-9]*'
             AND document_id NOT GLOB '*[^a-z0-9._-]*'

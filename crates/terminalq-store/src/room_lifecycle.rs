@@ -523,6 +523,7 @@ pub struct RoomExpiryPurgeReport {
     pub purged_message_count: u64,
     pub purged_search_doc_count: u64,
     pub purged_artifact_count: u64,
+    pub unreferenced_blob_shas: Vec<String>,
 }
 
 /// Command to create a private persistent or temporary room.
@@ -2014,6 +2015,7 @@ impl RoomLifecycleStore {
                 purged_message_count: 0,
                 purged_search_doc_count: 0,
                 purged_artifact_count: 0,
+                unreferenced_blob_shas: Vec::new(),
             });
         }
 
@@ -2155,6 +2157,7 @@ impl RoomLifecycleStore {
             purged_message_count: purge_counts.messages,
             purged_search_doc_count: purge_counts.search_docs,
             purged_artifact_count: purge_counts.artifacts,
+            unreferenced_blob_shas: purge_counts.unreferenced_blob_shas,
         })
     }
 
@@ -2966,6 +2969,7 @@ pub(crate) struct PurgeCounts {
     messages: u64,
     search_docs: u64,
     artifacts: u64,
+    unreferenced_blob_shas: Vec<String>,
 }
 
 pub(crate) async fn purge_room_content(
@@ -3105,9 +3109,11 @@ pub(crate) async fn purge_room_content(
     )
     .fetch_one(&mut *conn)
     .await?;
-    if has_documents_table > 0 {
-        let _ = crate::documents::purge_room_document_rows_tx(&mut *conn, room_id_str).await?;
-    }
+    let unreferenced_blob_shas = if has_documents_table > 0 {
+        crate::documents::purge_room_document_rows_tx(&mut *conn, room_id_str).await?
+    } else {
+        Vec::new()
+    };
     let resource_states_deleted = sqlx::query("DELETE FROM resource_states WHERE room_id = ?")
         .bind(room_id_str)
         .execute(&mut *conn)
@@ -3118,6 +3124,7 @@ pub(crate) async fn purge_room_content(
         messages: messages_deleted,
         search_docs: search_deleted,
         artifacts: mandates_deleted.saturating_add(resource_states_deleted),
+        unreferenced_blob_shas,
     })
 }
 
