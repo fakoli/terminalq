@@ -1738,6 +1738,17 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     roomId: props.activeRoomId,
     enabled: false,
   });
+  // Synchronize catalyst fetching from the single source of truth for inspector visibility and active tab.
+  useEffect(() => {
+    const mode = props.viewportMode ?? detectedViewport;
+    const inspectorVisible =
+      mode === "mobile"
+        ? openMobileDrawer === "inspector"
+        : !props.sharedRole && !inspectorCollapsed;
+    catalysts.setActive(
+      props.catalystsProps === undefined && inspectorVisible && inspectorTab === "catalysts",
+    );
+  });
   const [highlightedContributionId, setHighlightedContributionId] = useState<string | null>(null);
   const [highlightedArtifactId, setHighlightedArtifactId] = useState<string | null>(null);
   const [contributionFocusRequest, setContributionFocusRequest] = useState<{
@@ -2181,7 +2192,6 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     drawerNeedsInitialFocusRef.current = false;
     if (openMobileDrawer === "inspector") {
       setFocusedArtifactRequest(null);
-      catalysts.setActive(false);
     }
     setOpenMobileDrawer(null);
     restoreButton?.focus();
@@ -2198,11 +2208,9 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const handleOpenInspectorDrawer = (tab?: InspectorTab) => {
     mobileMenuOpenRef.current = false;
     setMobileMenuOpen(false);
-    const nextTab = tab ?? inspectorTab;
     if (tab) {
       setInspectorTab(tab);
     }
-    catalysts.setActive(props.catalystsProps === undefined && nextTab === "catalysts");
     if (openMobileDrawer !== "inspector") {
       drawerRestoreFocusRef.current = mobileMenuTriggerRef.current ?? inspectorTriggerRef.current;
       drawerNeedsInitialFocusRef.current = true;
@@ -2450,14 +2458,10 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   };
 
   const handleToggleInspector = () => {
-    const nextCollapsed = !inspectorCollapsed;
     if (!inspectorCollapsed) {
       setFocusedArtifactRequest(null);
     }
-    setInspectorCollapsed(nextCollapsed);
-    catalysts.setActive(
-      props.catalystsProps === undefined && !nextCollapsed && inspectorTab === "catalysts",
-    );
+    setInspectorCollapsed((prev) => !prev);
     if (inspectorCollapsed) {
       requestAnimationFrame(() => mainRef.current?.parentElement
         ?.querySelector<HTMLButtonElement>('.tq-inspector-tab[aria-selected="true"]')?.focus());
@@ -2467,13 +2471,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const handleCollapseInspector = () => {
     setFocusedArtifactRequest(null);
     setInspectorCollapsed(true);
-    catalysts.setActive(false);
     requestAnimationFrame(() => inspectorTriggerRef.current?.focus());
-  };
-
-  const handleSelectInspectorTab = (tab: InspectorTab) => {
-    setInspectorTab(tab);
-    catalysts.setActive(props.catalystsProps === undefined && tab === "catalysts");
   };
 
   const handleMessageSent = (result: ComposerMessageCreated) => {
@@ -2588,7 +2586,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       onSelectRoomFromWorkspace={handleSelectRoomFromWorkspace}
       onSelectPrincipal={handleSelectPrincipal}
       onInspectBotSpec={handleInspectBotSpec}
-      onSelectInspectorTab={handleSelectInspectorTab}
+      onSelectInspectorTab={setInspectorTab}
       onOpenInspectorToTab={openInspectorToTab}
       onHighlightEvidence={setHighlightedEvidenceId}
       onSelectEvidenceFromWire={handleSelectEvidenceFromWire}

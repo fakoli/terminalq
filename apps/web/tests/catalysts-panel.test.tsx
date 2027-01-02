@@ -418,6 +418,66 @@ describe("useCatalysts & strict API client", () => {
       screen.getByText("You do not have access to view catalysts for this room."),
     ).toBeTruthy();
   });
+
+  it("clears stale prior-category items when switching category filters and on filtered fetch failure", async () => {
+    let rejectFiltered: ((reason: Error) => void) | null = null;
+    const client: CatalystsApiClient = {
+      list: vi.fn((_roomId, query) => {
+        if (!query?.category) {
+          return Promise.resolve(GOLDEN_CATALYSTS_FIXTURE);
+        }
+        return new Promise<RoomCatalystsResponse>((_resolve, reject) => {
+          rejectFiltered = reject;
+        });
+      }),
+    };
+
+    render(<HookHarness roomId="room_night_wire" client={client} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("BLS Consumer Price Index (CPI) Release")).toBeTruthy();
+    });
+
+    // Switch filter to FOMC: stale BLS/SEC items must clear immediately and show loading state
+    fireEvent.click(screen.getByRole("button", { name: "FOMC" }));
+    expect(screen.queryByText("BLS Consumer Price Index (CPI) Release")).toBeNull();
+    expect(screen.getByTestId("catalysts-loading")).toBeTruthy();
+
+    // Filtered request fails: error renders without stale prior-category items
+    await act(async () => {
+      rejectFiltered?.(new Error("network down"));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("catalysts-error")).toBeTruthy();
+    });
+    expect(screen.queryByText("BLS Consumer Price Index (CPI) Release")).toBeNull();
+  });
+
+  it("clears loading state when disabled mid-flight so Refresh is not stuck disabled", async () => {
+    const signals: AbortSignal[] = [];
+    const client: CatalystsApiClient = {
+      list: vi.fn((_roomId, _query, signal) => {
+        if (signal) signals.push(signal);
+        return new Promise<RoomCatalystsResponse>(() => {
+          // intentionally unresolved
+        });
+      }),
+    };
+
+    const { rerender } = render(
+      <HookHarness roomId="room_night_wire" enabled={true} client={client} />,
+    );
+    expect(screen.getByTestId("catalysts-loading")).toBeTruthy();
+    const refreshBtn = screen.getByRole("button", { name: "Refresh catalysts" }) as HTMLButtonElement;
+    expect(refreshBtn.disabled).toBe(true);
+
+    // Disable mid-flight: request aborts and loading resets to false
+    rerender(<HookHarness roomId="room_night_wire" enabled={false} client={client} />);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(screen.queryByTestId("catalysts-loading")).toBeNull();
+    expect(refreshBtn.disabled).toBe(false);
+  });
 });
 
 describe("RoomInspector Catalysts tab integration & a11y", () => {

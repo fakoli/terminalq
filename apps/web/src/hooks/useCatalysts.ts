@@ -39,9 +39,20 @@ export interface CatalystsController {
 
 interface ScopedCatalystsState {
   readonly roomId: string;
+  readonly queryKey: string;
   readonly data: CatalystsPanelData | null;
   readonly loading: boolean;
   readonly error: string | null;
+}
+
+function makeQueryKey(
+  roomId: string | null,
+  category: CatalystPanelFilterCategory,
+  horizonDays: number | undefined,
+  ticker: string | undefined,
+): string {
+  const normalizedTicker = ticker?.trim().toUpperCase() ?? "";
+  return `${roomId ?? ""}::${category}::${horizonDays ?? ""}::${normalizedTicker}`;
 }
 
 function toPanelData(response: RoomCatalystsResponse): CatalystsPanelData {
@@ -110,6 +121,7 @@ export function useCatalysts({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [scopedState, setScopedState] = useState<ScopedCatalystsState | null>(null);
   const isEnabled = activeOverride ?? enabled;
+  const activeQueryKey = makeQueryKey(roomId, selectedCategory, horizonDays, ticker);
 
   const mountedRef = useRef(true);
   const abortRef = useRef<AbortController | null>(null);
@@ -140,10 +152,12 @@ export function useCatalysts({
   useEffect(() => {
     if (!roomId || !isEnabled) {
       abortInFlight();
+      setScopedState((prev) => (prev && prev.loading ? { ...prev, loading: false } : prev));
       return;
     }
 
     const requestedRoom = roomId;
+    const requestedQueryKey = activeQueryKey;
     abortInFlight();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -155,7 +169,8 @@ export function useCatalysts({
 
     setScopedState((prev) => ({
       roomId: requestedRoom,
-      data: prev && prev.roomId === requestedRoom ? prev.data : null,
+      queryKey: requestedQueryKey,
+      data: prev && prev.queryKey === requestedQueryKey ? prev.data : null,
       loading: true,
       error: null,
     }));
@@ -181,6 +196,7 @@ export function useCatalysts({
         }
         setScopedState({
           roomId: requestedRoom,
+          queryKey: requestedQueryKey,
           data: toPanelData(response),
           loading: false,
           error: null,
@@ -197,7 +213,8 @@ export function useCatalysts({
         }
         setScopedState((prev) => ({
           roomId: requestedRoom,
-          data: prev && prev.roomId === requestedRoom ? prev.data : null,
+          queryKey: requestedQueryKey,
+          data: prev && prev.queryKey === requestedQueryKey ? prev.data : null,
           loading: false,
           error: describeCatalystsError(cause),
         }));
@@ -214,22 +231,32 @@ export function useCatalysts({
         abortRef.current = null;
       }
     };
-  }, [abortInFlight, client, horizonDays, isEnabled, reloadNonce, roomId, selectedCategory, ticker]);
+  }, [
+    abortInFlight,
+    activeQueryKey,
+    client,
+    horizonDays,
+    isEnabled,
+    reloadNonce,
+    roomId,
+    selectedCategory,
+    ticker,
+  ]);
 
   const setSelectedCategory = useCallback((category: CatalystPanelFilterCategory) => {
     setSelectedCategoryState(category);
   }, []);
 
   const setActive = useCallback((active: boolean) => {
-    setActiveOverride(active);
+    setActiveOverride((prev) => (prev === active ? prev : active));
   }, []);
 
   const refresh = useCallback(() => {
     setReloadNonce((n) => n + 1);
   }, []);
 
-  // Derive synchronously from roomId so prior-room catalysts never flash on switch.
-  const current = scopedState && scopedState.roomId === roomId ? scopedState : null;
+  // Derive synchronously from roomId + active query scope so prior-room or prior-filter data never flashes.
+  const current = scopedState && scopedState.queryKey === activeQueryKey ? scopedState : null;
   const data = current?.data ?? null;
   const loading = current?.loading ?? false;
   const error = current?.error ?? null;
