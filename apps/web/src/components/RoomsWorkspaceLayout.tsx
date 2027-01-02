@@ -1609,6 +1609,7 @@ export function RoomsWorkspaceLayoutView({
                 onUpdateReplyPolicy={onUpdateReplyPolicy}
                 baseUrl={composerBaseUrl}
                 transport={composerTransport}
+                canAttachDocuments={sharedRole !== "viewer"}
                 onMessageSent={onMessageSent}
               />
             </div>
