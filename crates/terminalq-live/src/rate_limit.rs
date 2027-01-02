@@ -232,7 +232,14 @@ fn is_valid_domain_name(domain: &str) -> bool {
         }
     }
     let tld = labels[labels.len() - 1];
-    tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+    if !tld.bytes().all(|b| b.is_ascii_alphabetic()) || tld.len() < 2 {
+        return false;
+    }
+    let tld_lower = tld.to_ascii_lowercase();
+    !matches!(
+        tld_lower.as_str(),
+        "test" | "example" | "invalid" | "local" | "localhost"
+    )
 }
 
 /// Normalizes a hostname for rate-limiter and circuit-breaker keying.
@@ -338,20 +345,23 @@ impl RateLimitConfig {
 
     /// Computes the effective requests-per-second limit for a bucket family.
     pub fn effective_rps_for_family(&self, family: &str, host: &str) -> u32 {
+        let norm_host = normalize_host_key(host);
+        let lookup_normalized = |key: &str| -> Option<u32> {
+            self.host_overrides.get(key).copied().or_else(|| {
+                self.host_overrides
+                    .iter()
+                    .filter(|(k, _)| normalize_host_key(k) == key)
+                    .map(|(_, v)| *v)
+                    .min()
+            })
+        };
         if family == "sec.gov" || is_sec_gov_host(host) {
-            let norm_host = normalize_host_key(host);
-            let requested = self
-                .host_overrides
-                .get(&norm_host)
-                .or_else(|| self.host_overrides.get("sec.gov"))
-                .copied()
+            let requested = lookup_normalized(&norm_host)
+                .or_else(|| lookup_normalized("sec.gov"))
                 .unwrap_or(self.sec_max_rps);
             return requested.clamp(1, HARD_CAP_SEC_MAX_RPS);
         }
-        let norm_host = normalize_host_key(host);
-        self.host_overrides
-            .get(&norm_host)
-            .copied()
+        lookup_normalized(&norm_host)
             .unwrap_or(self.default_host_max_rps)
             .max(1)
     }
@@ -407,7 +417,6 @@ pub struct HostEgressTelemetry {
 struct BucketState {
     next_available_at: TokioInstant,
     retry_after_until: Option<TokioInstant>,
-    effective_max_rps: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -438,8 +447,20 @@ pub struct EgressRateLimiter {
 
 impl EgressRateLimiter {
     /// Creates a new [`EgressRateLimiter`] with validated configuration.
-    pub fn new(config: RateLimitConfig) -> Result<Self, RateLimitConfigError> {
+    ///
+    /// Normalizes `host_overrides` keys (preserving the stricter lower RPS if
+    /// two unnormalized keys collide).
+    pub fn new(mut config: RateLimitConfig) -> Result<Self, RateLimitConfigError> {
         config.validate()?;
+        let mut normalized_overrides: BTreeMap<String, u32> = BTreeMap::new();
+        for (raw_host, rps) in std::mem::take(&mut config.host_overrides) {
+            let key = normalize_host_key(&raw_host);
+            normalized_overrides
+                .entry(key)
+                .and_modify(|existing| *existing = (*existing).min(rps))
+                .or_insert(rps);
+        }
+        config.host_overrides = normalized_overrides;
         Ok(Self {
             config,
             inner: Arc::new(Mutex::new(LimiterInner::default())),
@@ -473,8 +494,12 @@ impl EgressRateLimiter {
     /// Checks the per-host circuit breaker and reserves a domain-family pacing
     /// slot, sleeping until permitted (strictly bounded by `deadline`).
     ///
-    /// If the computed wait would reach or exceed `deadline`, the bucket
-    /// schedule is NOT mutated and [`AcquireSlotError::DeadlineExceeded`] is returned.
+    /// Guarantees:
+    /// - Checks `earliest < deadline` BEFORE transitioning an expired `Open`
+    ///   breaker to `HalfOpen` so deadline failures never leak probe slots.
+    /// - Uses an RAII drop guard so cancelled futures release half-open probe slots.
+    /// - Rechecks circuit state and updated domain-family `Retry-After` cooldowns
+    ///   after waking from sleep before permitting the outbound request.
     pub async fn acquire(
         &self,
         host: &str,
@@ -485,81 +510,171 @@ impl EgressRateLimiter {
         let effective_rps = self.config.effective_rps_for_family(&family, &norm_host);
         let interval = interval_for_rps(effective_rps);
 
-        let wait_duration = {
-            let now = TokioInstant::now();
-            let mut inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-            if let Err(CircuitBreakerError::Open {
-                retry_after,
-                retry_after_ms,
-            }) = check_and_transition_breaker(&mut inner, &norm_host, &family, now)
-            {
-                return Err(AcquireSlotError::CircuitOpen {
-                    retry_after,
-                    retry_after_ms,
-                });
-            }
-
-            let bucket = inner
-                .buckets
-                .entry(family.clone())
-                .or_insert_with(|| BucketState {
-                    next_available_at: now,
-                    retry_after_until: None,
-                    effective_max_rps: effective_rps,
-                });
-            bucket.effective_max_rps = effective_rps;
-
-            let mut earliest = now;
-            if bucket.next_available_at > earliest {
-                earliest = bucket.next_available_at;
-            }
-            if let Some(ra_until) = bucket.retry_after_until {
-                if ra_until > earliest {
-                    earliest = ra_until;
+        struct HalfOpenProbeGuard<'a> {
+            limiter: &'a EgressRateLimiter,
+            norm_host: &'a str,
+            armed: bool,
+        }
+        impl Drop for HalfOpenProbeGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.limiter.cancel_half_open_probe(self.norm_host);
                 }
             }
+        }
 
-            if earliest >= deadline {
-                let wait_ms = u64::try_from(earliest.saturating_duration_since(now).as_millis())
-                    .unwrap_or(u64::MAX);
-                return Err(AcquireSlotError::DeadlineExceeded { wait_ms });
-            }
-
-            // Strictly advance GCRA emission time by `interval` so sliding 1s
-            // windows never exceed `effective_rps` requests.
-            let next_after = earliest.checked_add(interval).unwrap_or(earliest);
-            bucket.next_available_at = next_after;
-
-            let host_entry = inner
-                .hosts
-                .entry(norm_host.clone())
-                .or_insert_with(|| HostState {
-                    domain_family: family.clone(),
-                    total_requests: 0,
-                    delayed_requests: 0,
-                    rate_limited_429_count: 0,
-                    unavailable_503_count: 0,
-                    consecutive_failures: 0,
-                    circuit_state: CircuitState::Closed,
-                    open_until: None,
-                    half_open_probe_in_flight: false,
-                });
-            host_entry.total_requests = host_entry.total_requests.saturating_add(1);
-            let wait = earliest.saturating_duration_since(now);
-            if !wait.is_zero() {
-                host_entry.delayed_requests = host_entry.delayed_requests.saturating_add(1);
-            }
-            wait
+        let mut probe_guard = HalfOpenProbeGuard {
+            limiter: self,
+            norm_host: &norm_host,
+            armed: false,
         };
+        let mut slot_reserved = false;
 
-        if !wait_duration.is_zero() {
+        loop {
+            let wait_duration = {
+                let now = TokioInstant::now();
+                let mut inner = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+                if !slot_reserved {
+                    // Check circuit state read-only first only if Open and unexpired,
+                    // then check bucket/retry_after deadline BEFORE mutating HalfOpen.
+                    if let Some(entry) = inner.hosts.get(&norm_host) {
+                        if entry.circuit_state == CircuitState::Open {
+                            if let Some(until) = entry.open_until {
+                                if now < until {
+                                    let retry_after = until.saturating_duration_since(now);
+                                    let retry_after_ms =
+                                        u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX);
+                                    return Err(AcquireSlotError::CircuitOpen {
+                                        retry_after,
+                                        retry_after_ms,
+                                    });
+                                }
+                            }
+                        } else if entry.circuit_state == CircuitState::HalfOpen
+                            && entry.half_open_probe_in_flight
+                        {
+                            return Err(AcquireSlotError::CircuitOpen {
+                                retry_after: Duration::from_secs(1),
+                                retry_after_ms: 1000,
+                            });
+                        }
+                    }
+
+                    let mut earliest = now;
+                    if let Some(bucket) = inner.buckets.get(&family) {
+                        if bucket.next_available_at > earliest {
+                            earliest = bucket.next_available_at;
+                        }
+                        if let Some(ra_until) = bucket.retry_after_until {
+                            if ra_until > earliest {
+                                earliest = ra_until;
+                            }
+                        }
+                    }
+
+                    if earliest >= deadline {
+                        let wait_ms =
+                            u64::try_from(earliest.saturating_duration_since(now).as_millis())
+                                .unwrap_or(u64::MAX);
+                        return Err(AcquireSlotError::DeadlineExceeded { wait_ms });
+                    }
+
+                    let transitioned =
+                        check_and_transition_breaker(&mut inner, &norm_host, &family, now);
+                    if let Err(CircuitBreakerError::Open {
+                        retry_after,
+                        retry_after_ms,
+                    }) = transitioned
+                    {
+                        return Err(AcquireSlotError::CircuitOpen {
+                            retry_after,
+                            retry_after_ms,
+                        });
+                    }
+                    if let Some(entry) = inner.hosts.get(&norm_host) {
+                        if entry.circuit_state == CircuitState::HalfOpen {
+                            probe_guard.armed = true;
+                        }
+                    }
+
+                    let bucket =
+                        inner
+                            .buckets
+                            .entry(family.clone())
+                            .or_insert_with(|| BucketState {
+                                next_available_at: now,
+                                retry_after_until: None,
+                            });
+                    let next_after = earliest.checked_add(interval).unwrap_or(earliest);
+                    bucket.next_available_at = next_after;
+
+                    let host_entry =
+                        inner
+                            .hosts
+                            .entry(norm_host.clone())
+                            .or_insert_with(|| HostState {
+                                domain_family: family.clone(),
+                                total_requests: 0,
+                                delayed_requests: 0,
+                                rate_limited_429_count: 0,
+                                unavailable_503_count: 0,
+                                consecutive_failures: 0,
+                                circuit_state: CircuitState::Closed,
+                                open_until: None,
+                                half_open_probe_in_flight: false,
+                            });
+                    host_entry.total_requests = host_entry.total_requests.saturating_add(1);
+                    let wait = earliest.saturating_duration_since(now);
+                    if !wait.is_zero() {
+                        host_entry.delayed_requests = host_entry.delayed_requests.saturating_add(1);
+                    }
+                    slot_reserved = true;
+                    wait
+                } else {
+                    // Re-check circuit breaker and updated family Retry-After after waking.
+                    if let Some(entry) = inner.hosts.get(&norm_host) {
+                        if entry.circuit_state == CircuitState::Open {
+                            let retry_after = entry
+                                .open_until
+                                .map(|u| u.saturating_duration_since(now))
+                                .unwrap_or(Duration::ZERO);
+                            let retry_after_ms =
+                                u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX);
+                            return Err(AcquireSlotError::CircuitOpen {
+                                retry_after,
+                                retry_after_ms,
+                            });
+                        }
+                    }
+                    let extra_until = inner
+                        .buckets
+                        .get(&family)
+                        .and_then(|b| b.retry_after_until)
+                        .filter(|&ra| ra > now);
+                    let Some(ra_until) = extra_until else {
+                        probe_guard.armed = false;
+                        return Ok(());
+                    };
+                    if ra_until >= deadline {
+                        let wait_ms =
+                            u64::try_from(ra_until.saturating_duration_since(now).as_millis())
+                                .unwrap_or(u64::MAX);
+                        return Err(AcquireSlotError::DeadlineExceeded { wait_ms });
+                    }
+                    ra_until.saturating_duration_since(now)
+                }
+            };
+
+            if wait_duration.is_zero() {
+                probe_guard.armed = false;
+                return Ok(());
+            }
             sleep(wait_duration).await;
         }
-        Ok(())
     }
 
     /// Records a successful HTTP response (`2xx`), resetting failures and closing
@@ -602,7 +717,6 @@ impl EgressRateLimiter {
     ) {
         let norm_host = normalize_host_key(host);
         let family = domain_family_for_host(&norm_host);
-        let effective_rps = self.config.effective_rps_for_family(&family, &norm_host);
         let capped_ra = retry_after.map(|d| d.min(MAX_RETRY_AFTER_CAP));
 
         let mut inner = self
@@ -619,9 +733,7 @@ impl EgressRateLimiter {
                     .or_insert_with(|| BucketState {
                         next_available_at: now,
                         retry_after_until: None,
-                        effective_max_rps: effective_rps,
                     });
-                bucket.effective_max_rps = effective_rps;
                 let existing = bucket.retry_after_until.unwrap_or(now);
                 if until > existing {
                     bucket.retry_after_until = Some(until);
@@ -684,14 +796,9 @@ impl EgressRateLimiter {
             .hosts
             .iter()
             .map(|(host, state)| {
-                let effective_max_rps = inner
-                    .buckets
-                    .get(&state.domain_family)
-                    .map(|b| b.effective_max_rps)
-                    .unwrap_or_else(|| {
-                        self.config
-                            .effective_rps_for_family(&state.domain_family, host)
-                    });
+                let effective_max_rps = self
+                    .config
+                    .effective_rps_for_family(&state.domain_family, host);
                 HostEgressTelemetry {
                     host: host.clone(),
                     domain_family: state.domain_family.clone(),
@@ -751,7 +858,7 @@ fn check_and_transition_breaker(
 
 fn interval_for_rps(rps: u32) -> Duration {
     let denom = u64::from(rps.max(1));
-    Duration::from_nanos(1_000_000_000u64 / denom)
+    Duration::from_nanos(1_000_000_000u64.div_ceil(denom).max(1))
 }
 
 /// Parses an HTTP `Retry-After` header value in either delta-seconds or
@@ -765,7 +872,7 @@ pub fn parse_retry_after(raw: &str, now: DateTime<Utc>) -> Option<Duration> {
         return None;
     }
     if trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        let secs = trimmed.parse::<u64>().ok()?;
+        let secs = trimmed.parse::<u64>().unwrap_or(u64::MAX);
         return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER_CAP));
     }
     let parsed = DateTime::parse_from_rfc2822(trimmed)
@@ -1161,5 +1268,104 @@ mod tests {
             "expected Retry-After >= 1s delay, got {elapsed:?}"
         );
         server.await.expect("server");
+    }
+
+    #[tokio::test]
+    async fn deadline_exceeded_does_not_wedge_half_open_breaker_and_4xx_closes_it() {
+        let limiter = EgressRateLimiter::new(RateLimitConfig {
+            circuit_failure_threshold: 1,
+            circuit_open_cooldown: Duration::from_millis(10),
+            sec_max_rps: 4,
+            ..RateLimitConfig::default()
+        })
+        .expect("limiter");
+        let now = TokioInstant::now();
+        // Open `data.sec.gov` breaker with 10ms cooldown, while sibling `www.sec.gov`
+        // imposes a 200ms shared `*.sec.gov` Retry-After cooldown.
+        limiter.record_failure("data.sec.gov", Some(503), None, now);
+        limiter.record_failure(
+            "www.sec.gov",
+            Some(429),
+            Some(Duration::from_millis(200)),
+            now,
+        );
+        // Wait past data.sec.gov's 10ms breaker cooldown while Retry-After (~175ms) remains active.
+        sleep(Duration::from_millis(25)).await;
+
+        // Acquire with a short deadline (20ms < remaining ~175ms Retry-After) must fail
+        // with DeadlineExceeded WITHOUT wedging data.sec.gov in HalfOpen.
+        let short_deadline = TokioInstant::now() + Duration::from_millis(20);
+        let err = limiter
+            .acquire("data.sec.gov", short_deadline)
+            .await
+            .expect_err("must hit DeadlineExceeded");
+        assert!(matches!(err, AcquireSlotError::DeadlineExceeded { .. }));
+
+        // Subsequent acquire with sufficient deadline succeeds as the half-open probe.
+        let long_deadline = TokioInstant::now() + Duration::from_secs(2);
+        limiter
+            .acquire("data.sec.gov", long_deadline)
+            .await
+            .expect("probe must not be wedged");
+        // Verify non-429 4xx path via record_success closes HalfOpen back to Closed.
+        limiter.record_success("data.sec.gov");
+        let snap = limiter.snapshot();
+        let data = snap
+            .iter()
+            .find(|s| s.host == "data.sec.gov")
+            .expect("data");
+        assert_eq!(data.circuit_state, CircuitState::Closed);
+    }
+
+    #[test]
+    fn regression_interval_ceil_retry_after_overflow_overrides_rfc2606_and_snapshot() {
+        // F002: ceiling division ensures 3 req/s cannot place 4 requests inside 1 second.
+        assert!(interval_for_rps(3) * 3 >= Duration::from_secs(1));
+        assert!(interval_for_rps(7) * 7 >= Duration::from_secs(1));
+        assert!(interval_for_rps(u32::MAX) >= Duration::from_nanos(1));
+
+        // F005: huge numeric Retry-After caps cleanly instead of returning None.
+        let now = Utc.with_ymd_and_hms(2027, 1, 1, 12, 0, 0).unwrap();
+        assert_eq!(
+            parse_retry_after("99999999999999999999999999999999", now),
+            Some(MAX_RETRY_AFTER_CAP)
+        );
+
+        // F006 + F009: unnormalized host_overrides normalize on construct (stricter wins)
+        // and snapshot reports per-host effective_max_rps across shared sec.gov family.
+        let mut overrides = BTreeMap::new();
+        overrides.insert("DATA.SEC.GOV.".to_string(), 3);
+        overrides.insert("data.sec.gov".to_string(), 2);
+        overrides.insert("WWW.SEC.GOV".to_string(), 6);
+        let lim = EgressRateLimiter::new(RateLimitConfig {
+            host_overrides: overrides,
+            ..RateLimitConfig::default()
+        })
+        .expect("limiter");
+        assert_eq!(
+            lim.config()
+                .effective_rps_for_family("sec.gov", "data.sec.gov"),
+            2
+        );
+        assert_eq!(
+            lim.config()
+                .effective_rps_for_family("sec.gov", "www.sec.gov"),
+            6
+        );
+        lim.record_success("data.sec.gov");
+        lim.record_success("www.sec.gov");
+        let snap = lim.snapshot();
+        let data_row = snap
+            .iter()
+            .find(|r| r.host == "data.sec.gov")
+            .expect("data");
+        let www_row = snap.iter().find(|r| r.host == "www.sec.gov").expect("www");
+        assert_eq!(data_row.effective_max_rps, 2);
+        assert_eq!(www_row.effective_max_rps, 6);
+
+        // F007: RFC 2606 reserved .test and .example TLDs are rejected fail-closed.
+        assert!(SecUserAgent::parse("TerminalQ/1.0 (ops@acme.test)").is_err());
+        assert!(SecUserAgent::parse("TerminalQ/1.0 (ops@acme.example)").is_err());
+        assert!(SecUserAgent::parse("TerminalQ/1.0 https://acme.test/contact").is_err());
     }
 }

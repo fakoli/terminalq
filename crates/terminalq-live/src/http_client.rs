@@ -490,6 +490,8 @@ pub enum HttpTransportError {
     CircuitBreakerOpen {
         safe_target: String,
         retry_after_ms: u64,
+        attempts: u32,
+        elapsed_ms: u64,
     },
 
     #[error("invalid per-request bound for {field}")]
@@ -637,9 +639,9 @@ impl HttpTransportError {
             | Self::DisallowedScheme { .. }
             | Self::InvalidHeader { .. }
             | Self::InvalidSecUserAgent { .. }
-            | Self::CircuitBreakerOpen { .. }
             | Self::InvalidRequestBound { .. } => 0,
-            Self::RedirectRejected { attempts, .. }
+            Self::CircuitBreakerOpen { attempts, .. }
+            | Self::RedirectRejected { attempts, .. }
             | Self::TotalDeadlineExceeded { attempts, .. }
             | Self::ConnectTimeout { attempts, .. }
             | Self::ResponseTooLarge { attempts, .. }
@@ -826,6 +828,8 @@ impl BoundedHttpClient {
                             HttpTransportError::CircuitBreakerOpen {
                                 safe_target,
                                 retry_after_ms,
+                                attempts: attempt_idx,
+                                elapsed_ms: elapsed_ms_u64(start),
                             }
                         }
                         AcquireSlotError::DeadlineExceeded { .. } => {
@@ -917,7 +921,7 @@ impl BoundedHttpClient {
 
             if (300..=399).contains(&status) {
                 if let Some(limiter) = &self.rate_limiter {
-                    limiter.cancel_half_open_probe(&target_host);
+                    limiter.record_success(&target_host);
                 }
                 return Err(HttpTransportError::RedirectRejected {
                     safe_target,
@@ -960,7 +964,7 @@ impl BoundedHttpClient {
                     return Err(err);
                 }
                 if let Some(limiter) = &self.rate_limiter {
-                    limiter.cancel_half_open_probe(&target_host);
+                    limiter.record_success(&target_host);
                 }
                 return Err(HttpTransportError::UpstreamClientError {
                     safe_target,
@@ -1005,7 +1009,7 @@ impl BoundedHttpClient {
 
             if !(200..=299).contains(&status) {
                 if let Some(limiter) = &self.rate_limiter {
-                    limiter.cancel_half_open_probe(&target_host);
+                    limiter.record_success(&target_host);
                 }
                 return Err(HttpTransportError::UnexpectedStatus {
                     safe_target,
