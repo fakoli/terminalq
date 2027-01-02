@@ -1507,6 +1507,17 @@ fn router_with_components(
         }
         r
     });
+    let byo_catalysts_path = config
+        .store_path()
+        .parent()
+        .map(|parent| parent.join("byo_catalysts.json"))
+        .unwrap_or_else(|| config.active_root().join("byo_catalysts.json"));
+    let catalysts_router = ticker_pool.clone().map(|pool| {
+        crate::catalysts_api::router(
+            crate::catalysts_api::CatalystsRoutesState::new(ticker_auth.clone(), config.mode, pool)
+                .with_byo_calendar_path(byo_catalysts_path.clone()),
+        )
+    });
     let ticker_router =
         crate::market_ticker::router(crate::market_ticker::MarketTickerRoutesState {
             auth: ticker_auth,
@@ -1524,6 +1535,9 @@ fn router_with_components(
     }
     if let Some(docs_router) = documents_router {
         app = app.merge(docs_router);
+    }
+    if let Some(cat_router) = catalysts_router {
+        app = app.merge(cat_router);
     }
     if let Some(cancel_router) = run_cancel_fallback {
         app = app.fallback_service(cancel_router);

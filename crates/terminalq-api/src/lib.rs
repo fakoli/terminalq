@@ -16,6 +16,7 @@ pub mod bot_extensions_routes;
 pub mod bot_extensions_store;
 pub mod bot_heartbeat;
 pub mod bot_tools_live;
+pub mod catalysts_api;
 pub mod chart_snapshot;
 pub mod config;
 pub mod documents_api;
