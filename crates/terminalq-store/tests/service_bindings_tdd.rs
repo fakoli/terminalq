@@ -271,43 +271,49 @@ fn scopes_set(items: &[&str]) -> BTreeSet<String> {
 
 #[tokio::test]
 async fn fresh_store_and_v5_upgrade_install_v6_privacy_schema_preserving_data_and_checksums() {
-    assert_eq!(STORE_SCHEMA_VERSION, 6);
+    const { assert!(STORE_SCHEMA_VERSION >= 6) };
     let dir = TestDir::new("upgrade");
 
-    // 1. Fresh store via migrations::migrate advances 0 -> 6 cleanly and is idempotent.
+    // 1. Fresh store via migrations::migrate advances 0 -> latest cleanly and is idempotent.
     let fresh_path = dir.path().join("fresh.sqlite3");
     let fresh_pool = connect(&fresh_path, true).await;
     let report = migrations::migrate(&fresh_pool)
         .await
-        .expect("migrate fresh store to v6");
+        .expect("migrate fresh store to latest");
     assert_eq!(report.from_version, 0);
-    assert_eq!(report.to_version, 6);
-    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(report.to_version, STORE_SCHEMA_VERSION);
+    assert_eq!(
+        report.applied_versions,
+        (1..=STORE_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
     let repeat = migrations::migrate(&fresh_pool)
         .await
         .expect("repeat migration must be idempotent");
-    assert_eq!(repeat.from_version, 6);
-    assert_eq!(repeat.to_version, 6);
+    assert_eq!(repeat.from_version, STORE_SCHEMA_VERSION);
+    assert_eq!(repeat.to_version, STORE_SCHEMA_VERSION);
     assert!(repeat.applied_versions.is_empty());
     fresh_pool.close().await;
 
-    // 2. Fresh store via startup::open_local initializes v6 + sequential 1..=6 ledgers + default privacy policy.
+    // 2. Fresh store via startup::open_local initializes latest + sequential ledgers + default privacy policy.
     let startup_path = dir.path().join("startup-fresh.sqlite3");
     let startup_pool = startup::open_local(&startup_path, true)
         .await
-        .expect("startup::open_local on fresh v6 store");
+        .expect("startup::open_local on fresh store");
     let sqlx_versions: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&startup_pool)
             .await
             .expect("read _sqlx_migrations");
-    assert_eq!(sqlx_versions, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(
+        sqlx_versions,
+        (1..=i64::from(STORE_SCHEMA_VERSION)).collect::<Vec<_>>()
+    );
     assert_eq!(
         migrations::inspect(&startup_pool)
             .await
-            .expect("inspect fresh v6 store")
+            .expect("inspect fresh store")
             .version,
-        6
+        STORE_SCHEMA_VERSION
     );
     let nw_policy: (String, i64, i64, i64) = sqlx::query_as(
         "SELECT memory_capture_mode, allow_service_invocations, default_disclosure_requires_approval, paid_ai_disabled_in_v1
@@ -333,18 +339,21 @@ async fn fresh_store_and_v5_upgrade_install_v6_privacy_schema_preserving_data_an
     );
     let upgrade = migrations::migrate(&v5_pool)
         .await
-        .expect("upgrade v5 -> v6");
+        .expect("upgrade v5 -> latest");
     assert_eq!(upgrade.from_version, 5);
-    assert_eq!(upgrade.to_version, 6);
-    assert_eq!(upgrade.applied_versions, vec![6]);
+    assert_eq!(upgrade.to_version, STORE_SCHEMA_VERSION);
+    assert_eq!(
+        upgrade.applied_versions,
+        (6..=STORE_SCHEMA_VERSION).collect::<Vec<_>>()
+    );
 
     let ledger_rows: Vec<(i64, String, Vec<u8>)> = sqlx::query_as(
         "SELECT version, name, checksum FROM terminalq_schema_migrations ORDER BY version",
     )
     .fetch_all(&v5_pool)
     .await
-    .expect("read v1-v6 ledger");
-    assert_eq!(ledger_rows.len(), 6);
+    .expect("read ledger");
+    assert_eq!(ledger_rows.len(), STORE_SCHEMA_VERSION as usize);
     assert_eq!(&ledger_rows[..5], expected_v1_to_v5.as_slice());
     assert_eq!(ledger_rows[5].0, 6);
     assert_eq!(ledger_rows[5].1, "privacy_services_memory");
@@ -431,13 +440,16 @@ async fn fresh_store_and_v5_upgrade_install_v6_privacy_schema_preserving_data_an
         .fetch_one(&opened_v6)
         .await
         .expect("read user_version");
-    assert_eq!(user_version, 6);
+    assert_eq!(user_version, i64::from(STORE_SCHEMA_VERSION));
     let upgraded_sqlx_versions: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&opened_v6)
             .await
             .expect("read upgraded _sqlx_migrations");
-    assert_eq!(upgraded_sqlx_versions, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(
+        upgraded_sqlx_versions,
+        (1..=i64::from(STORE_SCHEMA_VERSION)).collect::<Vec<_>>()
+    );
     opened_v6.close().await;
 }
 

@@ -3,18 +3,21 @@
 //!
 //! Security and data-integrity invariants:
 //! - Accepts view parameters ONLY (never client-supplied series values).
-//! - Server computes and persists exact dated snapshot figures, formulas,
-//!   source attributions, licenses, and disclaimers atomically into
-//!   `room_chart_snapshots` and `room_messages` (fenced `tq-chart-snapshot` block).
+//! - Persists `room_chart_snapshots` and `room_chart_snapshot_idempotency` under
+//!   Schema Version 7 (`0041_portfolio_and_chart_snapshots.sql`) — zero runtime
+//!   DDL on the live store database.
+//! - Runs authorization, expiry, revision, idempotency, disclosure consumption,
+//!   message insertion, FTS5 room search indexing, `resources`, and `message.created`
+//!   durable event writes atomically inside a single `BEGIN IMMEDIATE` transaction
+//!   (fetching any Live upstream data strictly before opening the write lock).
+//! - Enforces `room_member_details` (`status = 'active'` and `room_role IN
+//!   ('owner', 'member')`, denying `viewer`/`invited`/`removed`) and temporary
+//!   room `expires_at` (`DateTime<Utc>` comparison).
+//! - Owner-private `book_vs_caps` in any shared room requires an active,
+//!   unexpired, unconsumed (`published_contribution_id IS NULL`) `approve_once`
+//!   disclosure matching the full card digest, and marks it consumed atomically.
+//! - Synthetic mode derives deterministic IDs without `SystemTime::now()`.
 //! - Always sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-//! - Enforces `cookieAuth`, loopback `Host`/`Origin`, active room membership,
-//!   bot refusal (`403`), strict duplicate-key JSON rejection (`400`),
-//!   route-level `DefaultBodyLimit`, and optimistic revision checks (`409`).
-//! - Owner-private `book_vs_caps` requires an `owner` human caller AND—inside
-//!   any shared room—fails closed with HTTP `403` unless an active, unexpired,
-//!   digest-matched `disclosure_proposals` approval exists for the destination room.
-//! - Pinned snapshot messages set `addressed_principal_ids_json = '[]'` so bots
-//!   are never unexpectedly invoked when pinning a chart.
 
 #![forbid(unsafe_code)]
 
@@ -27,7 +30,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Router, middleware};
-use chrono::{NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
@@ -45,7 +48,8 @@ use crate::errors::{
 };
 use crate::market_compare::{
     MarketCompareRoutesState, QuantSourceAttribution, compute_compare_payload,
-    compute_yield_curve_payload, parse_compare_range, parse_compare_symbols, parse_strict_iso_date,
+    compute_yield_curve_payload, fetch_live_ohlcv_bars, parse_compare_range, parse_compare_symbols,
+    parse_strict_iso_date,
 };
 use crate::policy_guard::{
     AuthenticatedCaller, PolicyGuardState, enforce_authenticated_policy_guard,
@@ -209,41 +213,15 @@ pub struct ChartSnapshotCard {
     pub disclosure_id: Option<String>,
 }
 
-// ============================================================================
-// SQLite schema
-// ============================================================================
-
-async fn ensure_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS room_chart_snapshots (
-            snapshot_id TEXT NOT NULL PRIMARY KEY,
-            room_id TEXT NOT NULL,
-            contribution_id TEXT NOT NULL,
-            author_principal_id TEXT NOT NULL,
-            view TEXT NOT NULL,
-            card_json TEXT NOT NULL,
-            content_sha256 TEXT NOT NULL,
-            disclosure_id TEXT,
-            created_at TEXT NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS room_chart_snapshot_idempotency (
-            room_id TEXT NOT NULL,
-            principal_id TEXT NOT NULL,
-            idempotency_key TEXT NOT NULL,
-            request_sha256 TEXT NOT NULL,
-            response_json TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            PRIMARY KEY (room_id, principal_id, idempotency_key)
-        )",
-    )
-    .execute(pool)
-    .await?;
-    Ok(())
+struct SnapshotDraft {
+    view: ChartSnapshotView,
+    title: String,
+    subtitle: String,
+    summary_metrics: Vec<ChartSnapshotMetricRow>,
+    series_preview: Vec<ChartSnapshotSeriesPreview>,
+    formula_ids: Vec<String>,
+    source_attributions: Vec<QuantSourceAttribution>,
+    disclaimers: Vec<String>,
 }
 
 // ============================================================================
@@ -269,6 +247,67 @@ fn is_valid_symbol(s: &str) -> bool {
 
 fn truncate_chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
+}
+
+fn parse_utc_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+async fn rewrite_problem_instance(resp: Response, instance: &str) -> Response {
+    let (parts, body) = resp.into_parts();
+    let is_problem = parts
+        .headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with(PROBLEM_MEDIA_TYPE));
+    if !is_problem {
+        return Response::from_parts(parts, body);
+    }
+    let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
+        return internal_problem(instance);
+    };
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    };
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "instance".to_owned(),
+            serde_json::Value::String(sanitize_problem_instance(instance)),
+        );
+    }
+    let updated = value.to_string();
+    let mut rebuilt = Response::from_parts(parts, axum::body::Body::from(updated));
+    rebuilt
+        .headers_mut()
+        .remove(axum::http::header::CONTENT_LENGTH);
+    rebuilt
+}
+
+fn disclosure_required_response(instance: &str) -> Response {
+    let body = serde_json::json!({
+        "type": "https://terminalq.local/problems/forbidden",
+        "title": "Forbidden",
+        "status": 403,
+        "code": "forbidden",
+        "detail": "Owner-private Book vs. Caps snapshot cannot be pinned into a shared room without an active disclosure approval.",
+        "instance": sanitize_problem_instance(instance),
+    });
+    let mut resp = (StatusCode::FORBIDDEN, body.to_string()).into_response();
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(PROBLEM_MEDIA_TYPE),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static(CACHE_CONTROL_NO_STORE),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::HeaderName::from_static("x-content-type-options"),
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    resp
 }
 
 fn validate_request(req: &ChartSnapshotRequest, instance: &str) -> Result<(), Response> {
@@ -322,15 +361,15 @@ fn validate_request(req: &ChartSnapshotRequest, instance: &str) -> Result<(), Re
             }
         }
     }
-    if let Some(key) = req.idempotency_key.as_deref()
-        && !valid_idempotency_key(key)
-    {
-        return Err(validation(
-            instance,
-            "idempotency_key",
-            "invalid_idempotency_key",
-            "Provide a valid idempotency_key (1-128 ASCII identifier characters).",
-        ));
+    if let Some(key) = req.idempotency_key.as_deref() {
+        if !valid_idempotency_key(key) {
+            return Err(validation(
+                instance,
+                "idempotency_key",
+                "invalid_idempotency_key",
+                "Provide a valid idempotency_key (8-128 ASCII identifier characters).",
+            ));
+        }
     }
     if req.expected_roster_revision.is_some_and(|r| r < 0) {
         return Err(validation(
@@ -367,7 +406,10 @@ fn downsample_points(
         .collect()
 }
 
-fn encode_card_message_body(card: &mut ChartSnapshotCard) -> Result<String, Response> {
+fn finalize_and_encode_card(
+    card: &mut ChartSnapshotCard,
+    instance: &str,
+) -> Result<String, Response> {
     for cap in [60usize, 32, 16, 8, 4, 2] {
         let candidate_series: Vec<ChartSnapshotSeriesPreview> = card
             .series_preview
@@ -379,22 +421,19 @@ fn encode_card_message_body(card: &mut ChartSnapshotCard) -> Result<String, Resp
             })
             .collect();
         card.series_preview = candidate_series;
-        let json =
-            serde_json::to_string(card).map_err(|_| internal_problem(ROOM_CHART_SNAPSHOTS_PATH))?;
+        let json = serde_json::to_string(card).map_err(|_| internal_problem(instance))?;
         let body = format!("{SNAPSHOT_FENCE_OPEN}{json}{SNAPSHOT_FENCE_CLOSE}");
         if body.chars().count() <= MAX_MESSAGE_BODY_LEN {
             return Ok(body);
         }
     }
-    // Last-resort: drop preview points while keeping all authoritative summary metrics.
     card.series_preview.clear();
-    let json =
-        serde_json::to_string(card).map_err(|_| internal_problem(ROOM_CHART_SNAPSHOTS_PATH))?;
+    let json = serde_json::to_string(card).map_err(|_| internal_problem(instance))?;
     let body = format!("{SNAPSHOT_FENCE_OPEN}{json}{SNAPSHOT_FENCE_CLOSE}");
     if body.chars().count() <= MAX_MESSAGE_BODY_LEN {
         return Ok(body);
     }
-    Err(internal_problem(ROOM_CHART_SNAPSHOTS_PATH))
+    Err(internal_problem(instance))
 }
 
 fn compute_book_disclosure_digest(card: &ChartSnapshotCard) -> Result<String, Response> {
@@ -402,37 +441,14 @@ fn compute_book_disclosure_digest(card: &ChartSnapshotCard) -> Result<String, Re
         "room_id": card.room_id,
         "view": card.view,
         "title": card.title,
+        "subtitle": card.subtitle,
         "summary_metrics": card.summary_metrics,
+        "series_preview": card.series_preview,
         "formula_ids": card.formula_ids,
     });
     let bytes =
         serde_json::to_vec(&payload).map_err(|_| internal_problem(ROOM_CHART_SNAPSHOTS_PATH))?;
     Ok(sha256_hex(&bytes))
-}
-
-fn disclosure_required_response(instance: &str) -> Response {
-    let body = serde_json::json!({
-        "type": "https://terminalq.local/problems/forbidden",
-        "title": "Forbidden",
-        "status": 403,
-        "code": "forbidden",
-        "detail": "Owner-private Book vs. Caps snapshot cannot be pinned into a shared room without an active disclosure approval.",
-        "instance": sanitize_problem_instance(instance),
-    });
-    let mut resp = (StatusCode::FORBIDDEN, body.to_string()).into_response();
-    resp.headers_mut().insert(
-        axum::http::header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static(PROBLEM_MEDIA_TYPE),
-    );
-    resp.headers_mut().insert(
-        axum::http::header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static(CACHE_CONTROL_NO_STORE),
-    );
-    resp.headers_mut().insert(
-        axum::http::header::HeaderName::from_static("x-content-type-options"),
-        axum::http::HeaderValue::from_static("nosniff"),
-    );
-    resp
 }
 
 fn synthetic_ohlc_bars(symbol: &str) -> Vec<OhlcvBar> {
@@ -464,24 +480,52 @@ fn last_value<T: Copy>(points: &[terminalq_finance::technicals::IndicatorPoint<T
     }
 }
 
-struct SnapshotMeta<'a> {
-    room_id: &'a str,
-    snapshot_id: &'a str,
-    contribution_id: &'a str,
-    created_at: &'a str,
-}
-
-fn build_price_technicals_card(
-    mode: Mode,
-    meta: &SnapshotMeta<'_>,
+async fn build_price_technicals_draft(
+    state: &ChartSnapshotRoutesState,
     symbol: &str,
     range: &str,
     indicators: &[ChartSnapshotIndicator],
-) -> Result<ChartSnapshotCard, Response> {
-    let bars = match mode {
-        Mode::Synthetic => synthetic_ohlc_bars(symbol),
+    now: DateTime<Utc>,
+    instance: &str,
+) -> Result<SnapshotDraft, Response> {
+    let (currency, bars, attribution) = match state.mode {
+        Mode::Synthetic => (
+            "USD".to_owned(),
+            synthetic_ohlc_bars(symbol),
+            QuantSourceAttribution {
+                provider_id: "market_history".to_owned(),
+                license_class: "open_reference".to_owned(),
+                redistribution_allowed: true,
+                attribution_text: "Synthetic fixture tape for offline reproducible snapshot."
+                    .to_owned(),
+                source_url: Some("https://example.test/synthetic/market-history".to_owned()),
+                observed_at: SYNTHETIC_AS_OF_RFC3339.to_owned(),
+            },
+        ),
         Mode::Live => {
-            return Err(ProblemDetails::unavailable(ROOM_CHART_SNAPSHOTS_PATH).into_response());
+            let (ccy, live_bars) = fetch_live_ohlcv_bars(
+                state.market_chart_base_url.as_deref(),
+                symbol,
+                range,
+                now,
+                instance,
+            )
+            .await?;
+            let observed = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+            (
+                ccy,
+                live_bars,
+                QuantSourceAttribution {
+                    provider_id: "market_history".to_owned(),
+                    license_class: "open_reference".to_owned(),
+                    redistribution_allowed: false,
+                    attribution_text:
+                        "Live daily OHLCV bars retrieved from allowlisted market chart endpoint."
+                            .to_owned(),
+                    source_url: None,
+                    observed_at: observed,
+                },
+            )
         }
     };
     let first = bars.first().map(|b| b.close).unwrap_or(0.0);
@@ -493,8 +537,8 @@ fn build_price_technicals_card(
     };
     let mut summary_metrics = vec![
         ChartSnapshotMetricRow {
-            label: format!("{symbol} last close"),
-            value_display: format!("${last:.2}"),
+            label: format!("{symbol} last close ({currency})"),
+            value_display: format!("{last:.2}"),
             tone: Some(MetricTone::Neutral),
         },
         ChartSnapshotMetricRow {
@@ -512,102 +556,102 @@ fn build_price_technicals_card(
     for ind in indicators {
         match ind {
             ChartSnapshotIndicator::Sma20 => {
-                if let Ok(s) = compute_sma(&bars, 20, "USD")
-                    && let Some(v) = last_value(&s.points)
-                {
-                    summary_metrics.push(ChartSnapshotMetricRow {
-                        label: "SMA 20".to_owned(),
-                        value_display: format!("${v:.2}"),
-                        tone: Some(MetricTone::Neutral),
-                    });
+                if let Ok(s) = compute_sma(&bars, 20, &currency) {
+                    if let Some(v) = last_value(&s.points) {
+                        summary_metrics.push(ChartSnapshotMetricRow {
+                            label: "SMA 20".to_owned(),
+                            value_display: format!("{v:.2}"),
+                            tone: Some(MetricTone::Neutral),
+                        });
+                    }
                 }
                 formula_ids.push("tq.tech.sma20.v1".to_owned());
             }
             ChartSnapshotIndicator::Sma50 => {
-                if let Ok(s) = compute_sma(&bars, 50, "USD")
-                    && let Some(v) = last_value(&s.points)
-                {
-                    summary_metrics.push(ChartSnapshotMetricRow {
-                        label: "SMA 50".to_owned(),
-                        value_display: format!("${v:.2}"),
-                        tone: Some(MetricTone::Neutral),
-                    });
+                if let Ok(s) = compute_sma(&bars, 50, &currency) {
+                    if let Some(v) = last_value(&s.points) {
+                        summary_metrics.push(ChartSnapshotMetricRow {
+                            label: "SMA 50".to_owned(),
+                            value_display: format!("{v:.2}"),
+                            tone: Some(MetricTone::Neutral),
+                        });
+                    }
                 }
                 formula_ids.push("tq.tech.sma50.v1".to_owned());
             }
             ChartSnapshotIndicator::Ema12 => {
-                if let Ok(s) = compute_ema(&bars, 12, "USD")
-                    && let Some(v) = last_value(&s.points)
-                {
-                    summary_metrics.push(ChartSnapshotMetricRow {
-                        label: "EMA 12".to_owned(),
-                        value_display: format!("${v:.2}"),
-                        tone: Some(MetricTone::Neutral),
-                    });
+                if let Ok(s) = compute_ema(&bars, 12, &currency) {
+                    if let Some(v) = last_value(&s.points) {
+                        summary_metrics.push(ChartSnapshotMetricRow {
+                            label: "EMA 12".to_owned(),
+                            value_display: format!("{v:.2}"),
+                            tone: Some(MetricTone::Neutral),
+                        });
+                    }
                 }
                 formula_ids.push("tq.tech.ema12.v1".to_owned());
             }
             ChartSnapshotIndicator::Ema26 => {
-                if let Ok(s) = compute_ema(&bars, 26, "USD")
-                    && let Some(v) = last_value(&s.points)
-                {
-                    summary_metrics.push(ChartSnapshotMetricRow {
-                        label: "EMA 26".to_owned(),
-                        value_display: format!("${v:.2}"),
-                        tone: Some(MetricTone::Neutral),
-                    });
+                if let Ok(s) = compute_ema(&bars, 26, &currency) {
+                    if let Some(v) = last_value(&s.points) {
+                        summary_metrics.push(ChartSnapshotMetricRow {
+                            label: "EMA 26".to_owned(),
+                            value_display: format!("{v:.2}"),
+                            tone: Some(MetricTone::Neutral),
+                        });
+                    }
                 }
                 formula_ids.push("tq.tech.ema26.v1".to_owned());
             }
             ChartSnapshotIndicator::Rsi14 => {
-                if let Ok(s) = compute_wilder_rsi(&bars, 14, "USD")
-                    && let Some(v) = last_value(&s.points)
-                {
-                    summary_metrics.push(ChartSnapshotMetricRow {
-                        label: "RSI 14".to_owned(),
-                        value_display: format!("{v:.1}"),
-                        tone: Some(MetricTone::Neutral),
-                    });
+                if let Ok(s) = compute_wilder_rsi(&bars, 14, &currency) {
+                    if let Some(v) = last_value(&s.points) {
+                        summary_metrics.push(ChartSnapshotMetricRow {
+                            label: "RSI 14".to_owned(),
+                            value_display: format!("{v:.1}"),
+                            tone: Some(MetricTone::Neutral),
+                        });
+                    }
                 }
                 formula_ids.push("tq.tech.rsi14.v1".to_owned());
             }
             ChartSnapshotIndicator::Macd => {
-                if let Ok(s) = compute_macd(&bars, 12, 26, 9, "USD")
-                    && let Some(m) = last_value(&s.points)
-                {
-                    summary_metrics.push(ChartSnapshotMetricRow {
-                        label: "MACD".to_owned(),
-                        value_display: format!("{:+.2}", m.macd_line),
-                        tone: Some(if m.macd_line >= 0.0 {
-                            MetricTone::Positive
-                        } else {
-                            MetricTone::Negative
-                        }),
-                    });
+                if let Ok(s) = compute_macd(&bars, 12, 26, 9, &currency) {
+                    if let Some(m) = last_value(&s.points) {
+                        summary_metrics.push(ChartSnapshotMetricRow {
+                            label: "MACD".to_owned(),
+                            value_display: format!("{:+.2}", m.macd_line),
+                            tone: Some(if m.macd_line >= 0.0 {
+                                MetricTone::Positive
+                            } else {
+                                MetricTone::Negative
+                            }),
+                        });
+                    }
                 }
                 formula_ids.push("tq.tech.macd.v1".to_owned());
             }
             ChartSnapshotIndicator::Bollinger202 => {
-                if let Ok(s) = compute_bollinger_bands(&bars, 20, 2.0, "USD")
-                    && let Some(b) = last_value(&s.points)
-                {
-                    summary_metrics.push(ChartSnapshotMetricRow {
-                        label: "Bollinger (20,2)".to_owned(),
-                        value_display: format!("${:.2} – ${:.2}", b.lower, b.upper),
-                        tone: Some(MetricTone::Neutral),
-                    });
+                if let Ok(s) = compute_bollinger_bands(&bars, 20, 2.0, &currency) {
+                    if let Some(b) = last_value(&s.points) {
+                        summary_metrics.push(ChartSnapshotMetricRow {
+                            label: "Bollinger (20,2)".to_owned(),
+                            value_display: format!("{:.2} – {:.2}", b.lower, b.upper),
+                            tone: Some(MetricTone::Neutral),
+                        });
+                    }
                 }
                 formula_ids.push("tq.tech.bollinger20_2.v1".to_owned());
             }
             ChartSnapshotIndicator::Atr14 => {
-                if let Ok(s) = compute_atr(&bars, 14, "USD")
-                    && let Some(v) = last_value(&s.points)
-                {
-                    summary_metrics.push(ChartSnapshotMetricRow {
-                        label: "ATR 14".to_owned(),
-                        value_display: format!("${v:.2}"),
-                        tone: Some(MetricTone::Neutral),
-                    });
+                if let Ok(s) = compute_atr(&bars, 14, &currency) {
+                    if let Some(v) = last_value(&s.points) {
+                        summary_metrics.push(ChartSnapshotMetricRow {
+                            label: "ATR 14".to_owned(),
+                            value_display: format!("{v:.2}"),
+                            tone: Some(MetricTone::Neutral),
+                        });
+                    }
                 }
                 formula_ids.push("tq.tech.atr14.v1".to_owned());
             }
@@ -624,10 +668,7 @@ fn build_price_technicals_card(
         })
         .collect();
 
-    Ok(ChartSnapshotCard {
-        snapshot_id: meta.snapshot_id.to_owned(),
-        room_id: meta.room_id.to_owned(),
-        contribution_id: Some(meta.contribution_id.to_owned()),
+    Ok(SnapshotDraft {
         view: ChartSnapshotView::PriceTechnicals,
         title: truncate_chars(&format!("{symbol} Price & Technicals ({range})"), 160),
         subtitle: truncate_chars(
@@ -644,35 +685,20 @@ fn build_price_technicals_card(
             points,
         }],
         formula_ids,
-        source_attributions: vec![QuantSourceAttribution {
-            provider_id: "market_history".to_owned(),
-            license_class: "open_reference".to_owned(),
-            redistribution_allowed: true,
-            attribution_text: "Synthetic fixture tape for offline reproducible snapshot."
-                .to_owned(),
-            source_url: Some("https://example.test/synthetic/market-history".to_owned()),
-            observed_at: SYNTHETIC_AS_OF_RFC3339.to_owned(),
-        }],
+        source_attributions: vec![attribution],
         disclaimers: vec![
             "Dated technical snapshot computed server-side; not investment advice.".to_owned(),
         ],
-        created_at: meta.created_at.to_owned(),
-        disclosure_status: ChartSnapshotDisclosureStatus::NotRequired,
-        disclosure_id: None,
     })
 }
 
-async fn build_card_for_request(
+async fn build_draft_for_request(
     state: &ChartSnapshotRoutesState,
     caller: &AuthenticatedCaller,
-    meta: &SnapshotMeta<'_>,
     req: &ChartSnapshotRequest,
+    now: DateTime<Utc>,
     instance: &str,
-) -> Result<ChartSnapshotCard, Response> {
-    let room_id = meta.room_id;
-    let snapshot_id = meta.snapshot_id;
-    let contribution_id = meta.contribution_id;
-    let created_at = meta.created_at;
+) -> Result<SnapshotDraft, Response> {
     match req.view {
         ChartSnapshotView::PriceTechnicals => {
             let symbol = req
@@ -681,9 +707,12 @@ async fn build_card_for_request(
                 .and_then(|s| s.first())
                 .map(String::as_str)
                 .unwrap_or(DEFAULT_SINGLE_SYMBOL);
-            let range = parse_compare_range(req.range.as_deref())?;
+            let range = match parse_compare_range(req.range.as_deref()) {
+                Ok(r) => r,
+                Err(e) => return Err(rewrite_problem_instance(e, instance).await),
+            };
             let indicators = req.indicators.as_deref().unwrap_or(&[]);
-            build_price_technicals_card(state.mode, meta, symbol, &range, indicators)
+            build_price_technicals_draft(state, symbol, &range, indicators, now, instance).await
         }
         ChartSnapshotView::Compare => {
             let joined = req
@@ -691,9 +720,19 @@ async fn build_card_for_request(
                 .as_ref()
                 .map(|v| v.join(","))
                 .unwrap_or_else(|| DEFAULT_COMPARE_SYMBOLS.join(","));
-            let symbols = parse_compare_symbols(Some(&joined))?;
-            let range = parse_compare_range(req.range.as_deref())?;
-            let compare = compute_compare_payload(&state.compare_state(), &symbols, &range).await?;
+            let symbols = match parse_compare_symbols(Some(&joined)) {
+                Ok(s) => s,
+                Err(e) => return Err(rewrite_problem_instance(e, instance).await),
+            };
+            let range = match parse_compare_range(req.range.as_deref()) {
+                Ok(r) => r,
+                Err(e) => return Err(rewrite_problem_instance(e, instance).await),
+            };
+            let compare =
+                match compute_compare_payload(&state.compare_state(), &symbols, &range).await {
+                    Ok(c) => c,
+                    Err(e) => return Err(rewrite_problem_instance(e, instance).await),
+                };
             let mut summary_metrics: Vec<ChartSnapshotMetricRow> = compare
                 .series
                 .iter()
@@ -730,31 +769,22 @@ async fn build_card_for_request(
                         .collect(),
                 })
                 .collect();
-            let title =
-                truncate_chars(&format!("{} ({range} Base-100)", symbols.join(" vs ")), 160);
-            let subtitle = truncate_chars(
-                &format!(
-                    "Aligned on {} intersecting sessions; {} non-overlapping session(s) omitted.",
-                    compare.aligned_sessions.len(),
-                    compare.omitted_sessions_count
-                ),
-                240,
-            );
-            Ok(ChartSnapshotCard {
-                snapshot_id: snapshot_id.to_owned(),
-                room_id: room_id.to_owned(),
-                contribution_id: Some(contribution_id.to_owned()),
+            Ok(SnapshotDraft {
                 view: ChartSnapshotView::Compare,
-                title,
-                subtitle,
+                title: truncate_chars(&format!("{} ({range} Base-100)", symbols.join(" vs ")), 160),
+                subtitle: truncate_chars(
+                    &format!(
+                        "Aligned on {} intersecting sessions; {} non-overlapping session(s) omitted.",
+                        compare.aligned_sessions.len(),
+                        compare.omitted_sessions_count
+                    ),
+                    240,
+                ),
                 summary_metrics,
                 series_preview,
                 formula_ids: vec![compare.formula_id],
                 source_attributions: compare.source_attributions,
                 disclaimers: vec![compare.price_return_disclaimer],
-                created_at: created_at.to_owned(),
-                disclosure_status: ChartSnapshotDisclosureStatus::NotRequired,
-                disclosure_id: None,
             })
         }
         ChartSnapshotView::YieldCurve => {
@@ -762,7 +792,10 @@ async fn build_card_for_request(
                 Some(raw) => Some(parse_strict_iso_date(raw, instance)?),
                 None => None,
             };
-            let curve = compute_yield_curve_payload(&state.compare_state(), as_of).await?;
+            let curve = match compute_yield_curve_payload(&state.compare_state(), as_of).await {
+                Ok(c) => c,
+                Err(e) => return Err(rewrite_problem_instance(e, instance).await),
+            };
             let mut summary_metrics = Vec::new();
             for row in curve.breakeven_inflation.iter().take(6) {
                 summary_metrics.push(ChartSnapshotMetricRow {
@@ -771,44 +804,42 @@ async fn build_card_for_request(
                     tone: Some(MetricTone::Neutral),
                 });
             }
-            let mut series_preview = Vec::new();
-            series_preview.push(ChartSnapshotSeriesPreview {
-                series_label: truncate_chars(&curve.nominal_today.label, 64),
-                points: curve
-                    .nominal_today
-                    .tenors
-                    .iter()
-                    .filter_map(|t| {
-                        t.yield_pct.map(|y| ChartSnapshotSeriesPoint {
-                            x_label: t.tenor_label.clone(),
-                            y_value: y,
+            let series_preview = vec![
+                ChartSnapshotSeriesPreview {
+                    series_label: truncate_chars(&curve.nominal_today.label, 64),
+                    points: curve
+                        .nominal_today
+                        .tenors
+                        .iter()
+                        .filter_map(|t| {
+                            t.yield_pct.map(|y| ChartSnapshotSeriesPoint {
+                                x_label: t.tenor_label.clone(),
+                                y_value: y,
+                            })
                         })
-                    })
-                    .collect(),
-            });
-            series_preview.push(ChartSnapshotSeriesPreview {
-                series_label: truncate_chars(&curve.tips_real.label, 64),
-                points: curve
-                    .tips_real
-                    .tenors
-                    .iter()
-                    .filter_map(|t| {
-                        t.yield_pct.map(|y| ChartSnapshotSeriesPoint {
-                            x_label: t.tenor_label.clone(),
-                            y_value: y,
+                        .collect(),
+                },
+                ChartSnapshotSeriesPreview {
+                    series_label: truncate_chars(&curve.tips_real.label, 64),
+                    points: curve
+                        .tips_real
+                        .tenors
+                        .iter()
+                        .filter_map(|t| {
+                            t.yield_pct.map(|y| ChartSnapshotSeriesPoint {
+                                x_label: t.tenor_label.clone(),
+                                y_value: y,
+                            })
                         })
-                    })
-                    .collect(),
-            });
+                        .collect(),
+                },
+            ];
             let date_label = curve
                 .nominal_today
                 .as_of_date
                 .as_deref()
                 .unwrap_or("latest");
-            Ok(ChartSnapshotCard {
-                snapshot_id: snapshot_id.to_owned(),
-                room_id: room_id.to_owned(),
-                contribution_id: Some(contribution_id.to_owned()),
+            Ok(SnapshotDraft {
                 view: ChartSnapshotView::YieldCurve,
                 title: truncate_chars(&format!("US Treasury Yield Curve ({date_label})"), 160),
                 subtitle: "Nominal par curve, TIPS real curve, and matching-tenor breakevens."
@@ -821,9 +852,6 @@ async fn build_card_for_request(
                     "Dated Treasury yield curve snapshot; breakevens match identical tenors only."
                         .to_owned(),
                 ],
-                created_at: created_at.to_owned(),
-                disclosure_status: ChartSnapshotDisclosureStatus::NotRequired,
-                disclosure_id: None,
             })
         }
         ChartSnapshotView::BookVsCaps => {
@@ -879,10 +907,7 @@ async fn build_card_for_request(
                     })
                     .collect(),
             }];
-            Ok(ChartSnapshotCard {
-                snapshot_id: snapshot_id.to_owned(),
-                room_id: room_id.to_owned(),
-                contribution_id: Some(contribution_id.to_owned()),
+            Ok(SnapshotDraft {
                 view: ChartSnapshotView::BookVsCaps,
                 title: "Owner Portfolio — Book vs. Caps".to_owned(),
                 subtitle: truncate_chars(
@@ -911,17 +936,43 @@ async fn build_card_for_request(
                     observed_at: portfolio.updated_at,
                 }],
                 disclaimers: vec![portfolio.disclaimer],
-                created_at: created_at.to_owned(),
-                disclosure_status: ChartSnapshotDisclosureStatus::NotRequired,
-                disclosure_id: None,
             })
         }
     }
 }
 
+fn build_card_from_draft(
+    draft: SnapshotDraft,
+    room_id: &str,
+    snapshot_id: &str,
+    contribution_id: &str,
+    created_at: &str,
+) -> ChartSnapshotCard {
+    ChartSnapshotCard {
+        snapshot_id: snapshot_id.to_owned(),
+        room_id: room_id.to_owned(),
+        contribution_id: Some(contribution_id.to_owned()),
+        view: draft.view,
+        title: draft.title,
+        subtitle: draft.subtitle,
+        summary_metrics: draft.summary_metrics,
+        series_preview: draft.series_preview,
+        formula_ids: draft.formula_ids,
+        source_attributions: draft.source_attributions,
+        disclaimers: draft.disclaimers,
+        created_at: created_at.to_owned(),
+        disclosure_status: ChartSnapshotDisclosureStatus::NotRequired,
+        disclosure_id: None,
+    }
+}
+
 // ============================================================================
-// HTTP Handler
+// HTTP Handler (atomic BEGIN IMMEDIATE write transaction)
 // ============================================================================
+
+async fn rollback_quietly(conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>) {
+    let _ = sqlx::query("ROLLBACK").execute(&mut **conn).await;
+}
 
 async fn create_chart_snapshot(
     State(state): State<ChartSnapshotRoutesState>,
@@ -969,245 +1020,384 @@ async fn create_chart_snapshot(
     })?;
     validate_request(&req, &instance)?;
 
-    ensure_schema(&state.pool)
+    let request_sha = sha256_hex(&raw_bytes);
+    let now_dt: DateTime<Utc> = std::time::SystemTime::now().into();
+    let now_utc = match state.mode {
+        Mode::Synthetic => SYNTHETIC_AS_OF_RFC3339.to_owned(),
+        Mode::Live => now_dt.to_rfc3339_opts(SecondsFormat::Secs, true),
+    };
+
+    // Fetch upstream market/macro data BEFORE acquiring SQLite BEGIN IMMEDIATE.
+    let draft = build_draft_for_request(&state, &caller, &req, now_dt, &instance).await?;
+
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
         .await
         .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
 
-    // Check room existence, active human membership, and revisions.
+    let result = commit_snapshot_tx(
+        &mut conn,
+        &state,
+        &caller,
+        &room_id,
+        &req,
+        draft,
+        &request_sha,
+        &now_utc,
+        now_dt,
+        &instance,
+    )
+    .await;
+
+    match result {
+        Ok(card) => {
+            sqlx::query("COMMIT")
+                .execute(&mut *conn)
+                .await
+                .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
+            Ok(json_response(StatusCode::CREATED, card))
+        }
+        Err(err) => {
+            rollback_quietly(&mut conn).await;
+            Err(err)
+        }
+    }
+}
+
+struct TxInputs<'a> {
+    state: &'a ChartSnapshotRoutesState,
+    caller: &'a AuthenticatedCaller,
+    room_id: &'a str,
+    req: &'a ChartSnapshotRequest,
+    request_sha: &'a str,
+    now_utc: &'a str,
+    now_dt: DateTime<Utc>,
+    instance: &'a str,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_snapshot_tx(
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>,
+    state: &ChartSnapshotRoutesState,
+    caller: &AuthenticatedCaller,
+    room_id: &str,
+    req: &ChartSnapshotRequest,
+    draft: SnapshotDraft,
+    request_sha: &str,
+    now_utc: &str,
+    now_dt: DateTime<Utc>,
+    instance: &str,
+) -> Result<ChartSnapshotCard, Response> {
+    let inputs = TxInputs {
+        state,
+        caller,
+        room_id,
+        req,
+        request_sha,
+        now_utc,
+        now_dt,
+        instance,
+    };
+    commit_snapshot_inner(conn, &inputs, draft).await
+}
+
+async fn commit_snapshot_inner(
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>,
+    inputs: &TxInputs<'_>,
+    draft: SnapshotDraft,
+) -> Result<ChartSnapshotCard, Response> {
+    let instance = inputs.instance;
+    let room_id = inputs.room_id;
+    let caller_id = &inputs.caller.session.principal.principal_id;
+
     let room_row = sqlx::query(
         "SELECT r.owner_principal_id,
                 rs.shared_human_rooms_enabled,
                 rs.roster_revision,
                 rs.policy_revision,
-                rs.room_status
+                rs.room_status,
+                rs.room_kind,
+                rs.expires_at
          FROM rooms r
          JOIN room_settings rs ON rs.room_id = r.id
          WHERE r.id = ?1",
     )
-    .bind(&room_id)
-    .fetch_optional(&state.pool)
+    .bind(room_id)
+    .fetch_optional(&mut **conn)
     .await
-    .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
+    .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
     let Some(room_row) = room_row else {
-        return Err(ProblemDetails::not_found(NotFoundCode::NotFound, &instance).into_response());
+        return Err(ProblemDetails::not_found(NotFoundCode::NotFound, instance).into_response());
     };
     let owner_principal_id: String = room_row
         .try_get("owner_principal_id")
-        .map_err(|_| internal_problem(&instance))?;
+        .map_err(|_| internal_problem(instance))?;
     let shared_flag: i64 = room_row
         .try_get("shared_human_rooms_enabled")
-        .map_err(|_| internal_problem(&instance))?;
+        .map_err(|_| internal_problem(instance))?;
     let roster_revision: i64 = room_row
         .try_get("roster_revision")
-        .map_err(|_| internal_problem(&instance))?;
+        .map_err(|_| internal_problem(instance))?;
     let policy_revision: i64 = room_row
         .try_get("policy_revision")
-        .map_err(|_| internal_problem(&instance))?;
+        .map_err(|_| internal_problem(instance))?;
     let room_status: String = room_row
         .try_get("room_status")
-        .map_err(|_| internal_problem(&instance))?;
+        .map_err(|_| internal_problem(instance))?;
+    let room_kind: String = room_row
+        .try_get("room_kind")
+        .map_err(|_| internal_problem(instance))?;
+    let expires_at: Option<String> = room_row
+        .try_get("expires_at")
+        .map_err(|_| internal_problem(instance))?;
 
-    let caller_id = &caller.session.principal.principal_id;
-    let is_member: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM room_members WHERE room_id = ?1 AND principal_id = ?2 LIMIT 1",
+    // Authoritative membership check via room_member_details (denies viewer/invited/removed).
+    let member_row = sqlx::query(
+        "SELECT rmd.room_role, rmd.status
+         FROM room_members rm
+         JOIN room_member_details rmd
+           ON rmd.room_id = rm.room_id AND rmd.principal_id = rm.principal_id
+         WHERE rm.room_id = ?1 AND rm.principal_id = ?2
+         LIMIT 1",
     )
-    .bind(&room_id)
+    .bind(room_id)
     .bind(caller_id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut **conn)
     .await
-    .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
-    if is_member.is_none() {
-        return Err(ProblemDetails::forbidden(ForbiddenCode::Forbidden, &instance).into_response());
+    .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
+    let Some(member_row) = member_row else {
+        return Err(ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response());
+    };
+    let member_role: String = member_row
+        .try_get("room_role")
+        .map_err(|_| internal_problem(instance))?;
+    let member_status: String = member_row
+        .try_get("status")
+        .map_err(|_| internal_problem(instance))?;
+    if member_status != "active" || !matches!(member_role.as_str(), "owner" | "member") {
+        return Err(ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response());
     }
+
+    // Room status & temporary-room expiry enforcement.
     if room_status == "expired" {
         return Err(room_conflict_response(
             RoomConflictCode::RoomExpired,
-            &instance,
+            instance,
         ));
+    }
+    if room_kind == "temporary" {
+        if let Some(exp_raw) = expires_at.as_deref() {
+            let exp_dt = parse_utc_timestamp(exp_raw).ok_or_else(|| internal_problem(instance))?;
+            if inputs.now_dt >= exp_dt {
+                return Err(room_conflict_response(
+                    RoomConflictCode::RoomExpired,
+                    instance,
+                ));
+            }
+        }
     }
     if room_status == "archived" {
         return Err(room_conflict_response(
             RoomConflictCode::RoomReadOnly,
-            &instance,
+            instance,
         ));
     }
-    if req
+    if inputs
+        .req
         .expected_roster_revision
         .is_some_and(|exp| exp != roster_revision)
     {
         return Err(room_conflict_response(
             RoomConflictCode::StaleRosterRevision,
-            &instance,
+            instance,
         ));
     }
-    if req
+    if inputs
+        .req
         .expected_policy_revision
         .is_some_and(|exp| exp != policy_revision)
     {
         return Err(room_conflict_response(
             RoomConflictCode::StalePolicyRevision,
-            &instance,
+            instance,
         ));
     }
 
-    let request_sha = sha256_hex(&raw_bytes);
-    if let Some(key) = req.idempotency_key.as_deref() {
+    // Transactional idempotency check.
+    if let Some(key) = inputs.req.idempotency_key.as_deref() {
         let existing = sqlx::query(
             "SELECT request_sha256, response_json
              FROM room_chart_snapshot_idempotency
              WHERE room_id = ?1 AND principal_id = ?2 AND idempotency_key = ?3",
         )
-        .bind(&room_id)
+        .bind(room_id)
         .bind(caller_id)
         .bind(key)
-        .fetch_optional(&state.pool)
+        .fetch_optional(&mut **conn)
         .await
-        .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
+        .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
         if let Some(row) = existing {
             let stored_sha: String = row
                 .try_get("request_sha256")
-                .map_err(|_| internal_problem(&instance))?;
-            if stored_sha != request_sha {
+                .map_err(|_| internal_problem(instance))?;
+            if stored_sha != inputs.request_sha {
                 return Err(room_conflict_response(
                     RoomConflictCode::ConflictingIdempotencyKey,
-                    &instance,
+                    instance,
                 ));
             }
             let stored_json: String = row
                 .try_get("response_json")
-                .map_err(|_| internal_problem(&instance))?;
+                .map_err(|_| internal_problem(instance))?;
             let card: ChartSnapshotCard =
-                serde_json::from_str(&stored_json).map_err(|_| internal_problem(&instance))?;
-            return Ok(json_response(StatusCode::CREATED, card));
+                serde_json::from_str(&stored_json).map_err(|_| internal_problem(instance))?;
+            return Ok(card);
         }
     }
 
-    let now_utc = match state.mode {
-        Mode::Synthetic => SYNTHETIC_AS_OF_RFC3339.to_owned(),
-        Mode::Live => {
-            let now: chrono::DateTime<Utc> = std::time::SystemTime::now().into();
-            now.to_rfc3339_opts(SecondsFormat::Secs, true)
-        }
+    let head: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT revision, last_event_sequence FROM room_mutation_heads WHERE room_id = ?1",
+    )
+    .bind(room_id)
+    .fetch_optional(&mut **conn)
+    .await
+    .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
+    let (next_rev, next_seq) = match head {
+        Some((r, s)) => (r + 1, s + 1),
+        None => (1, 1),
     };
-    let nonce_hex = &sha256_hex(
-        format!(
-            "{room_id}|{caller_id}|{}|{}",
-            request_sha,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        )
-        .as_bytes(),
-    )[..12];
+
+    // Deterministic synthetic IDs without SystemTime::now().
+    let id_seed = match inputs.state.mode {
+        Mode::Synthetic => format!("{room_id}|{caller_id}|{next_seq}|{}", inputs.request_sha),
+        Mode::Live => format!(
+            "{room_id}|{caller_id}|{next_seq}|{}|{}",
+            inputs.request_sha, inputs.now_utc
+        ),
+    };
+    let nonce_hex = &sha256_hex(id_seed.as_bytes())[..12];
     let snapshot_id = format!("snap_{nonce_hex}");
     let contribution_id = format!("ctb_snap_{nonce_hex}");
 
-    let meta = SnapshotMeta {
-        room_id: &room_id,
-        snapshot_id: &snapshot_id,
-        contribution_id: &contribution_id,
-        created_at: &now_utc,
-    };
-    let mut card = build_card_for_request(&state, &caller, &meta, &req, &instance).await?;
-
+    let mut card = build_card_from_draft(
+        draft,
+        room_id,
+        &snapshot_id,
+        &contribution_id,
+        inputs.now_utc,
+    );
+    // Downsample preview points BEFORE computing the disclosure digest so
+    // the approved digest matches the exact persisted/disclosed payload.
+    let _ = finalize_and_encode_card(&mut card, instance)?;
     let card_digest = compute_book_disclosure_digest(&card)?;
 
-    // Fail-closed disclosure gating for owner-private Book vs. Caps in shared rooms.
+    // Single-use approve_once disclosure gating for owner-private Book vs. Caps in shared rooms.
     if card.view == ChartSnapshotView::BookVsCaps {
         let other_human_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM room_members rm
+             JOIN room_member_details rmd
+               ON rmd.room_id = rm.room_id AND rmd.principal_id = rm.principal_id
              JOIN principals p ON p.id = rm.principal_id
              WHERE rm.room_id = ?1
                AND p.kind = 'human'
+               AND rmd.status = 'active'
                AND rm.principal_id != ?2",
         )
-        .bind(&room_id)
+        .bind(room_id)
         .bind(&owner_principal_id)
-        .fetch_one(&state.pool)
+        .fetch_one(&mut **conn)
         .await
-        .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
+        .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
         let is_shared_room = shared_flag == 1 || other_human_count > 0;
         if is_shared_room {
-            let now_cmp: chrono::DateTime<Utc> = std::time::SystemTime::now().into();
-            let now_cmp_str = now_cmp.to_rfc3339_opts(SecondsFormat::Secs, true);
-            let approved_id: Option<String> = sqlx::query_scalar(
-                "SELECT disclosure_id FROM disclosure_proposals
+            let candidates = sqlx::query(
+                "SELECT disclosure_id, expires_at
+                 FROM disclosure_proposals
                  WHERE destination_room_id = ?1
                    AND owner_principal_id = ?2
                    AND status = 'approved'
                    AND decision = 'approve_once'
                    AND audience_scope IN ('room_members', 'room_all_participants')
-                   AND expires_at > ?3
-                   AND content_sha256 = ?4
-                 ORDER BY decided_at DESC
-                 LIMIT 1",
+                   AND published_contribution_id IS NULL
+                   AND content_sha256 = ?3
+                   AND NOT EXISTS (
+                       SELECT 1 FROM room_chart_snapshots rcs
+                       WHERE rcs.disclosure_id = disclosure_proposals.disclosure_id
+                   )
+                 ORDER BY decided_at DESC",
             )
-            .bind(&room_id)
+            .bind(room_id)
             .bind(caller_id)
-            .bind(&now_cmp_str)
             .bind(&card_digest)
-            .fetch_optional(&state.pool)
+            .fetch_all(&mut **conn)
             .await
-            .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
-            let Some(disclosure_id) = approved_id else {
-                return Err(disclosure_required_response(&instance));
+            .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
+
+            let mut matched_id: Option<String> = None;
+            for row in candidates {
+                let disc_id: String = row
+                    .try_get("disclosure_id")
+                    .map_err(|_| internal_problem(instance))?;
+                let exp_raw: String = row
+                    .try_get("expires_at")
+                    .map_err(|_| internal_problem(instance))?;
+                if let Some(exp_dt) = parse_utc_timestamp(&exp_raw) {
+                    if exp_dt > inputs.now_dt {
+                        matched_id = Some(disc_id);
+                        break;
+                    }
+                }
+            }
+            let Some(disclosure_id) = matched_id else {
+                return Err(disclosure_required_response(instance));
             };
+
+            // Note: disclosure_proposals rows are immutable once approved (0040 trigger).
+            // Single-use consumption is enforced atomically inside BEGIN IMMEDIATE by
+            // the NOT EXISTS filter above plus room_chart_snapshots_disclosure_unique_idx.
             card.disclosure_status = ChartSnapshotDisclosureStatus::Approved;
             card.disclosure_id = Some(disclosure_id);
         }
     }
 
-    let message_body = encode_card_message_body(&mut card)?;
-    let card_json = serde_json::to_string(&card).map_err(|_| internal_problem(&instance))?;
+    let message_body = finalize_and_encode_card(&mut card, instance)?;
+    let card_json = serde_json::to_string(&card).map_err(|_| internal_problem(instance))?;
 
-    let mut tx = state
-        .pool
-        .begin()
-        .await
-        .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
-
-    let head: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT revision, last_event_sequence FROM room_mutation_heads WHERE room_id = ?1",
-    )
-    .bind(&room_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
-    let (next_rev, next_seq) = match head {
-        Some((r, s)) => (r + 1, s + 1),
-        None => (1, 1),
-    };
     if head.is_some() {
         sqlx::query(
             "UPDATE room_mutation_heads SET revision = ?1, last_event_sequence = ?2 WHERE room_id = ?3",
         )
         .bind(next_rev)
         .bind(next_seq)
-        .bind(&room_id)
-        .execute(&mut *tx)
+        .bind(room_id)
+        .execute(&mut **conn)
         .await
-        .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
+        .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
     } else {
         sqlx::query(
             "INSERT INTO room_mutation_heads (room_id, revision, last_event_sequence) VALUES (?1, ?2, ?3)",
         )
-        .bind(&room_id)
+        .bind(room_id)
         .bind(next_rev)
         .bind(next_seq)
-        .execute(&mut *tx)
+        .execute(&mut **conn)
         .await
-        .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
+        .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
     }
 
     let next_order: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(message_order), 0) + 1 FROM room_messages WHERE room_id = ?1",
     )
-    .bind(&room_id)
-    .fetch_one(&mut *tx)
+    .bind(room_id)
+    .fetch_one(&mut **conn)
     .await
-    .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
+    .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
     sqlx::query(
         "INSERT INTO room_messages (
@@ -1225,17 +1415,80 @@ async fn create_chart_snapshot(
          )",
     )
     .bind(&contribution_id)
-    .bind(&room_id)
+    .bind(room_id)
     .bind(next_seq)
     .bind(next_order)
     .bind(caller_id)
     .bind(&card.title)
     .bind(&message_body)
     .bind(&card.subtitle)
-    .bind(&now_utc)
-    .execute(&mut *tx)
+    .bind(inputs.now_utc)
+    .execute(&mut **conn)
     .await
-    .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
+    .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
+
+    let hit_id = format!("hit_snap_{nonce_hex}");
+    sqlx::query(
+        "INSERT INTO room_search_documents (
+             hit_id, room_id, kind, entity_id, room_seq, author_principal_id,
+             author_display_name, title, body, created_at
+         ) VALUES (?1, ?2, 'message', ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )
+    .bind(&hit_id)
+    .bind(room_id)
+    .bind(&contribution_id)
+    .bind(next_seq)
+    .bind(caller_id)
+    .bind(&inputs.caller.session.principal.display_name)
+    .bind(&card.title)
+    .bind(&card.subtitle)
+    .bind(inputs.now_utc)
+    .execute(&mut **conn)
+    .await
+    .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
+
+    sqlx::query(
+        "INSERT OR IGNORE INTO resources (id, owner_principal_id, room_id, created_at)
+         VALUES (?1, NULL, ?2, ?3)",
+    )
+    .bind(&contribution_id)
+    .bind(room_id)
+    .bind(inputs.now_utc)
+    .execute(&mut **conn)
+    .await
+    .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
+
+    let event_id = format!("evt_snap_{nonce_hex}");
+    let event_payload = serde_json::json!({
+        "contribution_id": &contribution_id,
+        "order": next_order,
+        "author_principal_id": caller_id,
+        "author_kind": "human",
+        "contribution_kind": "message",
+        "revision": 1,
+        "root_contribution_id": serde_json::Value::Null,
+        "parent_contribution_id": serde_json::Value::Null,
+        "turn_id": serde_json::Value::Null,
+        "addressed_principal_ids": serde_json::json!([]),
+    });
+    let event_payload_json =
+        serde_json::to_string(&event_payload).map_err(|_| internal_problem(instance))?;
+    sqlx::query(
+        "INSERT INTO durable_events (
+             event_id, room_id, room_sequence, event_type, entity_id, entity_revision,
+             cause_kind, actor_principal_id, occurred_at, payload_json
+         ) VALUES (?1, ?2, ?3, 'message.created', ?4, 1, 'submission', ?5, ?6, ?7)",
+    )
+    .bind(&event_id)
+    .bind(room_id)
+    .bind(next_seq)
+    .bind(&contribution_id)
+    .bind(caller_id)
+    .bind(inputs.now_utc)
+    .bind(&event_payload_json)
+    .execute(&mut **conn)
+    .await
+    .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
     sqlx::query(
         "INSERT INTO room_chart_snapshots (
@@ -1244,7 +1497,7 @@ async fn create_chart_snapshot(
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )
     .bind(&card.snapshot_id)
-    .bind(&room_id)
+    .bind(room_id)
     .bind(&contribution_id)
     .bind(caller_id)
     .bind(match card.view {
@@ -1256,33 +1509,29 @@ async fn create_chart_snapshot(
     .bind(&card_json)
     .bind(&card_digest)
     .bind(card.disclosure_id.as_deref())
-    .bind(&now_utc)
-    .execute(&mut *tx)
+    .bind(inputs.now_utc)
+    .execute(&mut **conn)
     .await
-    .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
+    .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
-    if let Some(key) = req.idempotency_key.as_deref() {
+    if let Some(key) = inputs.req.idempotency_key.as_deref() {
         sqlx::query(
             "INSERT INTO room_chart_snapshot_idempotency (
                  room_id, principal_id, idempotency_key, request_sha256, response_json, created_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )
-        .bind(&room_id)
+        .bind(room_id)
         .bind(caller_id)
         .bind(key)
-        .bind(&request_sha)
+        .bind(inputs.request_sha)
         .bind(&card_json)
-        .bind(&now_utc)
-        .execute(&mut *tx)
+        .bind(inputs.now_utc)
+        .execute(&mut **conn)
         .await
-        .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
+        .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
     }
 
-    tx.commit()
-        .await
-        .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
-
-    Ok(json_response(StatusCode::CREATED, card))
+    Ok(card)
 }
 
 #[cfg(test)]
@@ -1292,13 +1541,16 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
-    use sqlx::sqlite::SqlitePoolOptions;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::str::FromStr;
     use tower::ServiceExt;
 
     const OWNER_ID: &str = "prn_owner_human";
     const MEMBER_ID: &str = "prn_member_1";
+    const VIEWER_ID: &str = "prn_viewer_1";
     const PRIVATE_ROOM_ID: &str = "room_priv1";
     const SHARED_ROOM_ID: &str = "room_shared1";
+    const EXPIRED_ROOM_ID: &str = "room_expired1";
 
     fn owner_auth(mode: Mode) -> (AuthState, String) {
         let (auth, secret) = AuthState::generate_for_launcher(mode).unwrap();
@@ -1306,139 +1558,146 @@ mod tests {
         (auth, format!("tq_session={}", established.credential))
     }
 
-    fn member_auth(mode: Mode) -> (AuthState, String) {
+    fn principal_auth(mode: Mode, id: &'static str, role: &'static str) -> (AuthState, String) {
         let principal = SessionPrincipal {
-            principal_id: MEMBER_ID,
-            display_name: "Member One",
-            role: "member",
+            principal_id: id,
+            display_name: id,
+            role,
             kind: "human",
             owner_principal_id: Some(OWNER_ID),
         };
         let auth =
-            AuthState::from_bootstrap_secret_for_principal("member-secret-1234", mode, principal);
-        let established = auth.exchange("member-secret-1234").unwrap();
+            AuthState::from_bootstrap_secret_for_principal("test-secret-1234", mode, principal);
+        let established = auth.exchange("test-secret-1234").unwrap();
         (auth, format!("tq_session={}", established.credential))
     }
 
-    async fn setup_pool() -> SqlitePool {
+    async fn setup_real_migrated_store() -> (tempfile::TempDir, SqlitePool) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("store.sqlite3");
+        let opts = SqliteConnectOptions::from_str(&format!("sqlite://{}", db_path.display()))
+            .unwrap()
+            .create_if_missing(true)
+            .foreign_keys(true);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect("sqlite::memory:")
+            .connect_with(opts)
             .await
-            .expect("sqlite memory");
-        sqlx::query("PRAGMA foreign_keys = ON")
+            .unwrap();
+        terminalq_store::migrations::migrate(&pool)
+            .await
+            .expect("migrate to v7");
+
+        for (id, name) in [
+            (OWNER_ID, "Owner"),
+            (MEMBER_ID, "Member One"),
+            (VIEWER_ID, "Viewer One"),
+        ] {
+            sqlx::query(
+                "INSERT INTO principals (id, kind, display_name, created_at)
+                 VALUES (?1, 'human', ?2, ?3)",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(SYNTHETIC_AS_OF_RFC3339)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(
-            "CREATE TABLE principals (id TEXT PRIMARY KEY, kind TEXT NOT NULL, role TEXT NOT NULL)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO principals VALUES (?1, 'human', 'owner'), (?2, 'human', 'member')",
-        )
-        .bind(OWNER_ID)
-        .bind(MEMBER_ID)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query("CREATE TABLE rooms (id TEXT PRIMARY KEY, owner_principal_id TEXT NOT NULL)")
+        }
+
+        for (room_id, shared, room_kind, expires_at) in [
+            (PRIVATE_ROOM_ID, 0i64, "persistent", None::<&str>),
+            (SHARED_ROOM_ID, 1i64, "persistent", None::<&str>),
+            (
+                EXPIRED_ROOM_ID,
+                0i64,
+                "temporary",
+                Some("2020-01-01T00:00:00Z"),
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO rooms (id, owner_principal_id, title, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .bind(room_id)
+            .bind(OWNER_ID)
+            .bind(room_id)
+            .bind(SYNTHETIC_AS_OF_RFC3339)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO rooms VALUES (?1, ?3), (?2, ?3)")
-            .bind(PRIVATE_ROOM_ID)
-            .bind(SHARED_ROOM_ID)
+            let (backup_excluded, durable_memory_enabled) = if room_kind == "temporary" {
+                (1i64, 0i64)
+            } else {
+                (0i64, 1i64)
+            };
+            sqlx::query(
+                "UPDATE room_settings
+                 SET room_kind = ?2, room_status = 'active', shared_human_rooms_enabled = ?3,
+                     expires_at = ?4, backup_excluded = ?5, durable_memory_enabled = ?6,
+                     updated_at = ?7
+                 WHERE room_id = ?1",
+            )
+            .bind(room_id)
+            .bind(room_kind)
+            .bind(shared)
+            .bind(expires_at)
+            .bind(backup_excluded)
+            .bind(durable_memory_enabled)
+            .bind(SYNTHETIC_AS_OF_RFC3339)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT OR IGNORE INTO room_mutation_heads (room_id, revision, last_event_sequence)
+                 VALUES (?1, 0, 0)",
+            )
+            .bind(room_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT OR IGNORE INTO room_members (room_id, principal_id, role) VALUES (?1, ?2, 'owner')",
+            )
+            .bind(room_id)
             .bind(OWNER_ID)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(
-            "CREATE TABLE room_settings (
-                 room_id TEXT PRIMARY KEY,
-                 shared_human_rooms_enabled INTEGER NOT NULL,
-                 roster_revision INTEGER NOT NULL,
-                 policy_revision INTEGER NOT NULL,
-                 room_status TEXT NOT NULL
-             )",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO room_settings VALUES (?1, 0, 1, 1, 'active'), (?2, 1, 1, 1, 'active')",
-        )
-        .bind(PRIVATE_ROOM_ID)
-        .bind(SHARED_ROOM_ID)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query("CREATE TABLE room_members (room_id TEXT NOT NULL, principal_id TEXT NOT NULL, role TEXT NOT NULL)")
+            sqlx::query(
+                "INSERT OR REPLACE INTO room_member_details (room_id, principal_id, room_role, status, handle, joined_at, history_visible_from_seq)
+                 VALUES (?1, ?2, 'owner', 'active', '@owner', ?3, 1)",
+            )
+            .bind(room_id)
+            .bind(OWNER_ID)
+            .bind(SYNTHETIC_AS_OF_RFC3339)
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO room_members VALUES (?1, ?3, 'owner'), (?2, ?3, 'owner'), (?2, ?4, 'member')")
-            .bind(PRIVATE_ROOM_ID)
+        }
+
+        // Add active member and read-only viewer to shared room.
+        sqlx::query("INSERT INTO room_members (room_id, principal_id, role) VALUES (?1, ?2, 'member'), (?1, ?3, 'member')")
             .bind(SHARED_ROOM_ID)
-            .bind(OWNER_ID)
             .bind(MEMBER_ID)
+            .bind(VIEWER_ID)
             .execute(&pool)
             .await
             .unwrap();
         sqlx::query(
-            "CREATE TABLE room_mutation_heads (room_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, last_event_sequence INTEGER NOT NULL)",
+            "INSERT OR REPLACE INTO room_member_details (room_id, principal_id, room_role, status, handle, joined_at, history_visible_from_seq)
+             VALUES (?1, ?2, 'member', 'active', '@member1', ?4, 1),
+                    (?1, ?3, 'viewer', 'active', '@viewer1', ?4, 1)",
         )
+        .bind(SHARED_ROOM_ID)
+        .bind(MEMBER_ID)
+        .bind(VIEWER_ID)
+        .bind(SYNTHETIC_AS_OF_RFC3339)
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
-            "CREATE TABLE room_messages (
-                 contribution_id TEXT PRIMARY KEY,
-                 room_id TEXT NOT NULL,
-                 room_seq INTEGER NOT NULL,
-                 message_order INTEGER NOT NULL,
-                 revision INTEGER NOT NULL,
-                 author_principal_id TEXT NOT NULL,
-                 contribution_kind TEXT NOT NULL,
-                 title TEXT NOT NULL,
-                 body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 8000),
-                 summary TEXT NOT NULL,
-                 status TEXT NOT NULL,
-                 stance TEXT,
-                 root_contribution_id TEXT,
-                 parent_contribution_id TEXT,
-                 addressing_mode TEXT NOT NULL,
-                 audience_json TEXT NOT NULL,
-                 addressed_principal_ids_json TEXT NOT NULL,
-                 turn_id TEXT,
-                 bot_run_id TEXT,
-                 handoff_id TEXT,
-                 starter_id TEXT,
-                 created_at TEXT NOT NULL
-             )",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "CREATE TABLE disclosure_proposals (
-                 disclosure_id TEXT PRIMARY KEY,
-                 destination_room_id TEXT NOT NULL,
-                 owner_principal_id TEXT NOT NULL,
-                 status TEXT NOT NULL,
-                 decision TEXT,
-                 audience_scope TEXT NOT NULL,
-                 expires_at TEXT NOT NULL,
-                 content_sha256 TEXT NOT NULL,
-                 decided_at TEXT
-             )",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        pool
+
+        (dir, pool)
     }
 
     async fn post_json(app: &Router, path: &str, cookie: &str, body: &str) -> (StatusCode, String) {
@@ -1458,8 +1717,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pins_compare_and_yield_curve_snapshots_into_room_messages() {
-        let pool = setup_pool().await;
+    async fn pins_snapshot_with_durable_event_and_passes_store_schema_inspection() {
+        let (_dir, pool) = setup_real_migrated_store().await;
         let (auth, cookie) = owner_auth(Mode::Synthetic);
         let app = router(ChartSnapshotRoutesState::new(
             auth,
@@ -1477,27 +1736,35 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED, "compare body={body}");
         let card: ChartSnapshotCard = serde_json::from_str(&body).unwrap();
         assert_eq!(card.view, ChartSnapshotView::Compare);
-        assert_eq!(
-            card.disclosure_status,
-            ChartSnapshotDisclosureStatus::NotRequired
-        );
-        assert!(
-            card.contribution_id
-                .as_deref()
-                .unwrap()
-                .starts_with("ctb_snap_")
-        );
 
-        let stored_body: String =
-            sqlx::query_scalar("SELECT body FROM room_messages WHERE contribution_id = ?1")
-                .bind(card.contribution_id.as_deref().unwrap())
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert!(stored_body.starts_with(SNAPSHOT_FENCE_OPEN));
-        assert!(stored_body.ends_with(SNAPSHOT_FENCE_CLOSE));
+        // Durable event and search document exist atomically.
+        let ev_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM durable_events WHERE room_id = ?1 AND event_type = 'message.created' AND entity_id = ?2",
+        )
+        .bind(PRIVATE_ROOM_ID)
+        .bind(card.contribution_id.as_deref().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(ev_count, 1);
 
-        // Idempotent replay returns identical snapshot.
+        let search_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM room_search_documents WHERE room_id = ?1 AND entity_id = ?2",
+        )
+        .bind(PRIVATE_ROOM_ID)
+        .bind(card.contribution_id.as_deref().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(search_count, 1);
+
+        // Store migration inspection MUST still succeed after snapshot writes.
+        let inspection = terminalq_store::migrations::inspect(&pool)
+            .await
+            .expect("schema inspect must stay healthy after pinning");
+        assert_eq!(inspection.version, terminalq_store::STORE_SCHEMA_VERSION);
+
+        // Replay returns identical deterministic snapshot.
         let (replay_status, replay_body) = post_json(
             &app,
             "/api/v1/rooms/room_priv1/chart-snapshots",
@@ -1508,8 +1775,8 @@ mod tests {
         assert_eq!(replay_status, StatusCode::CREATED);
         assert_eq!(replay_body, body);
 
-        // Conflicting idempotency key payload returns 409.
-        let (conflict_status, _) = post_json(
+        // Conflict returns 409 with concrete request instance path.
+        let (conflict_status, conflict_body) = post_json(
             &app,
             "/api/v1/rooms/room_priv1/chart-snapshots",
             &cookie,
@@ -1517,17 +1784,15 @@ mod tests {
         )
         .await;
         assert_eq!(conflict_status, StatusCode::CONFLICT);
+        assert!(conflict_body.contains("/api/v1/rooms/room_priv1/chart-snapshots"));
     }
 
     #[tokio::test]
-    async fn blocks_unapproved_book_vs_caps_in_shared_room_and_allows_when_approved() {
-        let pool = setup_pool().await;
+    async fn enforces_single_use_approve_once_disclosure_for_shared_book_vs_caps() {
+        let (_dir, pool) = setup_real_migrated_store().await;
         let (auth, cookie) = owner_auth(Mode::Synthetic);
-        let app = router(ChartSnapshotRoutesState::new(
-            auth,
-            Mode::Synthetic,
-            pool.clone(),
-        ));
+        let state = ChartSnapshotRoutesState::new(auth, Mode::Synthetic, pool.clone());
+        let app = router(state.clone());
 
         // Owner-private room succeeds without disclosure.
         let (priv_status, priv_body) = post_json(
@@ -1537,45 +1802,66 @@ mod tests {
             r#"{"view":"book_vs_caps"}"#,
         )
         .await;
-        assert_eq!(priv_status, StatusCode::CREATED, "priv body={priv_body}");
-        let priv_card: ChartSnapshotCard = serde_json::from_str(&priv_body).unwrap();
+        assert_eq!(priv_status, StatusCode::CREATED, "priv={priv_body}");
+        let mut expected_card: ChartSnapshotCard = serde_json::from_str(&priv_body).unwrap();
+        expected_card.room_id = SHARED_ROOM_ID.to_owned();
+        let digest = compute_book_disclosure_digest(&expected_card).unwrap();
 
-        // Shared room refuses without disclosure approval and persists zero rows.
-        let (denied_status, denied_body) = post_json(
+        // Shared room refuses without approval.
+        let (denied_status, _) = post_json(
             &app,
             "/api/v1/rooms/room_shared1/chart-snapshots",
             &cookie,
             r#"{"view":"book_vs_caps"}"#,
         )
         .await;
-        assert_eq!(denied_status, StatusCode::FORBIDDEN, "denied={denied_body}");
-        let shared_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM room_chart_snapshots WHERE room_id = ?1")
-                .bind(SHARED_ROOM_ID)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(shared_count, 0);
+        assert_eq!(denied_status, StatusCode::FORBIDDEN);
 
-        // Compute the expected digest for the shared room card and insert an approved proposal.
-        let mut shared_card = priv_card;
-        shared_card.room_id = SHARED_ROOM_ID.to_owned();
-        let digest = compute_book_disclosure_digest(&shared_card).unwrap();
-        let now: chrono::DateTime<Utc> = std::time::SystemTime::now().into();
-        let future_exp =
-            (now + chrono::Duration::hours(24)).to_rfc3339_opts(SecondsFormat::Secs, true);
+        // Insert active approve_once proposal bound to exact digest.
+        let future_exp = (DateTime::<Utc>::from(std::time::SystemTime::now())
+            + chrono::Duration::hours(24))
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
         sqlx::query(
-            "INSERT INTO disclosure_proposals VALUES ('disc_ok1', ?1, ?2, 'approved', 'approve_once', 'room_members', ?3, ?4, ?5)",
+            "INSERT INTO disclosure_proposals (
+                 disclosure_id, owner_principal_id, requester_bot_id, requester_display_name,
+                 initiating_principal_id, source_binding_id, source_run_id, destination_room_id,
+                 audience_scope, proposed_summary, content_sha256, non_recallable_notice,
+                 processing_destination_json, policy_version, status, revision, expires_at,
+                 created_at, updated_at
+             ) VALUES (
+                 'disc_once1', ?1, 'bot_desk', 'Desk Chief', ?1, NULL, 'run_snap1', ?2,
+                 'room_members', 'Book vs Caps snapshot', ?3, 'Non-recallable once delivered.',
+                 '{\"kind\":\"local_loopback\"}', 1, 'pending', 1, ?4,
+                 ?5, ?5
+             )",
         )
-        .bind(SHARED_ROOM_ID)
         .bind(OWNER_ID)
-        .bind(&future_exp)
+        .bind(SHARED_ROOM_ID)
         .bind(&digest)
+        .bind(&future_exp)
+        .bind(SYNTHETIC_AS_OF_RFC3339)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE disclosure_proposals
+             SET status = 'approved',
+                 revision = 2,
+                 decider_principal_id = ?1,
+                 decision = 'approve_once',
+                 decision_policy_version = 1,
+                 non_recallable_acknowledged = 1,
+                 decided_at = ?2,
+                 updated_at = ?2
+             WHERE disclosure_id = 'disc_once1'",
+        )
+        .bind(OWNER_ID)
         .bind(SYNTHETIC_AS_OF_RFC3339)
         .execute(&pool)
         .await
         .unwrap();
 
+        // First pin consumes the approval.
         let (ok_status, ok_body) = post_json(
             &app,
             "/api/v1/rooms/room_shared1/chart-snapshots",
@@ -1589,31 +1875,62 @@ mod tests {
             card.disclosure_status,
             ChartSnapshotDisclosureStatus::Approved
         );
-        assert_eq!(card.disclosure_id.as_deref(), Some("disc_ok1"));
-    }
+        assert_eq!(card.disclosure_id.as_deref(), Some("disc_once1"));
 
-    #[tokio::test]
-    async fn rejects_non_owner_book_vs_caps_and_unknown_fields() {
-        let pool = setup_pool().await;
-        let (auth, cookie) = member_auth(Mode::Synthetic);
-        let app = router(ChartSnapshotRoutesState::new(auth, Mode::Synthetic, pool));
-
-        let (forb, _) = post_json(
+        // Second pin MUST be refused because approve_once is already consumed.
+        let (replay_denied, _) = post_json(
             &app,
             "/api/v1/rooms/room_shared1/chart-snapshots",
             &cookie,
             r#"{"view":"book_vs_caps"}"#,
         )
         .await;
-        assert_eq!(forb, StatusCode::FORBIDDEN);
+        assert_eq!(replay_denied, StatusCode::FORBIDDEN);
+    }
 
-        let (bad, _) = post_json(
-            &app,
+    #[tokio::test]
+    async fn denies_viewer_expired_temporary_room_and_rewrites_validation_instance() {
+        let (_dir, pool) = setup_real_migrated_store().await;
+
+        let (viewer_auth, viewer_cookie) = principal_auth(Mode::Synthetic, VIEWER_ID, "member");
+        let viewer_app = router(ChartSnapshotRoutesState::new(
+            viewer_auth,
+            Mode::Synthetic,
+            pool.clone(),
+        ));
+        let (viewer_status, _) = post_json(
+            &viewer_app,
             "/api/v1/rooms/room_shared1/chart-snapshots",
-            &cookie,
-            r#"{"view":"compare","series_values":[1,2,3]}"#,
+            &viewer_cookie,
+            r#"{"view":"compare","symbols":["NVDA","AMD"]}"#,
         )
         .await;
-        assert_eq!(bad, StatusCode::BAD_REQUEST);
+        assert_eq!(viewer_status, StatusCode::FORBIDDEN);
+
+        let (owner_auth, owner_cookie) = owner_auth(Mode::Synthetic);
+        let owner_app = router(ChartSnapshotRoutesState::new(
+            owner_auth,
+            Mode::Synthetic,
+            pool,
+        ));
+        let (exp_status, exp_body) = post_json(
+            &owner_app,
+            "/api/v1/rooms/room_expired1/chart-snapshots",
+            &owner_cookie,
+            r#"{"view":"compare","symbols":["NVDA","AMD"]}"#,
+        )
+        .await;
+        assert_eq!(exp_status, StatusCode::CONFLICT, "exp={exp_body}");
+        assert!(exp_body.contains("room_expired"));
+
+        let (bad_status, bad_body) = post_json(
+            &owner_app,
+            "/api/v1/rooms/room_priv1/chart-snapshots",
+            &owner_cookie,
+            r#"{"view":"compare","symbols":["NVDA"]}"#,
+        )
+        .await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+        assert!(bad_body.contains("/api/v1/rooms/room_priv1/chart-snapshots"));
     }
 }

@@ -53,6 +53,9 @@ export function useChartSnapshot(roomId: string | null): ChartSnapshotControls {
   }, []);
 
   useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setPinBusy(false);
     setPinError(null);
     setPinCard(null);
     pendingKeyRef.current = null;

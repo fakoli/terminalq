@@ -527,7 +527,9 @@ function YieldCurveTabView({
             roomId={roomId}
             request={{
               view: "yield_curve",
-              ...(controls.asOf.trim() ? { as_of: controls.asOf.trim() } : {}),
+              ...(controls.data.nominal_today.as_of_date
+                ? { as_of: controls.data.nominal_today.as_of_date }
+                : {}),
             }}
           />
           <YieldCurvePlotView

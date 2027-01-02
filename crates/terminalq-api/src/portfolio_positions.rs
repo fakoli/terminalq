@@ -883,37 +883,41 @@ fn summarize_drift(rows: &[PortfolioDriftRow]) -> (i64, String) {
 // ============================================================================
 
 async fn ensure_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS owner_portfolio_state (
-            mode TEXT NOT NULL,
-            owner_principal_id TEXT NOT NULL,
-            revision INTEGER NOT NULL,
-            base_currency TEXT NOT NULL,
-            single_name_cap_tenths_pct INTEGER NOT NULL,
-            target_equity_tenths_pct INTEGER NOT NULL,
-            target_fixed_income_tenths_pct INTEGER NOT NULL,
-            target_cash_tenths_pct INTEGER NOT NULL,
-            positions_json TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (mode, owner_principal_id)
-        )",
-    )
-    .execute(pool)
-    .await?;
+    #[cfg(test)]
+    {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS owner_portfolio_state (
+                mode TEXT NOT NULL,
+                owner_principal_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                base_currency TEXT NOT NULL,
+                single_name_cap_tenths_pct INTEGER NOT NULL,
+                target_equity_tenths_pct INTEGER NOT NULL,
+                target_fixed_income_tenths_pct INTEGER NOT NULL,
+                target_cash_tenths_pct INTEGER NOT NULL,
+                positions_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (mode, owner_principal_id)
+            )",
+        )
+        .execute(pool)
+        .await?;
 
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS owner_portfolio_idempotency (
-            mode TEXT NOT NULL,
-            owner_principal_id TEXT NOT NULL,
-            idempotency_key TEXT NOT NULL,
-            request_sha256 TEXT NOT NULL,
-            response_json TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            PRIMARY KEY (mode, owner_principal_id, idempotency_key)
-        )",
-    )
-    .execute(pool)
-    .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS owner_portfolio_idempotency (
+                mode TEXT NOT NULL,
+                owner_principal_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                request_sha256 TEXT NOT NULL,
+                response_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (mode, owner_principal_id, idempotency_key)
+            )",
+        )
+        .execute(pool)
+        .await?;
+    }
+    let _ = pool;
     Ok(())
 }
 

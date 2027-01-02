@@ -1598,6 +1598,8 @@ pub async fn sync_sqlx_migration_ledger(pool: &SqlitePool) -> Result<(), Encrypt
     for migration in raw_migrator.iter() {
         let version = if migration.version == 40 {
             6_i64
+        } else if migration.version == 41 {
+            7_i64
         } else {
             migration.version
         };
