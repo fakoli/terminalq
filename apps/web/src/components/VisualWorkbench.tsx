@@ -5,6 +5,8 @@ import type {
   YieldCurveResponse,
   YieldCurveSnapshot,
 } from "../api/visualWorkbench";
+import type { ChartSnapshotRequest } from "../api/chartSnapshot";
+import { useChartSnapshot, type ChartSnapshotControls } from "../hooks/useChartSnapshot";
 import { useMarketCompare, type MarketCompareControls } from "../hooks/useMarketCompare";
 import { usePortfolioDesk, type PortfolioDeskState } from "../hooks/usePortfolioDesk";
 import { useYieldCurve, type YieldCurveControls } from "../hooks/useYieldCurve";
@@ -116,12 +118,79 @@ export function VisualWorkbenchTabs({
   );
 }
 
-export function CompareTabContainer({ initialSymbols }: { readonly initialSymbols: string }) {
-  const controls = useMarketCompare(initialSymbols);
-  return <CompareTabView controls={controls} />;
+export function PinSnapshotControl({
+  roomId,
+  request,
+  disabled = false,
+}: {
+  readonly roomId: string | null;
+  readonly request: Omit<ChartSnapshotRequest, "idempotency_key">;
+  readonly disabled?: boolean;
+}) {
+  const controls = useChartSnapshot(roomId);
+  return (
+    <PinSnapshotBar
+      roomId={roomId}
+      request={request}
+      disabled={disabled}
+      controls={controls}
+    />
+  );
 }
 
-function CompareTabView({ controls }: { controls: MarketCompareControls }) {
+function PinSnapshotBar({
+  roomId,
+  request,
+  disabled,
+  controls,
+}: {
+  readonly roomId: string | null;
+  readonly request: Omit<ChartSnapshotRequest, "idempotency_key">;
+  readonly disabled: boolean;
+  readonly controls: ChartSnapshotControls;
+}) {
+  return (
+    <div className="tq-wb-pin-bar">
+      <button
+        type="button"
+        className="tq-button"
+        disabled={!roomId || disabled || controls.pinBusy}
+        onClick={() => controls.pin(request)}
+      >
+        {controls.pinBusy ? "Pinning…" : "Pin to Room"}
+      </button>
+      {controls.pinCard && (
+        <span className="tq-wb-pin-ok" role="status">
+          Pinned snapshot {controls.pinCard.snapshot_id} to room.
+        </span>
+      )}
+      {controls.pinError && (
+        <span className="tq-market-error" role="alert">
+          {controls.pinError}
+        </span>
+      )}
+    </div>
+  );
+}
+
+export function CompareTabContainer({
+  initialSymbols,
+  roomId = null,
+}: {
+  readonly initialSymbols: string;
+  readonly roomId?: string | null;
+}) {
+  const controls = useMarketCompare(initialSymbols);
+  return <CompareTabView controls={controls} roomId={roomId} />;
+}
+
+function CompareTabView({
+  controls,
+  roomId,
+}: {
+  controls: MarketCompareControls;
+  roomId: string | null;
+}) {
   return (
     <div className="tq-wb-pane">
       <form
@@ -170,11 +239,21 @@ function CompareTabView({ controls }: { controls: MarketCompareControls }) {
         </p>
       )}
       {controls.data && (
-        <CompareChartView
-          data={controls.data}
-          sessionIndex={controls.sessionIndex}
-          setSessionIndex={controls.setSessionIndex}
-        />
+        <>
+          <PinSnapshotControl
+            roomId={roomId}
+            request={{
+              view: "compare",
+              symbols: controls.data.symbols,
+              range: controls.range,
+            }}
+          />
+          <CompareChartView
+            data={controls.data}
+            sessionIndex={controls.sessionIndex}
+            setSessionIndex={controls.setSessionIndex}
+          />
+        </>
       )}
     </div>
   );
@@ -396,12 +475,24 @@ function CompareChartView({
   );
 }
 
-export function YieldCurveTabContainer({ initialAsOf }: { readonly initialAsOf: string }) {
+export function YieldCurveTabContainer({
+  initialAsOf,
+  roomId = null,
+}: {
+  readonly initialAsOf: string;
+  readonly roomId?: string | null;
+}) {
   const controls = useYieldCurve(initialAsOf);
-  return <YieldCurveTabView controls={controls} />;
+  return <YieldCurveTabView controls={controls} roomId={roomId} />;
 }
 
-function YieldCurveTabView({ controls }: { controls: YieldCurveControls }) {
+function YieldCurveTabView({
+  controls,
+  roomId,
+}: {
+  controls: YieldCurveControls;
+  roomId: string | null;
+}) {
   return (
     <div className="tq-wb-pane">
       <form
@@ -431,11 +522,20 @@ function YieldCurveTabView({ controls }: { controls: YieldCurveControls }) {
         </p>
       )}
       {controls.data && (
-        <YieldCurvePlotView
-          data={controls.data}
-          tenorIndex={controls.tenorIndex}
-          setTenorIndex={controls.setTenorIndex}
-        />
+        <>
+          <PinSnapshotControl
+            roomId={roomId}
+            request={{
+              view: "yield_curve",
+              ...(controls.asOf.trim() ? { as_of: controls.asOf.trim() } : {}),
+            }}
+          />
+          <YieldCurvePlotView
+            data={controls.data}
+            tenorIndex={controls.tenorIndex}
+            setTenorIndex={controls.setTenorIndex}
+          />
+        </>
       )}
     </div>
   );
@@ -642,10 +742,16 @@ function YieldCurvePlotView({
 
 export function BookVsCapsTabContainer({ roomId }: { roomId: string | null }) {
   const desk = usePortfolioDesk(roomId);
-  return <BookVsCapsTabView desk={desk} />;
+  return <BookVsCapsTabView desk={desk} roomId={roomId} />;
 }
 
-function BookVsCapsTabView({ desk }: { desk: PortfolioDeskState }) {
+function BookVsCapsTabView({
+  desk,
+  roomId,
+}: {
+  desk: PortfolioDeskState;
+  roomId: string | null;
+}) {
   if (desk.loading && !desk.data) {
     return <p role="status">Loading portfolio…</p>;
   }
@@ -659,5 +765,10 @@ function BookVsCapsTabView({ desk }: { desk: PortfolioDeskState }) {
   if (!desk.data) {
     return <p className="tq-modal-note">No portfolio holdings loaded yet.</p>;
   }
-  return <PortfolioOverviewBars data={desk.data} />;
+  return (
+    <div className="tq-wb-pane">
+      <PinSnapshotControl roomId={roomId} request={{ view: "book_vs_caps" }} />
+      <PortfolioOverviewBars data={desk.data} />
+    </div>
+  );
 }

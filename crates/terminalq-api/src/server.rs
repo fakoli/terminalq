@@ -1474,6 +1474,13 @@ fn router_with_components(
             ),
         )
     });
+    let chart_snapshot_router = ticker_pool.clone().map(|pool| {
+        crate::chart_snapshot::router(crate::chart_snapshot::ChartSnapshotRoutesState::new(
+            ticker_auth.clone(),
+            config.mode,
+            pool,
+        ))
+    });
     let ticker_router =
         crate::market_ticker::router(crate::market_ticker::MarketTickerRoutesState {
             auth: ticker_auth,
@@ -1485,6 +1492,9 @@ fn router_with_components(
     app = app.merge(ticker_router).merge(compare_router);
     if let Some(positions_router) = portfolio_positions_router {
         app = app.merge(positions_router);
+    }
+    if let Some(snapshot_router) = chart_snapshot_router {
+        app = app.merge(snapshot_router);
     }
     if let Some(cancel_router) = run_cancel_fallback {
         app = app.fallback_service(cancel_router);

@@ -6,6 +6,7 @@ import { ModalFrame } from "./ModalFrame";
 import {
   BookVsCapsTabContainer,
   CompareTabContainer,
+  PinSnapshotControl,
   VisualWorkbenchTabs,
   YieldCurveTabContainer,
   type VisualWorkbenchTabId,
@@ -233,7 +234,19 @@ function MarketDialogView({
               </div>
               {busy && <p role="status">Loading daily prices…</p>}
               {error && <p className="tq-market-error" role="alert">{error}</p>}
-              {history && <DailyChart history={history} candles={candles} index={chart.index} setIndex={chart.setIndex} />}
+              {history && (
+                <>
+                  <PinSnapshotControl
+                    roomId={roomId}
+                    request={{
+                      view: "price_technicals",
+                      symbols: [history.symbol],
+                      range: chart.range,
+                    }}
+                  />
+                  <DailyChart history={history} candles={candles} index={chart.index} setIndex={chart.setIndex} />
+                </>
+              )}
             </div>
           )}
 
@@ -244,7 +257,7 @@ function MarketDialogView({
               aria-labelledby={`${panelPrefix}-tab-compare`}
               tabIndex={0}
             >
-              <CompareTabContainer initialSymbols="NVDA,AMD" />
+              <CompareTabContainer initialSymbols="NVDA,AMD" roomId={roomId} />
             </div>
           )}
 
@@ -255,7 +268,7 @@ function MarketDialogView({
               aria-labelledby={`${panelPrefix}-tab-yield_curve`}
               tabIndex={0}
             >
-              <YieldCurveTabContainer initialAsOf="" />
+              <YieldCurveTabContainer initialAsOf="" roomId={roomId} />
             </div>
           )}
 

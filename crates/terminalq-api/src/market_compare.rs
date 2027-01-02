@@ -279,7 +279,7 @@ fn is_valid_market_symbol(sym: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
 }
 
-fn parse_compare_symbols(raw: Option<&str>) -> Result<Vec<String>, Response> {
+pub(crate) fn parse_compare_symbols(raw: Option<&str>) -> Result<Vec<String>, Response> {
     let Some(raw) = raw else {
         return Err(validation(
             MARKET_COMPARE_PATH,
@@ -328,7 +328,7 @@ fn parse_compare_symbols(raw: Option<&str>) -> Result<Vec<String>, Response> {
     Ok(symbols)
 }
 
-fn parse_compare_range(raw: Option<&str>) -> Result<String, Response> {
+pub(crate) fn parse_compare_range(raw: Option<&str>) -> Result<String, Response> {
     let value = raw.unwrap_or(DEFAULT_COMPARE_RANGE);
     match value {
         "1mo" | "3mo" | "6mo" | "1y" => Ok(value.to_owned()),
@@ -341,7 +341,7 @@ fn parse_compare_range(raw: Option<&str>) -> Result<String, Response> {
     }
 }
 
-fn parse_strict_iso_date(raw: &str, instance: &str) -> Result<NaiveDate, Response> {
+pub(crate) fn parse_strict_iso_date(raw: &str, instance: &str) -> Result<NaiveDate, Response> {
     let bytes = raw.as_bytes();
     if bytes.len() != 10
         || !bytes[..4].iter().all(u8::is_ascii_digit)
@@ -1183,6 +1183,38 @@ async fn fetch_yield_curve_with_base(
 // HTTP Handlers
 // ============================================================================
 
+pub(crate) async fn compute_compare_payload(
+    state: &MarketCompareRoutesState,
+    symbols: &[String],
+    range: &str,
+) -> Result<MarketCompareResponse, Response> {
+    match state.mode {
+        Mode::Synthetic => build_synthetic_compare(symbols, range),
+        Mode::Live => {
+            let now: DateTime<Utc> = std::time::SystemTime::now().into();
+            fetch_compare_with_base(state.market_chart_base_url.as_deref(), symbols, range, now)
+                .await
+        }
+    }
+}
+
+pub(crate) async fn compute_yield_curve_payload(
+    state: &MarketCompareRoutesState,
+    as_of: Option<NaiveDate>,
+) -> Result<YieldCurveResponse, Response> {
+    match state.mode {
+        Mode::Synthetic => build_synthetic_yield_curve(as_of),
+        Mode::Live => {
+            let now: DateTime<Utc> = std::time::SystemTime::now().into();
+            let base = state
+                .treasury_xml_base_url
+                .as_deref()
+                .unwrap_or(TREASURY_XML_BASE_URL);
+            fetch_yield_curve_with_base(base, as_of, now).await
+        }
+    }
+}
+
 async fn get_market_compare(
     State(state): State<MarketCompareRoutesState>,
     Extension(caller): Extension<AuthenticatedCaller>,
@@ -1205,19 +1237,7 @@ async fn get_market_compare(
     let symbols = parse_compare_symbols(query.symbols.as_deref())?;
     let range = parse_compare_range(query.range.as_deref())?;
 
-    let payload = match state.mode {
-        Mode::Synthetic => build_synthetic_compare(&symbols, &range)?,
-        Mode::Live => {
-            let now: DateTime<Utc> = std::time::SystemTime::now().into();
-            fetch_compare_with_base(
-                state.market_chart_base_url.as_deref(),
-                &symbols,
-                &range,
-                now,
-            )
-            .await?
-        }
-    };
+    let payload = compute_compare_payload(&state, &symbols, &range).await?;
     Ok(json_response(StatusCode::OK, payload))
 }
 
@@ -1245,17 +1265,7 @@ async fn get_yield_curve(
         None => None,
     };
 
-    let payload = match state.mode {
-        Mode::Synthetic => build_synthetic_yield_curve(as_of)?,
-        Mode::Live => {
-            let now: DateTime<Utc> = std::time::SystemTime::now().into();
-            let base = state
-                .treasury_xml_base_url
-                .as_deref()
-                .unwrap_or(TREASURY_XML_BASE_URL);
-            fetch_yield_curve_with_base(base, as_of, now).await?
-        }
-    };
+    let payload = compute_yield_curve_payload(&state, as_of).await?;
     Ok(json_response(StatusCode::OK, payload))
 }
 

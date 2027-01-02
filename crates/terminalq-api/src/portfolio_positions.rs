@@ -1040,17 +1040,17 @@ fn ensure_owner(caller: &AuthenticatedCaller) -> Result<(), Response> {
     Ok(())
 }
 
-async fn get_positions(
-    State(state): State<PortfolioPositionsRoutesState>,
-    Extension(caller): Extension<AuthenticatedCaller>,
-) -> Result<Response, Response> {
-    ensure_owner(&caller)?;
-    ensure_schema(&state.pool)
+pub(crate) async fn load_portfolio_payload(
+    mode: Mode,
+    pool: &SqlitePool,
+    owner_id: &str,
+    instance: &str,
+) -> Result<PortfolioPositionsResponse, Response> {
+    ensure_schema(pool)
         .await
-        .map_err(|_| ProblemDetails::unavailable(PORTFOLIO_POSITIONS_PATH).into_response())?;
+        .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
-    let mode = mode_key(state.mode);
-    let owner_id = &caller.session.principal.principal_id;
+    let mode_str = mode_key(mode);
     let row = sqlx::query(
         "SELECT revision, base_currency, single_name_cap_tenths_pct,
                 target_equity_tenths_pct, target_fixed_income_tenths_pct,
@@ -1058,41 +1058,41 @@ async fn get_positions(
          FROM owner_portfolio_state
          WHERE mode = ?1 AND owner_principal_id = ?2",
     )
-    .bind(mode)
+    .bind(mode_str)
     .bind(owner_id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(pool)
     .await
-    .map_err(|_| ProblemDetails::unavailable(PORTFOLIO_POSITIONS_PATH).into_response())?;
+    .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
 
-    let grants = load_room_bot_read_grants(&state.pool).await;
+    let grants = load_room_bot_read_grants(pool).await;
 
-    let response = if let Some(row) = row {
+    if let Some(row) = row {
         let revision: i64 = row
             .try_get("revision")
-            .map_err(|_| internal_problem(PORTFOLIO_POSITIONS_PATH))?;
+            .map_err(|_| internal_problem(instance))?;
         let base_currency: String = row
             .try_get("base_currency")
-            .map_err(|_| internal_problem(PORTFOLIO_POSITIONS_PATH))?;
+            .map_err(|_| internal_problem(instance))?;
         let cap_tenths: i64 = row
             .try_get("single_name_cap_tenths_pct")
-            .map_err(|_| internal_problem(PORTFOLIO_POSITIONS_PATH))?;
+            .map_err(|_| internal_problem(instance))?;
         let eq_t: i64 = row
             .try_get("target_equity_tenths_pct")
-            .map_err(|_| internal_problem(PORTFOLIO_POSITIONS_PATH))?;
+            .map_err(|_| internal_problem(instance))?;
         let fi_t: i64 = row
             .try_get("target_fixed_income_tenths_pct")
-            .map_err(|_| internal_problem(PORTFOLIO_POSITIONS_PATH))?;
+            .map_err(|_| internal_problem(instance))?;
         let cash_t: i64 = row
             .try_get("target_cash_tenths_pct")
-            .map_err(|_| internal_problem(PORTFOLIO_POSITIONS_PATH))?;
+            .map_err(|_| internal_problem(instance))?;
         let positions_json: String = row
             .try_get("positions_json")
-            .map_err(|_| internal_problem(PORTFOLIO_POSITIONS_PATH))?;
+            .map_err(|_| internal_problem(instance))?;
         let updated_at: String = row
             .try_get("updated_at")
-            .map_err(|_| internal_problem(PORTFOLIO_POSITIONS_PATH))?;
-        let positions: Vec<PortfolioPositionInput> = serde_json::from_str(&positions_json)
-            .map_err(|_| internal_problem(PORTFOLIO_POSITIONS_PATH))?;
+            .map_err(|_| internal_problem(instance))?;
+        let positions: Vec<PortfolioPositionInput> =
+            serde_json::from_str(&positions_json).map_err(|_| internal_problem(instance))?;
         let target_mix = PortfolioPositionsTargetMix {
             equity_pct: eq_t as f64 / 10.0,
             fixed_income_pct: fi_t as f64 / 10.0,
@@ -1106,16 +1106,29 @@ async fn get_positions(
             cap_tenths,
             grants,
             &updated_at,
-        )?
+        )
     } else {
         // Strict mode isolation: Live mode NEVER falls back to synthetic demo holdings.
-        let (ccy, cap, mix, positions, updated_at) = match state.mode {
+        let (ccy, cap, mix, positions, updated_at) = match mode {
             Mode::Synthetic => synthetic_default_positions(),
             Mode::Live => live_empty_default(),
         };
-        build_portfolio_response(0, &ccy, &positions, &mix, cap, grants, &updated_at)?
-    };
+        build_portfolio_response(0, &ccy, &positions, &mix, cap, grants, &updated_at)
+    }
+}
 
+async fn get_positions(
+    State(state): State<PortfolioPositionsRoutesState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
+) -> Result<Response, Response> {
+    ensure_owner(&caller)?;
+    let response = load_portfolio_payload(
+        state.mode,
+        &state.pool,
+        &caller.session.principal.principal_id,
+        PORTFOLIO_POSITIONS_PATH,
+    )
+    .await?;
     Ok(json_response(StatusCode::OK, response))
 }
 
