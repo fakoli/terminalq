@@ -86,9 +86,8 @@ const PORTFOLIO_CONFLICT_CODES: ReadonlySet<string> = new Set([
 const PORTFOLIO_IMPORT_CONFLICT_CODES: ReadonlySet<string> = new Set([
   "stale_revision",
   "conflicting_idempotency_key",
-  "mode_mismatch",
+  "mode_conflict",
   "binding_revoked",
-  "policy_changed",
 ]);
 const ASSET_CLASSES: ReadonlySet<string> = new Set<PortfolioAssetClass>([
   "single_name_equity",
@@ -201,6 +200,10 @@ function isNullableFiniteNumberOrAbsent(value: unknown): boolean {
   return value === undefined || value === null || (typeof value === "number" && Number.isFinite(value));
 }
 
+function isNullableNonNegativeFiniteOrAbsent(value: unknown): boolean {
+  return value === undefined || value === null || isFiniteNonNegative(value);
+}
+
 function isNullableStringOrAbsent(value: unknown): boolean {
   return value === undefined || value === null || typeof value === "string";
 }
@@ -258,22 +261,22 @@ function isImportedHolding(value: unknown): boolean {
     ASSET_CLASSES.has(value.asset_class) &&
     typeof value.cap_eligible === "boolean" &&
     isFiniteNonNegative(value.quantity) &&
-    typeof value.market_value === "number" &&
-    Number.isFinite(value.market_value) &&
+    isFiniteNonNegative(value.market_value) &&
     typeof value.market_value_display === "string" &&
     isFiniteNonNegative(value.weight_pct) &&
+    value.weight_pct <= 100 &&
     typeof value.weight_display === "string" &&
     typeof value.currency === "string" &&
     CURRENCY_PATTERN.test(value.currency) &&
     Array.isArray(value.flags) &&
     value.flags.every((f) => typeof f === "string") &&
-    isNullableFiniteNumberOrAbsent(value.cost_basis) &&
+    isNullableNonNegativeFiniteOrAbsent(value.cost_basis) &&
     isNullableStringOrAbsent(value.sector) &&
     (value.source_currency === undefined ||
       value.source_currency === null ||
       (typeof value.source_currency === "string" && CURRENCY_PATTERN.test(value.source_currency))) &&
-    isNullableFiniteNumberOrAbsent(value.source_market_value) &&
-    isNullableFiniteNumberOrAbsent(value.fx_rate_applied) &&
+    isNullableNonNegativeFiniteOrAbsent(value.source_market_value) &&
+    isNullableNonNegativeFiniteOrAbsent(value.fx_rate_applied) &&
     (value.fx_as_of === undefined ||
       value.fx_as_of === null ||
       (typeof value.fx_as_of === "string" && DATE_PATTERN.test(value.fx_as_of)))

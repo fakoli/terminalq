@@ -276,7 +276,6 @@ function PortfolioCapsDialogView({
     csvCurrency,
     setCsvCurrency,
     csvText,
-    setCsvText,
     fileReadError,
     reportFileReadError,
     dragActive,
@@ -464,7 +463,7 @@ function PortfolioCapsDialogView({
                     placeholder="symbol,asset_class,quantity,market_value,currency"
                     value={csvText}
                     onChange={(event) => {
-                      setCsvText(event.target.value);
+                      applyCsvContent(event.target.value);
                     }}
                   />
                 </label>

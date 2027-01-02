@@ -87,8 +87,30 @@ export function usePortfolioDesk(roomId: string | null): PortfolioDeskState {
 
   const mountedRef = useRef(true);
   const loadAbortRef = useRef<AbortController | null>(null);
-  const mutationAbortRef = useRef<AbortController | null>(null);
+  const saveAbortRef = useRef<AbortController | null>(null);
+  const importAbortRef = useRef<AbortController | null>(null);
+  const roomGrantAbortRef = useRef<AbortController | null>(null);
+  const pendingSaveKeyRef = useRef<{ fingerprint: string; key: string } | null>(null);
   const pendingCsvKeyRef = useRef<{ fingerprint: string; key: string } | null>(null);
+  const pendingGrantKeyRef = useRef<{ fingerprint: string; key: string } | null>(null);
+
+  const handleAuthFailure = useCallback(() => {
+    setData(null);
+    setImportResult(null);
+    setPortfolioBinding(null);
+    setConflictMessage(null);
+    setStatusMessage(null);
+    setError("Owner access is required to view or manage portfolio holdings.");
+    setFieldErrors([]);
+  }, []);
+
+  const abortActiveLoad = useCallback(() => {
+    if (loadAbortRef.current) {
+      loadAbortRef.current.abort();
+      loadAbortRef.current = null;
+      if (mountedRef.current) setLoading(false);
+    }
+  }, []);
 
   const reportValidationError = useCallback(
     (message: string, errors: readonly ProblemFieldError[]) => {
@@ -122,10 +144,7 @@ export function usePortfolioDesk(roomId: string | null): PortfolioDeskState {
       }
       if (cause instanceof PortfolioDeskApiError) {
         if (cause.status === 401 || cause.status === 403) {
-          setData(null);
-          setImportResult(null);
-          setError("Owner access is required to view or manage portfolio holdings.");
-          setFieldErrors([]);
+          handleAuthFailure();
         } else {
           setError(cause.detail);
           setFieldErrors(cause.fieldErrors);
@@ -148,14 +167,18 @@ export function usePortfolioDesk(roomId: string | null): PortfolioDeskState {
         list.items.find((b: ServiceBinding) => b.provider === "portfolio" && b.status === "connected") ??
         null;
       setPortfolioBinding(connected);
-    } catch {
+    } catch (cause) {
       if (!mountedRef.current || controller.signal.aborted || loadAbortRef.current !== controller) {
         return;
       }
-      setPortfolioBinding(null);
-      setBindingLoadError(
-        "Could not read room service permissions. Bot read access stays off until permissions load.",
-      );
+      if (cause instanceof ApiResponseError && (cause.status === 401 || cause.status === 403)) {
+        handleAuthFailure();
+      } else {
+        setPortfolioBinding(null);
+        setBindingLoadError(
+          "Could not read room service permissions. Bot read access stays off until permissions load.",
+        );
+      }
     } finally {
       if (loadAbortRef.current === controller) {
         loadAbortRef.current = null;
@@ -164,7 +187,7 @@ export function usePortfolioDesk(roomId: string | null): PortfolioDeskState {
         }
       }
     }
-  }, [portfolioApi, servicesApi]);
+  }, [handleAuthFailure, portfolioApi, servicesApi]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -173,16 +196,37 @@ export function usePortfolioDesk(roomId: string | null): PortfolioDeskState {
       mountedRef.current = false;
       loadAbortRef.current?.abort();
       loadAbortRef.current = null;
-      mutationAbortRef.current?.abort();
-      mutationAbortRef.current = null;
+      saveAbortRef.current?.abort();
+      saveAbortRef.current = null;
+      importAbortRef.current?.abort();
+      importAbortRef.current = null;
+      roomGrantAbortRef.current?.abort();
+      roomGrantAbortRef.current = null;
     };
   }, [loadAll]);
 
   const savePositions = useCallback(
     async (request: PortfolioPositionsUpdateRequest): Promise<boolean> => {
-      mutationAbortRef.current?.abort();
+      abortActiveLoad();
+      saveAbortRef.current?.abort();
       const controller = new AbortController();
-      mutationAbortRef.current = controller;
+      saveAbortRef.current = controller;
+      const fingerprint = JSON.stringify({
+        expected_revision: request.expected_revision,
+        base_currency: request.base_currency,
+        single_name_cap_tenths_pct: request.single_name_cap_tenths_pct,
+        target_mix: request.target_mix,
+        positions: request.positions,
+      });
+      let idempotencyKey = request.idempotency_key;
+      if (!idempotencyKey) {
+        if (pendingSaveKeyRef.current?.fingerprint === fingerprint) {
+          idempotencyKey = pendingSaveKeyRef.current.key;
+        } else {
+          idempotencyKey = makeIdempotencyKey("port-put");
+          pendingSaveKeyRef.current = { fingerprint, key: idempotencyKey };
+        }
+      }
       setSaving(true);
       setError(null);
       setFieldErrors([]);
@@ -192,24 +236,36 @@ export function usePortfolioDesk(roomId: string | null): PortfolioDeskState {
         const updated = await portfolioApi.updatePositions(
           {
             ...request,
-            idempotency_key: request.idempotency_key ?? makeIdempotencyKey("port-put"),
+            idempotency_key: idempotencyKey,
           },
           controller.signal,
         );
-        if (!mountedRef.current || controller.signal.aborted) return false;
+        if (!mountedRef.current || controller.signal.aborted || saveAbortRef.current !== controller) {
+          return false;
+        }
+        pendingSaveKeyRef.current = null;
         setData(updated);
         setStatusMessage(`Saved portfolio revision ${updated.revision}.`);
         return true;
       } catch (cause) {
-        if (!mountedRef.current || controller.signal.aborted) return false;
+        if (!mountedRef.current || controller.signal.aborted || saveAbortRef.current !== controller) {
+          return false;
+        }
         if (cause instanceof PortfolioDeskApiError) {
-          if (cause.status === 409) {
+          if (cause.status === 401 || cause.status === 403) {
+            pendingSaveKeyRef.current = null;
+            handleAuthFailure();
+          } else if (cause.status === 409) {
+            pendingSaveKeyRef.current = null;
             setConflictMessage(
               cause.code === "stale_revision"
                 ? "Another update changed this portfolio. Refresh to load the latest revision before saving again."
                 : cause.detail,
             );
           } else {
+            if (cause.status >= 400 && cause.status < 500) {
+              pendingSaveKeyRef.current = null;
+            }
             setError(cause.detail);
             setFieldErrors(cause.fieldErrors);
           }
@@ -218,20 +274,21 @@ export function usePortfolioDesk(roomId: string | null): PortfolioDeskState {
         }
         return false;
       } finally {
-        if (mutationAbortRef.current === controller) {
-          mutationAbortRef.current = null;
+        if (saveAbortRef.current === controller) {
+          saveAbortRef.current = null;
+          if (mountedRef.current) setSaving(false);
         }
-        if (mountedRef.current) setSaving(false);
       }
     },
-    [portfolioApi],
+    [abortActiveLoad, handleAuthFailure, portfolioApi],
   );
 
   const importCsv = useCallback(
     async (input: PortfolioCsvImportInput): Promise<boolean> => {
-      mutationAbortRef.current?.abort();
+      abortActiveLoad();
+      importAbortRef.current?.abort();
       const controller = new AbortController();
-      mutationAbortRef.current = controller;
+      importAbortRef.current = controller;
       const fingerprint = `${input.account_label}\0${input.as_of}\0${input.currency}\0${input.holdings_csv}`;
       let idempotencyKey = input.idempotency_key;
       if (!idempotencyKey) {
@@ -257,20 +314,31 @@ export function usePortfolioDesk(roomId: string | null): PortfolioDeskState {
           },
           controller.signal,
         );
-        if (!mountedRef.current || controller.signal.aborted) return false;
+        if (!mountedRef.current || controller.signal.aborted || importAbortRef.current !== controller) {
+          return false;
+        }
         pendingCsvKeyRef.current = null;
         setImportResult(record);
         setStatusMessage(
           `Imported ${record.holding_count} holdings (${record.total_market_value_display}). Bot access remains off until you enable it for a room.`,
         );
         await loadAll();
-        return true;
+        return mountedRef.current && !controller.signal.aborted;
       } catch (cause) {
-        if (!mountedRef.current || controller.signal.aborted) return false;
+        if (!mountedRef.current || controller.signal.aborted || importAbortRef.current !== controller) {
+          return false;
+        }
         if (cause instanceof PortfolioDeskApiError) {
-          if (cause.status === 409) {
+          if (cause.status === 401 || cause.status === 403) {
+            pendingCsvKeyRef.current = null;
+            handleAuthFailure();
+          } else if (cause.status === 409) {
+            pendingCsvKeyRef.current = null;
             setConflictMessage(cause.detail);
           } else {
+            if (cause.status >= 400 && cause.status < 500) {
+              pendingCsvKeyRef.current = null;
+            }
             setError(cause.detail);
             setFieldErrors(cause.fieldErrors);
           }
@@ -279,21 +347,22 @@ export function usePortfolioDesk(roomId: string | null): PortfolioDeskState {
         }
         return false;
       } finally {
-        if (mutationAbortRef.current === controller) {
-          mutationAbortRef.current = null;
+        if (importAbortRef.current === controller) {
+          importAbortRef.current = null;
+          if (mountedRef.current) setImporting(false);
         }
-        if (mountedRef.current) setImporting(false);
       }
     },
-    [loadAll, portfolioApi],
+    [abortActiveLoad, handleAuthFailure, loadAll, portfolioApi],
   );
 
   const setRoomBotRead = useCallback(
     async (allowed: boolean): Promise<boolean> => {
       if (!roomId || !portfolioBinding) return false;
-      mutationAbortRef.current?.abort();
+      abortActiveLoad();
+      roomGrantAbortRef.current?.abort();
       const controller = new AbortController();
-      mutationAbortRef.current = controller;
+      roomGrantAbortRef.current = controller;
       setTogglingRoomGrant(true);
       setError(null);
       setFieldErrors([]);
@@ -305,17 +374,29 @@ export function usePortfolioDesk(roomId: string | null): PortfolioDeskState {
       } else {
         currentRooms.delete(roomId);
       }
+      const nextRooms = Array.from(currentRooms).sort();
+      const fingerprint = `${portfolioBinding.binding_id}\0${portfolioBinding.revision}\0${nextRooms.join(",")}`;
+      let idempotencyKey: string;
+      if (pendingGrantKeyRef.current?.fingerprint === fingerprint) {
+        idempotencyKey = pendingGrantKeyRef.current.key;
+      } else {
+        idempotencyKey = makeIdempotencyKey("port-grant");
+        pendingGrantKeyRef.current = { fingerprint, key: idempotencyKey };
+      }
       try {
         const updated = await servicesApi.updateService(
           portfolioBinding.binding_id,
           {
             expected_revision: portfolioBinding.revision,
-            permitted_room_ids: Array.from(currentRooms).sort(),
-            idempotency_key: makeIdempotencyKey("port-grant"),
+            permitted_room_ids: nextRooms,
+            idempotency_key: idempotencyKey,
           },
           controller.signal,
         );
-        if (!mountedRef.current || controller.signal.aborted) return false;
+        if (!mountedRef.current || controller.signal.aborted || roomGrantAbortRef.current !== controller) {
+          return false;
+        }
+        pendingGrantKeyRef.current = null;
         setPortfolioBinding(updated);
         setStatusMessage(
           allowed
@@ -324,24 +405,33 @@ export function usePortfolioDesk(roomId: string | null): PortfolioDeskState {
         );
         return true;
       } catch (cause) {
-        if (!mountedRef.current || controller.signal.aborted) return false;
-        if (cause instanceof ApiResponseError && cause.status === 409) {
+        if (!mountedRef.current || controller.signal.aborted || roomGrantAbortRef.current !== controller) {
+          return false;
+        }
+        if (cause instanceof ApiResponseError && (cause.status === 401 || cause.status === 403)) {
+          pendingGrantKeyRef.current = null;
+          handleAuthFailure();
+        } else if (cause instanceof ApiResponseError && cause.status === 409) {
+          pendingGrantKeyRef.current = null;
           setConflictMessage(
             "Room service permissions changed in another tab. Refresh before toggling again.",
           );
         } else {
+          if (cause instanceof ApiResponseError && cause.status >= 400 && cause.status < 500) {
+            pendingGrantKeyRef.current = null;
+          }
           setError("Could not update room portfolio access. Refresh and try again.");
           setFieldErrors([]);
         }
         return false;
       } finally {
-        if (mutationAbortRef.current === controller) {
-          mutationAbortRef.current = null;
+        if (roomGrantAbortRef.current === controller) {
+          roomGrantAbortRef.current = null;
+          if (mountedRef.current) setTogglingRoomGrant(false);
         }
-        if (mountedRef.current) setTogglingRoomGrant(false);
       }
     },
-    [portfolioBinding, roomId, servicesApi],
+    [abortActiveLoad, handleAuthFailure, portfolioBinding, roomId, servicesApi],
   );
 
   // Fail closed: default false unless a connected portfolio binding explicitly permits this room.
@@ -406,7 +496,6 @@ export interface PortfolioCapsDialogControls {
   readonly csvCurrency: string;
   readonly setCsvCurrency: (value: string) => void;
   readonly csvText: string;
-  readonly setCsvText: (value: string) => void;
   readonly fileReadError: string | null;
   readonly reportFileReadError: (message: string) => void;
   readonly dragActive: boolean;
@@ -650,7 +739,6 @@ export function usePortfolioCapsDialog(roomId: string | null): PortfolioCapsDial
     csvCurrency,
     setCsvCurrency,
     csvText,
-    setCsvText,
     fileReadError,
     reportFileReadError,
     dragActive,

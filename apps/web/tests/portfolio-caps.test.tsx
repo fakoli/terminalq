@@ -382,6 +382,71 @@ describe("Portfolio & Caps desk UI (T1306)", () => {
     );
   });
 
+  it("preserves HTTP 409 mode_conflict detail on CSV import and clears holdings on 403 save", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/v1/portfolio/positions") && (!init?.method || init.method === "GET")) {
+        return jsonResponse(SAMPLE_POSITIONS);
+      }
+      if (url.includes("/api/v1/portfolio/imports") && init?.method === "POST") {
+        return jsonResponse(
+          {
+            type: "https://terminalq.local/problems/portfolio-import-conflict",
+            title: "Conflict",
+            status: 409,
+            code: "mode_conflict",
+            detail: "The portfolio import could not be completed because of a conflict.",
+            instance: "/api/v1/portfolio/imports",
+          },
+          409,
+          "application/problem+json",
+        );
+      }
+      if (url.includes("/api/v1/portfolio/positions") && init?.method === "PUT") {
+        return jsonResponse(
+          {
+            type: "https://terminalq.local/problems/forbidden",
+            title: "Forbidden",
+            status: 403,
+            code: "forbidden",
+            detail: "Owner access is required.",
+            instance: "/api/v1/portfolio/positions",
+          },
+          403,
+          "application/problem+json",
+        );
+      }
+      if (url.includes("/api/v1/me/services")) {
+        return jsonResponse({ principal_id: "usr_owner_01", items: [], next_cursor: null, total: 0 });
+      }
+      return jsonResponse({});
+    });
+
+    render(
+      <PortfolioCapsDialog
+        roomId="room_night_wire"
+        roomTitle="Night Wire"
+        mode="live"
+        dismiss={vi.fn()}
+      />,
+    );
+
+    await screen.findByText("$100,000.00");
+    fireEvent.click(screen.getByRole("button", { name: "Import CSV" }));
+    const conflict = await screen.findByTestId("portfolio-conflict-banner");
+    expect(conflict.textContent).toContain(
+      "The portfolio import could not be completed because of a conflict.",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => {
+      expect(screen.queryByText("$100,000.00")).toBeNull();
+    });
+    expect(screen.getByTestId("portfolio-error-banner").textContent).toContain(
+      "Owner access is required",
+    );
+  });
+
   it("updates permitted_room_ids via the ServiceBinding API when toggling bot read access", async () => {
     let patchedBody: Record<string, unknown> | null = null;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
