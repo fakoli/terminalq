@@ -522,7 +522,8 @@ fn find_stream_keyword(bytes: &[u8], start: usize, end: usize) -> Option<usize> 
             continue;
         }
         if bytes[i..end].starts_with(b"stream") {
-            let before_ok = i == 0 || is_pdf_delim(bytes[i - 1]);
+            // A leading `/` makes `/stream` a PDF name token, not a stream keyword.
+            let before_ok = i == 0 || (is_pdf_delim(bytes[i - 1]) && bytes[i - 1] != b'/');
             if before_ok {
                 let mut after = i + b"stream".len();
                 while after < end && (bytes[after] == b' ' || bytes[after] == b'\t') {
@@ -1432,7 +1433,7 @@ mod tests {
 
         let mut pdf = Vec::from(
             b"%PDF-1.4\n\
-              1 0 obj\n<</Title (Upstream Q3 Earnings)>>\nendobj\n\
+              1 0 obj\n<</Title (Upstream Q3 Earnings)/Key /stream\n>>\nendobj\n\
               2 0 obj\n<</Type/Catalog/Pages 3 0 R>>\nendobj\n\
               3 0 obj\n<</Type/Pages/Kids[4 0 R]/Count 1>>\nendobj\n\
               4 0 obj\n<</Parent 3 0 R/Type/Page/Contents 5 0 R>>\nendobj\n\
