@@ -372,6 +372,18 @@ impl DocumentVault {
                 .await?;
             }
 
+            let has_gc_queue: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'document_blob_gc_queue'",
+            )
+            .fetch_one(&mut *conn)
+            .await?;
+            if has_gc_queue > 0 {
+                sqlx::query("DELETE FROM document_blob_gc_queue WHERE sha256 = ?1")
+                    .bind(&sha256)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+
             sqlx::query(
                 "INSERT INTO documents (
                      document_id, room_id, owner_principal_id, filename, mime_type, kind,

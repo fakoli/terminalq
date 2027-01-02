@@ -1943,6 +1943,11 @@ async fn scrub_one_temporary_room_tx(
     if schema_version >= 8 {
         let _ = crate::documents::purge_room_document_rows_tx(conn, room_id).await?;
     }
+    if schema_version >= 9 {
+        sqlx::query("DELETE FROM document_blob_gc_queue")
+            .execute(&mut *conn)
+            .await?;
+    }
 
     // 4. Retain only a minimal non-content tombstone for the excluded temp room.
     sqlx::query(

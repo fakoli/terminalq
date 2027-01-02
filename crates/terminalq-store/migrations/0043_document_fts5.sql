@@ -68,3 +68,15 @@ BEGIN
     INSERT INTO document_chunks_fts (rowid, text)
     VALUES (NEW.chunk_rowid, NEW.text);
 END;
+
+-- Durable post-commit garbage-collection queue for zero-refcount SHA-256 blobs.
+-- Ensures blob unlinks are crash-safe, retryable, and serialized against re-uploads.
+CREATE TABLE IF NOT EXISTS document_blob_gc_queue (
+    sha256 TEXT NOT NULL PRIMARY KEY
+        CHECK (
+            length(sha256) = 64
+            AND sha256 NOT GLOB '*[^0-9a-f]*'
+        ),
+    enqueued_at TEXT NOT NULL
+        CHECK (length(enqueued_at) >= 20)
+);

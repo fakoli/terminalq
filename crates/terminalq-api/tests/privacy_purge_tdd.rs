@@ -263,46 +263,57 @@ async fn privacy_purge_deletion_coordinator_tracks_document_surfaces_and_clears_
     .await
     .expect("mark temp");
 
-    let text = "grid cascade tungsten guidance";
-    let _ = vault
-        .store_document(StoreDocumentRequest {
-            document_id: "doc_grid_1".to_owned(),
-            room_id: "room_temp_grid".to_owned(),
-            owner_principal_id: "prn_owner".to_owned(),
-            filename: "grid.md".to_owned(),
-            mime_type: "text/markdown".to_owned(),
-            scope: DocumentScope::RoomShared,
-            bytes: text.as_bytes().to_vec(),
-            room_seq: 1,
-            created_at: "2026-01-10T09:05:00Z".to_owned(),
-            extraction_status: DocumentExtractionStatus::Extracted,
-            unit_count: 1,
-            chunk_count: 1,
-            warnings: Vec::new(),
-        })
+    let text_1 = "grid cascade tungsten guidance";
+    let text_2 = "grid cascade vanadium guidance";
+    for (doc_id, chunk_id, text) in [
+        ("doc_grid_1", "chk_grid_1", text_1),
+        ("doc_grid_2", "chk_grid_2", text_2),
+    ] {
+        let _ = vault
+            .store_document(StoreDocumentRequest {
+                document_id: doc_id.to_owned(),
+                room_id: "room_temp_grid".to_owned(),
+                owner_principal_id: "prn_owner".to_owned(),
+                filename: format!("{doc_id}.md"),
+                mime_type: "text/markdown".to_owned(),
+                scope: DocumentScope::RoomShared,
+                bytes: text.as_bytes().to_vec(),
+                room_seq: 1,
+                created_at: "2026-01-10T09:05:00Z".to_owned(),
+                extraction_status: DocumentExtractionStatus::Extracted,
+                unit_count: 1,
+                chunk_count: 1,
+                warnings: Vec::new(),
+            })
+            .await
+            .expect("store doc");
+        insert_document_chunks(
+            &pool,
+            doc_id,
+            "room_temp_grid",
+            DocumentScope::RoomShared,
+            "prn_owner",
+            &[DocumentChunkInput {
+                chunk_id: chunk_id.to_owned(),
+                chunk_seq: 0,
+                page_or_row: 1,
+                char_start: 0,
+                char_end: text.len() as u64,
+                text: text.to_owned(),
+            }],
+        )
         .await
-        .expect("store doc");
-    insert_document_chunks(
-        &pool,
-        "doc_grid_1",
-        "room_temp_grid",
-        DocumentScope::RoomShared,
-        "prn_owner",
-        &[DocumentChunkInput {
-            chunk_id: "chk_grid_1".to_owned(),
-            chunk_seq: 0,
-            page_or_row: 1,
-            char_start: 0,
-            char_end: text.len() as u64,
-            text: text.to_owned(),
-        }],
-    )
-    .await
-    .expect("index chunk");
+        .expect("index chunk");
+    }
 
-    let sha = sha256_hex(text.as_bytes());
-    let blob_path = vault_root.join(blob_relative_path(&sha).expect("rel"));
-    assert!(blob_path.exists());
+    let mut shas = [sha256_hex(text_1.as_bytes()), sha256_hex(text_2.as_bytes())];
+    shas.sort();
+    let first_sha = shas[0].clone();
+    let second_sha = shas[1].clone();
+    let first_blob = vault_root.join(blob_relative_path(&first_sha).expect("rel1"));
+    let second_blob = vault_root.join(blob_relative_path(&second_sha).expect("rel2"));
+    assert!(first_blob.exists());
+    assert!(second_blob.exists());
 
     let coordinator =
         DeletionCoordinator::new(pool.clone(), journal.clone(), PolicyMode::Synthetic);
@@ -312,50 +323,72 @@ async fn privacy_purge_deletion_coordinator_tracks_document_surfaces_and_clears_
         .await
         .expect("coordinator expire");
 
-    // Without document_vault_root configured, PurgeWorker fails closed without
-    // losing the SQLite row or marking the job purged while a blob exists.
+    // Without document_vault_root configured, SQLite rows are purged durably
+    // while both zero-refcount SHAs stay in document_blob_gc_queue and the
+    // job fails so nothing is falsely marked purged.
     let worker_no_root = PurgeWorker::new(pool.clone(), journal.clone(), PolicyMode::Synthetic);
-    let _ = worker_no_root
+    let no_root_report = worker_no_root
         .run_once("2026-01-10T11:00:02Z")
         .await
         .expect("run worker without root");
-    let docs_still_present: i64 =
+    assert!(no_root_report.failed_jobs >= 1);
+    let docs_after_commit: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM documents WHERE room_id = 'room_temp_grid'")
             .fetch_one(&pool)
             .await
-            .expect("docs still present");
-    assert_eq!(docs_still_present, 1);
-    assert!(blob_path.exists());
+            .expect("docs purged durably");
+    assert_eq!(docs_after_commit, 0);
+    let queued_initial: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM document_blob_gc_queue")
+        .fetch_one(&pool)
+        .await
+        .expect("count gc queue initial");
+    assert_eq!(queued_initial, 2);
+    assert!(first_blob.exists());
+    assert!(second_blob.exists());
 
-    // If unlinking fails (e.g. non-directory vault root), the transaction rolls
-    // back so the DB row and blob stay intact for retry instead of orphaning.
-    let bad_root = dir.join("not-a-directory");
-    std::fs::write(&bad_root, b"file").expect("create non-dir file");
-    let worker_bad_root = PurgeWorker::new(pool.clone(), journal.clone(), PolicyMode::Synthetic)
-        .with_document_vault_root(bad_root);
-    let _ = worker_bad_root
+    // Simulate partial multi-blob unlink failure: replace the second blob file
+    // with a directory so unlink_blob_nofollow succeeds on the first blob and
+    // fails with UnsafePath on the second.
+    std::fs::remove_file(&second_blob).expect("remove second file for fault injection");
+    std::fs::create_dir(&second_blob).expect("replace second blob with dir");
+
+    let worker_with_root = PurgeWorker::new(pool.clone(), journal.clone(), PolicyMode::Synthetic)
+        .with_document_vault_root(vault_root.clone());
+    let partial_report = worker_with_root
         .run_once("2026-01-10T11:00:03Z")
         .await
-        .expect("run worker with failing unlink");
-    let docs_after_fail: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM documents WHERE room_id = 'room_temp_grid'")
-            .fetch_one(&pool)
+        .expect("run worker with partial failure");
+    assert!(partial_report.failed_jobs >= 1);
+    assert!(!first_blob.exists(), "first blob should be unlinked");
+    let queued_partial: Vec<String> =
+        sqlx::query_scalar("SELECT sha256 FROM document_blob_gc_queue")
+            .fetch_all(&pool)
             .await
-            .expect("docs still present after unlink failure");
-    assert_eq!(docs_after_fail, 1);
-    assert!(blob_path.exists());
+            .expect("list gc queue after partial");
+    assert_eq!(queued_partial, vec![second_sha.clone()]);
 
-    // With document_vault_root configured, PurgeWorker removes DB rows, FTS5,
-    // and the unreferenced blob file on disk atomically.
-    let worker = PurgeWorker::new(pool.clone(), journal, PolicyMode::Synthetic)
-        .with_document_vault_root(vault_root.clone());
-    let _ = worker
+    // Resolve the injected fault and retry: the remaining queued SHA drains
+    // cleanly, the blob disappears, and the job reaches completed.
+    std::fs::remove_dir(&second_blob).expect("remove fault dir");
+    std::fs::write(&second_blob, b"pending-retry-blob").expect("restore file for unlink");
+
+    let retry_report = PurgeWorker::new(pool.clone(), journal, PolicyMode::Synthetic)
+        .with_document_vault_root(vault_root)
         .run_once("2026-01-10T11:00:05Z")
         .await
-        .expect("run purge worker");
+        .expect("run retry purge worker");
+    assert_eq!(retry_report.failed_jobs, 0);
+    assert_eq!(retry_report.completed_jobs, 1);
 
-    assert!(!blob_path.exists(), "unreferenced blob file leaked on disk");
-    assert_eq!(vault.blob_ref_count(&sha).await.expect("rc"), None);
+    assert!(!first_blob.exists(), "first blob leaked on disk");
+    assert!(!second_blob.exists(), "second blob leaked on disk");
+    let queued_final: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM document_blob_gc_queue")
+        .fetch_one(&pool)
+        .await
+        .expect("count gc queue final");
+    assert_eq!(queued_final, 0);
+    assert_eq!(vault.blob_ref_count(&first_sha).await.expect("rc1"), None);
+    assert_eq!(vault.blob_ref_count(&second_sha).await.expect("rc2"), None);
 
     let doc_dep: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM deletion_dependency_links

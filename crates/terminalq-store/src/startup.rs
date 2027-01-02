@@ -158,6 +158,7 @@ const V9_TABLES: &[&str] = &[
     "document_chunks_fts_data",
     "document_chunks_fts_docsize",
     "document_chunks_fts_idx",
+    "document_blob_gc_queue",
 ];
 const V9_INDEXES: &[(&str, &str)] = &[
     ("document_chunks_doc_seq_idx", "document_chunks"),
@@ -1550,6 +1551,9 @@ async fn validate_required_schema(
         .fetch_optional(pool)
         .await?;
         sqlx::query("SELECT text FROM document_chunks_fts LIMIT 0")
+            .fetch_optional(pool)
+            .await?;
+        sqlx::query("SELECT sha256, enqueued_at FROM document_blob_gc_queue LIMIT 0")
             .fetch_optional(pool)
             .await?;
     }
