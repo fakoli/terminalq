@@ -262,7 +262,12 @@ type ExpectedOperationIds =
   | "voiceStatusGet"
   | "voiceTranscribe"
   | "marketTickerGet"
-  | "liveProvidersStatusGet";
+  | "liveProvidersStatusGet"
+  | "marketCompare"
+  | "macroYieldCurve"
+  | "portfolioPositionsGet"
+  | "portfolioPositionsUpdate"
+  | "roomChartSnapshotCreate";
 
 type ExpectedApiPaths =
   | "/api/v1/health"
@@ -372,7 +377,11 @@ type ExpectedApiPaths =
   | "/api/v1/bots/{bot_id}/heartbeat/pulse"
   | "/api/v1/voice/status"
   | "/api/v1/voice/transcribe"
-  | "/api/v1/live/providers/status";
+  | "/api/v1/live/providers/status"
+  | "/api/v1/market/compare"
+  | "/api/v1/macro/yield-curve"
+  | "/api/v1/portfolio/positions"
+  | "/api/v1/rooms/{room_id}/chart-snapshots";
 
 type _ContractTypeAssertions = [
   AssertTrue<ExactType<keyof operations, ExpectedOperationIds>>,

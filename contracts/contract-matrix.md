@@ -203,10 +203,16 @@ Schema-only rows identify operations without a dedicated golden response.
 | OpenAPI operation | `voiceTranscribe` (`POST /api/v1/voice/transcribe`) | Schema-validated in `contracts/openapi.yaml` (`VoiceTranscribeResult`) · Authenticated live-mode STT preview and `llm.voice` tidy-up; fails closed `403` in synthetic mode. |
 | OpenAPI operation | `marketTickerGet` (`GET /api/v1/market/ticker`) | `contracts/examples/market-ticker.json` (`MarketTickerResponse`) · Authenticated human callers; synthetic deterministic tape or cached live hybrid quotes without exposing owner holdings to non-owners. |
 | OpenAPI operation | `liveProvidersStatusGet` (`GET /api/v1/live/providers/status`) | `contracts/examples/provider-status.json` (`LiveProvidersStatus`) |
+| OpenAPI operation | `marketCompare` (`GET /api/v1/market/compare`) | `contracts/examples/market-compare.json` (`MarketCompareResponse`) |
+| OpenAPI operation | `macroYieldCurve` (`GET /api/v1/macro/yield-curve`) | `contracts/examples/yield-curve.json` (`YieldCurveResponse`) |
+| OpenAPI operation | `portfolioPositionsGet` (`GET /api/v1/portfolio/positions`) | `contracts/examples/portfolio-positions.json` (`PortfolioPositionsResponse`) · Owner-only. |
+| OpenAPI operation | `portfolioPositionsUpdate` (`PUT /api/v1/portfolio/positions`) | `contracts/examples/portfolio-positions.json` (`PortfolioPositionsResponse`) · Owner-only with optimistic concurrency (`expected_revision`). |
+| OpenAPI operation | `roomChartSnapshotCreate` (`POST /api/v1/rooms/{room_id}/chart-snapshots`) | `contracts/examples/chart-snapshot.json` (`ChartSnapshotCard`) · Server-authored snapshot card. |
 | OpenAPI problem response | `ValidationProblem` (`400`, `application/problem+json`) | `contracts/examples/problem.json` |
 | OpenAPI problem response | `RuntimeConflictProblem` (`409`, `application/problem+json`) | Schema- and conflict-variant-validated in `contracts/openapi.yaml` & `contracts/validate.py` |
 | OpenAPI problem response | `PrivacyConflictProblem` (`409`, `application/problem+json`) | Schema- and conflict-variant-validated in `contracts/openapi.yaml` & `contracts/validate.py` |
 | OpenAPI problem response | `PortfolioImportConflictProblem` (`409`, `application/problem+json`) | Schema- and conflict-variant-validated in `contracts/openapi.yaml` & `contracts/validate.py` |
+| OpenAPI problem response | `PortfolioConflictProblem` (`409`, `application/problem+json`) | Schema- and conflict-variant-validated in `contracts/openapi.yaml` & `contracts/validate.py` |
 | SSE durable event | `submission.filing` | `contracts/examples/events.stream.txt` (frame `id: 39`) |
 | SSE durable event | `contribution.created` | `contracts/examples/events.stream.txt` (frames `id: 40`, `id: 41`) |
 | SSE durable event | `artifact.published` | `contracts/examples/events.stream.txt` (frame `id: 42`) |
