@@ -21,7 +21,8 @@ pub(crate) fn member_route_allowed(method: &str, path: &str) -> bool {
     match (method, segments.as_slice()) {
         ("GET", ["session" | "rooms" | "invitations"])
         | ("GET", ["session", "security"])
-        | ("GET", ["market", "ticker"])
+        | ("GET", ["market", "ticker" | "compare"])
+        | ("GET", ["macro", "yield-curve"])
         | ("POST", ["session", "passkeys", "register" | "confirm" | "remove"])
         | ("POST", ["session", "email", "start" | "confirm" | "remove"])
         | ("POST", ["session", "elevation", "start" | "confirm"])
@@ -54,6 +55,8 @@ mod tests {
             "/api/v1/session",
             "/api/v1/session/security",
             "/api/v1/market/ticker",
+            "/api/v1/market/compare",
+            "/api/v1/macro/yield-curve",
             "/api/v1/invitations",
             "/api/v1/invitations/inv_a1",
             "/api/v1/rooms",
@@ -184,9 +187,29 @@ mod tests {
             "/api/v1/tools",
             "/api/v1/finance",
             "/api/v1/billing",
+            "/api/v1/portfolio/positions",
         ] {
             assert!(!get(path), "GET {path}");
             assert!(!post(path), "POST {path}");
         }
+    }
+
+    #[test]
+    fn allows_compare_and_yield_curve_get_while_denying_portfolio_positions() {
+        assert!(get("/api/v1/market/compare"));
+        assert!(!post("/api/v1/market/compare"));
+        assert!(!member_route_allowed("PUT", "/api/v1/market/compare"));
+
+        assert!(get("/api/v1/macro/yield-curve"));
+        assert!(!post("/api/v1/macro/yield-curve"));
+        assert!(!member_route_allowed("PUT", "/api/v1/macro/yield-curve"));
+
+        assert!(!get("/api/v1/portfolio/positions"));
+        assert!(!member_route_allowed("PUT", "/api/v1/portfolio/positions"));
+        assert!(!post("/api/v1/portfolio/positions"));
+        assert!(!member_route_allowed(
+            "DELETE",
+            "/api/v1/portfolio/positions"
+        ));
     }
 }
