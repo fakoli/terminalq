@@ -21,6 +21,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -30,6 +31,7 @@ use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use thiserror::Error;
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::portfolio_ingest::hex_lower;
 
@@ -183,6 +185,9 @@ pub struct ArchivalCache {
     blobs_dir: PathBuf,
     pool: SqlitePool,
     max_bytes: u64,
+    /// Serializes local blob writes, evictions, reads, and orphan unlinks across
+    /// cloned handles so concurrent operations can never unlink a live blob.
+    io_lock: Arc<AsyncMutex<()>>,
 }
 
 impl ArchivalCache {
@@ -215,6 +220,7 @@ impl ArchivalCache {
             blobs_dir,
             pool,
             max_bytes,
+            io_lock: Arc::new(AsyncMutex::new(())),
         };
         cache.ensure_schema().await?;
         Ok(cache)
@@ -313,18 +319,51 @@ impl ArchivalCache {
         let content_type = sanitize_optional_header(options.content_type, 128);
         let stored_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
         let expires_at = match (tier, options.ttl) {
-            (CacheTier::Volatile, Some(ttl)) if !ttl.is_zero() => {
-                let dur =
-                    chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::days(365));
-                Some((now + dur).to_rfc3339_opts(SecondsFormat::Secs, true))
-            }
+            (CacheTier::Volatile, Some(ttl)) => compute_expires_at(now, ttl),
             _ => None,
         };
 
-        // Write blob to disk atomically first (only unlinked if transaction rolls back
-        // and no committed row references it).
+        let _io_guard = self.io_lock.lock().await;
+        // Write blob to disk atomically under `io_lock`; clean up on ANY error exit.
         let wrote_new_blob = self.write_blob_if_absent(&sha256, payload)?;
 
+        let result = self
+            .put_tx(
+                cache_key,
+                provider_id,
+                tier,
+                &sha256,
+                byte_len,
+                byte_len_i64,
+                etag,
+                last_modified,
+                content_type,
+                stored_at,
+                expires_at,
+            )
+            .await;
+
+        if result.is_err() && wrote_new_blob {
+            self.remove_blob_if_unreferenced(&sha256).await;
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn put_tx(
+        &self,
+        cache_key: &str,
+        provider_id: &str,
+        tier: CacheTier,
+        sha256: &str,
+        byte_len: u64,
+        byte_len_i64: i64,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        content_type: Option<String>,
+        stored_at: String,
+        expires_at: Option<String>,
+    ) -> Result<ArchivalEntryMeta, ArchivalCacheError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let existing =
@@ -346,9 +385,6 @@ impl ArchivalCache {
                     return Ok(meta);
                 }
                 tx.rollback().await?;
-                if wrote_new_blob {
-                    self.remove_blob_if_unreferenced(&sha256).await;
-                }
                 return Err(ArchivalCacheError::ImmutableConflict {
                     cache_key: cache_key.to_string(),
                 });
@@ -372,11 +408,11 @@ impl ArchivalCache {
         // Check whether this exact blob hash is already accounted for in archival_blobs.
         let blob_row =
             sqlx::query("SELECT ref_count FROM archival_blobs WHERE content_sha256 = ?1")
-                .bind(&sha256)
+                .bind(sha256)
                 .fetch_optional(&mut *tx)
                 .await?;
-        let blob_already_indexed = blob_row.is_some();
-        let added_bytes = if replacing_same_sha || blob_already_indexed {
+        let mut blob_already_indexed = blob_row.is_some();
+        let mut added_bytes = if replacing_same_sha || blob_already_indexed {
             0u64
         } else {
             byte_len
@@ -384,16 +420,19 @@ impl ArchivalCache {
 
         let mut used_bytes = sum_blob_bytes(&mut tx).await?;
         if used_bytes.saturating_add(added_bytes) > self.max_bytes {
-            // Evict oldest volatile entries (excluding the cache_key currently being replaced).
+            // Evict oldest volatile entries (excluding the cache_key being replaced AND
+            // any entry sharing the incoming `sha256` when already indexed so we never
+            // delete and drop accounting for the exact blob we are about to reference).
             let victims = sqlx::query(
                 r#"
                 SELECT cache_key, content_sha256
                 FROM archival_entries
-                WHERE tier = 'volatile' AND cache_key != ?1
+                WHERE tier = 'volatile' AND cache_key != ?1 AND content_sha256 != ?2
                 ORDER BY last_accessed_at ASC, cache_key ASC
                 "#,
             )
             .bind(cache_key)
+            .bind(sha256)
             .fetch_all(&mut *tx)
             .await?;
 
@@ -412,13 +451,23 @@ impl ArchivalCache {
                     used_bytes = sum_blob_bytes(&mut tx).await?;
                 }
             }
+
+            // Re-verify `blob_already_indexed` in case of any external state change.
+            let blob_after =
+                sqlx::query("SELECT ref_count FROM archival_blobs WHERE content_sha256 = ?1")
+                    .bind(sha256)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            blob_already_indexed = blob_after.is_some();
+            added_bytes = if replacing_same_sha || blob_already_indexed {
+                0u64
+            } else {
+                byte_len
+            };
         }
 
         if used_bytes.saturating_add(added_bytes) > self.max_bytes {
             tx.rollback().await?;
-            if wrote_new_blob {
-                self.remove_blob_if_unreferenced(&sha256).await;
-            }
             return Err(ArchivalCacheError::CacheCapExceeded {
                 used_bytes,
                 requested_bytes: added_bytes,
@@ -431,14 +480,14 @@ impl ArchivalCache {
                 sqlx::query(
                     "UPDATE archival_blobs SET ref_count = ref_count + 1 WHERE content_sha256 = ?1",
                 )
-                .bind(&sha256)
+                .bind(sha256)
                 .execute(&mut *tx)
                 .await?;
             } else {
                 sqlx::query(
                     "INSERT INTO archival_blobs (content_sha256, byte_len, ref_count, created_at) VALUES (?1, ?2, 1, ?3)",
                 )
-                .bind(&sha256)
+                .bind(sha256)
                 .bind(byte_len_i64)
                 .bind(&stored_at)
                 .execute(&mut *tx)
@@ -469,7 +518,7 @@ impl ArchivalCache {
         .bind(cache_key)
         .bind(provider_id)
         .bind(tier.as_str())
-        .bind(&sha256)
+        .bind(sha256)
         .bind(byte_len_i64)
         .bind(&etag)
         .bind(&last_modified)
@@ -482,7 +531,7 @@ impl ArchivalCache {
 
         tx.commit().await?;
 
-        // Clean up evicted zero-reference blob files race-safely after SQLite commit.
+        // Clean up evicted zero-reference blob files under `io_lock` after SQLite commit.
         for orphan_sha in blobs_to_unlink {
             if orphan_sha != sha256 {
                 self.remove_blob_if_unreferenced(&orphan_sha).await;
@@ -493,7 +542,7 @@ impl ArchivalCache {
             cache_key: cache_key.to_string(),
             provider_id: provider_id.to_string(),
             tier,
-            content_sha256: sha256,
+            content_sha256: sha256.to_string(),
             byte_len,
             etag,
             last_modified,
@@ -511,6 +560,7 @@ impl ArchivalCache {
         now: DateTime<Utc>,
     ) -> Result<ArchivalLookup, ArchivalCacheError> {
         validate_cache_key(cache_key)?;
+        let _io_guard = self.io_lock.lock().await;
         let row = sqlx::query(
             r#"
             SELECT cache_key, provider_id, tier, content_sha256, byte_len,
@@ -527,7 +577,30 @@ impl ArchivalCache {
             return Ok(ArchivalLookup::Miss);
         };
         let meta = row_to_meta(&row)?;
-        let payload = self.read_verified_blob(&meta.content_sha256)?;
+        let payload = match self.read_verified_blob(&meta.content_sha256) {
+            Ok(bytes) => bytes,
+            Err(ArchivalCacheError::NotFound { .. }) => {
+                // Handle cross-process eviction between row fetch and blob read.
+                let still_there =
+                    sqlx::query("SELECT content_sha256 FROM archival_entries WHERE cache_key = ?1")
+                        .bind(cache_key)
+                        .fetch_optional(&self.pool)
+                        .await?;
+                match still_there {
+                    None => return Ok(ArchivalLookup::Miss),
+                    Some(r) if r.try_get::<String, _>("content_sha256")? != meta.content_sha256 => {
+                        return Ok(ArchivalLookup::Miss);
+                    }
+                    Some(_) => {
+                        return Err(ArchivalCacheError::CorruptBlob {
+                            sha256: meta.content_sha256,
+                            reason: "blob file missing for committed entry".to_string(),
+                        });
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        };
 
         let accessed_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
         sqlx::query("UPDATE archival_entries SET last_accessed_at = ?1 WHERE cache_key = ?2")
@@ -591,6 +664,7 @@ impl ArchivalCache {
         ttl: Duration,
     ) -> Result<ArchivalEntryMeta, ArchivalCacheError> {
         validate_cache_key(cache_key)?;
+        let _io_guard = self.io_lock.lock().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query(
             r#"
@@ -633,8 +707,7 @@ impl ArchivalCache {
             meta.last_modified = Some(lm);
         }
         let accessed_at = now.to_rfc3339_opts(SecondsFormat::Secs, true);
-        let dur = chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::days(365));
-        meta.expires_at = Some((now + dur).to_rfc3339_opts(SecondsFormat::Secs, true));
+        meta.expires_at = compute_expires_at(now, ttl);
         meta.last_accessed_at = accessed_at.clone();
 
         sqlx::query(
@@ -748,6 +821,12 @@ impl ArchivalCache {
             std::process::id(),
             &sha256[..12]
         ));
+        struct TempFileGuard(PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -757,13 +836,11 @@ impl ArchivalCache {
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
         let mut file = opts.open(&temp_path)?;
-        if let Err(err) = file.write_all(payload).and_then(|()| file.sync_all()) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(ArchivalCacheError::Io(err));
-        }
+        let _temp_guard = TempFileGuard(temp_path);
+        file.write_all(payload).and_then(|()| file.sync_all())?;
         drop(file);
 
-        let result = match fs::hard_link(&temp_path, &final_path) {
+        match fs::hard_link(&_temp_guard.0, &final_path) {
             Ok(()) => Ok(true),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 // Concurrent writer won the race; verify hash matches.
@@ -778,17 +855,23 @@ impl ArchivalCache {
                 }
             }
             Err(err) => Err(ArchivalCacheError::Io(err)),
-        };
-        let _ = fs::remove_file(&temp_path);
-        result
+        }
     }
 
     fn read_verified_blob(&self, sha256: &str) -> Result<Vec<u8>, ArchivalCacheError> {
         let path = self.blob_path(sha256)?;
         reject_if_symlink(&path)?;
-        let bytes = read_file_nofollow(&path).map_err(|e| ArchivalCacheError::CorruptBlob {
-            sha256: sha256.to_string(),
-            reason: format!("failed to read blob file: {e}"),
+        let bytes = read_file_nofollow(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                ArchivalCacheError::NotFound {
+                    cache_key: sha256.to_string(),
+                }
+            } else {
+                ArchivalCacheError::CorruptBlob {
+                    sha256: sha256.to_string(),
+                    reason: format!("failed to read blob file: {e}"),
+                }
+            }
         })?;
         if sha256_hex(&bytes) != sha256 {
             return Err(ArchivalCacheError::CorruptBlob {
@@ -873,6 +956,19 @@ fn row_to_meta(row: &sqlx::sqlite::SqliteRow) -> Result<ArchivalEntryMeta, Archi
         expires_at: row.try_get("expires_at")?,
         last_accessed_at: row.try_get("last_accessed_at")?,
     })
+}
+
+fn compute_expires_at(now: DateTime<Utc>, ttl: Duration) -> Option<String> {
+    if ttl.is_zero() {
+        return None;
+    }
+    let max_ttl = chrono::Duration::days(365 * 10);
+    let dur = chrono::Duration::from_std(ttl)
+        .ok()
+        .map(|d| d.min(max_ttl))
+        .unwrap_or(max_ttl);
+    now.checked_add_signed(dur)
+        .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1252,6 +1348,45 @@ mod tests {
             .await
             .expect_err("tampered blob must fail closed");
         assert!(matches!(err_get, ArchivalCacheError::CorruptBlob { .. }));
+
+        // (d) Oversized TTL never panics (F4), and zero TTL produces None consistently (F6).
+        let huge = cache
+            .put(
+                "vol:huge-ttl",
+                "sec_edgar",
+                CacheTier::Volatile,
+                b"ttl-safe",
+                PutOptions {
+                    ttl: Some(Duration::from_secs(u64::MAX / 2)),
+                    ..PutOptions::default()
+                },
+                now,
+            )
+            .await
+            .expect("huge TTL must clamp without panicking");
+        assert!(huge.expires_at.is_some());
+        let zero = cache
+            .refresh_not_modified("vol:huge-ttl", None, None, now, Duration::ZERO)
+            .await
+            .expect("zero TTL refresh");
+        assert!(zero.expires_at.is_none());
+
+        // (e) Reopening with a smaller cap and inserting a matching SHA preserves blob accounting (F2).
+        drop(cache);
+        let smaller = ArchivalCache::open(&dir, 40).await.expect("reopen smaller");
+        smaller
+            .put(
+                "vol:reopen-same",
+                "sec_edgar",
+                CacheTier::Volatile,
+                b"identical-payload",
+                PutOptions::default(),
+                now,
+            )
+            .await
+            .expect("re-insert existing sha under smaller cap");
+        let stats2 = smaller.stats().await.expect("stats2");
+        assert!(stats2.blob_count >= 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
