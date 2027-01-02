@@ -24,7 +24,14 @@
       "staleness_seconds": 300,
       "conflict_count": 0,
       "diagnostic_code": null,
-      "diagnostic_summary": null
+      "diagnostic_summary": null,
+      "license_class": "user_supplied",
+      "redistribution_allowed": false,
+      "attribution_text": "Operator-supplied local portfolio holdings (private workspace).",
+      "circuit_breaker_state": "closed",
+      "rate_limit_rpm": null,
+      "daily_quota_used": null,
+      "daily_quota_limit": null
     },
     {
       "provider_id": "market_quotes",
@@ -44,7 +51,14 @@
       "staleness_seconds": 60,
       "conflict_count": 0,
       "diagnostic_code": null,
-      "diagnostic_summary": null
+      "diagnostic_summary": null,
+      "license_class": "personal_free_tier",
+      "redistribution_allowed": false,
+      "attribution_text": "Personal non-commercial market quote feed; redistribution prohibited.",
+      "circuit_breaker_state": "closed",
+      "rate_limit_rpm": 60,
+      "daily_quota_used": 18,
+      "daily_quota_limit": 2000
     },
     {
       "provider_id": "fred_macro",
@@ -64,7 +78,14 @@
       "staleness_seconds": 3900,
       "conflict_count": 0,
       "diagnostic_code": null,
-      "diagnostic_summary": null
+      "diagnostic_summary": null,
+      "license_class": "open_government",
+      "redistribution_allowed": true,
+      "attribution_text": "Federal Reserve Bank of St. Louis FRED — check series-level notices.",
+      "circuit_breaker_state": "closed",
+      "rate_limit_rpm": 120,
+      "daily_quota_used": 4,
+      "daily_quota_limit": 500
     },
     {
       "provider_id": "sec_edgar",
@@ -84,7 +105,14 @@
       "staleness_seconds": 3477900,
       "conflict_count": 1,
       "diagnostic_code": "consensus_stale",
-      "diagnostic_summary": "Consensus estimate exceeds the 30-day freshness window and conflicts with a secondary source."
+      "diagnostic_summary": "Consensus estimate exceeds the 30-day freshness window and conflicts with a secondary source.",
+      "license_class": "open_government",
+      "redistribution_allowed": true,
+      "attribution_text": "U.S. Securities and Exchange Commission EDGAR (public domain).",
+      "circuit_breaker_state": "closed",
+      "rate_limit_rpm": 240,
+      "daily_quota_used": 12,
+      "daily_quota_limit": 5000
     },
     {
       "provider_id": "local_anvil",
@@ -104,11 +132,35 @@
       "staleness_seconds": 0,
       "conflict_count": 0,
       "diagnostic_code": null,
-      "diagnostic_summary": null
+      "diagnostic_summary": null,
+      "license_class": "user_supplied",
+      "redistribution_allowed": false,
+      "attribution_text": "Operator-hosted local inference endpoint (127.0.0.1).",
+      "circuit_breaker_state": "closed",
+      "rate_limit_rpm": null,
+      "daily_quota_used": null,
+      "daily_quota_limit": null
     }
   ],
   "remediation": [
     "Refresh stale SEC EDGAR consensus estimates before treating flagged rows as corroborated."
   ],
-  "generated_at": "2026-12-20T22:05:00Z"
+  "generated_at": "2026-12-20T22:05:00Z",
+  "archival_cache": {
+    "used_bytes": 134217728,
+    "cap_bytes": 10737418240,
+    "immutable_entry_count": 42,
+    "volatile_entry_count": 19
+  },
+  "host_telemetry": [
+    {
+      "host": "data.sec.gov",
+      "domain_family": "*.sec.gov",
+      "effective_rps": 4,
+      "circuit_state": "closed",
+      "delayed_requests": 2,
+      "throttled_429_count": 0,
+      "server_error_count": 0
+    }
+  ]
 }
