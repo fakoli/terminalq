@@ -503,6 +503,17 @@ impl DocumentVault {
             let Some(sha256) = sha256 else {
                 return Ok::<Option<String>, DocumentVaultError>(None);
             };
+            // Explicitly delete chunks before documents so `document_chunks_fts_delete`
+            // fires regardless of `PRAGMA recursive_triggers`.
+            let has_chunks_table: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'document_chunks'",
+            )
+            .fetch_one(&mut *conn)
+            .await?;
+            if has_chunks_table > 0 {
+                crate::document_search::delete_document_chunks_tx(&mut conn, room_id, document_id)
+                    .await?;
+            }
             sqlx::query("DELETE FROM documents WHERE room_id = ?1 AND document_id = ?2")
                 .bind(room_id)
                 .bind(document_id)
@@ -559,6 +570,14 @@ pub(crate) async fn purge_room_document_rows_tx(
     conn: &mut SqliteConnection,
     room_id: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
+    let has_chunks_table: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'document_chunks'",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if has_chunks_table > 0 {
+        crate::document_search::delete_room_document_chunks_tx(conn, room_id).await?;
+    }
     let shas: Vec<String> = sqlx::query_scalar("SELECT sha256 FROM documents WHERE room_id = ?1")
         .bind(room_id)
         .fetch_all(&mut *conn)

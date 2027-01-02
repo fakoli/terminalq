@@ -1602,6 +1602,8 @@ pub async fn sync_sqlx_migration_ledger(pool: &SqlitePool) -> Result<(), Encrypt
             7_i64
         } else if migration.version == 42 {
             8_i64
+        } else if migration.version == 43 {
+            9_i64
         } else {
             migration.version
         };
@@ -2081,6 +2083,20 @@ async fn assert_no_temporary_room_content(
         if temp_docs_vault > 0 {
             return Err(EncryptedBackupError::TemporaryRoomLeakDetected(format!(
                 "backup snapshot contains {temp_docs_vault} temporary-room vault document(s)"
+            )));
+        }
+    }
+    if schema_version >= 9 {
+        let temp_doc_chunks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM document_chunks c
+             JOIN room_settings rs ON rs.room_id = c.room_id
+             WHERE rs.room_kind = 'temporary'",
+        )
+        .fetch_one(pool)
+        .await?;
+        if temp_doc_chunks > 0 {
+            return Err(EncryptedBackupError::TemporaryRoomLeakDetected(format!(
+                "backup snapshot contains {temp_doc_chunks} temporary-room document chunk(s)"
             )));
         }
     }

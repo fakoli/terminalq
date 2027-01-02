@@ -2094,7 +2094,9 @@ impl DeletionCoordinator {
 
             for (surface, derivative_ref) in [
                 (DeletionSurfaceKind::PrimaryStore, "room_messages"),
+                (DeletionSurfaceKind::PrimaryStore, "documents"),
                 (DeletionSurfaceKind::Fts5Index, "room_search_fts"),
+                (DeletionSurfaceKind::Fts5Index, "document_chunks_fts"),
                 (DeletionSurfaceKind::Summaries, "room_mandate_versions"),
                 (DeletionSurfaceKind::Caches, "room_runtime_caches"),
                 (DeletionSurfaceKind::DerivedArtifacts, "room_snapshots"),
@@ -4347,6 +4349,15 @@ async fn purge_temporary_room_primary_tx(
         .execute(&mut *conn)
         .await?;
 
+    let has_documents_table: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'documents'",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if has_documents_table > 0 {
+        let _ = crate::documents::purge_room_document_rows_tx(conn, room_id).await?;
+    }
+
     // Scrub any room-scoped memories attached to the expired temporary room.
     let room_mems = sqlx::query(
         "SELECT memory_id, owner_principal_id, revision, policy_version
@@ -4404,6 +4415,14 @@ async fn purge_temporary_room_fts5_surface(
             .bind(&room_id)
             .execute(&mut *tx)
             .await?;
+        let has_chunks_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'document_chunks'",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if has_chunks_table > 0 {
+            crate::document_search::delete_room_document_chunks_tx(&mut tx, &room_id).await?;
+        }
     }
     tx.commit().await?;
     Ok(())

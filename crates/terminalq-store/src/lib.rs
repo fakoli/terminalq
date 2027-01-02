@@ -11,6 +11,7 @@ pub mod bot_runs;
 pub mod deletion_journal;
 pub mod disclosures;
 pub mod dispatch;
+pub mod document_search;
 pub mod documents;
 pub mod encrypted_backup;
 pub mod events;
@@ -40,7 +41,7 @@ use std::time::Duration;
 pub const CRATE_NAME: &str = "terminalq-store";
 
 /// Store schema revision expected by this build.
-pub const STORE_SCHEMA_VERSION: u32 = 8;
+pub const STORE_SCHEMA_VERSION: u32 = 9;
 
 /// Shared SQLite busy-wait timeout applied to all store pools so concurrent
 /// writers wait cleanly for the write lock instead of failing immediately with
@@ -79,7 +80,7 @@ mod tests {
     #[test]
     fn startup_reports_store_readiness() {
         assert_eq!(CRATE_NAME, "terminalq-store");
-        assert_eq!(STORE_SCHEMA_VERSION, 8);
+        assert_eq!(STORE_SCHEMA_VERSION, 9);
         assert!(startup_ready());
     }
 
