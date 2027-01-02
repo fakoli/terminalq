@@ -1438,6 +1438,198 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/rooms/{room_id}/workflows/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Execute a server-planned slash research workflow inside a room.
+         * @description Validates and executes a structured slash workflow (`/brief`,
+         *     `/compare`, `/earnings`, `/macro`) through the Desk Chief and specialist
+         *     swarm (`Mara`, `Quill`, `Ledger`, `Vigil` -> `Atlas` synthesis). Runs
+         *     against deterministic offline fixtures in synthetic mode with zero
+         *     outbound network calls, and against authorized PRD 12–14 read-only tools
+         *     in live mode. Invalid ticker arguments or unsupported commands fail
+         *     closed with HTTP `400 ValidationProblem` without spawning partial turns.
+         */
+        post: operations["roomWorkflowRun"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/briefs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List compiled investment briefs stored for an authorized room.
+         * @description Returns immutable versioned `CompiledBrief` artifacts visible to the
+         *     calling principal in newest-first version order without exposing
+         *     unapproved owner-private holdings or `owner_private` document excerpts.
+         */
+        get: operations["roomBriefsList"];
+        put?: never;
+        /**
+         * Compile an immutable versioned Investment Brief from room-visible evidence.
+         * @description Compiles a structured `CompiledBrief` (`Verdict`, `Bull Case`,
+         *     `Dissent / Bear Case`, `Key Numbers Table`, `Cited Sources`,
+         *     `Open Risks`, `License & Disclaimers`) strictly from room-visible
+         *     evidence. On shared rooms, unapproved owner-private portfolio positions
+         *     and `owner_private` document excerpts are automatically excluded without
+         *     leaking identifiers or counts.
+         */
+        post: operations["roomBriefCompile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/briefs/{brief_id}/markdown": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download an offline, redaction-safe Markdown export of a CompiledBrief.
+         * @description Serves deterministic UTF-8 Markdown for a stored `CompiledBrief`
+         *     artifact with `Cache-Control: no-store`. Shared-room exports never
+         *     include unapproved owner-private holdings or `owner_private` document
+         *     excerpts.
+         */
+        get: operations["roomBriefMarkdownGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/theses": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Thesis & Decision Journal entries scoped to an authorized room.
+         * @description Returns dated thesis entries with server-computed review status and
+         *     due-for-review counts. Supports optional filtering by ticker, stance,
+         *     or due-for-review status.
+         */
+        get: operations["roomThesesList"];
+        put?: never;
+        /**
+         * Record a dated Thesis & Decision Journal entry in an authorized room.
+         * @description Creates a thesis entry with normalized RFC3339 UTC timestamps, validated
+         *     room/brief artifact references, and server-verified reference price
+         *     snapshot. Read-only `viewer` principals are denied with HTTP `403`.
+         */
+        post: operations["roomThesisCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/theses/{thesis_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete a Thesis & Decision Journal entry from an authorized room.
+         * @description Removes a thesis journal entry atomically. Read-only `viewer` principals
+         *     are denied with HTTP `403`.
+         */
+        delete: operations["roomThesisDelete"];
+        options?: never;
+        head?: never;
+        /**
+         * Update a Thesis & Decision Journal entry with optimistic concurrency.
+         * @description Updates stance, invalidation trigger, review date, review outcome, or
+         *     validated artifact links for a room thesis entry. Requires a matching
+         *     `expected_revision` and denies read-only `viewer` principals with HTTP `403`.
+         */
+        patch: operations["roomThesisUpdate"];
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/catalysts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read upcoming local catalysts for an authorized room.
+         * @description Aggregates official Federal Reserve FOMC and BLS release schedules,
+         *     estimated next-filing windows derived from historical SEC EDGAR
+         *     10-Q/10-K/8-K filing cadences (explicitly carrying
+         *     `confidence: "estimated_from_filing_history"`), and optional opt-in BYO
+         *     calendar dates in RFC3339 UTC. Portfolio-held tickers are included only
+         *     when the room's portfolio bot-read `ServiceBinding` grant is enabled.
+         */
+        get: operations["roomCatalystsList"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/catalyst-heartbeat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read room Catalyst Heartbeat schedule, quiet hours, and IANA timezone config.
+         * @description Returns the room's Catalyst Heartbeat configuration, including whether
+         *     it is enabled (auto-enabled on newly created owner-private rooms and
+         *     opt-in on shared or migrated rooms), `22:00–07:00` quiet hours,
+         *     persisted IANA timezone (defaulting to `UTC`), watched tickers,
+         *     portfolio grant status, daily budget guard state, and last run status.
+         */
+        get: operations["roomCatalystHeartbeatGet"];
+        /**
+         * Update room Catalyst Heartbeat settings, quiet hours, and IANA timezone.
+         * @description Persists room Catalyst Heartbeat enablement, validated IANA timezone
+         *     (defaulting to `UTC` with deterministic DST handling), quiet-hours
+         *     bounds (`22:00–07:00` default), watched tickers, and budget guard
+         *     settings with optimistic concurrency (`expected_revision`). Never
+         *     enables paid upstream spend or grants portfolio access implicitly.
+         */
+        put: operations["roomCatalystHeartbeatUpdate"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/rooms/{room_id}/read-state": {
         parameters: {
             query?: never;
@@ -6677,6 +6869,296 @@ export interface components {
             blob_unlinked: boolean;
             vault_used_bytes: number;
         };
+        /**
+         * @description Supported keyboard-first composer slash research workflow verb.
+         * @enum {string}
+         */
+        ResearchWorkflowCommand: "brief" | "compare" | "earnings" | "macro";
+        /** @enum {string} */
+        ResearchWorkflowStepStatus: "planned" | "completed" | "skipped" | "failed";
+        ResearchWorkflowStep: {
+            step_order: number;
+            bot_id: components["schemas"]["Identifier"];
+            role_label: string;
+            tool_ids: string[];
+            status: components["schemas"]["ResearchWorkflowStepStatus"];
+            contribution_id?: string | null;
+            receipt_ids?: components["schemas"]["Identifier"][];
+            summary: string;
+            is_dissent?: boolean;
+        };
+        /** @description Authorized prior room thesis recalled during a `/brief` or `/earnings` workflow run. */
+        ResearchWorkflowPriorThesisRecall: {
+            thesis_id: components["schemas"]["Identifier"];
+            ticker: components["schemas"]["MarketSymbol"];
+            stance: components["schemas"]["ThesisStance"];
+            reference_price_display?: string | null;
+            invalidation_trigger: string;
+            recorded_at: components["schemas"]["Timestamp"];
+            /** Format: date-time */
+            target_review_at?: string | null;
+        };
+        RoomWorkflowRunRequest: {
+            command: components["schemas"]["ResearchWorkflowCommand"];
+            tickers?: components["schemas"]["MarketSymbol"][];
+            raw_input?: string;
+            focus_note?: string | null;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+            expected_revision?: number;
+        };
+        RoomWorkflowRunResult: {
+            workflow_run_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            command: components["schemas"]["ResearchWorkflowCommand"];
+            tickers: components["schemas"]["MarketSymbol"][];
+            /** @enum {string} */
+            mode: "synthetic" | "live";
+            /** @enum {string} */
+            status: "completed" | "failed" | "rejected";
+            turn_id: components["schemas"]["Identifier"];
+            trigger_contribution_id: components["schemas"]["Identifier"];
+            revision: number;
+            steps: components["schemas"]["ResearchWorkflowStep"][];
+            conflict_count: number;
+            dissent_present: boolean;
+            prior_theses_recalled: components["schemas"]["ResearchWorkflowPriorThesisRecall"][];
+            artifact_ids: components["schemas"]["Identifier"][];
+            warnings?: string[];
+            created_at: components["schemas"]["Timestamp"];
+            completed_at: components["schemas"]["Timestamp"];
+        };
+        /**
+         * @description Fail-closed redaction policy applied when compiling or exporting a brief; never discloses private item identifiers or counts.
+         * @enum {string}
+         */
+        CompiledBriefRedactionMode: "owner_private_excluded" | "approved_disclosure_included" | "owner_room_unredacted";
+        CompiledBriefKeyNumber: {
+            metric: string;
+            value_display: string;
+            as_of?: string | null;
+            source_label: string;
+            citation_id?: string | null;
+        };
+        CompiledBriefCitation: {
+            citation_id: string;
+            title: string;
+            source_label: string;
+            provider_id?: string | null;
+            locator?: string | null;
+            /** Format: uri */
+            source_url?: string | null;
+            license_class: components["schemas"]["SourceLicenseClass"];
+            redistribution_allowed: boolean;
+            /** Format: date-time */
+            observed_at?: string | null;
+        };
+        CompiledBriefCompileRequest: {
+            title?: string;
+            subject_tickers?: components["schemas"]["MarketSymbol"][];
+            supersedes_brief_id?: string | null;
+            include_approved_disclosures?: boolean;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        };
+        /** @description Immutable versioned investment brief compiled strictly from room-visible evidence. */
+        CompiledBrief: {
+            brief_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            version: number;
+            supersedes_brief_id: string | null;
+            title: string;
+            subject_tickers: components["schemas"]["MarketSymbol"][];
+            compiled_by_principal_id: components["schemas"]["Identifier"];
+            /** @enum {string} */
+            room_visibility: "owner_private" | "shared";
+            redaction_mode: components["schemas"]["CompiledBriefRedactionMode"];
+            verdict: string;
+            stance_label: string | null;
+            bull_case: string[];
+            dissent_bear_case: string[];
+            key_numbers: components["schemas"]["CompiledBriefKeyNumber"][];
+            cited_sources: components["schemas"]["CompiledBriefCitation"][];
+            open_risks: string[];
+            disclaimers: string[];
+            source_watermark_seq: number;
+            markdown_url: string;
+            compiled_at: components["schemas"]["Timestamp"];
+        };
+        CompiledBriefListResponse: {
+            room_id: components["schemas"]["Identifier"];
+            items: components["schemas"]["CompiledBrief"][];
+            total: number;
+        };
+        /**
+         * @description Dated conviction stance recorded in the local Thesis & Decision Journal.
+         * @enum {string}
+         */
+        ThesisStance: "watch" | "hold" | "trim" | "pass";
+        /**
+         * @description Server-computed review lifecycle state for a thesis journal entry.
+         * @enum {string}
+         */
+        ThesisReviewStatus: "upcoming" | "due" | "reviewed" | "invalidated" | "archived";
+        /** @description Local SQLite Thesis & Decision Journal entry with server-verified reference figures and UTC timestamps. */
+        ThesisEntry: {
+            thesis_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            author_principal_id: components["schemas"]["Identifier"];
+            ticker: string | null;
+            topic: string;
+            stance: components["schemas"]["ThesisStance"];
+            /** @enum {string} */
+            stance_label: "Watch" | "Hold" | "Trim" | "Pass";
+            reference_price_cents: number | null;
+            reference_price_display: string | null;
+            reference_price_currency: string | null;
+            /** Format: date-time */
+            reference_as_of: string | null;
+            thesis_summary: string;
+            invalidation_trigger: string;
+            target_review_at: components["schemas"]["Timestamp"];
+            review_status: components["schemas"]["ThesisReviewStatus"];
+            review_status_label: string;
+            /** Format: date-time */
+            reviewed_at?: string | null;
+            outcome_note?: string | null;
+            linked_brief_id: string | null;
+            linked_artifact_id: string | null;
+            revision: number;
+            created_at: components["schemas"]["Timestamp"];
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        ThesisEntryListResponse: {
+            room_id: components["schemas"]["Identifier"];
+            items: components["schemas"]["ThesisEntry"][];
+            total: number;
+            due_count: number;
+        };
+        ThesisCreateRequest: {
+            ticker?: string | null;
+            topic: string;
+            stance: components["schemas"]["ThesisStance"];
+            thesis_summary: string;
+            invalidation_trigger: string;
+            target_review_at: components["schemas"]["Timestamp"];
+            linked_brief_id?: string | null;
+            linked_artifact_id?: string | null;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        };
+        ThesisUpdateRequest: {
+            expected_revision: number;
+            topic?: string;
+            stance?: components["schemas"]["ThesisStance"];
+            thesis_summary?: string;
+            invalidation_trigger?: string;
+            target_review_at?: components["schemas"]["Timestamp"];
+            /** @enum {string} */
+            review_status?: "upcoming" | "reviewed" | "invalidated" | "archived";
+            outcome_note?: string | null;
+            linked_brief_id?: string | null;
+            linked_artifact_id?: string | null;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        };
+        ThesisDeleteResult: {
+            thesis_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            deleted: boolean;
+        };
+        /**
+         * @description Local catalyst event category.
+         * @enum {string}
+         */
+        CatalystCategory: "fomc" | "bls_macro" | "sec_filing_window" | "earnings_byo" | "custom_byo";
+        /**
+         * @description Explicit provenance confidence; historical SEC filing cadence estimates always carry `estimated_from_filing_history`.
+         * @enum {string}
+         */
+        CatalystConfidence: "official_schedule" | "estimated_from_filing_history" | "user_supplied";
+        /**
+         * @description Origin authorizing inclusion of this catalyst in the room feed.
+         * @enum {string}
+         */
+        CatalystTickerOrigin: "macro_public" | "room_watched" | "portfolio_granted";
+        /** @description Upcoming catalyst item emitted in RFC3339 UTC with explicit confidence provenance. */
+        CatalystEvent: {
+            catalyst_id: components["schemas"]["Identifier"];
+            dedupe_key: string;
+            category: components["schemas"]["CatalystCategory"];
+            title: string;
+            ticker: string | null;
+            ticker_origin: components["schemas"]["CatalystTickerOrigin"];
+            scheduled_at: components["schemas"]["Timestamp"];
+            /** Format: date-time */
+            window_start_at: string | null;
+            /** Format: date-time */
+            window_end_at: string | null;
+            confidence: components["schemas"]["CatalystConfidence"];
+            confidence_label: string;
+            source_provider_id: components["schemas"]["LiveProviderId"];
+            license_class: components["schemas"]["SourceLicenseClass"];
+            attribution_text: string;
+            /** Format: uri */
+            source_url: string | null;
+            filing_cadence_basis: string | null;
+            recommended_workflow: components["schemas"]["ResearchWorkflowCommand"] | null;
+        };
+        RoomCatalystsResponse: {
+            room_id: components["schemas"]["Identifier"];
+            /** @enum {string} */
+            mode: "synthetic" | "live";
+            generated_at: components["schemas"]["Timestamp"];
+            horizon_days: number;
+            portfolio_grant_active: boolean;
+            watched_tickers: components["schemas"]["MarketSymbol"][];
+            items: components["schemas"]["CatalystEvent"][];
+            total: number;
+            disclaimers: string[];
+        };
+        /**
+         * @description Room Catalyst Heartbeat default enablement policy applied at room creation or upgrade migration.
+         * @enum {string}
+         */
+        CatalystHeartbeatDefaultPolicy: "auto_enabled_owner_private" | "opt_in_shared" | "opt_in_migrated";
+        /** @enum {string} */
+        CatalystHeartbeatRunStatus: "idle" | "completed" | "deferred_quiet_hours" | "deferred_budget" | "deduplicated" | "skipped_disabled";
+        /** @description 24-hour local wall-clock time (`HH:MM`) evaluated in the room's configured IANA timezone (`22:00`–`07:00` default). */
+        QuietHoursTime: string;
+        /** @description Persisted IANA timezone identifier (defaults to `UTC`). */
+        IanaTimezone: string;
+        /** @description Room Catalyst Heartbeat schedule, quiet-hours (`22:00`–`07:00`), IANA timezone, and daily budget guard configuration. */
+        RoomCatalystHeartbeatConfig: {
+            room_id: components["schemas"]["Identifier"];
+            enabled: boolean;
+            default_policy: components["schemas"]["CatalystHeartbeatDefaultPolicy"];
+            timezone: components["schemas"]["IanaTimezone"];
+            quiet_hours_start: components["schemas"]["QuietHoursTime"];
+            quiet_hours_end: components["schemas"]["QuietHoursTime"];
+            watched_tickers: components["schemas"]["MarketSymbol"][];
+            include_portfolio_tickers: boolean;
+            portfolio_grant_active: boolean;
+            lead_time_hours: number;
+            daily_budget_guard_enabled: boolean;
+            /** @constant */
+            paid_spend_allowed: false;
+            last_run_status: components["schemas"]["CatalystHeartbeatRunStatus"];
+            /** Format: date-time */
+            last_run_at: string | null;
+            last_catalyst_id: string | null;
+            last_deferred_reason: string | null;
+            revision: number;
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        RoomCatalystHeartbeatUpdateRequest: {
+            expected_revision: number;
+            enabled?: boolean;
+            timezone?: components["schemas"]["IanaTimezone"];
+            quiet_hours_start?: components["schemas"]["QuietHoursTime"];
+            quiet_hours_end?: components["schemas"]["QuietHoursTime"];
+            watched_tickers?: components["schemas"]["MarketSymbol"][];
+            include_portfolio_tickers?: boolean;
+            lead_time_hours?: number;
+            daily_budget_guard_enabled?: boolean;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        };
     };
     responses: {
         /** @description Request validation failed; fields are identified without echoing input values. */
@@ -9316,6 +9798,387 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomWorkflowRun: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomWorkflowRunRequest"];
+            };
+        };
+        responses: {
+            /** @description Completed slash workflow plan, specialist receipts, dissent, and recalled theses. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomWorkflowRunResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomBriefsList: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Versioned compiled investment briefs for the room. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompiledBriefListResponse"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomBriefCompile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CompiledBriefCompileRequest"];
+            };
+        };
+        responses: {
+            /** @description Newly compiled immutable investment brief artifact. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompiledBrief"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomBriefMarkdownGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+                /** @description Stable compiled brief artifact identifier. */
+                brief_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deterministic offline Markdown export of the compiled brief. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    /** @description UTF-8 Markdown media type (`text/markdown`). */
+                    "Content-Type"?: "text/markdown";
+                    /** @description Safe attachment filename for local Markdown download. */
+                    "Content-Disposition"?: string;
+                    "X-Content-Type-Options": components["headers"]["XContentTypeOptions"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/markdown": string;
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomThesesList: {
+        parameters: {
+            query?: {
+                /** @description Optional uppercase ticker symbol filter. */
+                ticker?: components["schemas"]["MarketSymbol"];
+                /** @description Optional thesis stance filter. */
+                stance?: components["schemas"]["ThesisStance"];
+                /** @description When true, return only entries whose `target_review_at` is due. */
+                due_only?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authorized room thesis journal entries and server-computed due count. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThesisEntryListResponse"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomThesisCreate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ThesisCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Persisted thesis journal entry. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThesisEntry"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomThesisDelete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+                /** @description Stable thesis journal entry identifier. */
+                thesis_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Thesis entry deletion confirmation. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThesisDeleteResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomThesisUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+                /** @description Stable thesis journal entry identifier. */
+                thesis_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ThesisUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated thesis journal entry. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ThesisEntry"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomCatalystsList: {
+        parameters: {
+            query?: {
+                /** @description Forward lookahead window in days (1..365). */
+                horizon_days?: number;
+                /** @description Optional uppercase ticker filter. */
+                ticker?: components["schemas"]["MarketSymbol"];
+                /** @description Optional catalyst category filter. */
+                category?: components["schemas"]["CatalystCategory"];
+            };
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authorized room upcoming catalyst events in RFC3339 UTC. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomCatalystsResponse"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomCatalystHeartbeatGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Room Catalyst Heartbeat and timezone configuration. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomCatalystHeartbeatConfig"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomCatalystHeartbeatUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoomCatalystHeartbeatUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated room Catalyst Heartbeat configuration. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoomCatalystHeartbeatConfig"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["Unavailable"];
         };

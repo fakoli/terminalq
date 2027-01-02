@@ -1,0 +1,74 @@
+{
+  "room_id": "room_night_wire",
+  "mode": "synthetic",
+  "generated_at": "2026-12-31T22:15:00Z",
+  "horizon_days": 60,
+  "portfolio_grant_active": false,
+  "watched_tickers": [
+    "NVDA"
+  ],
+  "items": [
+    {
+      "catalyst_id": "cat_bls_cpi_202701",
+      "dedupe_key": "bls_macro:cpi:2027-01-13",
+      "category": "bls_macro",
+      "title": "BLS Consumer Price Index (CPI) Release",
+      "ticker": null,
+      "ticker_origin": "macro_public",
+      "scheduled_at": "2027-01-13T13:30:00Z",
+      "window_start_at": null,
+      "window_end_at": null,
+      "confidence": "official_schedule",
+      "confidence_label": "Official BLS release schedule",
+      "source_provider_id": "bls",
+      "license_class": "open_government",
+      "attribution_text": "U.S. Bureau of Labor Statistics public release calendar.",
+      "source_url": "https://example.test/bls/schedule/cpi-2027-01",
+      "filing_cadence_basis": null,
+      "recommended_workflow": "macro"
+    },
+    {
+      "catalyst_id": "cat_fomc_202701",
+      "dedupe_key": "fomc:statement:2027-01-27",
+      "category": "fomc",
+      "title": "Federal Reserve FOMC Policy Statement",
+      "ticker": null,
+      "ticker_origin": "macro_public",
+      "scheduled_at": "2027-01-27T19:00:00Z",
+      "window_start_at": null,
+      "window_end_at": null,
+      "confidence": "official_schedule",
+      "confidence_label": "Official Federal Reserve schedule",
+      "source_provider_id": "fred",
+      "license_class": "open_government",
+      "attribution_text": "Board of Governors of the Federal Reserve System public FOMC calendar.",
+      "source_url": "https://example.test/fed/fomc/2027-01",
+      "filing_cadence_basis": null,
+      "recommended_workflow": "macro"
+    },
+    {
+      "catalyst_id": "cat_sec_nvda_2027q4",
+      "dedupe_key": "sec_filing_window:NVDA:2027-02-24",
+      "category": "sec_filing_window",
+      "title": "NVDA Estimated Next Form 10-K Filing Window",
+      "ticker": "NVDA",
+      "ticker_origin": "room_watched",
+      "scheduled_at": "2027-02-24T21:00:00Z",
+      "window_start_at": "2027-02-22T00:00:00Z",
+      "window_end_at": "2027-02-26T23:59:59Z",
+      "confidence": "estimated_from_filing_history",
+      "confidence_label": "Estimated from historical SEC filing cadence",
+      "source_provider_id": "sec_edgar",
+      "license_class": "open_government",
+      "attribution_text": "Estimated from prior SEC EDGAR 10-Q/10-K filing timestamps; not a confirmed issuer earnings date.",
+      "source_url": "https://example.test/sec/edgar/nvda-filings",
+      "filing_cadence_basis": "Median 91-day interval across 4 prior SEC 10-Q/10-K filings.",
+      "recommended_workflow": "earnings"
+    }
+  ],
+  "total": 3,
+  "disclaimers": [
+    "SEC filing windows marked estimated_from_filing_history are statistical cadence estimates, not confirmed issuer announcement dates.",
+    "Portfolio-held tickers are omitted unless the room portfolio bot-read grant is explicitly enabled."
+  ]
+}

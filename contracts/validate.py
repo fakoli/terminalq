@@ -358,6 +358,12 @@ OPERATION_CONFLICT_VARIANTS: dict[str, set[str]] = {
     "portfolioPositionsUpdate": {"PortfolioConflictProblem"},
     "roomChartSnapshotCreate": {"RoomConflictProblem"},
     "roomDocumentUpload": {"RoomConflictProblem"},
+    "roomWorkflowRun": {"RoomConflictProblem"},
+    "roomBriefCompile": {"RoomConflictProblem"},
+    "roomThesisCreate": {"RoomConflictProblem"},
+    "roomThesisUpdate": {"RoomConflictProblem"},
+    "roomThesisDelete": {"RoomConflictProblem"},
+    "roomCatalystHeartbeatUpdate": {"RoomConflictProblem"},
 }
 for _problem_name, _problem_spec in PROBLEM_SCHEMA_SPECS.items():
     PROBLEM_SCHEMA_BY_STATUS.setdefault(str(_problem_spec[0]), set()).add(_problem_name)
@@ -506,6 +512,9 @@ EXAMPLE_SCHEMA_MAP = {
     "portfolio-positions": "PortfolioPositionsResponse",
     "chart-snapshot": "ChartSnapshotCard",
     "document-attached": "DocumentRecord",
+    "compiled-brief": "CompiledBrief",
+    "thesis-entry": "ThesisEntry",
+    "catalysts": "RoomCatalystsResponse",
     "room-list-invalidation": "RoomListInvalidation",
     "rooms": "RoomList",
     "room-snapshot": "RoomSnapshot",

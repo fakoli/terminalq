@@ -67,8 +67,10 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "bot-loadout.json",
   "bot-pause.json",
   "catalog-deletion.json",
+  "catalysts.json",
   "change-required.json",
   "chart-snapshot.json",
+  "compiled-brief.json",
   "document-attached.json",
   "events.stream.txt",
   "health.json",
@@ -104,6 +106,7 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "submission.json",
   "test-bed-preview.json",
   "test-bed-reset.json",
+  "thesis-entry.json",
   "yield-curve.json",
 ] as const;
 
@@ -276,7 +279,18 @@ type ExpectedOperationIds =
   | "roomDocumentsList"
   | "roomDocumentUpload"
   | "roomDocumentDelete"
-  | "roomDocumentExcerptsGet";
+  | "roomDocumentExcerptsGet"
+  | "roomWorkflowRun"
+  | "roomBriefsList"
+  | "roomBriefCompile"
+  | "roomBriefMarkdownGet"
+  | "roomThesesList"
+  | "roomThesisCreate"
+  | "roomThesisUpdate"
+  | "roomThesisDelete"
+  | "roomCatalystsList"
+  | "roomCatalystHeartbeatGet"
+  | "roomCatalystHeartbeatUpdate";
 
 type ExpectedApiPaths =
   | "/api/v1/health"
@@ -393,7 +407,14 @@ type ExpectedApiPaths =
   | "/api/v1/rooms/{room_id}/chart-snapshots"
   | "/api/v1/rooms/{room_id}/documents"
   | "/api/v1/rooms/{room_id}/documents/{document_id}"
-  | "/api/v1/rooms/{room_id}/documents/{document_id}/excerpts";
+  | "/api/v1/rooms/{room_id}/documents/{document_id}/excerpts"
+  | "/api/v1/rooms/{room_id}/workflows/run"
+  | "/api/v1/rooms/{room_id}/briefs"
+  | "/api/v1/rooms/{room_id}/briefs/{brief_id}/markdown"
+  | "/api/v1/rooms/{room_id}/theses"
+  | "/api/v1/rooms/{room_id}/theses/{thesis_id}"
+  | "/api/v1/rooms/{room_id}/catalysts"
+  | "/api/v1/rooms/{room_id}/catalyst-heartbeat";
 
 type _ContractTypeAssertions = [
   AssertTrue<ExactType<keyof operations, ExpectedOperationIds>>,
@@ -1146,6 +1167,38 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     const approvalDecision = JSON.parse(
       readFileSync(resolve(EXAMPLES_DIR, "approval-decision.json"), "utf8"),
     ) as components["schemas"]["ApprovalDecisionResult"];
+    const compiledBrief = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "compiled-brief.json"), "utf8"),
+    ) as components["schemas"]["CompiledBrief"];
+    const thesisEntry = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "thesis-entry.json"), "utf8"),
+    ) as components["schemas"]["ThesisEntry"];
+    const catalysts = JSON.parse(
+      readFileSync(resolve(EXAMPLES_DIR, "catalysts.json"), "utf8"),
+    ) as components["schemas"]["RoomCatalystsResponse"];
+
+    expect(compiledBrief.room_id).toBe(snapshot.room.room_id);
+    expect(compiledBrief.redaction_mode).toBe("owner_private_excluded");
+    expect(compiledBrief.markdown_url).toBe(
+      `/api/v1/rooms/${compiledBrief.room_id}/briefs/${compiledBrief.brief_id}/markdown`,
+    );
+    const briefCitationIds = new Set(
+      compiledBrief.cited_sources.map((source) => source.citation_id),
+    );
+    for (const row of compiledBrief.key_numbers) {
+      if (row.citation_id !== null && row.citation_id !== undefined) {
+        expect(briefCitationIds.has(row.citation_id)).toBe(true);
+      }
+    }
+    expect(thesisEntry.room_id).toBe(snapshot.room.room_id);
+    expect(thesisEntry.linked_brief_id).toBe(compiledBrief.brief_id);
+    expect(thesisEntry.stance).toBe("hold");
+    expect(thesisEntry.target_review_at.endsWith("Z")).toBe(true);
+    expect(catalysts.room_id).toBe(snapshot.room.room_id);
+    expect(catalysts.total).toBe(catalysts.items.length);
+    const secCatalyst = catalysts.items.find((item) => item.category === "sec_filing_window");
+    expect(secCatalyst?.confidence).toBe("estimated_from_filing_history");
+    expect(secCatalyst?.scheduled_at.endsWith("Z")).toBe(true);
 
     expect(modeStatus.mode).toBe("synthetic");
     expect(modeStatus.synthetic).toBe(true);

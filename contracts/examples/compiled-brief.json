@@ -1,0 +1,85 @@
+{
+  "brief_id": "brief_cmp_0001",
+  "room_id": "room_night_wire",
+  "version": 1,
+  "supersedes_brief_id": null,
+  "title": "NVDA Quarterly Research Brief",
+  "subject_tickers": [
+    "NVDA"
+  ],
+  "compiled_by_principal_id": "prn_owner_human",
+  "room_visibility": "shared",
+  "redaction_mode": "owner_private_excluded",
+  "verdict": "Hold core exposure pending gross-margin confirmation on next 10-Q; maintain discipline on position sizing.",
+  "stance_label": "HOLD",
+  "bull_case": [
+    "Data-center compute demand remains supply-constrained across hyperscale capex guides.",
+    "Free-cash-flow conversion stayed above 60% in trailing four quarters per SEC 10-Q filings."
+  ],
+  "dissent_bear_case": [
+    "VIGIL: Customer concentration among top four cloud buyers raises downside elasticity if capex pauses.",
+    "VIGIL: Multiple expansion assumes zero gross-margin compression during next-generation rack ramp."
+  ],
+  "key_numbers": [
+    {
+      "metric": "Trailing revenue growth (YoY)",
+      "value_display": "+94.0%",
+      "as_of": "2026-10-27",
+      "source_label": "SEC EDGAR 10-Q",
+      "citation_id": "sec_edgar:nvda:10q:2026q3"
+    },
+    {
+      "metric": "10Y US Treasury yield",
+      "value_display": "4.28%",
+      "as_of": "2026-12-31",
+      "source_label": "FRED DGS10",
+      "citation_id": "fred:dgs10:2026-12-31"
+    }
+  ],
+  "cited_sources": [
+    {
+      "citation_id": "sec_edgar:nvda:10q:2026q3",
+      "title": "NVIDIA Corp. Form 10-Q (Q3)",
+      "source_label": "SEC EDGAR",
+      "provider_id": "sec_edgar",
+      "locator": "Item 2 MD&A",
+      "source_url": "https://example.test/sec/edgar/nvda-10q-2026q3",
+      "license_class": "open_government",
+      "redistribution_allowed": true,
+      "observed_at": "2026-12-31T22:00:00Z"
+    },
+    {
+      "citation_id": "fred:dgs10:2026-12-31",
+      "title": "Market Yield on U.S. Treasury Securities at 10-Year Constant Maturity (DGS10)",
+      "source_label": "FRED DGS10",
+      "provider_id": "fred",
+      "locator": "DGS10 2026-12-31",
+      "source_url": "https://example.test/fred/series/dgs10",
+      "license_class": "open_government",
+      "redistribution_allowed": true,
+      "observed_at": "2026-12-31T22:00:00Z"
+    },
+    {
+      "citation_id": "doc_q3_transcript_0001#p4",
+      "title": "Q3-transcript.pdf (Page 4)",
+      "source_label": "Room Document Vault",
+      "provider_id": null,
+      "locator": "doc_q3_transcript_0001#p4",
+      "source_url": null,
+      "license_class": "user_supplied",
+      "redistribution_allowed": false,
+      "observed_at": "2026-12-31T22:05:00Z"
+    }
+  ],
+  "open_risks": [
+    "Export-control revisions could constrain regional accelerator shipments.",
+    "Next SEC filing window is estimated from prior cadence and not yet confirmed by the issuer."
+  ],
+  "disclaimers": [
+    "Compiled strictly from room-visible evidence; unapproved owner-private holdings and documents are excluded.",
+    "Informational research artifact only; not personalized investment advice or trade execution."
+  ],
+  "source_watermark_seq": 42,
+  "markdown_url": "/api/v1/rooms/room_night_wire/briefs/brief_cmp_0001/markdown",
+  "compiled_at": "2026-12-31T22:10:00Z"
+}
