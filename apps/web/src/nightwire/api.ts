@@ -1553,20 +1553,34 @@ function isNightWireArtifact(value: unknown, roomId: Identifier): value is Artif
   }
 }
 
+function isSourceLicenseClass(value: unknown): boolean {
+  return (
+    value === "open_government" ||
+    value === "open_reference" ||
+    value === "personal_free_tier" ||
+    value === "byo_commercial" ||
+    value === "user_supplied"
+  );
+}
+
 function isEvidenceItem(value: unknown, roomId: Identifier): value is EvidenceItem {
   return (
     isRecord(value) &&
-    hasExactKeys(value, [
-      "evidence_id",
-      "room_id",
-      "source_name",
-      "source_kind",
-      "title",
-      "locator",
-      "excerpt",
-      "observation_time",
-      "retrieved_at",
-    ]) &&
+    hasAllowedKeys(
+      value,
+      [
+        "evidence_id",
+        "room_id",
+        "source_name",
+        "source_kind",
+        "title",
+        "locator",
+        "excerpt",
+        "observation_time",
+        "retrieved_at",
+      ],
+      ["license_class", "redistribution_allowed", "attribution_text"],
+    ) &&
     isIdentifier(value.evidence_id) &&
     value.room_id === roomId &&
     typeof value.source_name === "string" &&
@@ -1581,7 +1595,15 @@ function isEvidenceItem(value: unknown, roomId: Identifier): value is EvidenceIt
     typeof value.observation_time === "string" &&
     isUtcTimestamp(value.observation_time) &&
     typeof value.retrieved_at === "string" &&
-    isUtcTimestamp(value.retrieved_at)
+    isUtcTimestamp(value.retrieved_at) &&
+    (value.license_class === undefined || isSourceLicenseClass(value.license_class)) &&
+    (value.redistribution_allowed === undefined ||
+      typeof value.redistribution_allowed === "boolean") &&
+    (value.attribution_text === undefined ||
+      value.attribution_text === null ||
+      (typeof value.attribution_text === "string" &&
+        value.attribution_text.length >= 1 &&
+        value.attribution_text.length <= 320))
   );
 }
 

@@ -23,6 +23,14 @@ export interface DeskEvidenceItem {
   excerpt: string;
   observation_time: string;
   retrieved_at: string;
+  license_class?:
+    | "open_government"
+    | "open_reference"
+    | "personal_free_tier"
+    | "byo_commercial"
+    | "user_supplied";
+  redistribution_allowed?: boolean;
+  attribution_text?: string | null;
 }
 
 export interface DeskContribution {
@@ -542,13 +550,32 @@ function isArtifact(v: unknown, roomId: string): v is DeskArtifact {
   }
 }
 
+function isSourceLicenseClass(v: unknown): boolean {
+  return (
+    v === "open_government" ||
+    v === "open_reference" ||
+    v === "personal_free_tier" ||
+    v === "byo_commercial" ||
+    v === "user_supplied"
+  );
+}
+
 function isEvidenceItem(v: unknown, roomId: string): v is DeskEvidenceItem {
   return (
     isObject(v) &&
-    hasKeys(v, ["evidence_id", "room_id", "source_name", "source_kind", "title", "locator", "excerpt", "observation_time", "retrieved_at"]) &&
+    hasKeys(
+      v,
+      ["evidence_id", "room_id", "source_name", "source_kind", "title", "locator", "excerpt", "observation_time", "retrieved_at"],
+      ["license_class", "redistribution_allowed", "attribution_text"],
+    ) &&
     isId(v.evidence_id) && v.room_id === roomId && isStr(v.source_name) &&
     (v.source_kind === "filing" || v.source_kind === "market_data" || v.source_kind === "portfolio" || v.source_kind === "calculation" || v.source_kind === "document") &&
-    isStr(v.title) && isStr(v.locator) && isStr(v.excerpt) && isTs(v.observation_time) && isTs(v.retrieved_at)
+    isStr(v.title) && isStr(v.locator) && isStr(v.excerpt) && isTs(v.observation_time) && isTs(v.retrieved_at) &&
+    (v.license_class === undefined || isSourceLicenseClass(v.license_class)) &&
+    (v.redistribution_allowed === undefined || typeof v.redistribution_allowed === "boolean") &&
+    (v.attribution_text === undefined ||
+      v.attribution_text === null ||
+      (isStr(v.attribution_text) && v.attribution_text.length >= 1 && v.attribution_text.length <= 320))
   );
 }
 

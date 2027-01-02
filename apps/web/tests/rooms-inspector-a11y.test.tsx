@@ -2650,4 +2650,86 @@ describe("RoomsWorkspaceLayout — shared shell, collapsible inspector, mobile m
 
     expect(shell.getAttribute("data-inspector-collapsed")).toBe("false");
   });
+
+  it("renders server-provided license_class and attribution_text verbatim and omits empty badges on legacy items", () => {
+    const mixedEvidence: readonly InspectorEvidenceItem[] = [
+      {
+        evidence_id: "ev_fx_ref",
+        room_id: "room_night_wire",
+        source_name: "Frankfurter ECB",
+        source_kind: "market_data",
+        title: "EUR/USD ECB reference rate",
+        locator: "frankfurter:2026-12-30:USD:EUR",
+        excerpt: "USD/EUR reference rate 0.9125.",
+        observation_time: "2026-12-30T16:00:00Z",
+        retrieved_at: "2026-12-30T16:05:00Z",
+        visibility: "shared",
+        license_class: "open_reference",
+        redistribution_allowed: true,
+        attribution_text: "reference rate — not a tradable quote",
+      },
+      {
+        evidence_id: "ev_restricted_feed",
+        room_id: "room_night_wire",
+        source_name: "Personal BYO Feed",
+        source_kind: "market_data",
+        title: "Non-redistributable quote snapshot",
+        locator: "byo:AAPL:2026-12-30",
+        excerpt: "Personal quote snapshot.",
+        observation_time: "2026-12-30T16:10:00Z",
+        retrieved_at: "2026-12-30T16:11:00Z",
+        visibility: "private",
+        redistribution_allowed: false,
+      },
+      {
+        evidence_id: "ev_legacy_synth",
+        room_id: "room_night_wire",
+        source_name: "Synthetic Desk Fixture",
+        source_kind: "filing",
+        title: "Legacy synthetic evidence card",
+        locator: "fixture:legacy-1",
+        excerpt: "No licensing metadata attached.",
+        observation_time: "2026-01-15T21:30:00Z",
+        retrieved_at: "2026-01-15T21:31:00Z",
+        visibility: "shared",
+      },
+    ];
+
+    render(
+      <RoomInspector
+        roomProfile="night_wire"
+        evidence={mixedEvidence}
+        activeTab="evidence"
+      />,
+    );
+
+    const licensedCard = document.querySelector('[data-evidence-id="ev_fx_ref"]') as HTMLElement;
+    expect(licensedCard).toBeTruthy();
+    expect(within(licensedCard).getByText("open_reference")).toBeTruthy();
+    expect(within(licensedCard).getByText("redistribution_allowed: true")).toBeTruthy();
+    expect(within(licensedCard).getByText("reference rate — not a tradable quote")).toBeTruthy();
+
+    fireEvent.click(within(licensedCard).getByRole("button", { name: "Provenance" }));
+    expect(within(licensedCard).getByText("License class")).toBeTruthy();
+    expect(within(licensedCard).getByText("Redistribution allowed")).toBeTruthy();
+    expect(within(licensedCard).getByText("true")).toBeTruthy();
+    expect(within(licensedCard).getByText("Attribution")).toBeTruthy();
+
+    const restrictedCard = document.querySelector(
+      '[data-evidence-id="ev_restricted_feed"]',
+    ) as HTMLElement;
+    expect(restrictedCard).toBeTruthy();
+    expect(within(restrictedCard).getByText("redistribution_allowed: false")).toBeTruthy();
+    fireEvent.click(within(restrictedCard).getByRole("button", { name: "Provenance" }));
+    expect(within(restrictedCard).getByText("Redistribution allowed")).toBeTruthy();
+    expect(within(restrictedCard).getByText("false")).toBeTruthy();
+
+    const legacyCard = document.querySelector('[data-evidence-id="ev_legacy_synth"]') as HTMLElement;
+    expect(legacyCard).toBeTruthy();
+    expect(legacyCard.querySelector(".tq-license-badge")).toBeNull();
+    expect(legacyCard.querySelector(".tq-license-meta")).toBeNull();
+    expect(within(legacyCard).queryByText("License class")).toBeNull();
+    expect(within(legacyCard).queryByText("Redistribution allowed")).toBeNull();
+    expect(within(legacyCard).queryByText("Attribution")).toBeNull();
+  });
 });
