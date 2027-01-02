@@ -1488,6 +1488,25 @@ fn router_with_components(
         }
         r
     });
+    let documents_vault_root = config
+        .store_path()
+        .parent()
+        .map(|parent| parent.join("documents"))
+        .unwrap_or_else(|| config.active_root().join("documents"));
+    let documents_router = ticker_pool.clone().map(|pool| {
+        let mut r = crate::documents_api::router(crate::documents_api::DocumentsRoutesState::new(
+            ticker_auth.clone(),
+            config.mode,
+            pool,
+            documents_vault_root.clone(),
+        ));
+        if let Some(dispatcher) = event_dispatcher.as_ref() {
+            r = r
+                .layer(middleware::from_fn(wake_event_dispatcher_on_mutation))
+                .layer(Extension(dispatcher.clone()));
+        }
+        r
+    });
     let ticker_router =
         crate::market_ticker::router(crate::market_ticker::MarketTickerRoutesState {
             auth: ticker_auth,
@@ -1502,6 +1521,9 @@ fn router_with_components(
     }
     if let Some(snapshot_router) = chart_snapshot_router {
         app = app.merge(snapshot_router);
+    }
+    if let Some(docs_router) = documents_router {
+        app = app.merge(docs_router);
     }
     if let Some(cancel_router) = run_cancel_fallback {
         app = app.fallback_service(cancel_router);

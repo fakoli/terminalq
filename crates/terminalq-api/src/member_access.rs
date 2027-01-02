@@ -17,7 +17,7 @@ pub(crate) fn member_route_allowed(method: &str, path: &str) -> bool {
     let Some(route) = path.strip_prefix("/api/v1/") else {
         return false;
     };
-    let segments: Vec<_> = route.split('/').take(5).collect();
+    let segments: Vec<_> = route.split('/').take(6).collect();
     match (method, segments.as_slice()) {
         ("GET", ["session" | "rooms" | "invitations"])
         | ("GET", ["session", "security"])
@@ -30,11 +30,20 @@ pub(crate) fn member_route_allowed(method: &str, path: &str) -> bool {
         ("GET", ["invitations", id]) | ("POST", ["invitations", id, "accept"]) => {
             safe_id("inv_", id)
         }
-        ("GET", ["rooms", id] | ["rooms", id, "members" | "messages"])
-        | (
+        ("GET", ["rooms", id] | ["rooms", id, "members" | "messages" | "documents"]) => {
+            safe_id("room_", id)
+        }
+        ("GET", ["rooms", id, "documents", doc_id, "excerpts"]) => {
+            safe_id("room_", id) && safe_id("doc_", doc_id)
+        }
+        (
             "POST",
-            ["rooms", id, "messages" | "chart-snapshots"] | ["rooms", id, "messages", "preview"],
+            ["rooms", id, "messages" | "chart-snapshots" | "documents"]
+            | ["rooms", id, "messages", "preview"],
         ) => safe_id("room_", id),
+        ("DELETE", ["rooms", id, "documents", doc_id]) => {
+            safe_id("room_", id) && safe_id("doc_", doc_id)
+        }
         _ => false,
     }
 }
@@ -64,6 +73,8 @@ mod tests {
             "/api/v1/rooms/room_a1",
             "/api/v1/rooms/room_a1/members",
             "/api/v1/rooms/room_a1/messages",
+            "/api/v1/rooms/room_a1/documents",
+            "/api/v1/rooms/room_a1/documents/doc_a1/excerpts",
         ] {
             assert!(get(path), "GET {path}");
         }
@@ -86,9 +97,14 @@ mod tests {
             "/api/v1/rooms/room_a1/messages",
             "/api/v1/rooms/room_a1/messages/preview",
             "/api/v1/rooms/room_a1/chart-snapshots",
+            "/api/v1/rooms/room_a1/documents",
         ] {
             assert!(post(path), "POST {path}");
         }
+        assert!(member_route_allowed(
+            "DELETE",
+            "/api/v1/rooms/room_a1/documents/doc_a1"
+        ));
     }
 
     #[test]
@@ -113,6 +129,8 @@ mod tests {
             "/api/v1/rooms/room_a/members/extra",
             "/api/v1/rooms/room_a/membership",
             "/api/v1/rooms/room_a/messages/preview/extra",
+            "/api/v1/rooms/room_a1/documents/doc_a1/excerpts/extra",
+            "/api/v1/rooms/room_a1/documents/bad_id/excerpts",
             "/api/v1/rooms/room_a/",
             "/api/v1/invitations/inv_",
             "/api/v1/invitations/inv_Upper",

@@ -74,6 +74,18 @@ pub const LIVE_TOOL_SEC_FINANCIALS: &str = "sec_financials";
 pub const LIVE_TOOL_SEC_INSIDERS: &str = "sec_insiders";
 pub const LIVE_TOOL_SEC_FILING_SECTION: &str = "sec_filing_section";
 pub const LIVE_TOOL_CALC: &str = "deterministic_calculate";
+pub const LIVE_TOOL_DOCUMENT_RETRIEVE: &str = "document_retrieve";
+
+/// Caller-scoped local document vault context passed strictly from the server
+/// runtime (never from model arguments or untrusted inputs).
+#[derive(Debug, Clone)]
+pub struct LocalDocumentToolContext {
+    pub pool: sqlx::SqlitePool,
+    pub room_id: String,
+    pub caller_principal_id: String,
+    pub allow_owner_private: bool,
+    pub history_visible_from_seq: u64,
+}
 
 /// Default base URLs for live SEC EDGAR requests.
 const SEC_WWW_BASE_URL: &str = "https://www.sec.gov";
@@ -272,6 +284,11 @@ pub async fn plan_live_tool_calls(
             r#"- deterministic_calculate: Evaluate arithmetic or financial calculation. Args: {"expression": "(105 - 100) / 100 * 100"}"#.to_owned(),
         );
     }
+    if enabled_tools.contains(LIVE_TOOL_DOCUMENT_RETRIEVE) {
+        descriptors.push(
+            r#"- document_retrieve: Search attached local room documents (PDFs, CSVs, Markdown, text) via SQLite FTS5 BM25 returning verbatim quotes with page/row citations and license_class="user_supplied". Args: {"query": "gross margin guidance", "limit": 5}"#.to_owned(),
+        );
+    }
 
     // Discover available read-only tools from equipped enabled MCPs (bounded fast timeout).
     for mcp in mcps.iter().take(4) {
@@ -431,6 +448,18 @@ pub async fn execute_live_tool(
     egress_policy: &BotEgressPolicy,
     mcps: &[McpServerConfig],
 ) -> LiveToolExecutionOutcome {
+    execute_live_tool_with_context(call, enabled_tools, egress_policy, mcps, None).await
+}
+
+/// Variant of [`execute_live_tool`] that also carries server-authoritative
+/// local document vault authorization context for `document_retrieve`.
+pub async fn execute_live_tool_with_context(
+    call: &PlannedLiveToolCall,
+    enabled_tools: &BTreeSet<String>,
+    egress_policy: &BotEgressPolicy,
+    mcps: &[McpServerConfig],
+    local_doc_ctx: Option<&LocalDocumentToolContext>,
+) -> LiveToolExecutionOutcome {
     let started = Instant::now();
     let tool = call.tool.trim();
 
@@ -538,6 +567,9 @@ pub async fn execute_live_tool(
             execute_sec_filing_section(&call.arguments, egress_policy, started).await
         }
         LIVE_TOOL_CALC => execute_deterministic_calc(&call.arguments, started),
+        LIVE_TOOL_DOCUMENT_RETRIEVE => {
+            execute_document_retrieve(&call.arguments, local_doc_ctx, started).await
+        }
         _ => failed_outcome(
             tool,
             "unsupported_live_tool",
@@ -546,6 +578,126 @@ pub async fn execute_live_tool(
             format!("Tool '{tool}' has no live runner."),
             started,
         ),
+    }
+}
+
+async fn execute_document_retrieve(
+    arguments: &serde_json::Value,
+    local_doc_ctx: Option<&LocalDocumentToolContext>,
+    started: Instant,
+) -> LiveToolExecutionOutcome {
+    let Some(ctx) = local_doc_ctx else {
+        return failed_outcome(
+            LIVE_TOOL_DOCUMENT_RETRIEVE,
+            "vault_context_unavailable",
+            "Local Document Vault",
+            "tool://document_retrieve",
+            "Local document vault context is not available for this turn.".to_owned(),
+            started,
+        );
+    };
+    let query = arguments
+        .get("query")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if query.is_empty() {
+        return failed_outcome(
+            LIVE_TOOL_DOCUMENT_RETRIEVE,
+            "missing_query",
+            "Local Document Vault",
+            "tool://document_retrieve",
+            "Argument 'query' is required for document_retrieve.".to_owned(),
+            started,
+        );
+    }
+    let limit = arguments
+        .get("limit")
+        .and_then(serde_json::Value::as_u64)
+        .map(|v| usize::try_from(v).unwrap_or(10))
+        .unwrap_or(5)
+        .clamp(1, 20);
+    let hits = match terminalq_store::document_search::search_document_chunks(
+        &ctx.pool,
+        &terminalq_store::document_search::DocumentSearchQuery {
+            room_id: ctx.room_id.clone(),
+            caller_principal_id: ctx.caller_principal_id.clone(),
+            allow_owner_private: ctx.allow_owner_private,
+            history_visible_from_seq: ctx.history_visible_from_seq,
+            document_id: None,
+            query: query.to_owned(),
+            limit,
+        },
+    )
+    .await
+    {
+        Ok(h) => h,
+        Err(err) => {
+            return failed_outcome(
+                LIVE_TOOL_DOCUMENT_RETRIEVE,
+                "document_search_error",
+                "Local Document Vault",
+                "tool://document_retrieve",
+                format!("Local document search failed: {err}"),
+                started,
+            );
+        }
+    };
+    if hits.is_empty() {
+        return LiveToolExecutionOutcome {
+            tool_id: LIVE_TOOL_DOCUMENT_RETRIEVE.to_owned(),
+            ok: true,
+            status_code: "no_hits".to_owned(),
+            source_name: "Local Document Vault".to_owned(),
+            source_locator: "tool://document_retrieve".to_owned(),
+            summary: format!("No authorized document excerpts matched '{query}'."),
+            content: format!(
+                "No authorized document excerpts matched '{query}' (license_class: user_supplied)."
+            ),
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        };
+    }
+
+    let first_prefix = match hits[0].kind {
+        terminalq_store::documents::DocumentKind::Pdf => 'p',
+        terminalq_store::documents::DocumentKind::Csv
+        | terminalq_store::documents::DocumentKind::Markdown
+        | terminalq_store::documents::DocumentKind::PlainText => 'r',
+    };
+    let primary_locator = format!(
+        "{}#{first_prefix}{}",
+        hits[0].document_id, hits[0].page_or_row
+    );
+    let mut lines = Vec::with_capacity(hits.len());
+    for hit in &hits {
+        let prefix = match hit.kind {
+            terminalq_store::documents::DocumentKind::Pdf => 'p',
+            terminalq_store::documents::DocumentKind::Csv
+            | terminalq_store::documents::DocumentKind::Markdown
+            | terminalq_store::documents::DocumentKind::PlainText => 'r',
+        };
+        let cite = format!("{}#{prefix}{}", hit.document_id, hit.page_or_row);
+        lines.push(format!(
+            "- [{cite}] {} ({prefix}.{}, scope={}, license_class={}): {}",
+            hit.filename,
+            hit.page_or_row,
+            hit.scope.as_str(),
+            hit.license_class,
+            hit.text.chars().take(1_200).collect::<String>(),
+        ));
+    }
+    LiveToolExecutionOutcome {
+        tool_id: LIVE_TOOL_DOCUMENT_RETRIEVE.to_owned(),
+        ok: true,
+        status_code: "ok".to_owned(),
+        source_name: format!("Local Document Vault ({})", hits[0].filename),
+        source_locator: primary_locator,
+        summary: format!(
+            "Found {} authorized document excerpt(s) for '{query}' (license_class=user_supplied).",
+            hits.len()
+        ),
+        content: lines.join("\n"),
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     }
 }
 
