@@ -1195,6 +1195,7 @@ pub fn load_live_adapters_config(
         ..LiveObservationAdaptersConfig::default()
     };
 
+    let mut fred_explicitly_disabled = false;
     let toml_path = config.live_root.join("config.toml");
     if let Ok(contents) = std::fs::read_to_string(&toml_path) {
         if let Ok(root) = contents.parse::<toml::Value>() {
@@ -1255,6 +1256,8 @@ pub fn load_live_adapters_config(
                                     .map(ToOwned::to_owned)
                                     .collect();
                             }
+                        } else {
+                            fred_explicitly_disabled = true;
                         }
                     }
                     if let Some(sec) = providers.get("sec_edgar").and_then(toml::Value::as_table) {
@@ -1282,34 +1285,19 @@ pub fn load_live_adapters_config(
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty());
     }
-    if out.fred_base_url.is_none() {
-        out.fred_base_url = std::env::var("TERMINALQ_LIVE_FRED_URL")
-            .ok()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty());
-    }
+    let raw_fred_url = std::env::var("TERMINALQ_LIVE_FRED_URL").ok();
+    let raw_fred_key_path = std::env::var_os("TERMINALQ_FRED_KEY_FILE");
+    apply_fred_env_overrides(
+        &mut out,
+        fred_explicitly_disabled,
+        raw_fred_url.as_deref(),
+        raw_fred_key_path.as_deref().map(Path::new),
+    );
     if out.sec_edgar_base_url.is_none() {
         out.sec_edgar_base_url = std::env::var("TERMINALQ_LIVE_SEC_URL")
             .ok()
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty());
-    }
-
-    if let Some(key_path) = std::env::var_os("TERMINALQ_FRED_KEY_FILE") {
-        match load_fred_auth_from_path(Path::new(&key_path)) {
-            Ok(auth) => {
-                out.fred_auth = auth;
-                if out.fred_base_url.is_none() {
-                    out.fred_base_url = Some("https://api.stlouisfed.org".to_owned());
-                }
-            }
-            Err(_) => {
-                // Fail closed: an invalid/unreadable key file must never fall back
-                // to unauthenticated requests.
-                out.fred_auth = ProviderAuth::None;
-                out.fred_base_url = None;
-            }
-        }
     }
 
     if !out.allow_loopback_http {
@@ -1324,6 +1312,41 @@ pub fn load_live_adapters_config(
     }
 
     out
+}
+
+fn apply_fred_env_overrides(
+    out: &mut LiveObservationAdaptersConfig,
+    fred_explicitly_disabled: bool,
+    raw_fred_url: Option<&str>,
+    raw_fred_key_path: Option<&Path>,
+) {
+    if fred_explicitly_disabled {
+        out.fred_base_url = None;
+        out.fred_auth = ProviderAuth::None;
+        return;
+    }
+    if out.fred_base_url.is_none() {
+        out.fred_base_url = raw_fred_url
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned);
+    }
+    if let Some(key_path) = raw_fred_key_path {
+        match load_fred_auth_from_path(key_path) {
+            Ok(auth) => {
+                out.fred_auth = auth;
+                if out.fred_base_url.is_none() {
+                    out.fred_base_url = Some("https://api.stlouisfed.org".to_owned());
+                }
+            }
+            Err(_) => {
+                // Fail closed: an invalid/unreadable key file must never fall back
+                // to unauthenticated requests.
+                out.fred_auth = ProviderAuth::None;
+                out.fred_base_url = None;
+            }
+        }
+    }
 }
 
 fn load_fred_auth_from_path(path: &Path) -> Result<ProviderAuth, &'static str> {
@@ -4337,5 +4360,44 @@ mod fred_key_file_tests {
             fred.diagnostic_code.as_deref(),
             Some("provider_not_yet_observed")
         );
+    }
+
+    #[test]
+    fn fred_explicit_config_disable_overrides_env_key_and_url() {
+        let dir = std::env::temp_dir().join(format!(
+            "tq-fred-disable-test-{}",
+            crate::auth::random_token(12).expect("token")
+        ));
+        fs::create_dir(&dir).expect("mkdir");
+        let key_path = dir.join("fred.key");
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&key_path)
+            .expect("create key");
+        writeln!(f, "fred_synthetic_test_value_123456").expect("write key");
+
+        let mut cfg = LiveObservationAdaptersConfig {
+            opt_in: true,
+            ..Default::default()
+        };
+        apply_fred_env_overrides(
+            &mut cfg,
+            true,
+            Some("https://api.stlouisfed.org"),
+            Some(&key_path),
+        );
+        assert_eq!(cfg.fred_base_url, None);
+        assert_eq!(cfg.fred_auth, ProviderAuth::None);
+
+        apply_fred_env_overrides(&mut cfg, false, None, Some(&key_path));
+        assert_eq!(
+            cfg.fred_base_url.as_deref(),
+            Some("https://api.stlouisfed.org")
+        );
+        assert_eq!(cfg.fred_api_key(), Some("fred_synthetic_test_value_123456"));
+
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 }
