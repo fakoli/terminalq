@@ -25,9 +25,10 @@ use terminalq_runtime::harness::{
 
 use crate::bot_egress::{BotEgressPolicy, EgressMode, normalize_domain_list};
 use crate::bot_tools_live::{
-    LIVE_TOOL_CALC, LIVE_TOOL_FRED_MACRO, LIVE_TOOL_MARKET_HISTORY, LIVE_TOOL_MARKET_QUOTES,
-    LIVE_TOOL_SEC_EDGAR, LIVE_TOOL_SEC_FILING_SECTION, LIVE_TOOL_SEC_FINANCIALS,
-    LIVE_TOOL_SEC_INSIDERS, LIVE_TOOL_WEB_FETCH, LIVE_TOOL_WEB_SEARCH,
+    LIVE_TOOL_CALC, LIVE_TOOL_COMPARE_TICKERS, LIVE_TOOL_FRED_MACRO, LIVE_TOOL_MARKET_HISTORY,
+    LIVE_TOOL_MARKET_QUOTES, LIVE_TOOL_QUANT_METRICS, LIVE_TOOL_SEC_EDGAR,
+    LIVE_TOOL_SEC_FILING_SECTION, LIVE_TOOL_SEC_FINANCIALS, LIVE_TOOL_SEC_INSIDERS,
+    LIVE_TOOL_WEB_FETCH, LIVE_TOOL_WEB_SEARCH,
 };
 use crate::mcp_bridge::{MAX_MCP_TIMEOUT_MS, MIN_MCP_TIMEOUT_MS, McpServerConfig, McpTransport};
 
@@ -414,6 +415,22 @@ pub fn builtin_tool_descriptors() -> Vec<CatalogToolDescriptor> {
             name: "Price history".to_owned(),
             category: "finance".to_owned(),
             summary: "Compare daily stock or ETF closes over one month to one year. Yahoo Finance receives the ticker and period. Anyone in the room can see the answer.".to_owned(),
+            requires_internet: true,
+            builtin: true,
+        },
+        CatalogToolDescriptor {
+            id: LIVE_TOOL_QUANT_METRICS.to_owned(),
+            name: "Quant metrics".to_owned(),
+            category: "finance".to_owned(),
+            summary: "Compute technical indicators (SMA-20/50, EMA-12/26, Wilder RSI-14, MACD, Bollinger Bands, ATR-14) and risk statistics (volatility, max drawdown, Sharpe, Sortino) from daily Yahoo Finance OHLCV bars. Price-return basis only.".to_owned(),
+            requires_internet: true,
+            builtin: true,
+        },
+        CatalogToolDescriptor {
+            id: LIVE_TOOL_COMPARE_TICKERS.to_owned(),
+            name: "Compare tickers".to_owned(),
+            category: "finance".to_owned(),
+            summary: "Align 2 to 5 stock or ETF daily close series on shared sessions, index each to 100.0, and compute returns, volatility, max drawdown, Sharpe, Sortino, optional benchmark beta, and pairwise correlation from Yahoo Finance.".to_owned(),
             requires_internet: true,
             builtin: true,
         },
@@ -1598,6 +1615,18 @@ mod tests {
         let store = BotExtensionsStore::open_in_memory().await.expect("open");
         let catalog = store.get_catalog().await.expect("catalog");
         assert!(catalog.tools.len() >= 6);
+        assert!(
+            catalog
+                .tools
+                .iter()
+                .any(|t| t.id == LIVE_TOOL_QUANT_METRICS && t.requires_internet)
+        );
+        assert!(
+            catalog
+                .tools
+                .iter()
+                .any(|t| t.id == LIVE_TOOL_COMPARE_TICKERS && t.requires_internet)
+        );
         assert!(catalog.skills.len() >= 6);
         assert!(catalog.plugins.len() >= 4);
 
