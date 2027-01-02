@@ -69,6 +69,9 @@ pub struct LiveObservationAdaptersConfig {
     pub fred_auth: ProviderAuth,
     /// Optional explicit BLS registered-key authentication (private `0600` file).
     pub bls_auth: ProviderAuth,
+    /// True when BLS was explicitly disabled in config or `TERMINALQ_BLS_KEY_FILE`
+    /// failed validation (prevents silently falling back to keyless mode).
+    pub bls_disabled: bool,
     /// Optional explicit BEA API key authentication (private `0600` file).
     pub bea_auth: ProviderAuth,
     /// Optional explicit EIA API key authentication (private `0600` file).
@@ -115,8 +118,11 @@ impl LiveObservationAdaptersConfig {
     }
 
     /// Returns the explicit BLS `registrationkey` value when configured via
-    /// `ProviderAuth::QueryParam { name: "registrationkey", .. }`.
+    /// `ProviderAuth::QueryParam { name: "registrationkey", .. }` and not disabled.
     pub fn bls_api_key(&self) -> Option<&str> {
+        if self.bls_disabled {
+            return None;
+        }
         query_param_auth_value(&self.bls_auth, "registrationkey")
     }
 

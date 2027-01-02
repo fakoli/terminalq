@@ -400,6 +400,18 @@ pub async fn fetch_bls_series_cached_with_key(
             "invalid year range {start_year}..={end_year}"
         )));
     }
+    let (daily_limit, validated_key) = match registration_key {
+        Some(raw) => {
+            if raw.is_empty() || raw.len() > 128 || !raw.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(BlsError::InvalidRequest(
+                    "invalid BLS registration key format".to_owned(),
+                ));
+            }
+            (BLS_REGISTERED_DAILY_LIMIT, Some(raw))
+        }
+        None => (BLS_KEYLESS_DAILY_LIMIT, None),
+    };
+
     let cache_key = format!("bls:series:{valid_series}:{start_year}:{end_year}");
     let mut previous_observations: Option<Vec<BlsObservation>> = None;
 
@@ -415,17 +427,6 @@ pub async fn fetch_bls_series_cached_with_key(
         previous_observations = Some(cached_snap.observations);
     }
 
-    let (daily_limit, validated_key) = match registration_key {
-        Some(raw) => {
-            if raw.is_empty() || raw.len() > 128 || !raw.bytes().all(|b| b.is_ascii_graphic()) {
-                return Err(BlsError::InvalidRequest(
-                    "invalid BLS registration key format".to_owned(),
-                ));
-            }
-            (BLS_REGISTERED_DAILY_LIMIT, Some(raw))
-        }
-        None => (BLS_KEYLESS_DAILY_LIMIT, None),
-    };
     quota_store
         .try_consume(BLS_PROVIDER_ID, 1, daily_limit, now)
         .await?;
@@ -785,6 +786,22 @@ mod tests {
                 .expect("remaining"),
             BLS_REGISTERED_DAILY_LIMIT - 1
         );
+
+        // Invalid registration keys still fail closed on a fresh cache hit.
+        let cached_err = fetch_bls_series_cached_with_key(
+            &base_url,
+            &http,
+            &cache,
+            &store,
+            "CES0000000001",
+            2026,
+            2026,
+            Some("bad key"),
+            now,
+        )
+        .await
+        .expect_err("invalid key must fail closed even on cache hit");
+        assert!(matches!(cached_err, BlsError::InvalidRequest(_)));
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);

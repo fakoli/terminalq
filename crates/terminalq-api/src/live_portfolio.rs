@@ -1391,13 +1391,26 @@ fn apply_gov_macro_key_overrides(
     raw_bea_key_path: Option<&Path>,
     raw_eia_key_path: Option<&Path>,
 ) {
-    out.bls_auth = if bls_explicitly_disabled {
-        ProviderAuth::None
+    if bls_explicitly_disabled {
+        out.bls_disabled = true;
+        out.bls_auth = ProviderAuth::None;
+    } else if let Some(key_path) = raw_bls_key_path {
+        match load_query_param_auth_from_path(key_path, "registrationkey") {
+            Ok(auth) => {
+                out.bls_disabled = false;
+                out.bls_auth = auth;
+            }
+            Err(_) => {
+                // Fail closed: an invalid/unreadable key file must never fall back
+                // to keyless BLS requests.
+                out.bls_disabled = true;
+                out.bls_auth = ProviderAuth::None;
+            }
+        }
     } else {
-        raw_bls_key_path
-            .and_then(|p| load_query_param_auth_from_path(p, "registrationkey").ok())
-            .unwrap_or(ProviderAuth::None)
-    };
+        out.bls_disabled = false;
+        out.bls_auth = ProviderAuth::None;
+    }
     out.bea_auth = if bea_explicitly_disabled {
         ProviderAuth::None
     } else {
@@ -4511,6 +4524,7 @@ mod fred_key_file_tests {
             Some(&eia_path),
         );
         assert_eq!(cfg.bls_api_key(), None);
+        assert!(cfg.bls_disabled);
         assert_eq!(cfg.bea_api_key(), None);
         assert_eq!(cfg.eia_api_key(), None);
 
@@ -4524,6 +4538,7 @@ mod fred_key_file_tests {
             Some(&eia_path),
         );
         assert_eq!(cfg.bls_api_key(), Some("bls_synthetic_key_01"));
+        assert!(!cfg.bls_disabled);
         assert_eq!(cfg.bea_api_key(), Some("bea_synthetic_key_01"));
         assert_eq!(cfg.eia_api_key(), Some("eia_synthetic_key_01"));
 
@@ -4544,8 +4559,15 @@ mod fred_key_file_tests {
             Some(&eia_path),
         );
         assert_eq!(cfg.bls_api_key(), Some("bls_synthetic_key_01"));
+        assert!(!cfg.bls_disabled);
         assert_eq!(cfg.bea_api_key(), None);
         assert_eq!(cfg.eia_api_key(), Some("eia_synthetic_key_01"));
+
+        // Bad BLS key file sets bls_disabled so callers cannot fall back to keyless mode.
+        fs::set_permissions(&bls_path, fs::Permissions::from_mode(0o644)).expect("chmod bls");
+        apply_gov_macro_key_overrides(&mut cfg, false, false, false, Some(&bls_path), None, None);
+        assert_eq!(cfg.bls_api_key(), None);
+        assert!(cfg.bls_disabled);
 
         fs::remove_dir_all(&dir).expect("cleanup");
     }
