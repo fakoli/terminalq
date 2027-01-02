@@ -1,9 +1,12 @@
 //! Independently authored, read-only, closed-schema live financial data adapters
 //! and shared [`EvidenceEnvelope`] contracts (PRD R008 / D001).
 
+pub mod bls;
 pub mod frankfurter_fx;
 pub mod fred;
+pub mod macro_extra;
 pub mod market_quotes;
+pub mod release_calendar;
 pub mod sec_edgar;
 pub mod sec_filings;
 pub mod sec_xbrl;
