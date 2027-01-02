@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -379,19 +379,19 @@ describe("RoomComposer document vault upload (T1406)", () => {
 
   it("discards stale list responses and resets uploading state on room switch", async () => {
     type ListResult = Awaited<ReturnType<RoomDocumentsApiClient["list"]>>;
-    const pendingList: { resolve?: (v: ListResult) => void } = {};
-    const pendingUpload: { resolve?: (v: DocumentRecord) => void } = {};
+    const pendingListByRoom = new Map<string, (v: ListResult) => void>();
+    const pendingUploadByRoom = new Map<string, (v: DocumentRecord) => void>();
     const client = makeClient({
       list: vi.fn(
-        () =>
+        (roomId: string) =>
           new Promise<ListResult>((resolve) => {
-            pendingList.resolve = resolve;
+            pendingListByRoom.set(roomId, resolve);
           }),
       ),
       upload: vi.fn(
-        () =>
+        (roomId: string) =>
           new Promise<DocumentRecord>((resolve) => {
-            pendingUpload.resolve = resolve;
+            pendingUploadByRoom.set(roomId, resolve);
           }),
       ),
     });
@@ -419,7 +419,7 @@ describe("RoomComposer document vault upload (T1406)", () => {
       expect((screen.getByTestId("document-upload-submit") as HTMLButtonElement).disabled).toBe(true),
     );
 
-    // Switch rooms while upload is still in flight -> uploading clears cleanly.
+    // Switch rooms while upload and Room A's list are still in flight -> uploading clears cleanly.
     rerender(
       <RoomComposer
         roomId="room_other"
@@ -435,13 +435,28 @@ describe("RoomComposer document vault upload (T1406)", () => {
         "Upload document",
       ),
     );
-    // Late resolutions from the old room must not leak into Room B.
-    pendingUpload.resolve?.(makeDoc({ room_id: "room_docs", filename: "stale.md" }));
-    pendingList.resolve?.({
-      room_id: "room_docs",
-      items: [makeDoc({ room_id: "room_docs", filename: "stale.md" })],
-      vault_used_bytes: 128,
-      vault_cap_bytes: 1024,
+    expect(pendingListByRoom.has("room_docs")).toBe(true);
+    expect(pendingListByRoom.has("room_other")).toBe(true);
+
+    // Resolve Room B cleanly, then resolve Room A's stale promises and flush microtasks.
+    await act(async () => {
+      pendingListByRoom.get("room_other")?.({
+        room_id: "room_other",
+        items: [],
+        vault_used_bytes: 0,
+        vault_cap_bytes: 1024,
+      });
+      pendingUploadByRoom.get("room_docs")?.(
+        makeDoc({ room_id: "room_docs", filename: "stale.md" }),
+      );
+      pendingListByRoom.get("room_docs")?.({
+        room_id: "room_docs",
+        items: [makeDoc({ room_id: "room_docs", filename: "stale.md" })],
+        vault_used_bytes: 128,
+        vault_cap_bytes: 1024,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
     });
     expect(screen.queryByText("stale.md")).toBeNull();
   });

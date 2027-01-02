@@ -138,10 +138,12 @@ export function useRoomDocuments({
   const roomRef = useRef<string | null>(roomId);
   roomRef.current = roomId;
   const mutationEpochRef = useRef(0);
+  const activeListTokenRef = useRef(0);
   const activeUploadTokenRef = useRef(0);
 
   useEffect(() => {
     mutationEpochRef.current += 1;
+    activeListTokenRef.current += 1;
     activeUploadTokenRef.current += 1;
     setItems([]);
     setVaultUsedBytes(null);
@@ -157,6 +159,8 @@ export function useRoomDocuments({
     if (!roomId) return;
     const requestedRoom = roomId;
     const epochBefore = mutationEpochRef.current;
+    const listToken = activeListTokenRef.current + 1;
+    activeListTokenRef.current = listToken;
     setLoading(true);
     setError(null);
     try {
@@ -169,7 +173,7 @@ export function useRoomDocuments({
       if (roomRef.current !== requestedRoom || mutationEpochRef.current !== epochBefore) return;
       setError(extractErrorMessage(err));
     } finally {
-      if (roomRef.current === requestedRoom && mutationEpochRef.current === epochBefore) {
+      if (roomRef.current === requestedRoom && activeListTokenRef.current === listToken) {
         setLoading(false);
       }
     }
@@ -177,12 +181,15 @@ export function useRoomDocuments({
 
   useEffect(() => {
     if (!enabled || !roomId) {
+      activeListTokenRef.current += 1;
       setLoading(false);
       return;
     }
     let cancelled = false;
     const controller = new AbortController();
     const epochBefore = mutationEpochRef.current;
+    const listToken = activeListTokenRef.current + 1;
+    activeListTokenRef.current = listToken;
     setLoading(true);
     setError(null);
     void client
@@ -211,14 +218,20 @@ export function useRoomDocuments({
         setError(extractErrorMessage(err));
       })
       .finally(() => {
-        if (!cancelled && roomRef.current === roomId) {
+        if (
+          !cancelled &&
+          roomRef.current === roomId &&
+          activeListTokenRef.current === listToken
+        ) {
           setLoading(false);
         }
       });
     return () => {
       cancelled = true;
       controller.abort();
-      setLoading(false);
+      if (activeListTokenRef.current === listToken) {
+        setLoading(false);
+      }
     };
   }, [client, enabled, roomId]);
 
@@ -442,12 +455,18 @@ export function useComposerDocuments({
   });
   const { clearError, uploadDocument, deleteDocument } = documentsState;
 
+  const selectedScopeRef = useRef<DocumentScope | null>(null);
+  selectedScopeRef.current = selectedScope;
+
   useEffect(() => {
     pendingIdempotencyKeyRef.current = null;
     setSelectedScope(null);
     setPendingFile(null);
     setLocalError(null);
     setSuccessNote(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
   }, [roomId]);
 
   const acceptPendingFile = useCallback(
@@ -478,7 +497,6 @@ export function useComposerDocuments({
         setPendingFile(null);
         return;
       }
-      pendingIdempotencyKeyRef.current = createUploadIdempotencyKey();
       setPendingFile(file);
     },
     [clearError],
@@ -577,12 +595,10 @@ export function useComposerDocuments({
   }, []);
 
   const handleSelectScope = useCallback((nextScope: DocumentScope) => {
-    setSelectedScope((prev) => {
-      if (prev !== nextScope) {
-        pendingIdempotencyKeyRef.current = createUploadIdempotencyKey();
-      }
-      return nextScope;
-    });
+    if (selectedScopeRef.current !== nextScope) {
+      pendingIdempotencyKeyRef.current = null;
+    }
+    setSelectedScope(nextScope);
   }, []);
 
   const handlePickFileInput = useCallback(
