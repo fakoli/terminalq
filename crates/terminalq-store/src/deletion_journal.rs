@@ -1683,6 +1683,7 @@ pub struct DeletionCoordinator {
     journal: PrivacyJournal,
     mode: PolicyMode,
     policy: PolicyService,
+    document_vault_root: Option<std::path::PathBuf>,
 }
 
 impl DeletionCoordinator {
@@ -1692,7 +1693,15 @@ impl DeletionCoordinator {
             journal,
             mode,
             policy: PolicyService::new(mode),
+            document_vault_root: None,
         }
+    }
+
+    /// Configure the local document vault root so anti-resurrection room purges
+    /// unlink zero-refcount SHA-256 blobs post-commit.
+    pub fn with_document_vault_root(mut self, root_dir: std::path::PathBuf) -> Self {
+        self.document_vault_root = Some(root_dir);
+        self
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -2547,6 +2556,7 @@ impl DeletionCoordinator {
     ) -> Result<ReconciliationReport, DeletionJournalError> {
         let integrity = self.journal.verify_integrity().await?;
         let now_iso = format_utc(validate_utc_timestamp(now, "now")?);
+        let mut gc_blob_shas: Vec<String> = Vec::new();
 
         let tombstones = self.journal.all_tombstoned_digests().await?;
         let revocations = self.journal.all_revoked_digests().await?;
@@ -2701,13 +2711,14 @@ impl DeletionCoordinator {
                     .bind(&room_id)
                     .execute(&mut *tx)
                     .await?;
-                purge_temporary_room_all_surfaces_tx(
+                let shas = purge_temporary_room_all_surfaces_tx(
                     &mut tx,
                     &room_id,
                     expires_at.as_deref().unwrap_or(&now_iso),
                     &now_iso,
                 )
                 .await?;
+                gc_blob_shas.extend(shas);
                 report.temporary_rooms_purged = report.temporary_rooms_purged.saturating_add(1);
             }
         }
@@ -2853,7 +2864,25 @@ impl DeletionCoordinator {
             }
         }
 
+        if !gc_blob_shas.is_empty() && self.document_vault_root.is_none() {
+            return Err(DeletionJournalError::Validation(DeletionValidationError {
+                field: "document_vault_root",
+                code: "missing_vault_root",
+                detail: "unreferenced document blobs require DeletionCoordinator::with_document_vault_root",
+            }));
+        }
+
         tx.commit().await?;
+
+        if let Some(root) = self.document_vault_root.as_deref() {
+            for sha in &gc_blob_shas {
+                crate::documents::unlink_blob_nofollow(root, sha).map_err(|err| {
+                    DeletionJournalError::IntegrityViolation(format!(
+                        "failed to unlink document blob {sha}: {err}"
+                    ))
+                })?;
+            }
+        }
 
         // Re-verify FTS5 indexes cannot retain tombstoned rows.
         if !memory_tombstones.is_empty() {
@@ -3020,6 +3049,7 @@ pub struct PurgeWorker {
     hooks: HashMap<DeletionSurfaceKind, Arc<dyn SurfacePurgeHook>>,
     max_surfaces_per_run: Option<usize>,
     max_jobs_per_run: Option<usize>,
+    document_vault_root: Option<std::path::PathBuf>,
 }
 
 impl PurgeWorker {
@@ -3031,7 +3061,15 @@ impl PurgeWorker {
             hooks: HashMap::new(),
             max_surfaces_per_run: None,
             max_jobs_per_run: None,
+            document_vault_root: None,
         }
+    }
+
+    /// Configure the local document vault root so temporary-room purges unlink
+    /// zero-refcount SHA-256 blobs on disk post-commit before marking purged.
+    pub fn with_document_vault_root(mut self, root_dir: std::path::PathBuf) -> Self {
+        self.document_vault_root = Some(root_dir);
+        self
     }
 
     /// Registers an optional surface purge hook (e.g., embeddings, caches,
@@ -3432,9 +3470,14 @@ impl PurgeWorker {
                     .map_err(|err| err.to_string())?;
             }
             (DeletionTargetKind::TemporaryRoom, DeletionSurfaceKind::PrimaryStore) => {
-                purge_temporary_room_primary_surface(&self.pool, target_id_digest, now_iso)
-                    .await
-                    .map_err(|err| err.to_string())?;
+                purge_temporary_room_primary_surface(
+                    &self.pool,
+                    target_id_digest,
+                    now_iso,
+                    self.document_vault_root.as_deref(),
+                )
+                .await
+                .map_err(|err| err.to_string())?;
             }
             (DeletionTargetKind::TemporaryRoom, DeletionSurfaceKind::Fts5Index) => {
                 purge_temporary_room_fts5_surface(&self.pool, target_id_digest)
@@ -4264,13 +4307,31 @@ async fn purge_temporary_room_primary_surface(
     pool: &SqlitePool,
     target_id_digest: &str,
     now_iso: &str,
+    document_vault_root: Option<&std::path::Path>,
 ) -> Result<(), DeletionJournalError> {
     let mut tx = begin_immediate(pool).await?;
     let room_ids = find_room_ids_for_digest(&mut tx, target_id_digest).await?;
+    let mut gc_shas = Vec::new();
     for room_id in room_ids {
-        purge_temporary_room_primary_tx(&mut tx, &room_id, now_iso).await?;
+        gc_shas.extend(purge_temporary_room_primary_tx(&mut tx, &room_id, now_iso).await?);
+    }
+    if !gc_shas.is_empty() && document_vault_root.is_none() {
+        return Err(DeletionJournalError::Validation(DeletionValidationError {
+            field: "document_vault_root",
+            code: "missing_vault_root",
+            detail: "unreferenced document blobs require PurgeWorker::with_document_vault_root",
+        }));
     }
     tx.commit().await?;
+    if let Some(root) = document_vault_root {
+        for sha in &gc_shas {
+            crate::documents::unlink_blob_nofollow(root, sha).map_err(|err| {
+                DeletionJournalError::IntegrityViolation(format!(
+                    "failed to unlink document blob {sha}: {err}"
+                ))
+            })?;
+        }
+    }
     Ok(())
 }
 
@@ -4278,7 +4339,7 @@ async fn purge_temporary_room_primary_tx(
     conn: &mut SqliteConnection,
     room_id: &str,
     now_iso: &str,
-) -> Result<(), DeletionJournalError> {
+) -> Result<Vec<String>, DeletionJournalError> {
     sqlx::query("DELETE FROM room_drafts WHERE room_id = ?")
         .bind(room_id)
         .execute(&mut *conn)
@@ -4354,9 +4415,11 @@ async fn purge_temporary_room_primary_tx(
     )
     .fetch_one(&mut *conn)
     .await?;
-    if has_documents_table > 0 {
-        let _ = crate::documents::purge_room_document_rows_tx(conn, room_id).await?;
-    }
+    let gc_shas = if has_documents_table > 0 {
+        crate::documents::purge_room_document_rows_tx(conn, room_id).await?
+    } else {
+        Vec::new()
+    };
 
     // Scrub any room-scoped memories attached to the expired temporary room.
     let room_mems = sqlx::query(
@@ -4400,7 +4463,7 @@ async fn purge_temporary_room_primary_tx(
         .await?;
     }
 
-    Ok(())
+    Ok(gc_shas)
 }
 
 async fn purge_temporary_room_fts5_surface(
@@ -4556,8 +4619,8 @@ async fn purge_temporary_room_all_surfaces_tx(
     room_id: &str,
     expired_at: &str,
     now_iso: &str,
-) -> Result<(), DeletionJournalError> {
-    purge_temporary_room_primary_tx(conn, room_id, now_iso).await?;
+) -> Result<Vec<String>, DeletionJournalError> {
+    let gc_shas = purge_temporary_room_primary_tx(conn, room_id, now_iso).await?;
     sqlx::query("DELETE FROM room_search_documents WHERE room_id = ?")
         .bind(room_id)
         .execute(&mut *conn)
@@ -4610,7 +4673,7 @@ async fn purge_temporary_room_all_surfaces_tx(
         .execute(&mut *conn)
         .await?;
 
-    Ok(())
+    Ok(gc_shas)
 }
 
 async fn mark_temporary_room_tombstone_purged_tx(

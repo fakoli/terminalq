@@ -234,8 +234,8 @@ async fn privacy_purge_deletion_coordinator_tracks_document_surfaces_and_clears_
     let journal = PrivacyJournal::open(&journal_path)
         .await
         .expect("open journal");
-    let vault =
-        DocumentVault::with_cap(pool.clone(), dir.join("documents"), DEFAULT_VAULT_CAP_BYTES);
+    let vault_root = dir.join("documents");
+    let vault = DocumentVault::with_cap(pool.clone(), vault_root.clone(), DEFAULT_VAULT_CAP_BYTES);
 
     sqlx::query(
         "INSERT INTO principals (id, kind, display_name, created_at)
@@ -300,6 +300,10 @@ async fn privacy_purge_deletion_coordinator_tracks_document_surfaces_and_clears_
     .await
     .expect("index chunk");
 
+    let sha = sha256_hex(text.as_bytes());
+    let blob_path = vault_root.join(blob_relative_path(&sha).expect("rel"));
+    assert!(blob_path.exists());
+
     let coordinator =
         DeletionCoordinator::new(pool.clone(), journal.clone(), PolicyMode::Synthetic);
     let room_id = RoomId::parse("room_temp_grid").expect("room id");
@@ -307,11 +311,33 @@ async fn privacy_purge_deletion_coordinator_tracks_document_surfaces_and_clears_
         .expire_temporary_room(&room_id, "2026-01-10T11:00:00Z")
         .await
         .expect("coordinator expire");
-    let worker = PurgeWorker::new(pool.clone(), journal, PolicyMode::Synthetic);
+
+    // Without document_vault_root configured, PurgeWorker fails closed without
+    // losing the SQLite row or marking the job purged while a blob exists.
+    let worker_no_root = PurgeWorker::new(pool.clone(), journal.clone(), PolicyMode::Synthetic);
+    let _ = worker_no_root
+        .run_once("2026-01-10T11:00:02Z")
+        .await
+        .expect("run worker without root");
+    let docs_still_present: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM documents WHERE room_id = 'room_temp_grid'")
+            .fetch_one(&pool)
+            .await
+            .expect("docs still present");
+    assert_eq!(docs_still_present, 1);
+    assert!(blob_path.exists());
+
+    // With document_vault_root configured, PurgeWorker removes DB rows, FTS5,
+    // and the unreferenced blob file on disk atomically.
+    let worker = PurgeWorker::new(pool.clone(), journal, PolicyMode::Synthetic)
+        .with_document_vault_root(vault_root.clone());
     let _ = worker
         .run_once("2026-01-10T11:00:05Z")
         .await
         .expect("run purge worker");
+
+    assert!(!blob_path.exists(), "unreferenced blob file leaked on disk");
+    assert_eq!(vault.blob_ref_count(&sha).await.expect("rc"), None);
 
     let doc_dep: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM deletion_dependency_links

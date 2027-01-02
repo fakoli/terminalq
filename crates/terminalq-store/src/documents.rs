@@ -940,7 +940,10 @@ fn read_blob_nofollow(root_dir: &Path, sha256: &str) -> Result<Vec<u8>, Document
     Ok(buf)
 }
 
-fn unlink_blob_nofollow(root_dir: &Path, sha256: &str) -> Result<(), DocumentVaultError> {
+pub(crate) fn unlink_blob_nofollow(
+    root_dir: &Path,
+    sha256: &str,
+) -> Result<(), DocumentVaultError> {
     if !is_valid_sha256_hex(sha256) {
         return Err(DocumentVaultError::UnsafePath(
             "invalid sha256 digest".to_owned(),

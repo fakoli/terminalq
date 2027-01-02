@@ -91,6 +91,7 @@ pub enum DocumentSearchError {
     InvalidDocumentId,
     InvalidChunkText,
     InvalidChunkRange,
+    DocumentMetadataMismatch,
     NumericOverflow(&'static str),
     Database(sqlx::Error),
 }
@@ -102,6 +103,10 @@ impl fmt::Display for DocumentSearchError {
             Self::InvalidDocumentId => write!(f, "invalid document identifier"),
             Self::InvalidChunkText => write!(f, "document chunk text must not be empty"),
             Self::InvalidChunkRange => write!(f, "invalid document chunk provenance range"),
+            Self::DocumentMetadataMismatch => write!(
+                f,
+                "document chunk metadata does not match parent document record"
+            ),
             Self::NumericOverflow(field) => write!(f, "numeric overflow for {field}"),
             Self::Database(err) => write!(f, "document search database error: {err}"),
         }
@@ -153,8 +158,7 @@ pub fn build_safe_fts5_query(raw: &str) -> Option<String> {
         }
         let lower = token.to_lowercase();
         if seen.insert(lower.clone()) {
-            let escaped = lower.replace('"', "\"\"");
-            terms.push(format!("\"{escaped}\""));
+            terms.push(format!("\"{lower}\""));
             if terms.len() >= MAX_FTS_QUERY_TERMS {
                 break;
             }
@@ -178,6 +182,21 @@ pub async fn insert_document_chunks_tx(
     chunks: &[DocumentChunkInput],
 ) -> Result<usize, DocumentSearchError> {
     validate_document_id(document_id).map_err(|_| DocumentSearchError::InvalidDocumentId)?;
+    let parent: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT room_id, scope, owner_principal_id FROM documents WHERE document_id = ?1",
+    )
+    .bind(document_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((parent_room_id, parent_scope, parent_owner)) = parent else {
+        return Err(DocumentSearchError::DocumentMetadataMismatch);
+    };
+    if parent_room_id != room_id
+        || parent_scope != scope.as_str()
+        || parent_owner != owner_principal_id
+    {
+        return Err(DocumentSearchError::DocumentMetadataMismatch);
+    }
     for chunk in chunks {
         validate_chunk_id(&chunk.chunk_id)?;
         if chunk.text.is_empty() {
@@ -221,27 +240,18 @@ pub async fn insert_document_chunks(
     owner_principal_id: &str,
     chunks: &[DocumentChunkInput],
 ) -> Result<usize, DocumentSearchError> {
-    let mut conn = pool.acquire().await?;
-    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-    match insert_document_chunks_tx(
-        &mut conn,
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let count = insert_document_chunks_tx(
+        &mut tx,
         document_id,
         room_id,
         scope,
         owner_principal_id,
         chunks,
     )
-    .await
-    {
-        Ok(count) => {
-            sqlx::query("COMMIT").execute(&mut *conn).await?;
-            Ok(count)
-        }
-        Err(err) => {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-            Err(err)
-        }
-    }
+    .await?;
+    tx.commit().await?;
+    Ok(count)
 }
 
 /// Explicitly delete all chunks for one document so `document_chunks_fts_delete`
@@ -286,16 +296,16 @@ pub async fn list_document_chunks(
     let history_seq = i64::try_from(history_visible_from_seq)
         .map_err(|_| DocumentSearchError::NumericOverflow("history_visible_from_seq"))?;
     let rows = sqlx::query(
-        "SELECT c.chunk_rowid, c.chunk_id, c.document_id, c.room_id, c.scope,
-                c.owner_principal_id, c.chunk_seq, c.page_or_row, c.char_start,
+        "SELECT c.chunk_rowid, c.chunk_id, c.document_id, d.room_id, d.scope,
+                d.owner_principal_id, c.chunk_seq, c.page_or_row, c.char_start,
                 c.char_end, c.text
          FROM document_chunks AS c
          JOIN documents AS d ON d.document_id = c.document_id AND d.room_id = c.room_id
          WHERE c.room_id = ?1
            AND c.document_id = ?2
            AND (
-               (c.scope = 'room_shared' AND d.room_seq >= ?5)
-               OR (?4 = 1 AND c.scope = 'owner_private' AND c.owner_principal_id = ?3)
+               (d.scope = 'room_shared' AND d.room_seq >= ?5)
+               OR (?4 = 1 AND d.scope = 'owner_private' AND d.owner_principal_id = ?3)
            )
          ORDER BY c.chunk_seq ASC",
     )
@@ -358,17 +368,17 @@ pub async fn search_document_chunks(
     // Phase 1: authorized token-membership candidate lookup only (no BM25 on shared index).
     let rows = sqlx::query(
         "SELECT c.chunk_rowid, c.chunk_id, c.document_id, d.filename, d.mime_type, d.kind,
-                c.scope, c.owner_principal_id, c.chunk_seq, c.page_or_row, c.char_start,
+                d.scope, d.owner_principal_id, c.chunk_seq, c.page_or_row, c.char_start,
                 c.char_end, c.text, d.license_class, d.room_seq
          FROM document_chunks AS c
          JOIN documents AS d ON d.document_id = c.document_id AND d.room_id = c.room_id
          JOIN document_chunks_fts AS f ON f.rowid = c.chunk_rowid
          WHERE document_chunks_fts MATCH ?1
-           AND c.room_id = ?2
+           AND d.room_id = ?2
            AND (?6 IS NULL OR c.document_id = ?6)
            AND (
-               (c.scope = 'room_shared' AND d.room_seq >= ?5)
-               OR (?4 = 1 AND c.scope = 'owner_private' AND c.owner_principal_id = ?3)
+               (d.scope = 'room_shared' AND d.room_seq >= ?5)
+               OR (?4 = 1 AND d.scope = 'owner_private' AND d.owner_principal_id = ?3)
            )
          ORDER BY c.chunk_rowid ASC",
     )
@@ -450,7 +460,7 @@ pub async fn search_document_chunks(
              LIMIT ?2",
         )
         .bind(&fts_expr)
-        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(i64::try_from(limit).expect("clamped limit fits i64"))
         .fetch_all(&mut *conn)
         .await
     }
@@ -990,6 +1000,96 @@ mod tests {
                 a.score
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn authorizes_against_parent_document_and_rejects_metadata_mismatch() {
+        let (dir, pool, vault) = setup_store("parent-auth").await;
+        let payload = b"confidential owner margin plan";
+        let _ = vault
+            .store_document(mk_req(
+                "doc_parent_priv",
+                "room_shared",
+                "prn_owner",
+                DocumentScope::OwnerPrivate,
+                1,
+                payload,
+                1,
+            ))
+            .await
+            .expect("store private doc");
+
+        let chunk = vec![DocumentChunkInput {
+            chunk_id: "chk_parent_1".to_owned(),
+            chunk_seq: 0,
+            page_or_row: 1,
+            char_start: 0,
+            char_end: payload.len() as u64,
+            text: "confidential owner margin plan".to_owned(),
+        }];
+
+        // Mismatched scope/owner/room must fail closed on insert.
+        for (room, scope, owner) in [
+            ("room_shared", DocumentScope::RoomShared, "prn_owner"),
+            ("room_shared", DocumentScope::OwnerPrivate, "prn_other"),
+            ("room_other", DocumentScope::OwnerPrivate, "prn_owner"),
+        ] {
+            let err = insert_document_chunks(&pool, "doc_parent_priv", room, scope, owner, &chunk)
+                .await
+                .expect_err("mismatch must fail closed");
+            assert!(matches!(err, DocumentSearchError::DocumentMetadataMismatch));
+        }
+
+        // Valid insert succeeds.
+        insert_document_chunks(
+            &pool,
+            "doc_parent_priv",
+            "room_shared",
+            DocumentScope::OwnerPrivate,
+            "prn_owner",
+            &chunk,
+        )
+        .await
+        .expect("matching insert succeeds");
+
+        // Even if the denormalized chunk row is corrupted to room_shared, search & list
+        // still authorize strictly against the parent documents row (owner_private).
+        sqlx::query(
+            "UPDATE document_chunks SET scope = 'room_shared' WHERE chunk_id = 'chk_parent_1'",
+        )
+        .execute(&pool)
+        .await
+        .expect("corrupt chunk scope");
+
+        let hits = search_document_chunks(
+            &pool,
+            &DocumentSearchQuery {
+                room_id: "room_shared".to_owned(),
+                caller_principal_id: "prn_member".to_owned(),
+                allow_owner_private: false,
+                history_visible_from_seq: 1,
+                document_id: None,
+                query: "confidential".to_owned(),
+                limit: 10,
+            },
+        )
+        .await
+        .expect("search");
+        assert!(hits.is_empty(), "corrupted chunk scope must not leak");
+
+        let listed = list_document_chunks(
+            &pool,
+            "room_shared",
+            "doc_parent_priv",
+            "prn_member",
+            false,
+            1,
+        )
+        .await
+        .expect("list");
+        assert!(listed.is_empty(), "corrupted chunk scope must not list");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
