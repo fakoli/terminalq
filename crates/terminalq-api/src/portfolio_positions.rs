@@ -25,8 +25,8 @@
 use std::collections::HashSet;
 
 use axum::body::Bytes;
-use axum::extract::State;
 use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -134,7 +134,9 @@ pub fn router(state: PortfolioPositionsRoutesState) -> Router {
     Router::new()
         .route(
             PORTFOLIO_POSITIONS_PATH,
-            get(get_positions).put(put_positions),
+            get(get_positions)
+                .put(put_positions)
+                .layer(DefaultBodyLimit::max(MAX_PORTFOLIO_BODY_BYTES)),
         )
         .layer(middleware::from_fn_with_state(
             policy_state,

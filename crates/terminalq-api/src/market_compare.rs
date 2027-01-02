@@ -23,7 +23,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Router, middleware};
-use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use terminalq_finance::compare::{
@@ -301,7 +301,7 @@ fn parse_compare_symbols(raw: Option<&str>) -> Result<Vec<String>, Response> {
     let mut symbols = Vec::new();
     let mut seen = HashSet::new();
     for segment in raw.split(',') {
-        if segment.is_empty() || segment != segment.trim() || !is_valid_market_symbol(segment) {
+        if !is_valid_market_symbol(segment) {
             return Err(validation(
                 MARKET_COMPARE_PATH,
                 "symbols",
@@ -777,9 +777,30 @@ fn build_breakeven_rows(
 fn build_synthetic_yield_curve(
     requested_as_of: Option<NaiveDate>,
 ) -> Result<YieldCurveResponse, Response> {
-    let today_date = requested_as_of
-        .map(|d| d.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| SYNTHETIC_AS_OF_DATE.to_owned());
+    let base_date = requested_as_of.unwrap_or_else(|| {
+        NaiveDate::parse_from_str(SYNTHETIC_AS_OF_DATE, "%Y-%m-%d")
+            .expect("valid synthetic base date")
+    });
+    let today_date = base_date.format("%Y-%m-%d").to_string();
+    let one_m_date = if requested_as_of.is_some() {
+        (base_date - Duration::days(30))
+            .format("%Y-%m-%d")
+            .to_string()
+    } else {
+        SYNTHETIC_1M_AGO_DATE.to_owned()
+    };
+    let one_y_date = if requested_as_of.is_some() {
+        (base_date - Duration::days(365))
+            .format("%Y-%m-%d")
+            .to_string()
+    } else {
+        SYNTHETIC_1Y_AGO_DATE.to_owned()
+    };
+    let as_of_rfc3339 = if requested_as_of.is_some() {
+        format!("{today_date}T22:00:00Z")
+    } else {
+        SYNTHETIC_AS_OF_RFC3339.to_owned()
+    };
 
     let nominal_today = vec![
         YieldPoint::new("2Y", 24, 4.24).unwrap(),
@@ -810,23 +831,11 @@ fn build_synthetic_yield_curve(
 
     Ok(YieldCurveResponse {
         mode: "synthetic".to_owned(),
-        as_of: SYNTHETIC_AS_OF_RFC3339.to_owned(),
-        nominal_today: build_yield_snapshot("Today", Some(today_date), &nominal_today),
-        nominal_1m_ago: build_yield_snapshot(
-            "1M Ago",
-            Some(SYNTHETIC_1M_AGO_DATE.to_owned()),
-            &nominal_1m,
-        ),
-        nominal_1y_ago: build_yield_snapshot(
-            "1Y Ago",
-            Some(SYNTHETIC_1Y_AGO_DATE.to_owned()),
-            &nominal_1y,
-        ),
-        tips_real: build_yield_snapshot(
-            "TIPS Real",
-            Some(SYNTHETIC_AS_OF_DATE.to_owned()),
-            &tips_real,
-        ),
+        as_of: as_of_rfc3339,
+        nominal_today: build_yield_snapshot("Today", Some(today_date.clone()), &nominal_today),
+        nominal_1m_ago: build_yield_snapshot("1M Ago", Some(one_m_date), &nominal_1m),
+        nominal_1y_ago: build_yield_snapshot("1Y Ago", Some(one_y_date), &nominal_1y),
+        tips_real: build_yield_snapshot("TIPS Real", Some(today_date), &tips_real),
         breakeven_inflation,
         recent_macro_prints: vec![
             MacroPrintItem {
@@ -945,25 +954,22 @@ async fn fetch_compare_with_base(
     let unavailable = || ProblemDetails::unavailable(MARKET_COMPARE_PATH).into_response();
     let mut inputs = Vec::with_capacity(symbols.len());
 
-    let http = if base_url.is_some() {
-        Some(BoundedHttpClient::new(HttpClientConfig::default()).map_err(|_| unavailable())?)
-    } else {
-        None
+    let base_client = match base_url {
+        Some(base) => Some((
+            base,
+            BoundedHttpClient::new(HttpClientConfig::default()).map_err(|_| unavailable())?,
+        )),
+        None => None,
     };
 
     for symbol in symbols {
-        let body = if let Some(base) = base_url {
+        let body = if let Some((base, ref http)) = base_client {
             let url = format!(
                 "{}/{symbol}?interval=1d&range={range}",
                 base.trim_end_matches('/')
             );
             let req = ReadOnlyRequest::get(&url).with_header("Accept", "application/json");
-            let resp = http
-                .as_ref()
-                .expect("http client initialized")
-                .execute(&req)
-                .await
-                .map_err(|_| unavailable())?;
+            let resp = http.execute(&req).await.map_err(|_| unavailable())?;
             resp.body
         } else {
             let policy = BotEgressPolicy::allowlist(["query1.finance.yahoo.com"]);
@@ -1097,11 +1103,7 @@ async fn fetch_yield_curve_with_base(
     let unavailable = || ProblemDetails::unavailable(MACRO_YIELD_CURVE_PATH).into_response();
     let http = BoundedHttpClient::new(HttpClientConfig::default()).map_err(|_| unavailable())?;
     let target_date = requested_as_of.unwrap_or_else(|| now.date_naive());
-    let year = target_date
-        .format("%Y")
-        .to_string()
-        .parse::<i32>()
-        .map_err(|_| unavailable())?;
+    let year = target_date.year();
     let prev_year = year - 1;
 
     let nom_curr_xml =
@@ -1118,7 +1120,16 @@ async fn fetch_yield_curve_with_base(
 
     let tips_curr_xml =
         fetch_treasury_year_xml(&http, base_url, TreasuryCurveKind::TipsReal, year).await?;
-    let tips_curves = parse_treasury_tips_xml(&tips_curr_xml).map_err(|_| unavailable())?;
+    let mut tips_curves = parse_treasury_tips_xml(&tips_curr_xml).map_err(|_| unavailable())?;
+    if latest_tips_on_or_before(&tips_curves, target_date).is_none() {
+        if let Ok(tips_prev_xml) =
+            fetch_treasury_year_xml(&http, base_url, TreasuryCurveKind::TipsReal, prev_year).await
+        {
+            if let Ok(mut prev_curves) = parse_treasury_tips_xml(&tips_prev_xml) {
+                tips_curves.append(&mut prev_curves);
+            }
+        }
+    }
 
     let today_curve =
         latest_nominal_on_or_before(&nominal_curves, target_date).ok_or_else(unavailable)?;
@@ -1483,6 +1494,84 @@ mod tests {
             .unwrap();
         assert_eq!(be_10y.breakeven_pct, Some(2.35));
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn synthetic_yield_curve_as_of_keeps_all_snapshot_dates_consistent() {
+        let (auth, cookie) = test_auth(Mode::Synthetic);
+        let app = router(MarketCompareRoutesState::new(auth, Mode::Synthetic));
+        let (status, cc, body) =
+            send_get(app, "/api/v1/macro/yield-curve?as_of=2025-06-15", &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cc.as_deref(), Some("no-store"));
+        let yc: YieldCurveResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(yc.as_of, "2025-06-15T22:00:00Z");
+        assert_eq!(yc.nominal_today.as_of_date.as_deref(), Some("2025-06-15"));
+        assert_eq!(yc.nominal_1m_ago.as_of_date.as_deref(), Some("2025-05-16"));
+        assert_eq!(yc.nominal_1y_ago.as_of_date.as_deref(), Some("2024-06-15"));
+        assert_eq!(yc.tips_real.as_of_date.as_deref(), Some("2025-06-15"));
+    }
+
+    #[tokio::test]
+    async fn live_tips_falls_back_to_prior_year_when_current_year_empty() {
+        use axum::extract::Query as AxumQuery;
+        use std::collections::HashMap;
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/xml",
+            get(|AxumQuery(params): AxumQuery<HashMap<String, String>>| async move {
+                let data = params.get("data").map(String::as_str).unwrap_or("");
+                let year = params
+                    .get("field_tdr_date_value")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let xml = match (data, year) {
+                    ("daily_treasury_yield_curve", "2026") => {
+                        "<feed xmlns=\"http://www.w3.org/2005/Atom\"></feed>"
+                    }
+                    ("daily_treasury_yield_curve", "2025") => {
+                        r#"<feed xmlns="http://www.w3.org/2005/Atom" xmlns:m="http://schemas.microsoft.com/ado/2007/08/dataservices/metadata" xmlns:d="http://schemas.microsoft.com/ado/2007/08/dataservices"><entry><content type="application/xml"><m:properties><d:NEW_DATE>2025-12-31T00:00:00</d:NEW_DATE><d:BC_10YEAR>4.50</d:BC_10YEAR></m:properties></content></entry></feed>"#
+                    }
+                    ("daily_treasury_real_yield_curve", "2026") => {
+                        "<feed xmlns=\"http://www.w3.org/2005/Atom\"></feed>"
+                    }
+                    ("daily_treasury_real_yield_curve", "2025") => {
+                        r#"<feed xmlns="http://www.w3.org/2005/Atom" xmlns:m="http://schemas.microsoft.com/ado/2007/08/dataservices/metadata" xmlns:d="http://schemas.microsoft.com/ado/2007/08/dataservices"><entry><content type="application/xml"><m:properties><d:NEW_DATE>2025-12-31T00:00:00</d:NEW_DATE><d:TC_10YEAR>2.10</d:TC_10YEAR></m:properties></content></entry></feed>"#
+                    }
+                    _ => "<feed xmlns=\"http://www.w3.org/2005/Atom\"></feed>",
+                };
+                ([("content-type", "application/xml")], xml)
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (auth, cookie) = test_auth(Mode::Live);
+        let router_app = router(
+            MarketCompareRoutesState::new(auth, Mode::Live)
+                .with_treasury_xml_base_url(format!("http://{addr}/xml")),
+        );
+        let (status, _, body) = send_get(
+            router_app,
+            "/api/v1/macro/yield-curve?as_of=2026-01-01",
+            &cookie,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let yc: YieldCurveResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(yc.tips_real.as_of_date.as_deref(), Some("2025-12-31"));
+        let be_10y = yc
+            .breakeven_inflation
+            .iter()
+            .find(|p| p.tenor_label == "10Y")
+            .unwrap();
+        assert_eq!(be_10y.status, BreakevenStatus::Ok);
+        assert_eq!(be_10y.breakeven_pct, Some(2.40));
         server.abort();
     }
 }
