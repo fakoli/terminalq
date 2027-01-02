@@ -324,29 +324,21 @@ impl ArchivalCache {
         };
 
         let _io_guard = self.io_lock.lock().await;
-        // Write blob to disk atomically under `io_lock`; clean up on ANY error exit.
-        let wrote_new_blob = self.write_blob_if_absent(&sha256, payload)?;
-
-        let result = self
-            .put_tx(
-                cache_key,
-                provider_id,
-                tier,
-                &sha256,
-                byte_len,
-                byte_len_i64,
-                etag,
-                last_modified,
-                content_type,
-                stored_at,
-                expires_at,
-            )
-            .await;
-
-        if result.is_err() && wrote_new_blob {
-            self.remove_blob_if_unreferenced(&sha256).await;
-        }
-        result
+        self.put_tx(
+            cache_key,
+            provider_id,
+            tier,
+            &sha256,
+            payload,
+            byte_len,
+            byte_len_i64,
+            etag,
+            last_modified,
+            content_type,
+            stored_at,
+            expires_at,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -356,6 +348,7 @@ impl ArchivalCache {
         provider_id: &str,
         tier: CacheTier,
         sha256: &str,
+        payload: &[u8],
         byte_len: u64,
         byte_len_i64: i64,
         etag: Option<String>,
@@ -411,8 +404,8 @@ impl ArchivalCache {
                 .bind(sha256)
                 .fetch_optional(&mut *tx)
                 .await?;
-        let mut blob_already_indexed = blob_row.is_some();
-        let mut added_bytes = if replacing_same_sha || blob_already_indexed {
+        let blob_already_indexed = blob_row.is_some();
+        let added_bytes = if replacing_same_sha || blob_already_indexed {
             0u64
         } else {
             byte_len
@@ -421,8 +414,8 @@ impl ArchivalCache {
         let mut used_bytes = sum_blob_bytes(&mut tx).await?;
         if used_bytes.saturating_add(added_bytes) > self.max_bytes {
             // Evict oldest volatile entries (excluding the cache_key being replaced AND
-            // any entry sharing the incoming `sha256` when already indexed so we never
-            // delete and drop accounting for the exact blob we are about to reference).
+            // any entry sharing the incoming `sha256` so `blob_already_indexed` stays invariant
+            // under this BEGIN IMMEDIATE transaction).
             let victims = sqlx::query(
                 r#"
                 SELECT cache_key, content_sha256
@@ -451,19 +444,6 @@ impl ArchivalCache {
                     used_bytes = sum_blob_bytes(&mut tx).await?;
                 }
             }
-
-            // Re-verify `blob_already_indexed` in case of any external state change.
-            let blob_after =
-                sqlx::query("SELECT ref_count FROM archival_blobs WHERE content_sha256 = ?1")
-                    .bind(sha256)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            blob_already_indexed = blob_after.is_some();
-            added_bytes = if replacing_same_sha || blob_already_indexed {
-                0u64
-            } else {
-                byte_len
-            };
         }
 
         if used_bytes.saturating_add(added_bytes) > self.max_bytes {
@@ -475,63 +455,85 @@ impl ArchivalCache {
             });
         }
 
-        if !replacing_same_sha {
-            if blob_already_indexed {
-                sqlx::query(
-                    "UPDATE archival_blobs SET ref_count = ref_count + 1 WHERE content_sha256 = ?1",
-                )
-                .bind(sha256)
-                .execute(&mut *tx)
-                .await?;
-            } else {
-                sqlx::query(
-                    "INSERT INTO archival_blobs (content_sha256, byte_len, ref_count, created_at) VALUES (?1, ?2, 1, ?3)",
-                )
-                .bind(sha256)
-                .bind(byte_len_i64)
-                .bind(&stored_at)
-                .execute(&mut *tx)
-                .await?;
+        // Write/verify the blob file while holding SQLite's cross-process BEGIN IMMEDIATE lock
+        // so orphan cleanup in another handle or process cannot unlink a blob we commit.
+        let wrote_new_blob = self.write_blob_if_absent(sha256, payload)?;
+
+        let write_res: Result<(), ArchivalCacheError> = async {
+            if !replacing_same_sha {
+                if blob_already_indexed {
+                    sqlx::query(
+                        "UPDATE archival_blobs SET ref_count = ref_count + 1 WHERE content_sha256 = ?1",
+                    )
+                    .bind(sha256)
+                    .execute(&mut *tx)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "INSERT INTO archival_blobs (content_sha256, byte_len, ref_count, created_at) VALUES (?1, ?2, 1, ?3)",
+                    )
+                    .bind(sha256)
+                    .bind(byte_len_i64)
+                    .bind(&stored_at)
+                    .execute(&mut *tx)
+                    .await?;
+                }
             }
+
+            sqlx::query(
+                r#"
+                INSERT INTO archival_entries (
+                    cache_key, provider_id, tier, content_sha256, byte_len,
+                    etag, last_modified, content_type, stored_at, expires_at, last_accessed_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    provider_id      = excluded.provider_id,
+                    tier             = excluded.tier,
+                    content_sha256   = excluded.content_sha256,
+                    byte_len         = excluded.byte_len,
+                    etag             = excluded.etag,
+                    last_modified    = excluded.last_modified,
+                    content_type     = excluded.content_type,
+                    stored_at        = excluded.stored_at,
+                    expires_at       = excluded.expires_at,
+                    last_accessed_at = excluded.last_accessed_at
+                "#,
+            )
+            .bind(cache_key)
+            .bind(provider_id)
+            .bind(tier.as_str())
+            .bind(sha256)
+            .bind(byte_len_i64)
+            .bind(&etag)
+            .bind(&last_modified)
+            .bind(&content_type)
+            .bind(&stored_at)
+            .bind(&expires_at)
+            .bind(&stored_at)
+            .execute(&mut *tx)
+            .await?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = write_res {
+            if wrote_new_blob {
+                let _ = self.unlink_blob_file(sha256);
+            }
+            let _ = tx.rollback().await;
+            return Err(err);
         }
 
-        sqlx::query(
-            r#"
-            INSERT INTO archival_entries (
-                cache_key, provider_id, tier, content_sha256, byte_len,
-                etag, last_modified, content_type, stored_at, expires_at, last_accessed_at
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-            ON CONFLICT(cache_key) DO UPDATE SET
-                provider_id      = excluded.provider_id,
-                tier             = excluded.tier,
-                content_sha256   = excluded.content_sha256,
-                byte_len         = excluded.byte_len,
-                etag             = excluded.etag,
-                last_modified    = excluded.last_modified,
-                content_type     = excluded.content_type,
-                stored_at        = excluded.stored_at,
-                expires_at       = excluded.expires_at,
-                last_accessed_at = excluded.last_accessed_at
-            "#,
-        )
-        .bind(cache_key)
-        .bind(provider_id)
-        .bind(tier.as_str())
-        .bind(sha256)
-        .bind(byte_len_i64)
-        .bind(&etag)
-        .bind(&last_modified)
-        .bind(&content_type)
-        .bind(&stored_at)
-        .bind(&expires_at)
-        .bind(&stored_at)
-        .execute(&mut *tx)
-        .await?;
+        if let Err(err) = tx.commit().await {
+            if wrote_new_blob {
+                self.remove_blob_if_unreferenced(sha256).await;
+            }
+            return Err(err.into());
+        }
 
-        tx.commit().await?;
-
-        // Clean up evicted zero-reference blob files under `io_lock` after SQLite commit.
+        // Clean up evicted zero-reference blob files under BEGIN IMMEDIATE so independent
+        // handles or processes cannot race against a concurrent put for the same SHA-256.
         for orphan_sha in blobs_to_unlink {
             if orphan_sha != sha256 {
                 self.remove_blob_if_unreferenced(&orphan_sha).await;
@@ -883,13 +885,17 @@ impl ArchivalCache {
     }
 
     async fn remove_blob_if_unreferenced(&self, sha256: &str) {
+        let Ok(mut tx) = self.pool.begin_with("BEGIN IMMEDIATE").await else {
+            return;
+        };
         let row = sqlx::query("SELECT ref_count FROM archival_blobs WHERE content_sha256 = ?1")
             .bind(sha256)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await;
         if let Ok(None) = row {
             let _ = self.unlink_blob_file(sha256);
         }
+        let _ = tx.rollback().await;
     }
 
     fn unlink_blob_file(&self, sha256: &str) -> Result<(), ArchivalCacheError> {
@@ -1387,6 +1393,56 @@ mod tests {
             .expect("re-insert existing sha under smaller cap");
         let stats2 = smaller.stats().await.expect("stats2");
         assert!(stats2.blob_count >= 1);
+
+        // (f) Two independently opened handles sharing a root stay consistent across
+        // concurrent volatile writes/evictions of the same SHA-256.
+        let handle_a = ArchivalCache::open(&dir, 4096).await.expect("open A");
+        let handle_b = ArchivalCache::open(&dir, 4096).await.expect("open B");
+        let shared = b"shared-cross-handle-blob";
+        let alt = b"replacement-cross-handle-blob";
+        let a_clone = handle_a.clone();
+        let b_clone = handle_b.clone();
+        let t1 = tokio::spawn(async move {
+            for i in 0..8 {
+                let body: &[u8] = if i % 2 == 0 { shared } else { alt };
+                a_clone
+                    .put(
+                        "shared:k1",
+                        "sec_edgar",
+                        CacheTier::Volatile,
+                        body,
+                        PutOptions::default(),
+                        now,
+                    )
+                    .await
+                    .expect("handle_a put");
+            }
+        });
+        let t2 = tokio::spawn(async move {
+            for i in 0..8 {
+                let body: &[u8] = if i % 2 == 0 { alt } else { shared };
+                b_clone
+                    .put(
+                        "shared:k2",
+                        "sec_edgar",
+                        CacheTier::Volatile,
+                        body,
+                        PutOptions::default(),
+                        now,
+                    )
+                    .await
+                    .expect("handle_b put");
+            }
+        });
+        t1.await.expect("t1");
+        t2.await.expect("t2");
+        for k in ["shared:k1", "shared:k2"] {
+            let lookup = handle_a
+                .get(k, now)
+                .await
+                .expect("get must not report CorruptBlob");
+            assert!(matches!(lookup, ArchivalLookup::Hit { .. }));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
