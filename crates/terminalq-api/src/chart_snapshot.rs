@@ -1027,6 +1027,30 @@ async fn create_chart_snapshot(
         Mode::Live => now_dt.to_rfc3339_opts(SecondsFormat::Secs, true),
     };
 
+    // Pre-check room existence, active write membership, status/expiry, revisions,
+    // and idempotency BEFORE fetching any Live upstream market/macro data so
+    // unauthorized/invalid/retry requests never make outbound HTTP calls.
+    {
+        let mut pre_conn = state
+            .pool
+            .acquire()
+            .await
+            .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
+        if let PreflightOutcome::Replay(card) = preflight_room_and_idempotency(
+            &mut pre_conn,
+            &room_id,
+            &caller.session.principal.principal_id,
+            &req,
+            &request_sha,
+            now_dt,
+            &instance,
+        )
+        .await?
+        {
+            return Ok(json_response(StatusCode::CREATED, *card));
+        }
+    }
+
     // Fetch upstream market/macro data BEFORE acquiring SQLite BEGIN IMMEDIATE.
     let draft = build_draft_for_request(&state, &caller, &req, now_dt, &instance).await?;
 
@@ -1106,15 +1130,25 @@ async fn commit_snapshot_tx(
     commit_snapshot_inner(conn, &inputs, draft).await
 }
 
-async fn commit_snapshot_inner(
-    conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>,
-    inputs: &TxInputs<'_>,
-    draft: SnapshotDraft,
-) -> Result<ChartSnapshotCard, Response> {
-    let instance = inputs.instance;
-    let room_id = inputs.room_id;
-    let caller_id = &inputs.caller.session.principal.principal_id;
+struct RoomPreflight {
+    owner_principal_id: String,
+    shared_flag: i64,
+}
 
+enum PreflightOutcome {
+    Replay(Box<ChartSnapshotCard>),
+    Proceed(RoomPreflight),
+}
+
+async fn preflight_room_and_idempotency(
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>,
+    room_id: &str,
+    caller_id: &str,
+    req: &ChartSnapshotRequest,
+    request_sha: &str,
+    now_dt: DateTime<Utc>,
+    instance: &str,
+) -> Result<PreflightOutcome, Response> {
     let room_row = sqlx::query(
         "SELECT r.owner_principal_id,
                 rs.shared_human_rooms_enabled,
@@ -1194,7 +1228,7 @@ async fn commit_snapshot_inner(
     if room_kind == "temporary" {
         if let Some(exp_raw) = expires_at.as_deref() {
             let exp_dt = parse_utc_timestamp(exp_raw).ok_or_else(|| internal_problem(instance))?;
-            if inputs.now_dt >= exp_dt {
+            if now_dt >= exp_dt {
                 return Err(room_conflict_response(
                     RoomConflictCode::RoomExpired,
                     instance,
@@ -1208,8 +1242,7 @@ async fn commit_snapshot_inner(
             instance,
         ));
     }
-    if inputs
-        .req
+    if req
         .expected_roster_revision
         .is_some_and(|exp| exp != roster_revision)
     {
@@ -1218,8 +1251,7 @@ async fn commit_snapshot_inner(
             instance,
         ));
     }
-    if inputs
-        .req
+    if req
         .expected_policy_revision
         .is_some_and(|exp| exp != policy_revision)
     {
@@ -1229,8 +1261,8 @@ async fn commit_snapshot_inner(
         ));
     }
 
-    // Transactional idempotency check.
-    if let Some(key) = inputs.req.idempotency_key.as_deref() {
+    // Idempotency check.
+    if let Some(key) = req.idempotency_key.as_deref() {
         let existing = sqlx::query(
             "SELECT request_sha256, response_json
              FROM room_chart_snapshot_idempotency
@@ -1246,7 +1278,7 @@ async fn commit_snapshot_inner(
             let stored_sha: String = row
                 .try_get("request_sha256")
                 .map_err(|_| internal_problem(instance))?;
-            if stored_sha != inputs.request_sha {
+            if stored_sha != request_sha {
                 return Err(room_conflict_response(
                     RoomConflictCode::ConflictingIdempotencyKey,
                     instance,
@@ -1257,9 +1289,41 @@ async fn commit_snapshot_inner(
                 .map_err(|_| internal_problem(instance))?;
             let card: ChartSnapshotCard =
                 serde_json::from_str(&stored_json).map_err(|_| internal_problem(instance))?;
-            return Ok(card);
+            return Ok(PreflightOutcome::Replay(Box::new(card)));
         }
     }
+
+    Ok(PreflightOutcome::Proceed(RoomPreflight {
+        owner_principal_id,
+        shared_flag,
+    }))
+}
+
+async fn commit_snapshot_inner(
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>,
+    inputs: &TxInputs<'_>,
+    draft: SnapshotDraft,
+) -> Result<ChartSnapshotCard, Response> {
+    let instance = inputs.instance;
+    let room_id = inputs.room_id;
+    let caller_id = &inputs.caller.session.principal.principal_id;
+
+    let preflight = match preflight_room_and_idempotency(
+        conn,
+        room_id,
+        caller_id,
+        inputs.req,
+        inputs.request_sha,
+        inputs.now_dt,
+        instance,
+    )
+    .await?
+    {
+        PreflightOutcome::Replay(card) => return Ok(*card),
+        PreflightOutcome::Proceed(p) => p,
+    };
+    let owner_principal_id = preflight.owner_principal_id;
+    let shared_flag = preflight.shared_flag;
 
     let head: Option<(i64, i64)> = sqlx::query_as(
         "SELECT revision, last_event_sequence FROM room_mutation_heads WHERE room_id = ?1",
@@ -1932,5 +1996,86 @@ mod tests {
         .await;
         assert_eq!(bad_status, StatusCode::BAD_REQUEST);
         assert!(bad_body.contains("/api/v1/rooms/room_priv1/chart-snapshots"));
+    }
+
+    #[tokio::test]
+    async fn live_preflight_blocks_unauthorized_and_replays_idempotency_without_upstream() {
+        let (_dir, pool) = setup_real_migrated_store().await;
+
+        // Viewer denied 403 and missing room returns 404 in Mode::Live without upstream call.
+        let (viewer_auth, viewer_cookie) = principal_auth(Mode::Live, VIEWER_ID, "member");
+        let viewer_app = router(ChartSnapshotRoutesState::new(
+            viewer_auth,
+            Mode::Live,
+            pool.clone(),
+        ));
+        let (v_status, _) = post_json(
+            &viewer_app,
+            "/api/v1/rooms/room_shared1/chart-snapshots",
+            &viewer_cookie,
+            r#"{"view":"compare","symbols":["NVDA","AMD"]}"#,
+        )
+        .await;
+        assert_eq!(v_status, StatusCode::FORBIDDEN);
+
+        let (owner_auth, owner_cookie) = owner_auth(Mode::Live);
+        let owner_app = router(ChartSnapshotRoutesState::new(
+            owner_auth,
+            Mode::Live,
+            pool.clone(),
+        ));
+        let (nf_status, _) = post_json(
+            &owner_app,
+            "/api/v1/rooms/room_missing99/chart-snapshots",
+            &owner_cookie,
+            r#"{"view":"compare","symbols":["NVDA","AMD"]}"#,
+        )
+        .await;
+        assert_eq!(nf_status, StatusCode::NOT_FOUND);
+
+        // Pre-seed an idempotency record with the exact body hash and verify replay returns 201
+        // in Mode::Live without making any outbound HTTP request.
+        let body =
+            r#"{"view":"compare","symbols":["NVDA","AMD"],"idempotency_key":"live-replay-0001"}"#;
+        let req_sha = sha256_hex(body.as_bytes());
+        let cached = ChartSnapshotCard {
+            snapshot_id: "snap_cached01".to_owned(),
+            room_id: PRIVATE_ROOM_ID.to_owned(),
+            contribution_id: Some("ctb_snap_cached01".to_owned()),
+            view: ChartSnapshotView::Compare,
+            title: "Cached Compare".to_owned(),
+            subtitle: "Replayed".to_owned(),
+            summary_metrics: Vec::new(),
+            series_preview: Vec::new(),
+            formula_ids: Vec::new(),
+            source_attributions: Vec::new(),
+            disclaimers: Vec::new(),
+            disclosure_status: ChartSnapshotDisclosureStatus::NotRequired,
+            disclosure_id: None,
+            created_at: SYNTHETIC_AS_OF_RFC3339.to_owned(),
+        };
+        sqlx::query(
+            "INSERT INTO room_chart_snapshot_idempotency (
+                 room_id, principal_id, idempotency_key, request_sha256, response_json, created_at
+             ) VALUES (?1, ?2, 'live-replay-0001', ?3, ?4, ?5)",
+        )
+        .bind(PRIVATE_ROOM_ID)
+        .bind(OWNER_ID)
+        .bind(&req_sha)
+        .bind(serde_json::to_string(&cached).unwrap())
+        .bind(SYNTHETIC_AS_OF_RFC3339)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (replay_status, replay_body) = post_json(
+            &owner_app,
+            "/api/v1/rooms/room_priv1/chart-snapshots",
+            &owner_cookie,
+            body,
+        )
+        .await;
+        assert_eq!(replay_status, StatusCode::CREATED, "replay={replay_body}");
+        assert!(replay_body.contains("snap_cached01"));
     }
 }

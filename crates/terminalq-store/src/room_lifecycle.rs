@@ -2962,13 +2962,13 @@ async fn cancel_active_room_work(
     })
 }
 
-struct PurgeCounts {
+pub(crate) struct PurgeCounts {
     messages: u64,
     search_docs: u64,
     artifacts: u64,
 }
 
-async fn purge_room_content(
+pub(crate) async fn purge_room_content(
     conn: &mut SqliteConnection,
     room_id: &RoomId,
 ) -> Result<PurgeCounts, RoomLifecycleError> {
@@ -3085,6 +3085,21 @@ async fn purge_room_content(
         .bind(room_id_str)
         .execute(&mut *conn)
         .await?;
+    for table in ["room_chart_snapshots", "room_chart_snapshot_idempotency"] {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = ?",
+        )
+        .bind(table)
+        .fetch_one(&mut *conn)
+        .await?;
+        if exists > 0 {
+            let sql = format!("DELETE FROM {table} WHERE room_id = ?");
+            sqlx::query(&sql)
+                .bind(room_id_str)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
     let resource_states_deleted = sqlx::query("DELETE FROM resource_states WHERE room_id = ?")
         .bind(room_id_str)
         .execute(&mut *conn)
