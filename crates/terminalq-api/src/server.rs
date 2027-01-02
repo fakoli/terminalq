@@ -1533,6 +1533,19 @@ fn router_with_components(
         }
         r
     });
+    let thesis_router = ticker_pool.clone().map(|pool| {
+        let mut r = crate::thesis_api::router(crate::thesis_api::ThesisRoutesState::new(
+            ticker_auth.clone(),
+            config.mode,
+            pool,
+        ));
+        if let Some(dispatcher) = event_dispatcher.as_ref() {
+            r = r
+                .layer(middleware::from_fn(wake_event_dispatcher_on_mutation))
+                .layer(Extension(dispatcher.clone()));
+        }
+        r
+    });
     let ticker_router =
         crate::market_ticker::router(crate::market_ticker::MarketTickerRoutesState {
             auth: ticker_auth,
@@ -1556,6 +1569,9 @@ fn router_with_components(
     }
     if let Some(workflows_router) = research_workflows_router {
         app = app.merge(workflows_router);
+    }
+    if let Some(theses_router) = thesis_router {
+        app = app.merge(theses_router);
     }
     if let Some(cancel_router) = run_cancel_fallback {
         app = app.fallback_service(cancel_router);

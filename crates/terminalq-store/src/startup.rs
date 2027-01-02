@@ -29,6 +29,8 @@ static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| {
                 migration.version = 8;
             } else if migration.version == 43 {
                 migration.version = 9;
+            } else if migration.version == 44 {
+                migration.version = 10;
             }
             migration
         })
@@ -52,6 +54,7 @@ static CANONICAL_V6: OnceCell<Vec<(String, String, String, String)>> = OnceCell:
 static CANONICAL_V7: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_V8: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_V9: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
+static CANONICAL_V10: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_LEDGER: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 
 /// Stable local owner identity and deterministic seed values shared by setup
@@ -169,6 +172,12 @@ const V9_TRIGGERS: &[(&str, &str)] = &[
     ("document_chunks_fts_insert", "document_chunks"),
     ("document_chunks_fts_delete", "document_chunks"),
     ("document_chunks_fts_update", "document_chunks"),
+];
+const V10_TABLES: &[&str] = &["thesis_entries", "thesis_idempotency"];
+const V10_INDEXES: &[(&str, &str)] = &[
+    ("thesis_entries_room_review_idx", "thesis_entries"),
+    ("thesis_entries_room_ticker_idx", "thesis_entries"),
+    ("thesis_entries_author_room_idx", "thesis_entries"),
 ];
 const V2_VERSIONED_TRIGGERS: &[(&str, &str)] = &[(
     "room_mutation_heads_create_retention_floor",
@@ -1291,6 +1300,9 @@ fn validate_exact_application_tables(
         if schema_version >= 9 {
             expected.extend_from_slice(V9_TABLES);
         }
+        if schema_version >= 10 {
+            expected.extend_from_slice(V10_TABLES);
+        }
         expected.sort_unstable();
         actual.len() == expected.len()
             && actual
@@ -1375,6 +1387,11 @@ async fn validate_required_schema(
             require_schema_object(pool, "table", name, name).await?;
         }
     }
+    if schema_version >= 10 {
+        for name in V10_TABLES.iter().copied() {
+            require_schema_object(pool, "table", name, name).await?;
+        }
+    }
     for (name, table) in REQUIRED_INDEXES.iter().copied() {
         require_schema_object(pool, "index", name, table).await?;
     }
@@ -1400,6 +1417,11 @@ async fn validate_required_schema(
     }
     if schema_version >= 9 {
         for (name, table) in V9_INDEXES.iter().copied() {
+            require_schema_object(pool, "index", name, table).await?;
+        }
+    }
+    if schema_version >= 10 {
+        for (name, table) in V10_INDEXES.iter().copied() {
             require_schema_object(pool, "index", name, table).await?;
         }
     }
@@ -1557,6 +1579,14 @@ async fn validate_required_schema(
             .fetch_optional(pool)
             .await?;
     }
+    if schema_version >= 10 {
+        for probe in [
+            "SELECT thesis_id, room_id, author_principal_id, ticker, topic, stance, reference_price_cents, reference_price_display, reference_price_currency, reference_as_of, thesis_summary, invalidation_trigger, target_review_at, review_status, reviewed_at, outcome_note, linked_brief_id, linked_artifact_id, revision, created_at, updated_at FROM thesis_entries LIMIT 0",
+            "SELECT room_id, principal_id, operation, idempotency_key, request_sha256, response_json, created_at FROM thesis_idempotency LIMIT 0",
+        ] {
+            sqlx::query(probe).fetch_optional(pool).await?;
+        }
+    }
     Ok(())
 }
 
@@ -1590,6 +1620,7 @@ async fn canonical_application_schema_objects(
         (7, _) => &CANONICAL_V7,
         (8, _) => &CANONICAL_V8,
         (9, _) => &CANONICAL_V9,
+        (10, _) => &CANONICAL_V10,
         _ => return Err(incompatible_schema()),
     };
     cell.get_or_try_init(|| async move {

@@ -36,7 +36,7 @@ pub(crate) fn member_route_allowed(method: &str, path: &str) -> bool {
             | [
                 "rooms",
                 id,
-                "members" | "messages" | "documents" | "catalysts",
+                "members" | "messages" | "documents" | "catalysts" | "theses",
             ],
         ) => safe_id("room_", id),
         ("GET", ["rooms", id, "documents", doc_id, "excerpts"]) => {
@@ -44,12 +44,22 @@ pub(crate) fn member_route_allowed(method: &str, path: &str) -> bool {
         }
         (
             "POST",
-            ["rooms", id, "messages" | "chart-snapshots" | "documents"]
+            [
+                "rooms",
+                id,
+                "messages" | "chart-snapshots" | "documents" | "theses",
+            ]
             | ["rooms", id, "messages", "preview"]
             | ["rooms", id, "workflows", "run"],
         ) => safe_id("room_", id),
+        ("PATCH", ["rooms", id, "theses", thesis_id]) => {
+            safe_id("room_", id) && safe_id("ths_", thesis_id)
+        }
         ("DELETE", ["rooms", id, "documents", doc_id]) => {
             safe_id("room_", id) && safe_id("doc_", doc_id)
+        }
+        ("DELETE", ["rooms", id, "theses", thesis_id]) => {
+            safe_id("room_", id) && safe_id("ths_", thesis_id)
         }
         _ => false,
     }
@@ -83,6 +93,7 @@ mod tests {
             "/api/v1/rooms/room_a1/documents",
             "/api/v1/rooms/room_a1/documents/doc_a1/excerpts",
             "/api/v1/rooms/room_a1/catalysts",
+            "/api/v1/rooms/room_a1/theses",
         ] {
             assert!(get(path), "GET {path}");
         }
@@ -107,6 +118,7 @@ mod tests {
             "/api/v1/rooms/room_a1/chart-snapshots",
             "/api/v1/rooms/room_a1/documents",
             "/api/v1/rooms/room_a1/workflows/run",
+            "/api/v1/rooms/room_a1/theses",
         ] {
             assert!(post(path), "POST {path}");
         }
@@ -114,6 +126,32 @@ mod tests {
             "DELETE",
             "/api/v1/rooms/room_a1/documents/doc_a1"
         ));
+        assert!(member_route_allowed(
+            "PATCH",
+            "/api/v1/rooms/room_a1/theses/ths_a1"
+        ));
+        assert!(member_route_allowed(
+            "DELETE",
+            "/api/v1/rooms/room_a1/theses/ths_a1"
+        ));
+        assert!(!member_route_allowed(
+            "PATCH",
+            "/api/v1/rooms/room_a1/theses/bad_id"
+        ));
+        assert!(!member_route_allowed(
+            "DELETE",
+            "/api/v1/rooms/room_a1/theses/bad_id"
+        ));
+        assert!(!member_route_allowed(
+            "PUT",
+            "/api/v1/rooms/room_a1/theses/ths_a1"
+        ));
+        assert!(!member_route_allowed(
+            "DELETE",
+            "/api/v1/rooms/room_a1/theses"
+        ));
+        assert!(!get("/api/v1/rooms/room_a1/theses/ths_a1"));
+        assert!(!post("/api/v1/rooms/room_a1/theses/ths_a1"));
     }
 
     #[test]

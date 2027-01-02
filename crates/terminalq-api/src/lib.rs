@@ -51,6 +51,7 @@ pub mod server;
 pub mod services_disclosure_routes;
 pub mod sse;
 pub mod submission;
+pub mod thesis_api;
 pub mod voice_routes;
 
 use axum::Router;
