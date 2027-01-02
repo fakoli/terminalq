@@ -1182,6 +1182,14 @@ describe("OpenAPI browser type generation and contract drift gates", () => {
     expect(compiledBrief.markdown_url).toBe(
       `/api/v1/rooms/${compiledBrief.room_id}/briefs/${compiledBrief.brief_id}/markdown`,
     );
+    const briefCitationIds = new Set(
+      compiledBrief.cited_sources.map((source) => source.citation_id),
+    );
+    for (const row of compiledBrief.key_numbers) {
+      if (row.citation_id !== null && row.citation_id !== undefined) {
+        expect(briefCitationIds.has(row.citation_id)).toBe(true);
+      }
+    }
     expect(thesisEntry.room_id).toBe(snapshot.room.room_id);
     expect(thesisEntry.linked_brief_id).toBe(compiledBrief.brief_id);
     expect(thesisEntry.stance).toBe("hold");

@@ -49,6 +49,17 @@
       "observed_at": "2026-12-31T22:00:00Z"
     },
     {
+      "citation_id": "fred:dgs10:2026-12-31",
+      "title": "Market Yield on U.S. Treasury Securities at 10-Year Constant Maturity (DGS10)",
+      "source_label": "FRED DGS10",
+      "provider_id": "fred",
+      "locator": "DGS10 2026-12-31",
+      "source_url": "https://example.test/fred/series/dgs10",
+      "license_class": "open_government",
+      "redistribution_allowed": true,
+      "observed_at": "2026-12-31T22:00:00Z"
+    },
+    {
       "citation_id": "doc_q3_transcript_0001#p4",
       "title": "Q3-transcript.pdf (Page 4)",
       "source_label": "Room Document Vault",
