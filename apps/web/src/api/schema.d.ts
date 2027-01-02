@@ -1365,6 +1365,79 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/rooms/{room_id}/documents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List authorized documents attached to a room and workspace vault usage.
+         * @description Returns documents authorized for the calling principal inside the room
+         *     (never leaking `owner_private` documents to other members or pre-history-grant
+         *     `room_shared` documents) plus total workspace vault byte usage vs. the cap.
+         */
+        get: operations["roomDocumentsList"];
+        put?: never;
+        /**
+         * Upload, validate, extract, and index a local document in the room vault.
+         * @description Requires explicit `scope` (`owner_private` or `room_shared`); never
+         *     defaults silently to shared visibility. Validates `%PDF-` magic bytes
+         *     for PDFs and strict UTF-8 / NUL-byte / RFC 4180 checks for text formats,
+         *     enforces the `25 MiB` per-file cap and `2 GiB` default vault cap, stores
+         *     content-addressed SHA-256 blobs locally, and indexes chunks in SQLite FTS5.
+         */
+        post: operations["roomDocumentUpload"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/documents/{document_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete a document record, its FTS5 chunks, and decrement its blob refcount.
+         * @description Removes document metadata and SQLite FTS5 chunks atomically. Shared SHA-256
+         *     blobs are unlinked from disk only when their reference count reaches zero.
+         */
+        delete: operations["roomDocumentDelete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/rooms/{room_id}/documents/{document_id}/excerpts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read authorized extracted excerpts for a document with page/row locators.
+         * @description Returns ordered extracted chunks with 1-based page/row provenance and
+         *     `doc_<id>#p<N>` / `doc_<id>#r<N>` citation locators. Optional `page_or_row`
+         *     or `q` query filters narrow returned excerpts strictly within authorized scope.
+         */
+        get: operations["roomDocumentExcerptsGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/rooms/{room_id}/read-state": {
         parameters: {
             query?: never;
@@ -6538,6 +6611,72 @@ export interface components {
             disclosure_status: components["schemas"]["ChartSnapshotDisclosureStatus"];
             disclosure_id?: string | null;
         };
+        /** @enum {string} */
+        DocumentScope: "owner_private" | "room_shared";
+        /** @enum {string} */
+        DocumentKind: "pdf" | "csv" | "markdown" | "plain_text";
+        /** @enum {string} */
+        DocumentExtractionStatus: "extracted" | "image_only_no_text";
+        DocumentUploadRequest: {
+            filename: string;
+            /** @enum {string} */
+            mime_type: "application/pdf" | "text/csv" | "text/markdown" | "text/plain";
+            scope: components["schemas"]["DocumentScope"];
+            content_base64: string;
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        };
+        DocumentRecord: {
+            document_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            owner_principal_id: components["schemas"]["Identifier"];
+            filename: string;
+            /** @enum {string} */
+            mime_type: "application/pdf" | "text/csv" | "text/markdown" | "text/plain";
+            kind: components["schemas"]["DocumentKind"];
+            scope: components["schemas"]["DocumentScope"];
+            sha256: string;
+            byte_size: number;
+            extraction_status: components["schemas"]["DocumentExtractionStatus"];
+            unit_count: number;
+            chunk_count: number;
+            /** @constant */
+            license_class: "user_supplied";
+            warnings: string[];
+            created_at: components["schemas"]["Timestamp"];
+        };
+        DocumentListResponse: {
+            room_id: components["schemas"]["Identifier"];
+            items: components["schemas"]["DocumentRecord"][];
+            vault_used_bytes: number;
+            vault_cap_bytes: number;
+        };
+        DocumentExcerpt: {
+            chunk_seq: number;
+            page_or_row: number;
+            locator_label: string;
+            section_title: string | null;
+            char_start: number;
+            char_end: number;
+            text: string;
+            citation_id: string;
+        };
+        DocumentExcerptListResponse: {
+            document_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            scope: components["schemas"]["DocumentScope"];
+            filename: string;
+            extraction_status: components["schemas"]["DocumentExtractionStatus"];
+            /** @constant */
+            license_class: "user_supplied";
+            excerpts: components["schemas"]["DocumentExcerpt"][];
+        };
+        DocumentDeleteResult: {
+            document_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            deleted: boolean;
+            blob_unlinked: boolean;
+            vault_used_bytes: number;
+        };
     };
     responses: {
         /** @description Request validation failed; fields are identified without echoing input values. */
@@ -9045,6 +9184,138 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomDocumentsList: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authorized room documents and vault byte usage. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocumentListResponse"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomDocumentUpload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DocumentUploadRequest"];
+            };
+        };
+        responses: {
+            /** @description Validated document stored and indexed in the local vault. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocumentRecord"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomDocumentDelete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+                /** @description Stable local document vault identifier. */
+                document_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Document deleted and refcount updated atomically. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocumentDeleteResult"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    roomDocumentExcerptsGet: {
+        parameters: {
+            query?: {
+                page_or_row?: number;
+                q?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+                /** @description Stable local document vault identifier. */
+                document_id: components["schemas"]["Identifier"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Authorized extracted document excerpts. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocumentExcerptListResponse"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["Unavailable"];
         };

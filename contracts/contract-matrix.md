@@ -208,6 +208,10 @@ Schema-only rows identify operations without a dedicated golden response.
 | OpenAPI operation | `portfolioPositionsGet` (`GET /api/v1/portfolio/positions`) | `contracts/examples/portfolio-positions.json` (`PortfolioPositionsResponse`) · Owner-only. |
 | OpenAPI operation | `portfolioPositionsUpdate` (`PUT /api/v1/portfolio/positions`) | `contracts/examples/portfolio-positions.json` (`PortfolioPositionsResponse`) · Owner-only with optimistic concurrency (`expected_revision`). |
 | OpenAPI operation | `roomChartSnapshotCreate` (`POST /api/v1/rooms/{room_id}/chart-snapshots`) | `contracts/examples/chart-snapshot.json` (`ChartSnapshotCard`) · Server-authored snapshot card. |
+| OpenAPI operation | `roomDocumentsList` (`GET /api/v1/rooms/{room_id}/documents`) | `contracts/openapi.yaml` (`DocumentListResponse`) · Scope-filtered room document listing and vault usage. |
+| OpenAPI operation | `roomDocumentUpload` (`POST /api/v1/rooms/{room_id}/documents`) | `contracts/examples/document-attached.json` (`DocumentRecord`) · Explicit-scope local document upload and indexing. |
+| OpenAPI operation | `roomDocumentDelete` (`DELETE /api/v1/rooms/{room_id}/documents/{document_id}`) | `contracts/openapi.yaml` (`DocumentDeleteResult`) · Atomic document deletion and blob refcount decrement. |
+| OpenAPI operation | `roomDocumentExcerptsGet` (`GET /api/v1/rooms/{room_id}/documents/{document_id}/excerpts`) | `contracts/openapi.yaml` (`DocumentExcerptListResponse`) · Authorized page/row-numbered document excerpts. |
 | OpenAPI problem response | `ValidationProblem` (`400`, `application/problem+json`) | `contracts/examples/problem.json` |
 | OpenAPI problem response | `RuntimeConflictProblem` (`409`, `application/problem+json`) | Schema- and conflict-variant-validated in `contracts/openapi.yaml` & `contracts/validate.py` |
 | OpenAPI problem response | `PrivacyConflictProblem` (`409`, `application/problem+json`) | Schema- and conflict-variant-validated in `contracts/openapi.yaml` & `contracts/validate.py` |
@@ -239,6 +243,7 @@ Schema-only rows identify operations without a dedicated golden response.
 | SSE durable event | `memory.updated` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
 | SSE durable event | `deletion.progressed` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
 | SSE durable event | `portfolio.imported` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
+| SSE durable event | `document.attached` | Schema- and entity-binding-validated in `contracts/events.yaml` (no `events.stream.txt` transcript frame yet) |
 | SSE room list signal | `room.created` | `contracts/examples/room-list-invalidation.json` on `roomListEvents` |
 | SSE control frame | `heartbeat` | `contracts/examples/events.stream.txt` (interleaved keep-alive frames) |
 | SSE control frame | `reset` | `contracts/examples/events.stream.txt` (terminal `replay_expired` frame) |
