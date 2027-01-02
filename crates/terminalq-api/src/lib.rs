@@ -18,6 +18,7 @@ pub mod bot_heartbeat;
 pub mod bot_tools_live;
 pub mod catalysts_api;
 pub mod chart_snapshot;
+pub mod compiled_brief;
 pub mod config;
 pub mod documents_api;
 pub mod errors;

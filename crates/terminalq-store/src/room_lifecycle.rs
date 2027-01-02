@@ -3122,6 +3122,21 @@ pub(crate) async fn purge_room_content(
     if has_thesis_table > 0 {
         let _ = crate::thesis_journal::purge_room_theses_tx(&mut *conn, room_id_str).await?;
     }
+    let has_compiled_briefs_table: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'compiled_briefs'",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if has_compiled_briefs_table > 0 {
+        sqlx::query("DELETE FROM compiled_brief_idempotency WHERE room_id = ?1")
+            .bind(room_id_str)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM compiled_briefs WHERE room_id = ?1")
+            .bind(room_id_str)
+            .execute(&mut *conn)
+            .await?;
+    }
     let resource_states_deleted = sqlx::query("DELETE FROM resource_states WHERE room_id = ?")
         .bind(room_id_str)
         .execute(&mut *conn)

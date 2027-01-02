@@ -1606,6 +1606,8 @@ pub async fn sync_sqlx_migration_ledger(pool: &SqlitePool) -> Result<(), Encrypt
             9_i64
         } else if migration.version == 44 {
             10_i64
+        } else if migration.version == 45 {
+            11_i64
         } else {
             migration.version
         };
@@ -1953,6 +1955,16 @@ async fn scrub_one_temporary_room_tx(
     if schema_version >= 10 {
         let _ = crate::thesis_journal::purge_room_theses_tx(conn, room_id).await?;
     }
+    if schema_version >= 11 {
+        sqlx::query("DELETE FROM compiled_brief_idempotency WHERE room_id = ?1")
+            .bind(room_id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM compiled_briefs WHERE room_id = ?1")
+            .bind(room_id)
+            .execute(&mut *conn)
+            .await?;
+    }
 
     // 4. Retain only a minimal non-content tombstone for the excluded temp room.
     sqlx::query(
@@ -2133,6 +2145,32 @@ async fn assert_no_temporary_room_content(
         if temp_thesis_idem > 0 {
             return Err(EncryptedBackupError::TemporaryRoomLeakDetected(format!(
                 "backup snapshot contains {temp_thesis_idem} temporary-room thesis idempotency row(s)"
+            )));
+        }
+    }
+    if schema_version >= 11 {
+        let temp_briefs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM compiled_briefs b
+             JOIN room_settings rs ON rs.room_id = b.room_id
+             WHERE rs.room_kind = 'temporary'",
+        )
+        .fetch_one(pool)
+        .await?;
+        if temp_briefs > 0 {
+            return Err(EncryptedBackupError::TemporaryRoomLeakDetected(format!(
+                "backup snapshot contains {temp_briefs} temporary-room compiled brief(s)"
+            )));
+        }
+        let temp_brief_idem: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM compiled_brief_idempotency i
+             JOIN room_settings rs ON rs.room_id = i.room_id
+             WHERE rs.room_kind = 'temporary'",
+        )
+        .fetch_one(pool)
+        .await?;
+        if temp_brief_idem > 0 {
+            return Err(EncryptedBackupError::TemporaryRoomLeakDetected(format!(
+                "backup snapshot contains {temp_brief_idem} temporary-room compiled brief idempotency row(s)"
             )));
         }
     }
@@ -3836,6 +3874,115 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(entries_after, 0);
+        assert_eq!(idem_after, 0);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn scrubs_and_detects_temporary_room_compiled_briefs() {
+        let dir = TestDir::new("temp-compiled-brief-scrub");
+        let db_path = dir.join("store.sqlite3");
+        let pool = open_local(&db_path, true).await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO rooms (id, owner_principal_id, title, created_at)
+             VALUES ('room_temp_brf1', ?1, 'Temp Brief Room', '2026-06-01T12:00:00Z')",
+        )
+        .bind(SEED_OWNER_PRINCIPAL_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE room_settings
+             SET room_kind = 'temporary',
+                 room_status = 'active',
+                 expires_at = '2026-06-02T12:00:00Z',
+                 backup_excluded = 1,
+                 durable_memory_enabled = 0,
+                 updated_at = '2026-06-01T12:00:00Z'
+             WHERE room_id = 'room_temp_brf1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO compiled_briefs (
+                 brief_id, room_id, version, supersedes_brief_id, title,
+                 subject_tickers_json, compiled_by_principal_id, room_visibility,
+                 redaction_mode, verdict, stance_label, bull_case_json,
+                 dissent_bear_case_json, key_numbers_json, cited_sources_json,
+                 open_risks_json, disclaimers_json, source_watermark_seq, compiled_at
+             ) VALUES (
+                 'brief_tmp_0001', 'room_temp_brf1', 1, NULL, 'Temp Brief',
+                 '[\"NVDA\"]', ?1, 'owner_private',
+                 'owner_room_unredacted', 'Hold pending data.', 'HOLD', '[]',
+                 '[]', '[]', '[]',
+                 '[]', '[\"Informational only.\"]', 1, '2026-06-01T12:00:00Z'
+             )",
+        )
+        .bind(SEED_OWNER_PRINCIPAL_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO compiled_brief_idempotency (
+                 room_id, principal_id, idempotency_key,
+                 request_sha256, response_json, created_at
+             ) VALUES (
+                 'room_temp_brf1', ?1, 'tmp-brf-idem-01',
+                 '0000000000000000000000000000000000000000000000000000000000000000',
+                 '{\"brief_id\":\"brief_tmp_0001\"}', '2026-06-01T12:00:00Z'
+             )",
+        )
+        .bind(SEED_OWNER_PRINCIPAL_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "UPDATE room_settings SET room_status = 'expired' WHERE room_id = 'room_temp_brf1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let leak = assert_no_temporary_room_content(&pool, STORE_SCHEMA_VERSION)
+            .await
+            .expect_err("surviving temp room compiled brief must trigger leak detector");
+        assert!(matches!(
+            leak,
+            EncryptedBackupError::TemporaryRoomLeakDetected(_)
+        ));
+
+        let mut conn = pool.acquire().await.unwrap();
+        scrub_one_temporary_room_tx(
+            &mut conn,
+            STORE_SCHEMA_VERSION,
+            "room_temp_brf1",
+            "2026-06-02T12:00:00Z",
+            1,
+            "2026-06-02T12:00:00Z",
+        )
+        .await
+        .unwrap();
+        drop(conn);
+
+        assert_no_temporary_room_content(&pool, STORE_SCHEMA_VERSION)
+            .await
+            .expect("temp room compiled brief rows must be absent after scrub");
+        let briefs_after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM compiled_briefs WHERE room_id = 'room_temp_brf1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let idem_after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM compiled_brief_idempotency WHERE room_id = 'room_temp_brf1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(briefs_after, 0);
         assert_eq!(idem_after, 0);
         pool.close().await;
     }

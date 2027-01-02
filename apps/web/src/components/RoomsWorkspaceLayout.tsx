@@ -54,8 +54,13 @@ import {
 import { useCatalysts } from "../hooks/useCatalysts";
 import { useCitationJump } from "../hooks/useCitationJump";
 import { useThesisJournal } from "../hooks/useThesisJournal";
+import { useCompiledBrief } from "../hooks/useCompiledBrief";
 import type { CatalystsPanelProps } from "./CatalystsPanel";
 import type { ThesisJournalPanelProps } from "./ThesisJournalPanel";
+import {
+  CompiledBriefView,
+  type CompiledBriefViewProps,
+} from "./CompiledBriefView";
 import { parseDocumentCitationString } from "./citationParser";
 import {
   InspectorAlertsBanner,
@@ -175,6 +180,9 @@ export interface RoomsWorkspaceLayoutProps {
   readonly searchPinsProps?: RoomSearchPinsPanelProps | null;
   readonly catalystsProps?: CatalystsPanelProps | null;
   readonly thesisJournalProps?: ThesisJournalPanelProps | null;
+  readonly compiledBriefProps?: CompiledBriefViewProps | null;
+  readonly compiledBriefOpen?: boolean;
+  readonly onOpenCompiledBrief?: () => void;
   readonly composerPolicy?: ComposerPolicy | null;
   readonly composerMembers?: readonly ComposerMember[];
   readonly composerStarters?: readonly ComposerScenarioStarter[];
@@ -770,6 +778,9 @@ export function RoomsWorkspaceLayoutView({
   searchPinsProps = null,
   catalystsProps = null,
   thesisJournalProps = null,
+  compiledBriefProps = null,
+  compiledBriefOpen = false,
+  onOpenCompiledBrief,
   composerPolicy = null,
   composerMembers,
   composerStarters = [],
@@ -1197,6 +1208,16 @@ export function RoomsWorkspaceLayoutView({
               </div>
             </div>
             <div className="tq-rooms-main-actions">
+              {activeRoomId && onOpenCompiledBrief && (
+                <button
+                  type="button"
+                  className="tq-button"
+                  data-testid="open-compiled-brief-button"
+                  onClick={onOpenCompiledBrief}
+                >
+                  {effectiveViewport === "mobile" ? "Briefs" : "Compile brief"}
+                </button>
+              )}
               {!sharedRole && (
                 <PortfolioCapsButton
                   compact={effectiveViewport === "mobile"}
@@ -1710,6 +1731,18 @@ export function RoomsWorkspaceLayoutView({
         </div>
       ) : null}
 
+      {compiledBriefOpen && compiledBriefProps ? (
+        <div
+          className="tq-compiled-brief-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Compiled investment briefs"
+          data-testid="compiled-brief-dialog"
+        >
+          <CompiledBriefView {...compiledBriefProps} />
+        </div>
+      ) : null}
+
       <div
         role="status"
         aria-live="polite"
@@ -1747,6 +1780,11 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     roomId: props.activeRoomId,
     enabled: false,
     canMutate: props.sharedRole !== "viewer",
+  });
+  const compiledBrief = useCompiledBrief({
+    roomId: props.activeRoomId,
+    canCompile: props.sharedRole !== "viewer",
+    enabled: false,
   });
   // Synchronize catalyst and thesis journal fetching from the single source of truth for inspector visibility and active tab.
   useEffect(() => {
@@ -2567,6 +2605,19 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
         props.thesisJournalProps !== undefined
           ? props.thesisJournalProps
           : thesisJournal.panelProps
+      }
+      compiledBriefProps={
+        props.compiledBriefProps !== undefined
+          ? props.compiledBriefProps
+          : compiledBrief.viewProps
+      }
+      compiledBriefOpen={
+        props.compiledBriefOpen !== undefined ? props.compiledBriefOpen : compiledBrief.open
+      }
+      onOpenCompiledBrief={
+        props.onOpenCompiledBrief !== undefined
+          ? props.onOpenCompiledBrief
+          : compiledBrief.openView
       }
       highlightedContributionId={highlightedContributionId}
       highlightedArtifactId={highlightedArtifactId}
