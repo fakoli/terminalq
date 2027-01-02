@@ -82,28 +82,16 @@ pub fn parse_release_calendar_json(
     let licensing = SourceLicensingMetadata::open_government(RELEASE_CALENDAR_ATTRIBUTION_TEXT);
     let mut out = Vec::with_capacity(fixture.events.len());
     for ev in fixture.events {
-        let name = ev.event_name.trim().to_owned();
-        if name.is_empty() || name.chars().count() > 160 {
-            return Err(ReleaseCalendarError::MalformedFixture(
-                "event_name must be 1..=160 non-blank characters".to_owned(),
-            ));
-        }
-        let utc_dt = normalize_to_utc(&ev.date, &ev.time, &ev.timezone)?;
-        out.push(ReleaseCalendarEvent {
-            agency: ev.agency,
-            event_name: name,
-            release_at_utc: utc_dt.to_rfc3339_opts(SecondsFormat::Secs, true),
-            source_timezone: ev.timezone.trim().to_ascii_uppercase(),
-            licensing: licensing.clone(),
-        });
+        out.push(build_release_event(
+            ev.agency,
+            &ev.event_name,
+            &ev.date,
+            &ev.time,
+            &ev.timezone,
+            &licensing,
+        )?);
     }
-    out.sort_by(|a, b| {
-        (&a.release_at_utc, a.agency, &a.event_name).cmp(&(
-            &b.release_at_utc,
-            b.agency,
-            &b.event_name,
-        ))
-    });
+    sort_release_events(&mut out);
     Ok(out)
 }
 
@@ -120,22 +108,19 @@ pub fn parse_release_calendar_lines(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let mut parts = trimmed.splitn(5, char::is_whitespace);
-        let date = parts.next().unwrap_or("");
-        let time = parts.next().unwrap_or("");
-        let tz = parts.next().unwrap_or("");
-        let agency_raw = parts.next().unwrap_or("");
-        let name = parts.next().unwrap_or("").trim();
-        if date.is_empty()
-            || time.is_empty()
-            || tz.is_empty()
-            || agency_raw.is_empty()
-            || name.is_empty()
-        {
-            return Err(ReleaseCalendarError::MalformedFixture(format!(
-                "incomplete schedule line: '{trimmed}'"
-            )));
-        }
+        let (date, rest) = next_token(trimmed).ok_or_else(|| {
+            ReleaseCalendarError::MalformedFixture(format!("incomplete schedule line: '{trimmed}'"))
+        })?;
+        let (time, rest) = next_token(rest).ok_or_else(|| {
+            ReleaseCalendarError::MalformedFixture(format!("incomplete schedule line: '{trimmed}'"))
+        })?;
+        let (tz, rest) = next_token(rest).ok_or_else(|| {
+            ReleaseCalendarError::MalformedFixture(format!("incomplete schedule line: '{trimmed}'"))
+        })?;
+        let (agency_raw, rest) = next_token(rest).ok_or_else(|| {
+            ReleaseCalendarError::MalformedFixture(format!("incomplete schedule line: '{trimmed}'"))
+        })?;
+        let name = rest.trim();
         let agency = match agency_raw.to_ascii_uppercase().as_str() {
             "FOMC" => ReleaseAgency::Fomc,
             "BLS" => ReleaseAgency::Bls,
@@ -145,23 +130,57 @@ pub fn parse_release_calendar_lines(
                 )));
             }
         };
-        let utc_dt = normalize_to_utc(date, time, tz)?;
-        out.push(ReleaseCalendarEvent {
-            agency,
-            event_name: name.to_owned(),
-            release_at_utc: utc_dt.to_rfc3339_opts(SecondsFormat::Secs, true),
-            source_timezone: tz.trim().to_ascii_uppercase(),
-            licensing: licensing.clone(),
-        });
+        out.push(build_release_event(
+            agency, name, date, time, tz, &licensing,
+        )?);
     }
-    out.sort_by(|a, b| {
+    sort_release_events(&mut out);
+    Ok(out)
+}
+
+fn next_token(input: &str) -> Option<(&str, &str)> {
+    let trimmed = input.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.find(char::is_whitespace) {
+        Some(idx) => Some((&trimmed[..idx], &trimmed[idx..])),
+        None => Some((trimmed, "")),
+    }
+}
+
+fn build_release_event(
+    agency: ReleaseAgency,
+    raw_name: &str,
+    date: &str,
+    time: &str,
+    tz: &str,
+    licensing: &SourceLicensingMetadata,
+) -> Result<ReleaseCalendarEvent, ReleaseCalendarError> {
+    let name = raw_name.trim().to_owned();
+    if name.is_empty() || name.chars().count() > 160 {
+        return Err(ReleaseCalendarError::MalformedFixture(
+            "event_name must be 1..=160 non-blank characters".to_owned(),
+        ));
+    }
+    let utc_dt = normalize_to_utc(date, time, tz)?;
+    Ok(ReleaseCalendarEvent {
+        agency,
+        event_name: name,
+        release_at_utc: utc_dt.to_rfc3339_opts(SecondsFormat::Secs, true),
+        source_timezone: tz.trim().to_ascii_uppercase(),
+        licensing: licensing.clone(),
+    })
+}
+
+fn sort_release_events(events: &mut [ReleaseCalendarEvent]) {
+    events.sort_by(|a, b| {
         (&a.release_at_utc, a.agency, &a.event_name).cmp(&(
             &b.release_at_utc,
             b.agency,
             &b.event_name,
         ))
     });
-    Ok(out)
 }
 
 /// Returns only release events occurring at or after `now`, preserving chronological order.
@@ -169,17 +188,23 @@ pub fn upcoming_releases(
     events: &[ReleaseCalendarEvent],
     now: DateTime<Utc>,
 ) -> Vec<ReleaseCalendarEvent> {
-    let mut out: Vec<ReleaseCalendarEvent> = events
+    let mut matched: Vec<(DateTime<Utc>, ReleaseCalendarEvent)> = events
         .iter()
-        .filter(|ev| {
-            DateTime::parse_from_rfc3339(&ev.release_at_utc)
-                .map(|dt| dt.with_timezone(&Utc) >= now)
-                .unwrap_or(false)
+        .filter_map(|ev| {
+            let utc_dt = DateTime::parse_from_rfc3339(&ev.release_at_utc)
+                .ok()?
+                .with_timezone(&Utc);
+            if utc_dt >= now {
+                Some((utc_dt, ev.clone()))
+            } else {
+                None
+            }
         })
-        .cloned()
         .collect();
-    out.sort_by(|a, b| (&a.release_at_utc, a.agency).cmp(&(&b.release_at_utc, b.agency)));
-    out
+    matched.sort_by(|(dt_a, a), (dt_b, b)| {
+        (*dt_a, a.agency, &a.event_name).cmp(&(*dt_b, b.agency, &b.event_name))
+    });
+    matched.into_iter().map(|(_, ev)| ev).collect()
 }
 
 /// Normalizes a local schedule `(date, time, tz)` into an exact RFC3339 UTC timestamp.
@@ -291,12 +316,29 @@ mod tests {
     fn parses_line_fixture_and_rejects_ambiguous_dst_times() {
         let lines = "\
 # Official schedule
-2027-03-14 08:30 ET BLS Special Release
+2027-03-14   08:30\tET  BLS   Special Release
 2027-11-08 14:00 EST FOMC Press Conference
 ";
         let events = parse_release_calendar_lines(lines).expect("lines");
         assert_eq!(events[0].release_at_utc, "2027-03-14T12:30:00Z");
         assert_eq!(events[1].release_at_utc, "2027-11-08T19:00:00Z");
+
+        let long_name = format!("2027-04-01 08:30 ET BLS {}", "x".repeat(161));
+        assert!(matches!(
+            parse_release_calendar_lines(&long_name),
+            Err(ReleaseCalendarError::MalformedFixture(_))
+        ));
+
+        // Chronological sorting handles non-Z offsets and fractional seconds.
+        let mut mixed = events.clone();
+        mixed[0].release_at_utc = "2027-05-01T10:00:00-04:00".to_owned(); // 14:00Z
+        mixed[1].release_at_utc = "2027-05-01T13:30:00.500Z".to_owned(); // 13:30:00.5Z
+        let now = DateTime::parse_from_rfc3339("2027-05-01T00:00:00Z")
+            .expect("now")
+            .with_timezone(&Utc);
+        let ordered = upcoming_releases(&mixed, now);
+        assert_eq!(ordered[0].release_at_utc, "2027-05-01T13:30:00.500Z");
+        assert_eq!(ordered[1].release_at_utc, "2027-05-01T10:00:00-04:00");
 
         // Spring-forward nonexistent hour (2027-03-14 02:30 ET)
         assert!(matches!(

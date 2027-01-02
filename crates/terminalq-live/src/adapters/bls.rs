@@ -27,9 +27,7 @@ use crate::archival_cache::{
 use crate::http_client::{BoundedHttpClient, HttpTransportError, ReadOnlyRequest};
 use crate::optional_provider::{LicenseClass, SourceLicensingMetadata};
 use crate::portfolio_ingest::{hex_lower, reject_duplicate_json_keys};
-use crate::quota_store::{
-    BLS_KEYLESS_DAILY_LIMIT, BLS_REGISTERED_DAILY_LIMIT, QuotaError, SqliteQuotaStore,
-};
+use crate::quota_store::{BLS_KEYLESS_DAILY_LIMIT, QuotaError, SqliteQuotaStore};
 
 /// Canonical BLS Public Data API v2 base URL.
 pub const BLS_API_V2_BASE_URL: &str = "https://api.bls.gov/publicAPI/v2/timeseries/data";
@@ -294,17 +292,26 @@ pub fn merge_bls_vintages(
     previous: &[BlsObservation],
     latest: &[BlsObservation],
 ) -> Vec<BlsObservation> {
+    merge_bls_vintages_with_flag(previous, latest).0
+}
+
+fn merge_bls_vintages_with_flag(
+    previous: &[BlsObservation],
+    latest: &[BlsObservation],
+) -> (Vec<BlsObservation>, bool) {
     let mut prev_map: BTreeMap<(String, i32, String), &BlsObservation> = BTreeMap::new();
     for obs in previous {
         prev_map.insert(obs.period_key(), obs);
     }
 
+    let mut has_new_revision = false;
     let mut merged = Vec::with_capacity(latest.len());
     for obs in latest {
         let mut next = obs.clone();
         if let Some(prev) = prev_map.get(&obs.period_key()) {
             let changed = (prev.value - obs.value).abs() > 1e-12;
             if changed {
+                has_new_revision = true;
                 let first_val = prev.original_value.unwrap_or(prev.value);
                 let first_vintage = prev
                     .original_vintage_date
@@ -323,7 +330,7 @@ pub fn merge_bls_vintages(
     }
     merged
         .sort_by(|a, b| (&a.series_id, a.year, &a.period).cmp(&(&b.series_id, b.year, &b.period)));
-    merged
+    (merged, has_new_revision)
 }
 
 /// Fetches a BLS series over HTTP `GET`, enforcing persistent SQLite daily
@@ -365,11 +372,12 @@ pub async fn fetch_bls_series_cached(
         previous_observations = Some(cached_snap.observations);
     }
 
-    let daily_limit = if registered_key_configured {
-        BLS_REGISTERED_DAILY_LIMIT
-    } else {
-        BLS_KEYLESS_DAILY_LIMIT
-    };
+    if registered_key_configured {
+        return Err(BlsError::InvalidRequest(
+            "registered BLS API key transport is not enabled; keyless mode only".to_owned(),
+        ));
+    }
+    let daily_limit = BLS_KEYLESS_DAILY_LIMIT;
     quota_store
         .try_consume(BLS_PROVIDER_ID, 1, daily_limit, now)
         .await?;
@@ -390,9 +398,9 @@ pub async fn fetch_bls_series_cached(
         })?;
 
     if let Some(prev_obs) = previous_observations {
-        let merged = merge_bls_vintages(&prev_obs, &snapshot.observations);
-        let any_revision = merged.iter().any(|o| o.original_value.is_some());
-        if any_revision {
+        let (merged, has_new_revision) =
+            merge_bls_vintages_with_flag(&prev_obs, &snapshot.observations);
+        if has_new_revision {
             let prev_bytes = serde_json::to_vec(&prev_obs)
                 .map_err(|err| BlsError::MalformedPayload(err.to_string()))?;
             let mut hasher = Sha256::new();
@@ -524,6 +532,16 @@ mod tests {
             Some("2026-12-04T13:30:00Z")
         );
         assert_eq!(obs.vintage_date.as_deref(), Some("2027-01-08T13:30:00Z"));
+
+        // Subsequent unchanged vintage must NOT flag a new revision.
+        let t3 = DateTime::parse_from_rfc3339("2027-02-05T13:30:00Z")
+            .expect("t3")
+            .with_timezone(&Utc);
+        let v3 = parse_bls_v2_json(sample_bls_v2_revised(), t3).expect("v3");
+        let (merged_same, has_new_rev) = merge_bls_vintages_with_flag(&merged, &v3[0].observations);
+        assert!(!has_new_rev);
+        assert_eq!(merged_same[0].original_value, Some(159100.0));
+        assert_eq!(merged_same[0].revised_value, Some(159225.0));
     }
 
     #[test]

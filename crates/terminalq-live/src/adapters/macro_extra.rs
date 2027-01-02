@@ -97,7 +97,7 @@ impl OptionalProviderAdapter for BeaAdapter {
     }
 
     fn is_enabled(&self) -> bool {
-        self.config.enabled && self.config.vault_ref.is_some()
+        self.config.enabled
     }
 
     fn status(&self) -> LiveProviderStatus {
@@ -174,7 +174,7 @@ impl OptionalProviderAdapter for EiaAdapter {
     }
 
     fn is_enabled(&self) -> bool {
-        self.config.enabled && self.config.vault_ref.is_some()
+        self.config.enabled
     }
 
     fn status(&self) -> LiveProviderStatus {
@@ -210,7 +210,7 @@ fn require_vault_ref_when_enabled(
 }
 
 fn build_status_snapshot(config: &OptionalProviderConfig) -> MacroExtraStatus {
-    let enabled = config.enabled && config.vault_ref.is_some();
+    let enabled = config.enabled;
     MacroExtraStatus {
         provider_id: config.provider_id.clone(),
         status: if enabled {
