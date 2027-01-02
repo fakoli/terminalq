@@ -1019,10 +1019,6 @@ impl BoundedHttpClient {
                 });
             }
 
-            if let Some(limiter) = &self.rate_limiter {
-                limiter.record_success(&target_host);
-            }
-
             let content_type = response
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
@@ -1032,6 +1028,9 @@ impl BoundedHttpClient {
                 .map(|s| s.chars().take(128).collect::<String>());
 
             if request.method == ReadOnlyMethod::Head {
+                if let Some(limiter) = &self.rate_limiter {
+                    limiter.record_success(&target_host);
+                }
                 return Ok(BoundedHttpResponse {
                     status,
                     safe_locator: safe_target,
@@ -1045,6 +1044,9 @@ impl BoundedHttpClient {
 
             if let Some(cl) = response.content_length() {
                 if cl > max_response_bytes as u64 {
+                    if let Some(limiter) = &self.rate_limiter {
+                        limiter.record_success(&target_host);
+                    }
                     return Err(HttpTransportError::ResponseTooLarge {
                         safe_target,
                         max_bytes: max_response_bytes,
@@ -1067,7 +1069,16 @@ impl BoundedHttpClient {
             .await
             {
                 Ok(bytes) => bytes,
-                Err(BodyReadError::Fatal(err)) => return Err(err),
+                Err(BodyReadError::Fatal(err)) => {
+                    if let Some(limiter) = &self.rate_limiter {
+                        if matches!(err, HttpTransportError::TotalDeadlineExceeded { .. }) {
+                            limiter.cancel_half_open_probe(&target_host);
+                        } else {
+                            limiter.record_success(&target_host);
+                        }
+                    }
+                    return Err(err);
+                }
                 Err(BodyReadError::Transient(err)) => {
                     if let Some(limiter) = &self.rate_limiter {
                         limiter.record_failure(&target_host, None, None, TokioInstant::now());
@@ -1089,13 +1100,21 @@ impl BoundedHttpClient {
             };
 
             let byte_len = body_bytes.len();
-            let body =
-                String::from_utf8(body_bytes).map_err(|_| HttpTransportError::InvalidUtf8 {
+            let body = String::from_utf8(body_bytes).map_err(|_| {
+                if let Some(limiter) = &self.rate_limiter {
+                    limiter.record_success(&target_host);
+                }
+                HttpTransportError::InvalidUtf8 {
                     safe_target: safe_target.clone(),
                     byte_len,
                     attempts,
                     elapsed_ms: elapsed_ms_u64(start),
-                })?;
+                }
+            })?;
+
+            if let Some(limiter) = &self.rate_limiter {
+                limiter.record_success(&target_host);
+            }
 
             return Ok(BoundedHttpResponse {
                 status,

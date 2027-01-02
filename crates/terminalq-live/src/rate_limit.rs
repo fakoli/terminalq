@@ -529,6 +529,7 @@ impl EgressRateLimiter {
             armed: false,
         };
         let mut slot_reserved = false;
+        let mut counted_request = false;
 
         loop {
             let wait_duration = {
@@ -539,28 +540,31 @@ impl EgressRateLimiter {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
 
                 if !slot_reserved {
-                    // Check circuit state read-only first only if Open and unexpired,
-                    // then check bucket/retry_after deadline BEFORE mutating HalfOpen.
-                    if let Some(entry) = inner.hosts.get(&norm_host) {
-                        if entry.circuit_state == CircuitState::Open {
-                            if let Some(until) = entry.open_until {
-                                if now < until {
-                                    let retry_after = until.saturating_duration_since(now);
-                                    let retry_after_ms =
-                                        u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX);
-                                    return Err(AcquireSlotError::CircuitOpen {
-                                        retry_after,
-                                        retry_after_ms,
-                                    });
+                    // Check circuit state read-only first when this caller does
+                    // not already hold the half-open probe slot, then check
+                    // bucket/retry_after deadline BEFORE mutating HalfOpen.
+                    if !probe_guard.armed {
+                        if let Some(entry) = inner.hosts.get(&norm_host) {
+                            if entry.circuit_state == CircuitState::Open {
+                                if let Some(until) = entry.open_until {
+                                    if now < until {
+                                        let retry_after = until.saturating_duration_since(now);
+                                        let retry_after_ms = u64::try_from(retry_after.as_millis())
+                                            .unwrap_or(u64::MAX);
+                                        return Err(AcquireSlotError::CircuitOpen {
+                                            retry_after,
+                                            retry_after_ms,
+                                        });
+                                    }
                                 }
+                            } else if entry.circuit_state == CircuitState::HalfOpen
+                                && entry.half_open_probe_in_flight
+                            {
+                                return Err(AcquireSlotError::CircuitOpen {
+                                    retry_after: Duration::from_secs(1),
+                                    retry_after_ms: 1000,
+                                });
                             }
-                        } else if entry.circuit_state == CircuitState::HalfOpen
-                            && entry.half_open_probe_in_flight
-                        {
-                            return Err(AcquireSlotError::CircuitOpen {
-                                retry_after: Duration::from_secs(1),
-                                retry_after_ms: 1000,
-                            });
                         }
                     }
 
@@ -583,21 +587,23 @@ impl EgressRateLimiter {
                         return Err(AcquireSlotError::DeadlineExceeded { wait_ms });
                     }
 
-                    let transitioned =
-                        check_and_transition_breaker(&mut inner, &norm_host, &family, now);
-                    if let Err(CircuitBreakerError::Open {
-                        retry_after,
-                        retry_after_ms,
-                    }) = transitioned
-                    {
-                        return Err(AcquireSlotError::CircuitOpen {
+                    if !probe_guard.armed {
+                        let transitioned =
+                            check_and_transition_breaker(&mut inner, &norm_host, &family, now);
+                        if let Err(CircuitBreakerError::Open {
                             retry_after,
                             retry_after_ms,
-                        });
-                    }
-                    if let Some(entry) = inner.hosts.get(&norm_host) {
-                        if entry.circuit_state == CircuitState::HalfOpen {
-                            probe_guard.armed = true;
+                        }) = transitioned
+                        {
+                            return Err(AcquireSlotError::CircuitOpen {
+                                retry_after,
+                                retry_after_ms,
+                            });
+                        }
+                        if let Some(entry) = inner.hosts.get(&norm_host) {
+                            if entry.circuit_state == CircuitState::HalfOpen {
+                                probe_guard.armed = true;
+                            }
                         }
                     }
 
@@ -627,7 +633,10 @@ impl EgressRateLimiter {
                                 open_until: None,
                                 half_open_probe_in_flight: false,
                             });
-                    host_entry.total_requests = host_entry.total_requests.saturating_add(1);
+                    if !counted_request {
+                        host_entry.total_requests = host_entry.total_requests.saturating_add(1);
+                        counted_request = true;
+                    }
                     let wait = earliest.saturating_duration_since(now);
                     if !wait.is_zero() {
                         host_entry.delayed_requests = host_entry.delayed_requests.saturating_add(1);
@@ -636,36 +645,31 @@ impl EgressRateLimiter {
                     wait
                 } else {
                     // Re-check circuit breaker and updated family Retry-After after waking.
-                    if let Some(entry) = inner.hosts.get(&norm_host) {
-                        if entry.circuit_state == CircuitState::Open {
-                            let retry_after = entry
-                                .open_until
-                                .map(|u| u.saturating_duration_since(now))
-                                .unwrap_or(Duration::ZERO);
-                            let retry_after_ms =
-                                u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX);
+                    let extra_until = inner
+                        .buckets
+                        .get(&family)
+                        .and_then(|b| b.retry_after_until)
+                        .filter(|&ra| ra > now);
+                    if extra_until.is_some() {
+                        // Re-enter the reservation path so all woken waiters receive
+                        // spaced GCRA slots instead of releasing in a post-cooldown burst.
+                        slot_reserved = false;
+                        continue;
+                    }
+                    if !probe_guard.armed {
+                        if let Err(CircuitBreakerError::Open {
+                            retry_after,
+                            retry_after_ms,
+                        }) = check_and_transition_breaker(&mut inner, &norm_host, &family, now)
+                        {
                             return Err(AcquireSlotError::CircuitOpen {
                                 retry_after,
                                 retry_after_ms,
                             });
                         }
                     }
-                    let extra_until = inner
-                        .buckets
-                        .get(&family)
-                        .and_then(|b| b.retry_after_until)
-                        .filter(|&ra| ra > now);
-                    let Some(ra_until) = extra_until else {
-                        probe_guard.armed = false;
-                        return Ok(());
-                    };
-                    if ra_until >= deadline {
-                        let wait_ms =
-                            u64::try_from(ra_until.saturating_duration_since(now).as_millis())
-                                .unwrap_or(u64::MAX);
-                        return Err(AcquireSlotError::DeadlineExceeded { wait_ms });
-                    }
-                    ra_until.saturating_duration_since(now)
+                    probe_guard.armed = false;
+                    return Ok(());
                 }
             };
 
@@ -1367,5 +1371,104 @@ mod tests {
         assert!(SecUserAgent::parse("TerminalQ/1.0 (ops@acme.test)").is_err());
         assert!(SecUserAgent::parse("TerminalQ/1.0 (ops@acme.example)").is_err());
         assert!(SecUserAgent::parse("TerminalQ/1.0 https://acme.test/contact").is_err());
+    }
+
+    #[tokio::test]
+    async fn woken_waiters_after_retry_after_remain_paced_without_burst() {
+        let limiter = EgressRateLimiter::new(RateLimitConfig {
+            sec_max_rps: 4, // 250ms spacing
+            ..RateLimitConfig::default()
+        })
+        .expect("limiter");
+        let start = TokioInstant::now();
+        let deadline = start + Duration::from_secs(5);
+        // Queue 3 concurrent waiters sharing the sec.gov bucket.
+        let mut handles = Vec::new();
+        for host in ["data.sec.gov", "www.sec.gov", "efts.sec.gov"] {
+            let lim = limiter.clone();
+            handles.push(tokio::spawn(async move {
+                lim.acquire(host, deadline).await.expect("acquire");
+                TokioInstant::now()
+            }));
+        }
+        // Immediately inject a sibling 429 Retry-After of 300ms.
+        sleep(Duration::from_millis(20)).await;
+        limiter.record_failure(
+            "data.sec.gov",
+            Some(429),
+            Some(Duration::from_millis(300)),
+            TokioInstant::now(),
+        );
+        let mut times = Vec::new();
+        for h in handles {
+            times.push(h.await.expect("join"));
+        }
+        times.sort();
+        // Waiters that re-enter after Retry-After must still be spaced by >= ~200ms.
+        assert!(
+            times[2].saturating_duration_since(times[1]) >= Duration::from_millis(200),
+            "expected paced gap after Retry-After wake, got {:?}",
+            times[2].saturating_duration_since(times[1])
+        );
+    }
+
+    #[tokio::test]
+    async fn truncated_200_body_does_not_close_half_open_breaker() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            // Request 1: 503 to trip breaker (threshold = 1).
+            {
+                let (mut sock, _) = listener.accept().await.expect("accept 1");
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .expect("write 1");
+            }
+            // Request 2 (half-open probe): 200 headers promising 50 bytes, then abrupt close.
+            {
+                let (mut sock, _) = listener.accept().await.expect("accept 2");
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\nConnection: close\r\n\r\nhi",
+                )
+                .await
+                .expect("write 2");
+            }
+        });
+
+        let limiter = EgressRateLimiter::new(RateLimitConfig {
+            default_host_max_rps: 50,
+            circuit_failure_threshold: 1,
+            circuit_open_cooldown: Duration::from_millis(20),
+            ..RateLimitConfig::default()
+        })
+        .expect("limiter");
+        let client = BoundedHttpClient::new(HttpClientConfig {
+            max_retries: 0,
+            total_deadline: Duration::from_secs(2),
+            ..HttpClientConfig::default()
+        })
+        .expect("client")
+        .with_rate_limiter(limiter.clone());
+
+        let url = format!("http://{addr}/stream");
+        let _ = client.execute(&ReadOnlyRequest::get(&url)).await;
+        assert_eq!(limiter.snapshot()[0].circuit_state, CircuitState::Open);
+
+        sleep(Duration::from_millis(30)).await;
+        let err = client
+            .execute(&ReadOnlyRequest::get(&url))
+            .await
+            .expect_err("truncated 200 body must fail");
+        assert!(matches!(err, HttpTransportError::Transport { .. }));
+        assert_eq!(
+            limiter.snapshot()[0].circuit_state,
+            CircuitState::Open,
+            "mid-body failure must reopen half-open breaker instead of closing it"
+        );
+        server.await.expect("server");
     }
 }
