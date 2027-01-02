@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -432,6 +432,9 @@ struct CandidateFact {
 #[derive(Debug, Clone)]
 struct SelectedFact {
     fact: CandidateFact,
+    earliest_filed: NaiveDate,
+    original_fiscal_year: Option<i32>,
+    original_fiscal_period: Option<String>,
     restated: bool,
     superseded_accessions: Vec<String>,
 }
@@ -576,21 +579,29 @@ pub fn normalize_companyfacts_json_bounded(
     let mut selected_duration: BTreeMap<(NaiveDate, DurationBucket, ConceptId), SelectedFact> =
         BTreeMap::new();
     let mut selected_instant: BTreeMap<(NaiveDate, ConceptId), SelectedFact> = BTreeMap::new();
-    let mut ytd_facts: BTreeMap<(ConceptId, NaiveDate, NaiveDate), SelectedFact> = BTreeMap::new();
+    let mut ytd_facts: BTreeMap<(ConceptId, NaiveDate, NaiveDate, String), SelectedFact> =
+        BTreeMap::new();
 
     // Collapse each unit group first, then choose the dominant/latest group per
     // (period_end, bucket, concept) so mixed currencies never silently overwrite.
     let mut by_slot: BTreeMap<(NaiveDate, DurationBucket, ConceptId), Vec<SelectedFact>> =
         BTreeMap::new();
-    for ((period_end, bucket, concept, _unit_key), candidates) in grouped {
+    for ((period_end, bucket, concept, unit_key), candidates) in grouped {
         let Some(winner) = select_winning_fact(candidates) else {
             continue;
         };
         if bucket == DurationBucket::Ytd {
             if let Some(start) = winner.fact.period_start {
-                ytd_facts.insert((concept, start, period_end), winner);
+                ytd_facts.insert((concept, start, period_end, unit_key), winner);
             }
             continue;
+        }
+        // Also retain 3-month standalone quarters in `ytd_facts` so TTM Path 2
+        // supports `FY + Q1 - prior_Q1` when standalone Q4 is absent.
+        if bucket == DurationBucket::Quarterly {
+            if let Some(start) = winner.fact.period_start {
+                ytd_facts.insert((concept, start, period_end, unit_key), winner.clone());
+            }
         }
         by_slot
             .entry((period_end, bucket, concept))
@@ -842,16 +853,26 @@ fn select_winning_fact(mut candidates: Vec<CandidateFact>) -> Option<SelectedFac
         return None;
     }
     candidates.sort_by(compare_facts);
+    let earliest = &candidates[0];
+    let earliest_filed = earliest.filed;
+    let original_fiscal_year = earliest.fiscal_year;
+    let original_fiscal_period = earliest.fiscal_period.clone();
     let winner = candidates.pop()?;
     let mut superseded = BTreeSet::new();
+    let tolerance = 1e-6_f64;
     for older in &candidates {
-        if older.accession_number != winner.accession_number {
+        if older.accession_number != winner.accession_number
+            && (older.value - winner.value).abs() > tolerance
+        {
             superseded.insert(older.accession_number.clone());
         }
     }
     let restated = !superseded.is_empty();
     Some(SelectedFact {
         fact: winner,
+        earliest_filed,
+        original_fiscal_year,
+        original_fiscal_period,
         restated,
         superseded_accessions: superseded.into_iter().collect(),
     })
@@ -868,23 +889,47 @@ fn build_period(
     let inst = |c: ConceptId| selected_instant.get(&(period_end, c));
 
     let revenue_sel = dur(ConceptId::Revenue);
+    let primary_sel = revenue_sel.or_else(|| dur(ConceptId::NetIncome));
     let currency = revenue_sel
         .and_then(|s| s.fact.currency.clone())
         .or_else(|| dur(ConceptId::NetIncome).and_then(|s| s.fact.currency.clone()))
         .or_else(|| inst(ConceptId::TotalAssets).and_then(|s| s.fact.currency.clone()));
 
-    let period_start = revenue_sel
-        .or_else(|| dur(ConceptId::NetIncome))
+    let period_start = primary_sel
         .or_else(|| dur(ConceptId::OperatingCashFlow))
         .and_then(|s| s.fact.period_start)
         .map(|d| d.format("%Y-%m-%d").to_string());
 
-    let fiscal_year = revenue_sel
-        .or_else(|| dur(ConceptId::NetIncome))
-        .and_then(|s| s.fact.fiscal_year);
-    let fiscal_period = revenue_sel
-        .or_else(|| dur(ConceptId::NetIncome))
-        .and_then(|s| s.fact.fiscal_period.clone());
+    // Derive period-level `fiscal_year` from the earliest/original filing covering
+    // this exact period (never from a later comparative filing's `fy`). If the
+    // earliest available filing arrived > 200 days after `period_end`, it is a
+    // comparative-only appearance in a later year's filing, so fall back to the
+    // period's own calendar year. Avoid labeling a standalone Q4 quarterly slot
+    // with a 10-K filing's `"FY"` marker.
+    let fiscal_year = primary_sel
+        .and_then(|s| {
+            let lag_days = s
+                .earliest_filed
+                .signed_duration_since(period_end)
+                .num_days();
+            if lag_days > 200 {
+                None
+            } else {
+                s.original_fiscal_year
+            }
+        })
+        .or(Some(period_end.year()));
+    let fiscal_period = match bucket {
+        DurationBucket::Annual => Some("FY".to_string()),
+        DurationBucket::Quarterly => {
+            match primary_sel.and_then(|s| s.original_fiscal_period.as_deref()) {
+                Some("FY") => Some("Q4".to_string()),
+                Some(fp) => Some(fp.to_string()),
+                None => None,
+            }
+        }
+        _ => primary_sel.and_then(|s| s.original_fiscal_period.clone()),
+    };
 
     let metric_or_unavail = |sel: Option<&SelectedFact>, label: &str| match sel {
         Some(s) => s.to_metric(),
@@ -1310,13 +1355,25 @@ fn attach_yoy_growth(
 fn compute_ttm(
     annual: &[NormalizedFinancialPeriod],
     quarterly: &[NormalizedFinancialPeriod],
-    ytd_facts: &BTreeMap<(ConceptId, NaiveDate, NaiveDate), SelectedFact>,
+    ytd_facts: &BTreeMap<(ConceptId, NaiveDate, NaiveDate, String), SelectedFact>,
     selected_instant: &BTreeMap<(NaiveDate, ConceptId), SelectedFact>,
 ) -> Option<NormalizedFinancialPeriod> {
-    // Path 1: Sum 4 contiguous quarters covering 350..=380 total days.
+    // Path 1: Sum 4 contiguous, non-overlapping quarters covering 350..=380 total days.
     if quarterly.len() >= 4 {
         let slice = &quarterly[..4];
-        if let (Some(latest_end), Some(oldest_start)) = (
+        let contiguous = (0..3).all(|i| {
+            let cur_start = slice[i].period_start.as_deref().and_then(parse_iso_date);
+            let prev_end = parse_iso_date(&slice[i + 1].period_end);
+            match (cur_start, prev_end) {
+                (Some(cs), Some(pe)) => {
+                    let gap = cs.signed_duration_since(pe).num_days();
+                    (0..=7).contains(&gap)
+                }
+                _ => false,
+            }
+        });
+        if let (true, Some(latest_end), Some(oldest_start)) = (
+            contiguous,
             parse_iso_date(&slice[0].period_end),
             slice[3].period_start.as_deref().and_then(parse_iso_date),
         ) {
@@ -1404,40 +1461,32 @@ fn compute_ttm(
         }
     }
 
-    // Path 2: latest_FY + latest_YTD - prior_YTD when exact matching prior YTD exists.
+    // Path 2: latest_FY + latest_YTD (or Q1) - prior_YTD (or prior_Q1) aligned
+    // strictly to `latest_fy`'s currency unit.
     let latest_fy = annual.first()?;
     let fy_end = parse_iso_date(&latest_fy.period_end)?;
     let fy_start = latest_fy.period_start.as_deref().and_then(parse_iso_date)?;
+    let fy_currency = latest_fy.currency.as_deref();
+
+    let unit_matches_fy = |unit_key: &str| -> bool {
+        match fy_currency {
+            Some(c) => unit_key.eq_ignore_ascii_case(c),
+            None => true,
+        }
+    };
 
     let latest_ytd_end = ytd_facts
         .keys()
-        .filter(|(c, start, end)| {
-            *c == ConceptId::Revenue && *end > fy_end && (*start - fy_end).num_days().abs() <= 7
+        .filter(|(c, start, end, unit_key)| {
+            *c == ConceptId::Revenue
+                && unit_matches_fy(unit_key)
+                && *end > fy_end
+                && (*start - fy_end).num_days().abs() <= 7
         })
-        .map(|(_, _, end)| *end)
+        .map(|(_, _, end, _)| *end)
         .max()?;
 
     let calc_fy_plus_ytd = |c: ConceptId, fy_metric: &XbrlMetricValue| -> XbrlMetricValue {
-        let cur_ytd = ytd_facts
-            .iter()
-            .find(|((kc, start, end), _)| {
-                *kc == c && *end == latest_ytd_end && (*start - fy_end).num_days().abs() <= 7
-            })
-            .map(|(_, v)| v);
-        let prev_ytd = ytd_facts
-            .iter()
-            .find(|((kc, start, end), _)| {
-                if *kc != c {
-                    return false;
-                }
-                let start_delta = (*start - fy_start).num_days().abs();
-                let end_delta = latest_ytd_end.signed_duration_since(*end).num_days();
-                start_delta <= 7 && (350..=380).contains(&end_delta)
-            })
-            .map(|(_, v)| v);
-        let (Some(cur), Some(prev)) = (cur_ytd, prev_ytd) else {
-            return XbrlMetricValue::unavailable("matching current/prior YTD absent for TTM");
-        };
         let XbrlMetricValue::Available {
             value: fy_val,
             unit: fy_unit,
@@ -1446,6 +1495,35 @@ fn compute_ttm(
         } = fy_metric
         else {
             return XbrlMetricValue::unavailable("latest FY baseline unavailable for TTM");
+        };
+        let target_unit_group = fy_unit
+            .split_once('/')
+            .map(|(curr, _)| curr)
+            .unwrap_or(fy_unit.as_str());
+        let cur_ytd = ytd_facts
+            .iter()
+            .filter(|((kc, start, end, unit_key), _)| {
+                *kc == c
+                    && unit_key.eq_ignore_ascii_case(target_unit_group)
+                    && *end == latest_ytd_end
+                    && (*start - fy_end).num_days().abs() <= 7
+            })
+            .map(|(_, v)| v)
+            .max_by(|a, b| compare_facts(&a.fact, &b.fact));
+        let prev_ytd = ytd_facts
+            .iter()
+            .filter(|((kc, start, end, unit_key), _)| {
+                if *kc != c || !unit_key.eq_ignore_ascii_case(target_unit_group) {
+                    return false;
+                }
+                let start_delta = (*start - fy_start).num_days().abs();
+                let end_delta = latest_ytd_end.signed_duration_since(*end).num_days();
+                start_delta <= 7 && (350..=380).contains(&end_delta)
+            })
+            .map(|(_, v)| v)
+            .max_by(|a, b| compare_facts(&a.fact, &b.fact));
+        let (Some(cur), Some(prev)) = (cur_ytd, prev_ytd) else {
+            return XbrlMetricValue::unavailable("matching current/prior YTD absent for TTM");
         };
         if !fy_unit.eq_ignore_ascii_case(&cur.fact.unit)
             || !fy_unit.eq_ignore_ascii_case(&prev.fact.unit)
@@ -1693,6 +1771,8 @@ mod tests {
 
         let fy24 = &norm.annual[1];
         assert_eq!(fy24.period_end, "2024-12-31");
+        assert_eq!(fy24.fiscal_year, Some(2024));
+        assert_eq!(fy24.fiscal_period.as_deref(), Some("FY"));
         assert_eq!(fy24.income_statement.revenue.value(), Some(1060.0));
         let cit = &fy24.income_statement.revenue.citations()[0];
         assert_eq!(cit.accession_number, "0000320193-26-000012");
@@ -1869,5 +1949,91 @@ mod tests {
             normalize_companyfacts_json(r#"{"cik":"abc","facts":{}}"#),
             Err(SecXbrlError::InvalidCik { .. })
         ));
+    }
+
+    #[test]
+    fn unchanged_comparatives_are_not_flagged_as_restated_and_q4_not_labeled_fy() {
+        let payload = json!({
+            "cik": "0000000201",
+            "entityName": "CompCo",
+            "facts": {
+                "us-gaap": {
+                    "Revenues": {
+                        "units": {
+                            "USD": [
+                                {"start": "2024-01-01", "end": "2024-12-31", "val": 1000.0, "accn": "0000000201-25-000001", "fy": 2024, "fp": "FY", "form": "10-K", "filed": "2025-02-10"},
+                                {"start": "2024-01-01", "end": "2024-12-31", "val": 1000.0, "accn": "0000000201-26-000001", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-10"},
+                                {"start": "2025-10-01", "end": "2025-12-31", "val": 280.0, "accn": "0000000201-26-000001", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-10"}
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let norm = normalize_companyfacts_json(&payload.to_string()).expect("norm");
+        let fy24 = &norm.annual[0];
+        assert_eq!(fy24.fiscal_year, Some(2024));
+        let cit = &fy24.income_statement.revenue.citations()[0];
+        assert!(
+            !cit.restated,
+            "unchanged comparative must not set restated=true"
+        );
+        assert!(cit.superseded_accessions.is_empty());
+
+        let q4 = &norm.quarterly[0];
+        assert_eq!(q4.fiscal_period.as_deref(), Some("Q4"));
+    }
+
+    #[test]
+    fn ttm_rejects_overlapping_quarters_and_supports_q1_and_multicurrency_ytd() {
+        let overlap_payload = json!({
+            "cik": "0000000202",
+            "entityName": "OverlapCo",
+            "facts": {
+                "us-gaap": {
+                    "Revenues": {
+                        "units": {
+                            "USD": [
+                                {"start": "2025-01-01", "end": "2025-03-31", "val": 100.0, "accn": "0000000202-25-000001", "fy": 2025, "fp": "Q1", "form": "10-Q", "filed": "2025-05-01"},
+                                {"start": "2025-07-01", "end": "2025-09-30", "val": 120.0, "accn": "0000000202-25-000002", "fy": 2025, "fp": "Q3", "form": "10-Q", "filed": "2025-11-01"},
+                                {"start": "2025-08-15", "end": "2025-11-15", "val": 125.0, "accn": "0000000202-25-000003", "fy": 2025, "fp": "Q3", "form": "10-Q", "filed": "2025-12-01"},
+                                {"start": "2025-10-01", "end": "2025-12-31", "val": 130.0, "accn": "0000000202-26-000001", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-15"}
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let overlap_norm = normalize_companyfacts_json(&overlap_payload.to_string()).expect("norm");
+        assert!(
+            overlap_norm.ttm.is_none(),
+            "non-contiguous overlapping quarters must not yield TTM"
+        );
+
+        // Multi-currency YTD + standalone Q1 fallback (FY + Q1 - prior Q1).
+        let q1_payload = json!({
+            "cik": "0000000203",
+            "entityName": "Q1Co",
+            "facts": {
+                "us-gaap": {
+                    "Revenues": {
+                        "units": {
+                            "USD": [
+                                {"start": "2025-01-01", "end": "2025-12-31", "val": 1000.0, "accn": "0000000203-26-000001", "fy": 2025, "fp": "FY", "form": "10-K", "filed": "2026-02-15"},
+                                {"start": "2025-01-01", "end": "2025-03-31", "val": 200.0, "accn": "0000000203-25-000002", "fy": 2025, "fp": "Q1", "form": "10-Q", "filed": "2025-05-01"},
+                                {"start": "2026-01-01", "end": "2026-03-31", "val": 260.0, "accn": "0000000203-26-000002", "fy": 2026, "fp": "Q1", "form": "10-Q", "filed": "2026-05-01"}
+                            ],
+                            "ZZZ": [
+                                {"start": "2026-01-01", "end": "2026-03-31", "val": 9999.0, "accn": "0000000203-26-000099", "fy": 2026, "fp": "Q1", "form": "10-Q", "filed": "2026-05-02"}
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let q1_norm = normalize_companyfacts_json(&q1_payload.to_string()).expect("q1 norm");
+        let ttm = q1_norm.ttm.expect("Q1 fallback TTM should succeed");
+        assert_eq!(ttm.income_statement.revenue.value(), Some(1060.0));
+        assert_eq!(ttm.income_statement.revenue.unit(), Some("USD"));
     }
 }
