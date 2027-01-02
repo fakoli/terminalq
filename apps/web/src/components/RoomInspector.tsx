@@ -41,6 +41,14 @@ export interface InspectorEvidenceItem {
   readonly visibility?: "private" | "shared" | "restricted" | "deleted";
   readonly redaction_reason?: string | null;
   readonly conflict_group_id?: string | null;
+  readonly license_class?:
+    | "open_government"
+    | "open_reference"
+    | "personal_free_tier"
+    | "byo_commercial"
+    | "user_supplied";
+  readonly redistribution_allowed?: boolean;
+  readonly attribution_text?: string | null;
 }
 
 export interface InspectorClaimLink {
@@ -1152,6 +1160,23 @@ export function RoomInspectorView({
                           {item.source_name}, {item.source_kind}, observed{" "}
                           {formatUtcClock(item.observation_time)}
                         </span>
+                        {item.license_class || item.attribution_text ? (
+                          <div className="tq-license-meta">
+                            {item.license_class ? (
+                              <span
+                                className="tq-license-badge"
+                                data-license-class={item.license_class}
+                              >
+                                {item.license_class}
+                              </span>
+                            ) : null}
+                            {item.attribution_text ? (
+                              <span className="tq-license-attribution">
+                                {item.attribution_text}
+                              </span>
+                            ) : null}
+                          </div>
+                        ) : null}
                         {item.conflict_group_id ? (
                           <span className="tq-alert-badge">
                             Cross-provider conflict group: {item.conflict_group_id}
@@ -1184,6 +1209,18 @@ export function RoomInspectorView({
                               <div className="tq-detail-row">
                                 <dt>Visibility</dt>
                                 <dd>{item.visibility}</dd>
+                              </div>
+                            ) : null}
+                            {item.license_class ? (
+                              <div className="tq-detail-row">
+                                <dt>License class</dt>
+                                <dd>{item.license_class}</dd>
+                              </div>
+                            ) : null}
+                            {item.attribution_text ? (
+                              <div className="tq-detail-row">
+                                <dt>Attribution</dt>
+                                <dd>{item.attribution_text}</dd>
                               </div>
                             ) : null}
                           </dl>
