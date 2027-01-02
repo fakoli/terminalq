@@ -22,6 +22,7 @@ pub mod night_wire_desk;
 pub mod night_wire_mandate;
 pub mod os_keyring;
 pub mod rebrief;
+pub mod research_workflows;
 pub mod revocation_bus;
 pub mod scheduler;
 pub mod submission;

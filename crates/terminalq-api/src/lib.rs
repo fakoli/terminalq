@@ -35,6 +35,7 @@ pub mod night_wire_mandate;
 pub mod policy_guard;
 pub mod portfolio_positions;
 pub mod privacy_lifecycle_routes;
+pub mod research_workflows_api;
 pub mod rooms_lifecycle;
 pub mod rooms_membership;
 pub mod rooms_messages;
