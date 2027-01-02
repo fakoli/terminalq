@@ -17,6 +17,7 @@ workspace = true
 # and enables Unix `O_NOFOLLOW | O_CLOEXEC` symlink-safe file opens.
 [dependencies]
 chrono = { workspace = true }
+flate2 = "1.1.11"
 libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "gzip"] }
 serde = { workspace = true }

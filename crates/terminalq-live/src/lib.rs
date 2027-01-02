@@ -11,6 +11,7 @@ pub mod archival_cache;
 pub mod cache;
 pub mod conflict_ledger;
 pub mod disclosure;
+pub mod doc_extract;
 pub mod fx;
 pub mod grounding;
 pub mod http_client;
