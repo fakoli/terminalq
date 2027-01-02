@@ -2511,7 +2511,10 @@ name = "terminalq-cli"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "crc32fast",
  "libc",
+ "miniz_oxide",
+ "reqwest",
  "rpassword",
  "serde",
  "serde_json",
