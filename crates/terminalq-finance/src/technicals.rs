@@ -656,10 +656,9 @@ pub fn compute_macd(
     validate_bars(bars)?;
 
     let required_bars = slow
-        .checked_add(signal)
-        .and_then(|v| v.checked_sub(1))
+        .checked_add(signal - 1)
         .ok_or(QuantError::InvalidParameter {
-            parameter: "slow",
+            parameter: "slow+signal",
             reason: "required bar count overflow",
         })?;
 
@@ -769,15 +768,19 @@ pub fn compute_bollinger_bands(
                 window.iter().map(|b| b.close).sum::<f64>() / p,
                 &format!("bollinger middle at {}", bar.date),
             )?;
-            let variance = (window
-                .iter()
-                .map(|b| {
-                    let d = b.close - middle;
-                    d * d
-                })
-                .sum::<f64>()
-                / p)
-                .max(0.0);
+            let variance = if window.iter().all(|b| b.close == window[0].close) {
+                0.0
+            } else {
+                (window
+                    .iter()
+                    .map(|b| {
+                        let d = b.close - middle;
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / p)
+                    .max(0.0)
+            };
             let std_dev =
                 ensure_finite(variance.sqrt(), &format!("bollinger std at {}", bar.date))?;
             let upper = ensure_finite(
@@ -931,17 +934,10 @@ mod tests {
             .collect()
     }
 
-    fn assert_no_non_finite_json<T: Serialize>(value: &T) {
+    fn assert_no_non_finite_json<T: Serialize + serde::de::DeserializeOwned>(value: &T) {
         let json = serde_json::to_string(value).expect("serialization should succeed");
-        assert!(!json.contains("NaN"), "JSON contained NaN: {json}");
-        assert!(
-            !json.contains("Infinity"),
-            "JSON contained Infinity: {json}"
-        );
-        assert!(
-            !json.contains("-Infinity"),
-            "JSON contained -Infinity: {json}"
-        );
+        let _round_trip: T = serde_json::from_str(&json)
+            .expect("JSON round-trip failed (non-finite float serialized as null)");
     }
 
     #[test]

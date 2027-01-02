@@ -8,9 +8,11 @@
 //!   (`risk_free_annual_rate / periods_per_year`).
 //! - `risk_free_annual_rate` is always an explicit parameter and is never
 //!   assumed silently.
-//! - Zero variance, zero downside deviation, and mismatched beta series return
-//!   explicit [`SeriesValueStatus::Unavailable`] values; short windows return
-//!   [`SeriesValueStatus::InsufficientData`].
+//! - Zero variance returns explicit [`SeriesValueStatus::Unavailable`] values
+//!   for ratio and correlation metrics (beta, Sharpe, and correlation cells),
+//!   while annualized volatility returns `0.0`. Zero downside deviation and
+//!   mismatched beta series return [`SeriesValueStatus::Unavailable`]; short
+//!   windows return [`SeriesValueStatus::InsufficientData`].
 
 use std::collections::BTreeSet;
 
@@ -170,6 +172,9 @@ fn sample_mean(values: &[f64], context: &str) -> Result<f64, QuantError> {
 }
 
 fn sample_variance(values: &[f64], mean: f64, context: &str) -> Result<f64, QuantError> {
+    if values.iter().all(|&v| v == values[0]) {
+        return Ok(0.0);
+    }
     let denom = (values.len() - 1) as f64;
     let sum_sq: f64 = values
         .iter()
@@ -188,6 +193,9 @@ fn sample_covariance(
     mean_y: f64,
     context: &str,
 ) -> Result<f64, QuantError> {
+    if xs.iter().all(|&v| v == xs[0]) || ys.iter().all(|&v| v == ys[0]) {
+        return Ok(0.0);
+    }
     let denom = (xs.len() - 1) as f64;
     let sum: f64 = xs
         .iter()
@@ -663,9 +671,21 @@ pub fn compute_correlation_matrix(
                     means[j],
                     "correlation covariance",
                 )?;
-                let denom = ensure_finite((vars[i] * vars[j]).sqrt(), "correlation denominator")?;
-                let corr = ensure_finite((cov / denom).clamp(-1.0, 1.0), "pearson correlation")?;
-                SeriesValueStatus::Available { value: corr }
+                let denom =
+                    ensure_finite(vars[i].sqrt() * vars[j].sqrt(), "correlation denominator")?;
+                if denom <= 0.0 {
+                    SeriesValueStatus::Unavailable {
+                        reason: format!(
+                            "underflowed correlation denominator for '{}' and '{}'",
+                            labels[i], labels[j]
+                        ),
+                    }
+                } else {
+                    let raw_corr = ensure_finite(cov / denom, "pearson correlation")?;
+                    SeriesValueStatus::Available {
+                        value: raw_corr.clamp(-1.0, 1.0),
+                    }
+                }
             };
             matrix[i][j] = entry.clone();
             matrix[j][i] = entry;
@@ -699,17 +719,114 @@ mod tests {
         );
     }
 
-    fn assert_no_non_finite_json<T: Serialize>(value: &T) {
+    fn assert_no_non_finite_json<T: Serialize + serde::de::DeserializeOwned>(value: &T) {
         let json = serde_json::to_string(value).expect("serialization should succeed");
-        assert!(!json.contains("NaN"), "JSON contained NaN: {json}");
-        assert!(
-            !json.contains("Infinity"),
-            "JSON contained Infinity: {json}"
-        );
-        assert!(
-            !json.contains("-Infinity"),
-            "JSON contained -Infinity: {json}"
-        );
+        let _round_trip: T = serde_json::from_str(&json)
+            .expect("JSON round-trip failed (non-finite float serialized as null)");
+    }
+
+    #[test]
+    fn constant_nonzero_series_returns_exact_zero_variance_and_unavailable_ratios() {
+        let c = [0.1_f64, 0.1, 0.1];
+        let varied = [0.01_f64, 0.02, 0.03];
+
+        let vol = compute_annualized_volatility(&c, TRADING_DAYS_PER_YEAR).unwrap();
+        assert_eq!(vol.outcome, SeriesValueStatus::Available { value: 0.0 });
+
+        let sharpe = compute_sharpe_ratio(&c, 0.04, TRADING_DAYS_PER_YEAR).unwrap();
+        assert!(matches!(
+            sharpe.outcome,
+            SeriesValueStatus::Unavailable { .. }
+        ));
+
+        let beta = compute_beta(&varied, &c).unwrap();
+        assert!(matches!(
+            beta.outcome,
+            SeriesValueStatus::Unavailable { .. }
+        ));
+
+        let corr = compute_correlation_matrix(&[
+            LabeledReturnSeries {
+                label: "CONST".to_string(),
+                returns: c.to_vec(),
+            },
+            LabeledReturnSeries {
+                label: "VAR".to_string(),
+                returns: varied.to_vec(),
+            },
+        ])
+        .unwrap();
+        if let SeriesValueStatus::Available { value: mat } = corr.outcome {
+            assert!(matches!(
+                mat.matrix[0][0],
+                SeriesValueStatus::Unavailable { .. }
+            ));
+            assert!(matches!(
+                mat.matrix[0][1],
+                SeriesValueStatus::Unavailable { .. }
+            ));
+            assert!(matches!(
+                mat.matrix[1][0],
+                SeriesValueStatus::Unavailable { .. }
+            ));
+            assert_eq!(
+                mat.matrix[1][1],
+                SeriesValueStatus::Available { value: 1.0 }
+            );
+        } else {
+            panic!("expected correlation matrix");
+        }
+    }
+
+    #[test]
+    fn correlation_matrix_avoids_variance_product_underflow_and_overflow() {
+        let tiny_a = [1e-90_f64, -1e-90, 2e-90, -2e-90];
+        let tiny_b = [2e-90_f64, -2e-90, 4e-90, -4e-90];
+        let tiny = compute_correlation_matrix(&[
+            LabeledReturnSeries {
+                label: "TA".to_string(),
+                returns: tiny_a.to_vec(),
+            },
+            LabeledReturnSeries {
+                label: "TB".to_string(),
+                returns: tiny_b.to_vec(),
+            },
+        ])
+        .unwrap();
+        assert_no_non_finite_json(&tiny);
+        if let SeriesValueStatus::Available { value: mat } = tiny.outcome {
+            if let SeriesValueStatus::Available { value: r } = mat.matrix[0][1] {
+                assert_close(r, 1.0, "tiny variance perfect correlation");
+            } else {
+                panic!("expected available correlation for tiny variances");
+            }
+        } else {
+            panic!("expected correlation matrix");
+        }
+
+        let huge_a = [1e100_f64, -1e100, 2e100, -2e100];
+        let huge_b = [-1e100_f64, 1e100, -2e100, 2e100];
+        let huge = compute_correlation_matrix(&[
+            LabeledReturnSeries {
+                label: "HA".to_string(),
+                returns: huge_a.to_vec(),
+            },
+            LabeledReturnSeries {
+                label: "HB".to_string(),
+                returns: huge_b.to_vec(),
+            },
+        ])
+        .unwrap();
+        assert_no_non_finite_json(&huge);
+        if let SeriesValueStatus::Available { value: mat } = huge.outcome {
+            if let SeriesValueStatus::Available { value: r } = mat.matrix[0][1] {
+                assert_close(r, -1.0, "huge variance inverse correlation");
+            } else {
+                panic!("expected available correlation for huge variances");
+            }
+        } else {
+            panic!("expected correlation matrix");
+        }
     }
 
     #[test]
