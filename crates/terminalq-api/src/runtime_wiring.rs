@@ -1380,6 +1380,35 @@ impl ServerRuntimeExecutor {
                 .declared_capabilities()
                 .contains(&BotCapability::ReadRoomContext);
         let mut supplemental_evidence = build_synthesis_supplemental_evidence(ctx);
+        if matches!(self.mode, Mode::Live) && can_read_room_context && !lifecycle.is_cancelled() {
+            let trigger_body = messages
+                .iter()
+                .rev()
+                .find(|m| m.is_triggering_message)
+                .or_else(|| messages.last())
+                .map(|m| m.body.as_str())
+                .unwrap_or("");
+            let recall_tickers = extract_slash_thesis_recall_tickers(trigger_body);
+            if !recall_tickers.is_empty() {
+                let caller_pid = initiating_user.id().as_str();
+                let recalled_theses = recall_authorized_prior_theses(
+                    &self.pool,
+                    ctx.room_id.as_str(),
+                    caller_pid,
+                    &recall_tickers,
+                    &now_str,
+                )
+                .await;
+                if let Some(evidence) = format_prior_thesis_recall_evidence(
+                    &recalled_theses,
+                    ctx.input_cutoff_seq,
+                    ctx.room_id.clone(),
+                    owner_pid.clone(),
+                ) {
+                    supplemental_evidence.push(evidence);
+                }
+            }
+        }
         if matches!(self.mode, Mode::Live) && can_read_room_context && !ctx.is_coordinator_synthesis
         {
             if let (Some(ext), Some(endpoint_url)) = (
@@ -1397,26 +1426,6 @@ impl ServerRuntimeExecutor {
                         .or_else(|| messages.last())
                         .map(|m| m.body.as_str())
                         .unwrap_or("");
-                    let recall_tickers = extract_slash_thesis_recall_tickers(trigger_body);
-                    if !recall_tickers.is_empty() && !lifecycle.is_cancelled() {
-                        let caller_pid = initiating_user.id().as_str();
-                        let recalled_theses = recall_authorized_prior_theses(
-                            &self.pool,
-                            ctx.room_id.as_str(),
-                            caller_pid,
-                            &recall_tickers,
-                            &now_str,
-                        )
-                        .await;
-                        if let Some(evidence) = format_prior_thesis_recall_evidence(
-                            &recalled_theses,
-                            ctx.input_cutoff_seq,
-                            ctx.room_id.clone(),
-                            owner_pid.clone(),
-                        ) {
-                            supplemental_evidence.push(evidence);
-                        }
-                    }
                     let has_live_web_tool = resolved.effective_egress_policy.internet_enabled
                         && resolved.effective_tool_ids.iter().any(|t| {
                             matches!(

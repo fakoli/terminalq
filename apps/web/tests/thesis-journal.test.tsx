@@ -350,5 +350,168 @@ describe("ThesisJournalPanel and RoomInspector due-for-review cue (T1506)", () =
     );
     const client = createThesesClient(badFetch);
     await expect(client.list("room_night_wire")).rejects.toBeInstanceOf(ApiPayloadError);
+
+    // Cross-room payload mismatch must be rejected (F-005).
+    const crossRoomFetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify(makeListResponse("room_other", [makeThesisEntry({ room_id: "room_other" })])),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+    const crossRoomClient = createThesesClient(crossRoomFetch);
+    await expect(crossRoomClient.list("room_night_wire")).rejects.toBeInstanceOf(ApiPayloadError);
+  });
+
+  it("preserves non-14:00:00Z target_review_at when editing unrelated fields (F-001)", async () => {
+    const entry = makeThesisEntry({
+      thesis_id: "ths_nvda_morning",
+      target_review_at: "2027-01-31T09:30:00Z",
+      review_status: "upcoming",
+      review_status_label: "Upcoming",
+    });
+    const client: ThesesApiClient = {
+      list: vi.fn().mockResolvedValue(makeListResponse("room_night_wire", [entry])),
+      create: vi.fn(),
+      update: vi.fn().mockResolvedValue({ ...entry, topic: "Updated Topic", revision: 2 }),
+      remove: vi.fn(),
+    };
+
+    render(<HookHarness roomId="room_night_wire" canMutate={true} client={client} />);
+    await waitFor(() => {
+      expect(screen.getByText("NVDA Data-Center Margin Durability")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("thesis-edit-btn-ths_nvda_morning"));
+    const editForm = screen.getByTestId("thesis-edit-form-ths_nvda_morning");
+    fireEvent.change(within(editForm).getByLabelText("Topic"), {
+      target: { value: "Updated Topic" },
+    });
+    fireEvent.click(screen.getByTestId("thesis-edit-submit-ths_nvda_morning"));
+
+    await waitFor(() => {
+      expect(client.update).toHaveBeenCalledTimes(1);
+    });
+    const sentPayload = (client.update as ReturnType<typeof vi.fn>).mock.calls[0][2];
+    expect(sentPayload.topic).toBe("Updated Topic");
+    expect("target_review_at" in sentPayload).toBe(false);
+  });
+
+  it("keeps Overview due-for-review cue unfiltered when Thesis journal tab is filtered by stance (F-003)", async () => {
+    const dueHold = makeThesisEntry({
+      thesis_id: "ths_hold_due",
+      stance: "hold",
+      stance_label: "Hold",
+      topic: "Hold Due Thesis",
+      review_status: "due",
+      review_status_label: "Due for review",
+    });
+    const client: ThesesApiClient = {
+      list: vi.fn().mockImplementation(async (_roomId, query) => {
+        if (query?.stance === "trim") {
+          return makeListResponse("room_night_wire", [], 0);
+        }
+        return makeListResponse("room_night_wire", [dueHold], 1);
+      }),
+      create: vi.fn(),
+      update: vi.fn(),
+      remove: vi.fn(),
+    };
+
+    function InspectorHarness() {
+      const journal = useThesisJournal({
+        roomId: "room_night_wire",
+        enabled: true,
+        canMutate: true,
+        client,
+      });
+      return (
+        <RoomInspector
+          roomProfile="night_wire"
+          evidence={[]}
+          thesisJournalProps={journal.panelProps}
+        />
+      );
+    }
+
+    render(<InspectorHarness />);
+    await waitFor(() => {
+      expect(screen.getByTestId("inspector-due-theses")).toBeTruthy();
+    });
+
+    // Switch to Thesis journal tab and filter by Trim (0 matches).
+    fireEvent.click(screen.getByTestId("inspector-open-thesis-journal"));
+    fireEvent.click(screen.getByRole("button", { name: "Trim" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("thesis-empty")).toBeTruthy();
+    });
+
+    // Return to Overview tab: due Hold thesis must still appear verbatim!
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    const dueSection = screen.getByTestId("inspector-due-theses");
+    expect(within(dueSection).getByTestId("inspector-due-theses-count").textContent).toContain(
+      "1 due",
+    );
+    expect(within(dueSection).getByText("Hold Due Thesis")).toBeTruthy();
+  });
+
+  it("does not clear mutating when an aborted prior-room mutation settles while a new mutation is in flight (F-002)", async () => {
+    const entryA = makeThesisEntry({ thesis_id: "ths_a", room_id: "room_a", topic: "Room A" });
+    const entryB = makeThesisEntry({ thesis_id: "ths_b", room_id: "room_b", topic: "Room B" });
+
+    let rejectMutA!: (err: unknown) => void;
+    let resolveMutB!: (val: ThesisEntry) => void;
+    const client: ThesesApiClient = {
+      list: vi.fn().mockImplementation(async (roomId: string) =>
+        roomId === "room_a"
+          ? makeListResponse("room_a", [entryA], 1)
+          : makeListResponse("room_b", [entryB], 1),
+      ),
+      create: vi.fn(),
+      update: vi.fn().mockImplementation((roomId: string) => {
+        if (roomId === "room_a") {
+          return new Promise<ThesisEntry>((_res, rej) => {
+            rejectMutA = rej;
+          });
+        }
+        return new Promise<ThesisEntry>((res) => {
+          resolveMutB = res;
+        });
+      }),
+      remove: vi.fn(),
+    };
+
+    const { rerender } = render(<HookHarness roomId="room_a" canMutate={true} client={client} />);
+    await waitFor(() => {
+      expect(screen.getByText("Room A")).toBeTruthy();
+    });
+
+    // Start mutation in room A.
+    fireEvent.click(screen.getByTestId("thesis-mark-reviewed-ths_a"));
+
+    // Switch to room B while room A mutation is still unsettled.
+    rerender(<HookHarness roomId="room_b" canMutate={true} client={client} />);
+    await waitFor(() => {
+      expect(screen.getByText("Room B")).toBeTruthy();
+    });
+
+    // Start mutation in room B.
+    fireEvent.click(screen.getByTestId("thesis-mark-reviewed-ths_b"));
+    const btnB = screen.getByTestId("thesis-mark-reviewed-ths_b") as HTMLButtonElement;
+    expect(btnB.disabled).toBe(true);
+
+    // Settle stale room A mutation; room B's button must REMAIN disabled!
+    rejectMutA(new DOMException("Aborted", "AbortError"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(btnB.disabled).toBe(true);
+
+    // Cleanly resolve room B mutation.
+    resolveMutB({ ...entryB, review_status: "reviewed", review_status_label: "Reviewed", revision: 2 });
+    await waitFor(() => {
+      expect(btnB.disabled).toBe(false);
+    });
   });
 });

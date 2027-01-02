@@ -65,12 +65,15 @@ export interface ThesisPanelEditDraft {
   readonly thesis_summary: string;
   readonly invalidation_trigger: string;
   readonly target_review_date: string;
+  readonly original_target_review_date: string;
   readonly review_status: ThesisPanelPersistedReviewStatus;
   readonly outcome_note: string;
 }
 
 export interface ThesisJournalPanelProps {
   readonly data: ThesisJournalPanelData | null;
+  readonly dueTheses?: readonly ThesisPanelEntry[];
+  readonly dueCount?: number;
   readonly loading: boolean;
   readonly error: string | null;
   readonly canMutate: boolean;

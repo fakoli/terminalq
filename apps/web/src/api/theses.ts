@@ -113,7 +113,7 @@ export function isThesisEntry(value: unknown): value is ThesisEntry {
     typeof value.thesis_id === "string" &&
     ID_PATTERN.test(value.thesis_id) &&
     typeof value.room_id === "string" &&
-    ID_PATTERN.test(value.room_id) &&
+    ROOM_ID_PATTERN.test(value.room_id) &&
     typeof value.author_principal_id === "string" &&
     ID_PATTERN.test(value.author_principal_id) &&
     (value.ticker === null ||
@@ -179,7 +179,7 @@ export function isThesisEntryListResponse(value: unknown): value is ThesisEntryL
     ROOM_ID_PATTERN.test(value.room_id) &&
     Array.isArray(value.items) &&
     value.items.length <= 500 &&
-    value.items.every(isThesisEntry) &&
+    value.items.every((item) => isThesisEntry(item) && item.room_id === value.room_id) &&
     typeof value.total === "number" &&
     Number.isInteger(value.total) &&
     value.total >= 0 &&
@@ -268,7 +268,7 @@ export function createThesesClient(fetchImpl: FetchImplementation = fetch): Thes
         await throwErrorResponse(response, "Could not load thesis journal entries");
       }
       const parsed = await parseJsonBody(response);
-      if (!isThesisEntryListResponse(parsed)) {
+      if (!isThesisEntryListResponse(parsed) || parsed.room_id !== roomId) {
         throw new ApiPayloadError();
       }
       return parsed;
@@ -295,7 +295,7 @@ export function createThesesClient(fetchImpl: FetchImplementation = fetch): Thes
         await throwErrorResponse(response, "Could not create thesis entry");
       }
       const parsed = await parseJsonBody(response);
-      if (!isThesisEntry(parsed)) {
+      if (!isThesisEntry(parsed) || parsed.room_id !== roomId) {
         throw new ApiPayloadError();
       }
       return parsed;
@@ -322,7 +322,7 @@ export function createThesesClient(fetchImpl: FetchImplementation = fetch): Thes
         await throwErrorResponse(response, "Could not update thesis entry");
       }
       const parsed = await parseJsonBody(response);
-      if (!isThesisEntry(parsed)) {
+      if (!isThesisEntry(parsed) || parsed.room_id !== roomId || parsed.thesis_id !== thesisId) {
         throw new ApiPayloadError();
       }
       return parsed;
@@ -347,7 +347,11 @@ export function createThesesClient(fetchImpl: FetchImplementation = fetch): Thes
         await throwErrorResponse(response, "Could not delete thesis entry");
       }
       const parsed = await parseJsonBody(response);
-      if (!isThesisDeleteResult(parsed)) {
+      if (
+        !isThesisDeleteResult(parsed) ||
+        parsed.room_id !== roomId ||
+        parsed.thesis_id !== thesisId
+      ) {
         throw new ApiPayloadError();
       }
       return parsed;

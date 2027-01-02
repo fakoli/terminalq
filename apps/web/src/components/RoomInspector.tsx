@@ -554,7 +554,7 @@ export function RoomInspectorView({
     });
   }
   if (thesisJournalProps) {
-    const dueCount = thesisJournalProps.data?.due_count ?? 0;
+    const dueCount = thesisJournalProps.dueCount ?? thesisJournalProps.data?.due_count ?? 0;
     const totalCount = thesisJournalProps.data?.total ?? 0;
     tabs.push({
       id: "theses",
@@ -567,10 +567,10 @@ export function RoomInspectorView({
     });
   }
 
-  const dueTheses = (thesisJournalProps?.data?.items ?? []).filter(
-    (entry) => entry.review_status === "due",
-  );
-  const dueThesesCount = thesisJournalProps?.data?.due_count ?? 0;
+  const dueTheses =
+    thesisJournalProps?.dueTheses ??
+    (thesisJournalProps?.data?.items ?? []).filter((entry) => entry.review_status === "due");
+  const dueThesesCount = thesisJournalProps?.dueCount ?? thesisJournalProps?.data?.due_count ?? 0;
 
   const desiredTab = activeTab ?? uncontrolledTab;
   const resolvedTab: InspectorTab = tabs.some((tab) => tab.id === desiredTab)

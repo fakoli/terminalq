@@ -54,6 +54,12 @@ interface ScopedThesisState {
   readonly error: string | null;
 }
 
+interface ScopedDueSummaryState {
+  readonly roomId: string;
+  readonly items: readonly ThesisPanelEntry[];
+  readonly dueCount: number;
+}
+
 const DEFAULT_CREATE_DRAFT: ThesisPanelCreateDraft = {
   ticker: "",
   topic: "",
@@ -170,6 +176,7 @@ export function useThesisJournal({
   const [activeOverride, setActiveOverride] = useState<boolean | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [scopedState, setScopedState] = useState<ScopedThesisState | null>(null);
+  const [dueSummaryState, setDueSummaryState] = useState<ScopedDueSummaryState | null>(null);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createDraft, setCreateDraft] = useState<ThesisPanelCreateDraft>(DEFAULT_CREATE_DRAFT);
@@ -183,14 +190,21 @@ export function useThesisJournal({
 
   const mountedRef = useRef(true);
   const abortRef = useRef<AbortController | null>(null);
+  const dueAbortRef = useRef<AbortController | null>(null);
   const mutationAbortRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef(0);
+  const dueRequestSeqRef = useRef(0);
   const activeRoomRef = useRef<string | null>(roomId);
   activeRoomRef.current = roomId;
 
   const abortInFlight = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
+  }, []);
+
+  const abortDueInFlight = useCallback(() => {
+    dueAbortRef.current?.abort();
+    dueAbortRef.current = null;
   }, []);
 
   const abortMutation = useCallback(() => {
@@ -201,7 +215,9 @@ export function useThesisJournal({
   // Reset filters, forms, and abort in-flight requests immediately on room switch.
   useEffect(() => {
     requestSeqRef.current += 1;
+    dueRequestSeqRef.current += 1;
     abortInFlight();
+    abortDueInFlight();
     abortMutation();
     setSelectedStanceState("all");
     setDueOnlyState(false);
@@ -211,7 +227,7 @@ export function useThesisJournal({
     setPendingDeleteId(null);
     setMutating(false);
     setMutationError(null);
-  }, [abortInFlight, abortMutation, roomId]);
+  }, [abortDueInFlight, abortInFlight, abortMutation, roomId]);
 
   // Clear mutation forms if write permission is revoked (e.g. viewer role).
   useEffect(() => {
@@ -227,9 +243,10 @@ export function useThesisJournal({
     return () => {
       mountedRef.current = false;
       abortInFlight();
+      abortDueInFlight();
       abortMutation();
     };
-  }, [abortInFlight, abortMutation]);
+  }, [abortDueInFlight, abortInFlight, abortMutation]);
 
   useEffect(() => {
     if (!roomId || !isEnabled) {
@@ -276,13 +293,21 @@ export function useThesisJournal({
         ) {
           return;
         }
+        const panelData = toPanelData(response);
         setScopedState({
           roomId: requestedRoom,
           queryKey: requestedQueryKey,
-          data: toPanelData(response),
+          data: panelData,
           loading: false,
           error: null,
         });
+        if (stanceParam === undefined && !ticker) {
+          setDueSummaryState({
+            roomId: requestedRoom,
+            items: panelData.items.filter((item) => item.review_status === "due"),
+            dueCount: panelData.due_count,
+          });
+        }
       })
       .catch((cause) => {
         if (
@@ -324,6 +349,59 @@ export function useThesisJournal({
     selectedStance,
     ticker,
   ]);
+
+  // Keep an unfiltered room-level due-for-review summary fresh even when the
+  // journal tab has an active stance or ticker filter so Overview and the tab
+  // badge never hide due theses of other stances (F-003).
+  useEffect(() => {
+    if (!roomId || !isEnabled) {
+      abortDueInFlight();
+      return;
+    }
+    if (selectedStance === "all" && !ticker) {
+      return;
+    }
+    const requestedRoom = roomId;
+    abortDueInFlight();
+    const controller = new AbortController();
+    dueAbortRef.current = controller;
+    const seq = dueRequestSeqRef.current + 1;
+    dueRequestSeqRef.current = seq;
+
+    void client
+      .list(requestedRoom, { dueOnly: true }, controller.signal)
+      .then((response) => {
+        if (
+          !mountedRef.current ||
+          controller.signal.aborted ||
+          activeRoomRef.current !== requestedRoom ||
+          dueRequestSeqRef.current !== seq
+        ) {
+          return;
+        }
+        const panelData = toPanelData(response);
+        setDueSummaryState({
+          roomId: requestedRoom,
+          items: panelData.items.filter((item) => item.review_status === "due"),
+          dueCount: panelData.due_count,
+        });
+      })
+      .catch(() => {
+        // Non-fatal: primary list error surfaces in the journal panel.
+      })
+      .finally(() => {
+        if (dueAbortRef.current === controller) {
+          dueAbortRef.current = null;
+        }
+      });
+
+    return () => {
+      if (dueAbortRef.current === controller) {
+        controller.abort();
+        dueAbortRef.current = null;
+      }
+    };
+  }, [abortDueInFlight, client, isEnabled, reloadNonce, roomId, selectedStance, ticker]);
 
   const setSelectedStance = useCallback((stance: ThesisPanelFilterStance) => {
     setSelectedStanceState(stance);
@@ -408,9 +486,9 @@ export function useThesisJournal({
       .finally(() => {
         if (mutationAbortRef.current === controller) {
           mutationAbortRef.current = null;
-        }
-        if (mountedRef.current) {
-          setMutating(false);
+          if (mountedRef.current) {
+            setMutating(false);
+          }
         }
       });
   }, [abortMutation, canMutate, client, createDraft, mutating, roomId]);
@@ -423,6 +501,7 @@ export function useThesisJournal({
       setMutationError(null);
       setCreateOpen(false);
       setPendingDeleteId(null);
+      const originalDate = utcIsoToDateInput(entry.target_review_at);
       setEditDraft({
         thesis_id: entry.thesis_id,
         expected_revision: entry.revision,
@@ -430,7 +509,8 @@ export function useThesisJournal({
         stance: entry.stance,
         thesis_summary: entry.thesis_summary,
         invalidation_trigger: entry.invalidation_trigger,
-        target_review_date: utcIsoToDateInput(entry.target_review_at),
+        target_review_date: originalDate,
+        original_target_review_date: originalDate,
         review_status: toPersistedReviewStatus(entry.review_status),
         outcome_note: entry.outcome_note ?? "",
       });
@@ -451,10 +531,16 @@ export function useThesisJournal({
     if (!roomId || !canMutate || !editDraft || mutating) {
       return;
     }
-    const targetReviewAt = dateInputToUtcIso(editDraft.target_review_date);
-    if (!targetReviewAt) {
-      setMutationError("Choose a valid target review date.");
-      return;
+    const reviewDateChanged =
+      editDraft.target_review_date !== editDraft.original_target_review_date;
+    let targetReviewAt: string | undefined;
+    if (reviewDateChanged) {
+      const converted = dateInputToUtcIso(editDraft.target_review_date);
+      if (!converted) {
+        setMutationError("Choose a valid target review date.");
+        return;
+      }
+      targetReviewAt = converted;
     }
     const targetRoom = roomId;
     const outcomeTrimmed = editDraft.outcome_note.trim();
@@ -474,7 +560,7 @@ export function useThesisJournal({
           stance: editDraft.stance,
           thesis_summary: editDraft.thesis_summary.trim(),
           invalidation_trigger: editDraft.invalidation_trigger.trim(),
-          target_review_at: targetReviewAt,
+          ...(targetReviewAt !== undefined ? { target_review_at: targetReviewAt } : {}),
           review_status: editDraft.review_status,
           outcome_note: outcomeTrimmed.length > 0 ? outcomeTrimmed : null,
         },
@@ -496,9 +582,9 @@ export function useThesisJournal({
       .finally(() => {
         if (mutationAbortRef.current === controller) {
           mutationAbortRef.current = null;
-        }
-        if (mountedRef.current) {
-          setMutating(false);
+          if (mountedRef.current) {
+            setMutating(false);
+          }
         }
       });
   }, [abortMutation, canMutate, client, editDraft, mutating, roomId]);
@@ -548,9 +634,9 @@ export function useThesisJournal({
         .finally(() => {
           if (mutationAbortRef.current === controller) {
             mutationAbortRef.current = null;
-          }
-          if (mountedRef.current) {
-            setMutating(false);
+            if (mountedRef.current) {
+              setMutating(false);
+            }
           }
         });
     },
@@ -607,9 +693,9 @@ export function useThesisJournal({
         .finally(() => {
           if (mutationAbortRef.current === controller) {
             mutationAbortRef.current = null;
-          }
-          if (mountedRef.current) {
-            setMutating(false);
+            if (mountedRef.current) {
+              setMutating(false);
+            }
           }
         });
     },
@@ -621,13 +707,18 @@ export function useThesisJournal({
   const data = current?.data ?? null;
   const loading = current?.loading ?? false;
   const error = current?.error ?? null;
-  const dueCount = data?.due_count ?? 0;
+  const currentDueSummary =
+    dueSummaryState && roomId && dueSummaryState.roomId === roomId ? dueSummaryState : null;
+  const dueTheses = currentDueSummary?.items ?? [];
+  const dueCount = currentDueSummary?.dueCount ?? 0;
 
   const panelProps: ThesisJournalPanelProps | null = useMemo(
     () =>
       roomId
         ? {
             data,
+            dueTheses,
+            dueCount,
             loading,
             error,
             canMutate,
@@ -661,7 +752,9 @@ export function useThesisJournal({
       createDraft,
       createOpen,
       data,
+      dueCount,
       dueOnly,
+      dueTheses,
       editDraft,
       error,
       handleCancelCreate,
