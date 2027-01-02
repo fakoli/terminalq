@@ -1114,7 +1114,7 @@ export function MessageThreadListView({
                 </button>
               ) : null}
             </div>
-            <MessageBody body={item.body} />
+            <MessageBody body={item.body} contributionId={item.contribution_id} />
           </div>
         </article>
       );
@@ -1288,7 +1288,7 @@ export function MessageThreadListView({
             </p>
           ) : null}
 
-          <MessageBody body={item.body} />
+          <MessageBody body={item.body} contributionId={item.contribution_id} />
 
           {renderInlineApprovalsAndDisclosures(item)}
           {renderInlineReceipts(item)}

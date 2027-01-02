@@ -1418,7 +1418,7 @@ fn router_with_components(
             ));
 
         let mut cancel_router = crate::rooms_turns::run_cancel_router(turns_state);
-        if let Some(dispatcher) = event_dispatcher {
+        if let Some(ref dispatcher) = event_dispatcher {
             room_routers = room_routers
                 .layer(middleware::from_fn(wake_event_dispatcher_on_mutation))
                 .layer(Extension(dispatcher.clone()));
@@ -1427,7 +1427,7 @@ fn router_with_components(
                 .layer(Extension(dispatcher.clone()));
             cancel_router = cancel_router
                 .layer(middleware::from_fn(wake_event_dispatcher_on_mutation))
-                .layer(Extension(dispatcher));
+                .layer(Extension(dispatcher.clone()));
         }
         app = app.merge(room_routers).merge(privacy_routers);
         run_cancel_fallback = Some(cancel_router);
@@ -1474,6 +1474,20 @@ fn router_with_components(
             ),
         )
     });
+    let chart_snapshot_router = ticker_pool.clone().map(|pool| {
+        let mut r =
+            crate::chart_snapshot::router(crate::chart_snapshot::ChartSnapshotRoutesState::new(
+                ticker_auth.clone(),
+                config.mode,
+                pool,
+            ));
+        if let Some(dispatcher) = event_dispatcher.as_ref() {
+            r = r
+                .layer(middleware::from_fn(wake_event_dispatcher_on_mutation))
+                .layer(Extension(dispatcher.clone()));
+        }
+        r
+    });
     let ticker_router =
         crate::market_ticker::router(crate::market_ticker::MarketTickerRoutesState {
             auth: ticker_auth,
@@ -1485,6 +1499,9 @@ fn router_with_components(
     app = app.merge(ticker_router).merge(compare_router);
     if let Some(positions_router) = portfolio_positions_router {
         app = app.merge(positions_router);
+    }
+    if let Some(snapshot_router) = chart_snapshot_router {
+        app = app.merge(snapshot_router);
     }
     if let Some(cancel_router) = run_cancel_fallback {
         app = app.fallback_service(cancel_router);

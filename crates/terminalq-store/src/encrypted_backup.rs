@@ -1598,6 +1598,8 @@ pub async fn sync_sqlx_migration_ledger(pool: &SqlitePool) -> Result<(), Encrypt
     for migration in raw_migrator.iter() {
         let version = if migration.version == 40 {
             6_i64
+        } else if migration.version == 41 {
+            7_i64
         } else {
             migration.version
         };
@@ -1924,6 +1926,17 @@ async fn scrub_one_temporary_room_tx(
         }
     }
 
+    if schema_version >= 7 {
+        sqlx::query("DELETE FROM room_chart_snapshots WHERE room_id = ?")
+            .bind(room_id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM room_chart_snapshot_idempotency WHERE room_id = ?")
+            .bind(room_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+
     // 4. Retain only a minimal non-content tombstone for the excluded temp room.
     sqlx::query(
         "INSERT OR IGNORE INTO room_tombstones (room_id, expired_at, purged_at, policy_reason)
@@ -2025,6 +2038,32 @@ async fn assert_no_temporary_room_content(
         return Err(EncryptedBackupError::TemporaryRoomLeakDetected(format!(
             "backup snapshot contains {temp_events} temporary-room durable event(s)"
         )));
+    }
+    if schema_version >= 7 {
+        let temp_snapshots: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM room_chart_snapshots s
+             JOIN room_settings rs ON rs.room_id = s.room_id
+             WHERE rs.room_kind = 'temporary'",
+        )
+        .fetch_one(pool)
+        .await?;
+        if temp_snapshots > 0 {
+            return Err(EncryptedBackupError::TemporaryRoomLeakDetected(format!(
+                "backup snapshot contains {temp_snapshots} temporary-room chart snapshot(s)"
+            )));
+        }
+        let temp_snapshot_idem: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM room_chart_snapshot_idempotency i
+             JOIN room_settings rs ON rs.room_id = i.room_id
+             WHERE rs.room_kind = 'temporary'",
+        )
+        .fetch_one(pool)
+        .await?;
+        if temp_snapshot_idem > 0 {
+            return Err(EncryptedBackupError::TemporaryRoomLeakDetected(format!(
+                "backup snapshot contains {temp_snapshot_idem} temporary-room chart snapshot idempotency row(s)"
+            )));
+        }
     }
     Ok(())
 }
@@ -3478,5 +3517,148 @@ mod tests {
             EncryptedBackupError::UntrustworthyPrivacyJournal(_)
         ));
         assert!(!target_bad.exists());
+    }
+
+    #[tokio::test]
+    async fn scrubs_and_detects_temporary_room_chart_snapshots() {
+        let dir = TestDir::new("temp-chart-snapshot-scrub");
+        let db_path = dir.join("store.sqlite3");
+        let pool = open_local(&db_path, true).await.expect("open local v7");
+
+        // Insert a temporary room with a pinned chart snapshot and idempotency record.
+        sqlx::query(
+            "INSERT INTO rooms (id, owner_principal_id, title, created_at)
+             VALUES ('room_temp_snap1', ?1, 'Temp Snap Room', '2026-06-01T12:00:00Z')",
+        )
+        .bind(SEED_OWNER_PRINCIPAL_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE room_settings
+             SET room_kind = 'temporary', room_status = 'active',
+                 expires_at = '2026-06-02T12:00:00Z',
+                 backup_excluded = 1, durable_memory_enabled = 0,
+                 updated_at = '2026-06-01T12:00:00Z'
+             WHERE room_id = 'room_temp_snap1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO room_chart_snapshots (
+                 snapshot_id, room_id, contribution_id, author_principal_id, view,
+                 card_json, content_sha256, disclosure_id, created_at
+             ) VALUES (
+                 'snap_tmp1', 'room_temp_snap1', 'ctb_snap_tmp1', ?1, 'book_vs_caps',
+                 '{\"secret\":\"TEMP_BOOK_LEAK_777\"}', '00', NULL, '2026-06-01T12:00:00Z'
+             )",
+        )
+        .bind(SEED_OWNER_PRINCIPAL_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO room_chart_snapshot_idempotency (
+                 room_id, principal_id, idempotency_key, request_sha256, response_json, created_at
+             ) VALUES (
+                 'room_temp_snap1', ?1, 'tmp-idem-0001', '00',
+                 '{\"secret\":\"TEMP_IDEM_LEAK_888\"}', '2026-06-01T12:00:00Z'
+             )",
+        )
+        .bind(SEED_OWNER_PRINCIPAL_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Leak detector catches surviving temporary-room snapshots before scrub.
+        let leak = assert_no_temporary_room_content(&pool, STORE_SCHEMA_VERSION)
+            .await
+            .expect_err("active temp room snapshot must fail check");
+        assert!(matches!(
+            leak,
+            EncryptedBackupError::TemporaryRoomLeakDetected(_)
+        ));
+
+        // Scrub removes both v7 chart snapshot tables cleanly.
+        let mut conn = pool.acquire().await.unwrap();
+        scrub_one_temporary_room_tx(
+            &mut conn,
+            STORE_SCHEMA_VERSION,
+            "room_temp_snap1",
+            "2026-06-02T12:00:00Z",
+            1,
+            "2026-06-02T12:00:00Z",
+        )
+        .await
+        .unwrap();
+        drop(conn);
+
+        assert_no_temporary_room_content(&pool, STORE_SCHEMA_VERSION)
+            .await
+            .expect("temp room snapshots must be absent after scrub");
+        let snap_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM room_chart_snapshots WHERE room_id = 'room_temp_snap1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let idem_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM room_chart_snapshot_idempotency WHERE room_id = 'room_temp_snap1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(snap_count, 0);
+        assert_eq!(idem_count, 0);
+
+        // Also confirm room_lifecycle::purge_room_content removes both v7 tables.
+        sqlx::query(
+            "INSERT INTO room_chart_snapshots (
+                 snapshot_id, room_id, contribution_id, author_principal_id, view,
+                 card_json, content_sha256, disclosure_id, created_at
+             ) VALUES (
+                 'snap_tmp2', 'room_temp_snap1', 'ctb_snap_tmp2', ?1, 'compare',
+                 '{}', '00', NULL, '2026-06-01T12:00:00Z'
+             )",
+        )
+        .bind(SEED_OWNER_PRINCIPAL_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO room_chart_snapshot_idempotency (
+                 room_id, principal_id, idempotency_key, request_sha256, response_json, created_at
+             ) VALUES (
+                 'room_temp_snap1', ?1, 'tmp-idem-0002', '00', '{}', '2026-06-01T12:00:00Z'
+             )",
+        )
+        .bind(SEED_OWNER_PRINCIPAL_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        crate::room_lifecycle::purge_room_content(
+            &mut conn,
+            &terminalq_domain::room::RoomId::parse("room_temp_snap1").unwrap(),
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        let snap_after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM room_chart_snapshots WHERE room_id = 'room_temp_snap1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let idem_after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM room_chart_snapshot_idempotency WHERE room_id = 'room_temp_snap1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(snap_after, 0);
+        assert_eq!(idem_after, 0);
+        pool.close().await;
     }
 }

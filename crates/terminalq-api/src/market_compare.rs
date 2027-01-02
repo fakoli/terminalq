@@ -279,7 +279,7 @@ fn is_valid_market_symbol(sym: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
 }
 
-fn parse_compare_symbols(raw: Option<&str>) -> Result<Vec<String>, Response> {
+pub(crate) fn parse_compare_symbols(raw: Option<&str>) -> Result<Vec<String>, Response> {
     let Some(raw) = raw else {
         return Err(validation(
             MARKET_COMPARE_PATH,
@@ -328,7 +328,7 @@ fn parse_compare_symbols(raw: Option<&str>) -> Result<Vec<String>, Response> {
     Ok(symbols)
 }
 
-fn parse_compare_range(raw: Option<&str>) -> Result<String, Response> {
+pub(crate) fn parse_compare_range(raw: Option<&str>) -> Result<String, Response> {
     let value = raw.unwrap_or(DEFAULT_COMPARE_RANGE);
     match value {
         "1mo" | "3mo" | "6mo" | "1y" => Ok(value.to_owned()),
@@ -341,7 +341,7 @@ fn parse_compare_range(raw: Option<&str>) -> Result<String, Response> {
     }
 }
 
-fn parse_strict_iso_date(raw: &str, instance: &str) -> Result<NaiveDate, Response> {
+pub(crate) fn parse_strict_iso_date(raw: &str, instance: &str) -> Result<NaiveDate, Response> {
     let bytes = raw.as_bytes();
     if bytes.len() != 10
         || !bytes[..4].iter().all(u8::is_ascii_digit)
@@ -950,6 +950,122 @@ fn parse_yahoo_compare_input(
     Some(CompareSymbolInput::new(symbol, name, currency, closes))
 }
 
+/// Fetches daily OHLCV bars for a single symbol in Live mode for `price_technicals` snapshots.
+pub(crate) async fn fetch_live_ohlcv_bars(
+    base_url: Option<&str>,
+    symbol: &str,
+    range: &str,
+    fetched: DateTime<Utc>,
+    instance: &str,
+) -> Result<(String, Vec<terminalq_finance::technicals::OhlcvBar>), Response> {
+    let unavailable = || ProblemDetails::unavailable(instance).into_response();
+    let body = if let Some(base) = base_url {
+        let http =
+            BoundedHttpClient::new(HttpClientConfig::default()).map_err(|_| unavailable())?;
+        let url = format!(
+            "{}/{symbol}?interval=1d&range={range}",
+            base.trim_end_matches('/')
+        );
+        let req = ReadOnlyRequest::get(&url).with_header("Accept", "application/json");
+        http.execute(&req).await.map_err(|_| unavailable())?.body
+    } else {
+        let policy = BotEgressPolicy::allowlist(["query1.finance.yahoo.com"]);
+        let url = market_chart_url(symbol, range);
+        let (_, body) = fetch_market_chart(&url, &policy)
+            .await
+            .map_err(|_| unavailable())?;
+        body
+    };
+    parse_yahoo_ohlcv_bars(symbol, &body, fetched).ok_or_else(unavailable)
+}
+
+fn parse_yahoo_ohlcv_bars(
+    symbol: &str,
+    body: &str,
+    fetched: DateTime<Utc>,
+) -> Option<(String, Vec<terminalq_finance::technicals::OhlcvBar>)> {
+    serde_json::from_str::<StrictNoDuplicateKeys>(body).ok()?;
+    let data: Value = serde_json::from_str(body).ok()?;
+    let chart = &data["chart"];
+    let result = chart["result"].as_array()?;
+    let [series] = result.as_slice() else {
+        return None;
+    };
+    if !chart.get("error")?.is_null() {
+        return None;
+    }
+    let meta = &series["meta"];
+    if meta["symbol"].as_str()? != symbol {
+        return None;
+    }
+    let currency = meta["currency"].as_str()?.to_ascii_uppercase();
+    if currency.len() != 3 || !currency.bytes().all(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    let offset = meta["gmtoffset"].as_i64().unwrap_or(0);
+    if !(-43200..=50400).contains(&offset) {
+        return None;
+    }
+    let times = series["timestamp"].as_array()?;
+    let quote = &series["indicators"]["quote"][0];
+    let opens = quote["open"].as_array()?;
+    let highs = quote["high"].as_array()?;
+    let lows = quote["low"].as_array()?;
+    let closes = quote["close"].as_array()?;
+    let volumes = quote["volume"].as_array();
+    if times.is_empty()
+        || times.len() > 370
+        || times.len() != opens.len()
+        || times.len() != highs.len()
+        || times.len() != lows.len()
+        || times.len() != closes.len()
+    {
+        return None;
+    }
+    let mut bars = Vec::with_capacity(times.len());
+    let mut prev_date: Option<NaiveDate> = None;
+    for (idx, ts_val) in times.iter().enumerate() {
+        let seconds = ts_val.as_i64()?;
+        if seconds < 0 || seconds > fetched.timestamp() + 86_400 {
+            return None;
+        }
+        let date = DateTime::from_timestamp(seconds.checked_add(offset)?, 0)?.date_naive();
+        if prev_date >= Some(date) {
+            return None;
+        }
+        prev_date = Some(date);
+        if closes[idx].is_null()
+            || opens[idx].is_null()
+            || highs[idx].is_null()
+            || lows[idx].is_null()
+        {
+            continue;
+        }
+        let open = opens[idx].as_f64()?;
+        let high = highs[idx].as_f64()?;
+        let low = lows[idx].as_f64()?;
+        let close = closes[idx].as_f64()?;
+        let volume = volumes
+            .and_then(|v| v.get(idx))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        if let Ok(bar) = terminalq_finance::technicals::OhlcvBar::new(
+            date.format("%Y-%m-%d").to_string(),
+            open,
+            high,
+            low,
+            close,
+            volume,
+        ) {
+            bars.push(bar);
+        }
+    }
+    if bars.is_empty() {
+        return None;
+    }
+    Some((currency, bars))
+}
+
 async fn fetch_compare_with_base(
     base_url: Option<&str>,
     symbols: &[String],
@@ -1183,6 +1299,38 @@ async fn fetch_yield_curve_with_base(
 // HTTP Handlers
 // ============================================================================
 
+pub(crate) async fn compute_compare_payload(
+    state: &MarketCompareRoutesState,
+    symbols: &[String],
+    range: &str,
+) -> Result<MarketCompareResponse, Response> {
+    match state.mode {
+        Mode::Synthetic => build_synthetic_compare(symbols, range),
+        Mode::Live => {
+            let now: DateTime<Utc> = std::time::SystemTime::now().into();
+            fetch_compare_with_base(state.market_chart_base_url.as_deref(), symbols, range, now)
+                .await
+        }
+    }
+}
+
+pub(crate) async fn compute_yield_curve_payload(
+    state: &MarketCompareRoutesState,
+    as_of: Option<NaiveDate>,
+) -> Result<YieldCurveResponse, Response> {
+    match state.mode {
+        Mode::Synthetic => build_synthetic_yield_curve(as_of),
+        Mode::Live => {
+            let now: DateTime<Utc> = std::time::SystemTime::now().into();
+            let base = state
+                .treasury_xml_base_url
+                .as_deref()
+                .unwrap_or(TREASURY_XML_BASE_URL);
+            fetch_yield_curve_with_base(base, as_of, now).await
+        }
+    }
+}
+
 async fn get_market_compare(
     State(state): State<MarketCompareRoutesState>,
     Extension(caller): Extension<AuthenticatedCaller>,
@@ -1205,19 +1353,7 @@ async fn get_market_compare(
     let symbols = parse_compare_symbols(query.symbols.as_deref())?;
     let range = parse_compare_range(query.range.as_deref())?;
 
-    let payload = match state.mode {
-        Mode::Synthetic => build_synthetic_compare(&symbols, &range)?,
-        Mode::Live => {
-            let now: DateTime<Utc> = std::time::SystemTime::now().into();
-            fetch_compare_with_base(
-                state.market_chart_base_url.as_deref(),
-                &symbols,
-                &range,
-                now,
-            )
-            .await?
-        }
-    };
+    let payload = compute_compare_payload(&state, &symbols, &range).await?;
     Ok(json_response(StatusCode::OK, payload))
 }
 
@@ -1245,17 +1381,7 @@ async fn get_yield_curve(
         None => None,
     };
 
-    let payload = match state.mode {
-        Mode::Synthetic => build_synthetic_yield_curve(as_of)?,
-        Mode::Live => {
-            let now: DateTime<Utc> = std::time::SystemTime::now().into();
-            let base = state
-                .treasury_xml_base_url
-                .as_deref()
-                .unwrap_or(TREASURY_XML_BASE_URL);
-            fetch_yield_curve_with_base(base, as_of, now).await?
-        }
-    };
+    let payload = compute_yield_curve_payload(&state, as_of).await?;
     Ok(json_response(StatusCode::OK, payload))
 }
 

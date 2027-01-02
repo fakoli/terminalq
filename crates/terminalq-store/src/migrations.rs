@@ -18,6 +18,8 @@ const ROOMS_MULTI_BOT_MIGRATION: &str = include_str!("../migrations/0004_rooms_m
 const RUNTIME_SCHEMA_MIGRATION: &str = include_str!("../migrations/0005_runtime_schema.sql");
 const PRIVACY_SERVICES_MEMORY_MIGRATION: &str =
     include_str!("../migrations/0040_privacy_services_memory.sql");
+const PORTFOLIO_AND_CHART_SNAPSHOTS_MIGRATION: &str =
+    include_str!("../migrations/0041_portfolio_and_chart_snapshots.sql");
 
 #[derive(Clone, Copy)]
 pub(crate) struct Migration {
@@ -56,6 +58,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         version: 6,
         name: "privacy_services_memory",
         sql: PRIVACY_SERVICES_MEMORY_MIGRATION,
+    },
+    Migration {
+        version: 7,
+        name: "portfolio_and_chart_snapshots",
+        sql: PORTFOLIO_AND_CHART_SNAPSHOTS_MIGRATION,
     },
 ];
 
@@ -149,6 +156,7 @@ struct ExpectedSchemas {
     version_four: Vec<SchemaObject>,
     version_five: Vec<SchemaObject>,
     version_six: Vec<SchemaObject>,
+    version_seven: Vec<SchemaObject>,
 }
 
 /// Validates a supported schema without migrating or writing to it.
@@ -216,7 +224,8 @@ static FRESH_SCHEMA_SQL: LazyLock<String> = LazyLock::new(|| {
             + ROOMS_MULTI_BOT_MIGRATION.len()
             + RUNTIME_SCHEMA_MIGRATION.len()
             + PRIVACY_SERVICES_MEMORY_MIGRATION.len()
-            + 8,
+            + PORTFOLIO_AND_CHART_SNAPSHOTS_MIGRATION.len()
+            + 9,
     );
     for sql in [
         INITIAL_MIGRATION,
@@ -226,6 +235,7 @@ static FRESH_SCHEMA_SQL: LazyLock<String> = LazyLock::new(|| {
         ROOMS_MULTI_BOT_MIGRATION,
         RUNTIME_SCHEMA_MIGRATION,
         PRIVACY_SERVICES_MEMORY_MIGRATION,
+        PORTFOLIO_AND_CHART_SNAPSHOTS_MIGRATION,
     ] {
         script.push_str(sql);
         script.push('\n');
@@ -471,6 +481,17 @@ async fn detect_version(
     }
 
     if actual == expected.version_six {
+        if declared != 6 {
+            return Err(incompatible(
+                declared,
+                "version 6 schema must declare user_version 6",
+            ));
+        }
+        validate_migration_history_up_to(connection, 6).await?;
+        return Ok(6);
+    }
+
+    if actual == expected.version_seven {
         if declared != i64::from(STORE_SCHEMA_VERSION) {
             return Err(incompatible(
                 declared,
@@ -707,6 +728,10 @@ async fn build_expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
         .execute(&pool)
         .await?;
     let version_six = schema_objects_from_pool(&pool).await?;
+    sqlx::raw_sql(PORTFOLIO_AND_CHART_SNAPSHOTS_MIGRATION)
+        .execute(&pool)
+        .await?;
+    let version_seven = schema_objects_from_pool(&pool).await?;
     pool.close().await;
 
     let dispatch_pool = SqlitePoolOptions::new()
@@ -731,6 +756,7 @@ async fn build_expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
         version_four,
         version_five,
         version_six,
+        version_seven,
     })
 }
 

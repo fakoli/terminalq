@@ -23,6 +23,8 @@ static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| {
             // registering sequentially as schema version 6 in `_sqlx_migrations`.
             if migration.version == 40 {
                 migration.version = 6;
+            } else if migration.version == 41 {
+                migration.version = 7;
             }
             migration
         })
@@ -43,6 +45,7 @@ static CANONICAL_V3: OnceCell<Vec<(String, String, String, String)>> = OnceCell:
 static CANONICAL_V4: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_V5: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_V6: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
+static CANONICAL_V7: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_LEDGER: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 
 /// Stable local owner identity and deterministic seed values shared by setup
@@ -134,6 +137,12 @@ const V6_TABLES: &[&str] = &[
     "deletion_jobs",
     "deletion_surface_progress",
     "deletion_dependency_links",
+];
+const V7_TABLES: &[&str] = &[
+    "owner_portfolio_state",
+    "owner_portfolio_idempotency",
+    "room_chart_snapshots",
+    "room_chart_snapshot_idempotency",
 ];
 const V2_VERSIONED_TRIGGERS: &[(&str, &str)] = &[(
     "room_mutation_heads_create_retention_floor",
@@ -1247,6 +1256,9 @@ fn validate_exact_application_tables(
         if schema_version >= 6 {
             expected.extend_from_slice(V6_TABLES);
         }
+        if schema_version >= 7 {
+            expected.extend_from_slice(V7_TABLES);
+        }
         expected.sort_unstable();
         actual.len() == expected.len()
             && actual
@@ -1313,6 +1325,11 @@ async fn validate_required_schema(
     }
     if schema_version >= 6 {
         for name in V6_TABLES.iter().copied() {
+            require_schema_object(pool, "table", name, name).await?;
+        }
+    }
+    if schema_version >= 7 {
+        for name in V7_TABLES.iter().copied() {
             require_schema_object(pool, "table", name, name).await?;
         }
     }
@@ -1457,6 +1474,16 @@ async fn validate_required_schema(
             sqlx::query(probe).fetch_optional(pool).await?;
         }
     }
+    if schema_version >= 7 {
+        for probe in [
+            "SELECT mode, owner_principal_id, revision, base_currency, single_name_cap_tenths_pct, target_equity_tenths_pct, target_fixed_income_tenths_pct, target_cash_tenths_pct, positions_json, updated_at FROM owner_portfolio_state LIMIT 0",
+            "SELECT mode, owner_principal_id, idempotency_key, request_sha256, response_json, created_at FROM owner_portfolio_idempotency LIMIT 0",
+            "SELECT snapshot_id, room_id, contribution_id, author_principal_id, view, card_json, content_sha256, disclosure_id, created_at FROM room_chart_snapshots LIMIT 0",
+            "SELECT room_id, principal_id, idempotency_key, request_sha256, response_json, created_at FROM room_chart_snapshot_idempotency LIMIT 0",
+        ] {
+            sqlx::query(probe).fetch_optional(pool).await?;
+        }
+    }
     Ok(())
 }
 
@@ -1487,6 +1514,7 @@ async fn canonical_application_schema_objects(
         (4, _) => &CANONICAL_V4,
         (5, _) => &CANONICAL_V5,
         (6, _) => &CANONICAL_V6,
+        (7, _) => &CANONICAL_V7,
         _ => return Err(incompatible_schema()),
     };
     cell.get_or_try_init(|| async move {

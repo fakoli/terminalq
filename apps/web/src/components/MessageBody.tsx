@@ -6,6 +6,7 @@ import {
   InlineRichText,
   TrendIcon,
 } from "./MessageEmoji";
+import { ChartSnapshotBlock } from "./ChartSnapshotCard";
 
 type CalloutKind = "note" | "risk" | "positive" | "caution";
 
@@ -88,9 +89,9 @@ function extractCallout(
 }
 
 // Only tokenize. An author cannot inject HTML, remote images, or executable URLs.
-function format(nodes: Token[], depth = 0): ReactNode {
+function format(nodes: Token[], depth = 0, contributionId?: string): ReactNode {
   if (depth > 24) throw new RangeError("Excessive message nesting");
-  const children = (items: Token[]) => format(items, depth + 1);
+  const children = (items: Token[]) => format(items, depth + 1, contributionId);
   return nodes.map((node, i) => {
     const part = node as MarkedToken;
     switch (part.type) {
@@ -127,7 +128,22 @@ function format(nodes: Token[], depth = 0): ReactNode {
       }
       case "br": return <br key={i} />;
       case "hr": return <hr key={i} />;
-      case "code": return <pre key={i}><code>{part.text}</code></pre>;
+      case "code": {
+        if (
+          part.lang === "tq-chart-snapshot" &&
+          contributionId &&
+          contributionId.startsWith("ctb_snap_")
+        ) {
+          return (
+            <ChartSnapshotBlock
+              key={i}
+              rawJson={part.text}
+              contributionId={contributionId}
+            />
+          );
+        }
+        return <pre key={i}><code>{part.text}</code></pre>;
+      }
       case "codespan": return <code key={i}>{part.text}</code>;
       case "list": return part.ordered
         ? <ol key={i} start={part.start === "" ? 1 : part.start}>{children(part.items)}</ol>
@@ -178,10 +194,16 @@ function format(nodes: Token[], depth = 0): ReactNode {
   });
 }
 
-export const MessageBody = memo(function MessageBody({ body }: { body: string }) {
+export const MessageBody = memo(function MessageBody({
+  body,
+  contributionId,
+}: {
+  body: string;
+  contributionId?: string;
+}) {
   let content: ReactNode;
   try {
-    content = format(lexer(body, { gfm: true, breaks: true }));
+    content = format(lexer(body, { gfm: true, breaks: true }), 0, contributionId);
   } catch {
     // An unparseable post stays readable in its original form.
     content = <pre>{body}</pre>;

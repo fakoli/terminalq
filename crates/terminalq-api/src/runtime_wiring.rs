@@ -1404,6 +1404,11 @@ impl ServerRuntimeExecutor {
                                     | "market_history"
                                     | "fred_macro"
                                     | "sec_edgar"
+                                    | "sec_financials"
+                                    | "sec_insiders"
+                                    | "sec_filing_section"
+                                    | "quant_metrics"
+                                    | "compare_tickers"
                             )
                         });
                     let has_mcp_tools = !resolved.effective_mcps.is_empty();

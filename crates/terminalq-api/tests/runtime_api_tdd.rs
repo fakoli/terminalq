@@ -369,7 +369,6 @@ fn fixed_clock() -> impl Fn() -> chrono::DateTime<Utc> + Send + Sync + 'static {
 async fn startup_identity_and_mounted_server_routes_conform_and_avoid_cancel_duplication() {
     let identity = startup_identity();
     assert_eq!(identity.store_schema_version, STORE_SCHEMA_VERSION);
-    assert_eq!(identity.store_schema_version, 6);
     assert_eq!(identity.domain_model_version, 1);
 
     // 1. Server router without a store must enforce auth and return 503 UnavailableProblem.
