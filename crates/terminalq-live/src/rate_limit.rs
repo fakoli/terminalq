@@ -530,6 +530,7 @@ impl EgressRateLimiter {
         };
         let mut slot_reserved = false;
         let mut counted_request = false;
+        let mut counted_delayed = false;
 
         loop {
             let wait_duration = {
@@ -540,6 +541,15 @@ impl EgressRateLimiter {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
 
                 if !slot_reserved {
+                    // Always disarm if a concurrent failure reopened the breaker while waiting.
+                    if probe_guard.armed {
+                        if let Some(entry) = inner.hosts.get(&norm_host) {
+                            if entry.circuit_state == CircuitState::Open {
+                                probe_guard.armed = false;
+                            }
+                        }
+                    }
+
                     // Check circuit state read-only first when this caller does
                     // not already hold the half-open probe slot, then check
                     // bucket/retry_after deadline BEFORE mutating HalfOpen.
@@ -638,12 +648,21 @@ impl EgressRateLimiter {
                         counted_request = true;
                     }
                     let wait = earliest.saturating_duration_since(now);
-                    if !wait.is_zero() {
+                    if !wait.is_zero() && !counted_delayed {
                         host_entry.delayed_requests = host_entry.delayed_requests.saturating_add(1);
+                        counted_delayed = true;
                     }
                     slot_reserved = true;
                     wait
                 } else {
+                    // Always disarm if a concurrent failure reopened the breaker while sleeping.
+                    if probe_guard.armed {
+                        if let Some(entry) = inner.hosts.get(&norm_host) {
+                            if entry.circuit_state == CircuitState::Open {
+                                probe_guard.armed = false;
+                            }
+                        }
+                    }
                     // Re-check circuit breaker and updated family Retry-After after waking.
                     let extra_until = inner
                         .buckets
