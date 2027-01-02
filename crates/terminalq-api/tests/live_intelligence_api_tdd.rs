@@ -2449,6 +2449,7 @@ async fn revoking_binding_or_principal_on_live_portfolio_service_invalidates_ada
         sec_edgar_base_url: None,
         allow_loopback_http: true,
         model_id: None,
+        ..Default::default()
     };
     let portfolio = LivePortfolioService::from_config(&config, LiveDependencies::default())
         .with_clock(fixed_clock("2026-12-22T21:00:00Z"))

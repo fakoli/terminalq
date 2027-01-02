@@ -34,8 +34,8 @@ use crate::adapters::{
     DEFAULT_MARKET_QUOTES_PROVIDER_ID, DEFAULT_SEC_EDGAR_PROVIDER_ID, EvidenceCacheStatus,
     EvidenceEnvelope, EvidenceFreshnessStatus, FredAdapterError, FredMacroAdapter,
     FredProviderConfig, LiveProviderEndpointKind, LiveProviderKind, MarketQuoteError,
-    MarketQuotesAdapter, MarketQuotesProviderConfig, SecEdgarAdapter, SecEdgarAdapterError,
-    SecEdgarProviderConfig, SecFormType,
+    MarketQuotesAdapter, MarketQuotesProviderConfig, ProviderAuth, SecEdgarAdapter,
+    SecEdgarAdapterError, SecEdgarProviderConfig, SecFormType,
 };
 use crate::cache::RevocationBus;
 use crate::conflict_ledger::LiveObservationBatch;
@@ -64,6 +64,9 @@ pub struct LiveObservationAdaptersConfig {
     pub market_quotes_base_url: Option<String>,
     /// Optional read-only FRED Macro base URL.
     pub fred_base_url: Option<String>,
+    /// Optional explicit FRED authentication (loaded from a private `0600` file,
+    /// never from ambient `*_API_KEY` environment variables).
+    pub fred_auth: ProviderAuth,
     /// Optional FRED macro series list (defaults to [`DEFAULT_FRED_SERIES`]).
     pub fred_series: Vec<String>,
     /// Optional read-only SEC EDGAR filings & consensus base URL.
@@ -97,6 +100,15 @@ impl LiveObservationAdaptersConfig {
             && (self.market_quotes_base_url.is_some()
                 || self.fred_base_url.is_some()
                 || self.sec_edgar_base_url.is_some())
+    }
+
+    /// Returns the explicit FRED `api_key` value when configured via
+    /// `ProviderAuth::QueryParam { name: "api_key", .. }`.
+    pub fn fred_api_key(&self) -> Option<&str> {
+        match &self.fred_auth {
+            ProviderAuth::QueryParam { name, value } if name == "api_key" => Some(value.as_str()),
+            _ => None,
+        }
     }
 }
 
@@ -175,6 +187,7 @@ impl OptInLiveObservationSource {
                 let http = BoundedHttpClient::new(http_cfg.clone()).ok()?;
                 let mut provider_cfg =
                     FredProviderConfig::new("FRED Macro Series (DGS10/DFF/DTWEXBGS)", base_url);
+                provider_cfg.auth = config.fred_auth.clone();
                 if !config.fred_series.is_empty() {
                     provider_cfg.configured_series = config.fred_series.clone();
                 } else {

@@ -19,6 +19,10 @@ pub fn authorization(endpoint: &str) -> Result<Option<String>, &'static str> {
 }
 
 pub(crate) fn read_private_key(path: &Path) -> Result<String, &'static str> {
+    read_private_secret(path).map(|value| format!("Bearer {value}"))
+}
+
+pub(crate) fn read_private_secret(path: &Path) -> Result<String, &'static str> {
     crate::policy_guard::reject_global_env_path(path).map_err(|_| ERROR)?;
     crate::policy_guard::reject_global_env_path(&path.canonicalize().map_err(|_| ERROR)?)
         .map_err(|_| ERROR)?;
@@ -48,7 +52,7 @@ pub(crate) fn read_private_key(path: &Path) -> Result<String, &'static str> {
     if input.len() > 4096 || value.is_empty() || !value.bytes().all(|c| c.is_ascii_graphic()) {
         return Err(ERROR);
     }
-    Ok(format!("Bearer {value}"))
+    Ok(value.to_owned())
 }
 
 pub(crate) fn chat_request(

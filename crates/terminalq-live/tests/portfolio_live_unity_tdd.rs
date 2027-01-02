@@ -933,6 +933,7 @@ async fn opt_in_live_observation_source_gates_network_and_fetches_real_loopback_
         sec_edgar_base_url: None,
         allow_loopback_http: true,
         model_id: None,
+        ..Default::default()
     };
     let disabled_source =
         OptInLiveObservationSource::new(disabled_cfg, LiveCacheRevocationBus::new());
@@ -955,6 +956,7 @@ async fn opt_in_live_observation_source_gates_network_and_fetches_real_loopback_
         sec_edgar_base_url: None,
         allow_loopback_http: true,
         model_id: None,
+        ..Default::default()
     };
     let enabled_source =
         OptInLiveObservationSource::new(enabled_cfg, LiveCacheRevocationBus::new());
@@ -1073,6 +1075,7 @@ async fn unprobed_configured_adapters_report_unavailable_and_failed_fetches_degr
         sec_edgar_base_url: None,
         allow_loopback_http: true,
         model_id: None,
+        ..Default::default()
     };
     let source = OptInLiveObservationSource::new(cfg, Arc::clone(&revocation_bus));
 
