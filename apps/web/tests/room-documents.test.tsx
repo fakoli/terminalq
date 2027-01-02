@@ -165,14 +165,25 @@ describe("RoomComposer document vault upload (T1406)", () => {
   });
 
   it("blocks upload until explicit visibility scope is chosen and submits selected scope", async () => {
-    const upload = vi.fn(async (_roomId: string, req: DocumentUploadRequest) =>
-      makeDoc({
+    const serverItems: DocumentRecord[] = [];
+    const upload = vi.fn(async (_roomId: string, req: DocumentUploadRequest) => {
+      const created = makeDoc({
         filename: req.filename,
         mime_type: req.mime_type,
         scope: req.scope,
-      }),
-    );
-    const client = makeClient({ upload });
+      });
+      serverItems.unshift(created);
+      return created;
+    });
+    const client = makeClient({
+      list: vi.fn(async () => ({
+        room_id: "room_docs",
+        items: [...serverItems],
+        vault_used_bytes: serverItems.reduce((acc, d) => acc + d.byte_size, 0),
+        vault_cap_bytes: 2 * 1024 * 1024 * 1024,
+      })),
+      upload,
+    });
 
     render(
       <RoomComposer
@@ -300,5 +311,138 @@ describe("RoomComposer document vault upload (T1406)", () => {
       expect(screen.getByTestId("document-vault-usage").textContent).toContain("512 B"),
     );
     expect(screen.queryByTestId("document-delete-doc_del01")).toBeNull();
+  });
+
+  it("reuses the same idempotency_key when retrying a failed upload", async () => {
+    let attempts = 0;
+    const keys: string[] = [];
+    const client = makeClient({
+      upload: vi.fn(async (_roomId, req: DocumentUploadRequest) => {
+        attempts += 1;
+        keys.push(req.idempotency_key ?? "");
+        if (attempts === 1) {
+          throw new RoomDocumentApiError(503, "Temporary vault timeout.");
+        }
+        return makeDoc({ filename: req.filename, scope: req.scope });
+      }),
+    });
+
+    render(
+      <RoomComposer
+        roomId="room_docs"
+        roomTitle="Research Desk"
+        policy={BASE_POLICY}
+        members={SHARED_MEMBERS}
+        transport={NOOP_TRANSPORT}
+        documentsClient={client}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("composer-attach-btn"));
+    await screen.findByTestId("document-upload-sheet");
+    const fileInput = screen.getByLabelText("Document file") as HTMLInputElement;
+    fireEvent.change(fileInput, {
+      target: { files: [new File(["# Retry\n"], "retry.md", { type: "text/markdown" })] },
+    });
+    fireEvent.click(screen.getByTestId("document-scope-room-shared"));
+    fireEvent.click(screen.getByTestId("document-upload-submit"));
+    await screen.findByTestId("document-upload-error");
+
+    // Retry the exact same pending file + scope.
+    fireEvent.click(screen.getByTestId("document-upload-submit"));
+    await screen.findByTestId("document-upload-status");
+    expect(attempts).toBe(2);
+    expect(keys[0]).toMatch(/^docup_[0-9a-f]+$/);
+    expect(keys[1]).toBe(keys[0]);
+  });
+
+  it("does not prevent default on non-file text drops onto the composer", () => {
+    const client = makeClient();
+    render(
+      <RoomComposer
+        roomId="room_docs"
+        roomTitle="Research Desk"
+        policy={BASE_POLICY}
+        members={SHARED_MEMBERS}
+        transport={NOOP_TRANSPORT}
+        documentsClient={client}
+      />,
+    );
+
+    const form = screen.getByTestId("composer-form");
+    const notCanceled = fireEvent.drop(form, {
+      dataTransfer: { types: ["text/plain"], files: [] },
+    });
+    expect(notCanceled).toBe(true);
+    expect(screen.queryByTestId("document-upload-sheet")).toBeNull();
+  });
+
+  it("discards stale list responses and resets uploading state on room switch", async () => {
+    type ListResult = Awaited<ReturnType<RoomDocumentsApiClient["list"]>>;
+    const pendingList: { resolve?: (v: ListResult) => void } = {};
+    const pendingUpload: { resolve?: (v: DocumentRecord) => void } = {};
+    const client = makeClient({
+      list: vi.fn(
+        () =>
+          new Promise<ListResult>((resolve) => {
+            pendingList.resolve = resolve;
+          }),
+      ),
+      upload: vi.fn(
+        () =>
+          new Promise<DocumentRecord>((resolve) => {
+            pendingUpload.resolve = resolve;
+          }),
+      ),
+    });
+
+    const { rerender } = render(
+      <RoomComposer
+        roomId="room_docs"
+        roomTitle="Room A"
+        policy={BASE_POLICY}
+        members={SHARED_MEMBERS}
+        transport={NOOP_TRANSPORT}
+        documentsClient={client}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("composer-attach-btn"));
+    await screen.findByTestId("document-upload-sheet");
+    const fileInput = screen.getByLabelText("Document file") as HTMLInputElement;
+    fireEvent.change(fileInput, {
+      target: { files: [new File(["# Switching\n"], "switch.md", { type: "text/markdown" })] },
+    });
+    fireEvent.click(screen.getByTestId("document-scope-room-shared"));
+    fireEvent.click(screen.getByTestId("document-upload-submit"));
+    await waitFor(() =>
+      expect((screen.getByTestId("document-upload-submit") as HTMLButtonElement).disabled).toBe(true),
+    );
+
+    // Switch rooms while upload is still in flight -> uploading clears cleanly.
+    rerender(
+      <RoomComposer
+        roomId="room_other"
+        roomTitle="Room B"
+        policy={BASE_POLICY}
+        members={SHARED_MEMBERS}
+        transport={NOOP_TRANSPORT}
+        documentsClient={client}
+      />,
+    );
+    await waitFor(() =>
+      expect((screen.getByTestId("document-upload-submit") as HTMLButtonElement).textContent).toBe(
+        "Upload document",
+      ),
+    );
+    // Late resolutions from the old room must not leak into Room B.
+    pendingUpload.resolve?.(makeDoc({ room_id: "room_docs", filename: "stale.md" }));
+    pendingList.resolve?.({
+      room_id: "room_docs",
+      items: [makeDoc({ room_id: "room_docs", filename: "stale.md" })],
+      vault_used_bytes: 128,
+      vault_cap_bytes: 1024,
+    });
+    expect(screen.queryByText("stale.md")).toBeNull();
   });
 });

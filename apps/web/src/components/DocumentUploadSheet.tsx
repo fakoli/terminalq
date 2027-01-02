@@ -1,9 +1,7 @@
 import type { ChangeEventHandler, FormEvent } from "react";
 
 import { CloseIcon, LockIcon, PeopleIcon, TrashIcon } from "./Icons";
-
-const DOCUMENT_ACCEPT_ATTR =
-  ".pdf,.csv,.md,.markdown,.txt,application/pdf,text/csv,text/markdown,text/plain";
+import { wrapDialogTab } from "./dialogFocus";
 
 export type DocumentVaultScope = "owner_private" | "room_shared";
 
@@ -26,6 +24,7 @@ export interface DocumentUploadSheetProps {
   readonly headingId: string;
   readonly scopeGroupName: string;
   readonly fileInputId: string;
+  readonly acceptAttr: string;
   readonly roomTitle: string;
   readonly isSharedRoom: boolean;
   readonly canUpload: boolean;
@@ -64,6 +63,7 @@ export function DocumentUploadSheet({
   headingId,
   scopeGroupName,
   fileInputId,
+  acceptAttr,
   roomTitle,
   isSharedRoom,
   canUpload,
@@ -123,6 +123,14 @@ export function DocumentUploadSheet({
         aria-modal="true"
         aria-labelledby={headingId}
         data-testid="document-upload-sheet"
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.stopPropagation();
+            onClose();
+            return;
+          }
+          wrapDialogTab(event, event.currentTarget);
+        }}
       >
         <div className="tq-doc-sheet-header">
           <div>
@@ -176,7 +184,7 @@ export function DocumentUploadSheet({
                 ref={onFileInputElement}
                 id={fileInputId}
                 type="file"
-                accept={DOCUMENT_ACCEPT_ATTR}
+                accept={acceptAttr}
                 disabled={uploading}
                 onChange={onPickFileInput}
               />

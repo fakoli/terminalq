@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import type { ChangeEvent } from "react";
 
 import {
+  DOCUMENT_ACCEPT_ATTR,
   MAX_DOCUMENT_BYTES,
   RoomDocumentApiError,
   createRoomDocumentsClient,
@@ -34,7 +35,11 @@ export interface RoomDocumentsState {
   readonly error: string | null;
   readonly clearError: () => void;
   readonly refresh: () => Promise<void>;
-  readonly uploadDocument: (file: File, scope: DocumentScope) => Promise<UploadOutcome>;
+  readonly uploadDocument: (
+    file: File,
+    scope: DocumentScope,
+    idempotencyKey?: string,
+  ) => Promise<UploadOutcome>;
   readonly deleteDocument: (documentId: string) => Promise<boolean>;
   readonly fetchExcerpts: (
     documentId: string,
@@ -132,11 +137,17 @@ export function useRoomDocuments({
   const [error, setError] = useState<string | null>(null);
   const roomRef = useRef<string | null>(roomId);
   roomRef.current = roomId;
+  const mutationEpochRef = useRef(0);
+  const activeUploadTokenRef = useRef(0);
 
   useEffect(() => {
+    mutationEpochRef.current += 1;
+    activeUploadTokenRef.current += 1;
     setItems([]);
     setVaultUsedBytes(null);
     setVaultCapBytes(null);
+    setLoading(false);
+    setUploading(false);
     setError(null);
     setUploadProgress(null);
     setDeletingIds(new Set());
@@ -145,40 +156,58 @@ export function useRoomDocuments({
   const refresh = useCallback(async () => {
     if (!roomId) return;
     const requestedRoom = roomId;
+    const epochBefore = mutationEpochRef.current;
     setLoading(true);
     setError(null);
     try {
       const response = await client.list(requestedRoom);
-      if (roomRef.current !== requestedRoom) return;
+      if (roomRef.current !== requestedRoom || mutationEpochRef.current !== epochBefore) return;
       setItems(response.items);
       setVaultUsedBytes(response.vault_used_bytes);
       setVaultCapBytes(response.vault_cap_bytes);
     } catch (err) {
-      if (roomRef.current !== requestedRoom) return;
+      if (roomRef.current !== requestedRoom || mutationEpochRef.current !== epochBefore) return;
       setError(extractErrorMessage(err));
     } finally {
-      if (roomRef.current === requestedRoom) {
+      if (roomRef.current === requestedRoom && mutationEpochRef.current === epochBefore) {
         setLoading(false);
       }
     }
   }, [client, roomId]);
 
   useEffect(() => {
-    if (!enabled || !roomId) return;
+    if (!enabled || !roomId) {
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
     const controller = new AbortController();
+    const epochBefore = mutationEpochRef.current;
     setLoading(true);
     setError(null);
     void client
       .list(roomId, controller.signal)
       .then((response) => {
-        if (cancelled || roomRef.current !== roomId) return;
+        if (
+          cancelled ||
+          roomRef.current !== roomId ||
+          mutationEpochRef.current !== epochBefore
+        ) {
+          return;
+        }
         setItems(response.items);
         setVaultUsedBytes(response.vault_used_bytes);
         setVaultCapBytes(response.vault_cap_bytes);
       })
       .catch((err) => {
-        if (cancelled || controller.signal.aborted || roomRef.current !== roomId) return;
+        if (
+          cancelled ||
+          controller.signal.aborted ||
+          roomRef.current !== roomId ||
+          mutationEpochRef.current !== epochBefore
+        ) {
+          return;
+        }
         setError(extractErrorMessage(err));
       })
       .finally(() => {
@@ -189,11 +218,16 @@ export function useRoomDocuments({
     return () => {
       cancelled = true;
       controller.abort();
+      setLoading(false);
     };
   }, [client, enabled, roomId]);
 
   const uploadDocument = useCallback(
-    async (file: File, scope: DocumentScope): Promise<UploadOutcome> => {
+    async (
+      file: File,
+      scope: DocumentScope,
+      idempotencyKey?: string,
+    ): Promise<UploadOutcome> => {
       if (!roomId) {
         const msg = "Select a room before uploading a document.";
         setError(msg);
@@ -216,16 +250,25 @@ export function useRoomDocuments({
         return { ok: false, error: msg };
       }
       const requestedRoom = roomId;
+      const uploadToken = activeUploadTokenRef.current + 1;
+      activeUploadTokenRef.current = uploadToken;
+      const stableKey = idempotencyKey ?? createUploadIdempotencyKey();
       setUploading(true);
       setUploadProgress(5);
       setError(null);
       try {
         const contentBase64 = await encodeFileToBase64(file, (pct) => {
-          if (roomRef.current === requestedRoom) {
+          if (
+            roomRef.current === requestedRoom &&
+            activeUploadTokenRef.current === uploadToken
+          ) {
             setUploadProgress(pct);
           }
         });
-        if (roomRef.current !== requestedRoom) {
+        if (
+          roomRef.current !== requestedRoom ||
+          activeUploadTokenRef.current !== uploadToken
+        ) {
           return { ok: false, error: "Room changed before upload completed." };
         }
         setUploadProgress(90);
@@ -234,25 +277,29 @@ export function useRoomDocuments({
           mime_type: mimeType,
           scope,
           content_base64: contentBase64,
-          idempotency_key: createUploadIdempotencyKey(),
+          idempotency_key: stableKey,
         });
-        if (roomRef.current !== requestedRoom) {
+        if (
+          roomRef.current !== requestedRoom ||
+          activeUploadTokenRef.current !== uploadToken
+        ) {
           return { ok: false, error: "Room changed before upload completed." };
         }
+        mutationEpochRef.current += 1;
+        const postUploadEpoch = mutationEpochRef.current;
         setUploadProgress(100);
         setItems((prev) => [doc, ...prev.filter((d) => d.document_id !== doc.document_id)]);
-        // Refresh vault usage verbatim from the server without dropping the newly uploaded record.
+        // Refresh vault usage verbatim from the server only if no newer mutation occurs in flight.
         void client
           .list(requestedRoom)
           .then((listResp) => {
-            if (roomRef.current !== requestedRoom) return;
-            setItems(() => {
-              const merged = [...listResp.items];
-              if (!merged.some((item) => item.document_id === doc.document_id)) {
-                merged.unshift(doc);
-              }
-              return merged;
-            });
+            if (
+              roomRef.current !== requestedRoom ||
+              mutationEpochRef.current !== postUploadEpoch
+            ) {
+              return;
+            }
+            setItems(listResp.items);
             setVaultUsedBytes(listResp.vault_used_bytes);
             setVaultCapBytes(listResp.vault_cap_bytes);
           })
@@ -262,13 +309,19 @@ export function useRoomDocuments({
         return { ok: true, document: doc };
       } catch (err) {
         const msg = extractErrorMessage(err);
-        if (roomRef.current === requestedRoom) {
+        if (
+          roomRef.current === requestedRoom &&
+          activeUploadTokenRef.current === uploadToken
+        ) {
           setError(msg);
           setUploadProgress(null);
         }
         return { ok: false, error: msg };
       } finally {
-        if (roomRef.current === requestedRoom) {
+        if (
+          roomRef.current === requestedRoom &&
+          activeUploadTokenRef.current === uploadToken
+        ) {
           setUploading(false);
         }
       }
@@ -289,6 +342,7 @@ export function useRoomDocuments({
       try {
         const result = await client.remove(requestedRoom, documentId);
         if (roomRef.current !== requestedRoom) return false;
+        mutationEpochRef.current += 1;
         setItems((prev) => prev.filter((item) => item.document_id !== documentId));
         setVaultUsedBytes(result.vault_used_bytes);
         return result.deleted;
@@ -378,6 +432,7 @@ export function useComposerDocuments({
   const attachButtonRef = useRef<HTMLButtonElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingIdempotencyKeyRef = useRef<string | null>(null);
 
   const docsEnabled = canAttachDocuments && !disabled;
   const documentsState = useRoomDocuments({
@@ -385,13 +440,23 @@ export function useComposerDocuments({
     enabled: open && docsEnabled,
     client,
   });
+  const { clearError, uploadDocument, deleteDocument } = documentsState;
+
+  useEffect(() => {
+    pendingIdempotencyKeyRef.current = null;
+    setSelectedScope(null);
+    setPendingFile(null);
+    setLocalError(null);
+    setSuccessNote(null);
+  }, [roomId]);
 
   const acceptPendingFile = useCallback(
     (file: File | null) => {
-      documentsState.clearError();
+      clearError();
       setLocalError(null);
       setSelectedScope(null);
       setSuccessNote(null);
+      pendingIdempotencyKeyRef.current = null;
       if (!file) {
         setPendingFile(null);
         return;
@@ -413,18 +478,44 @@ export function useComposerDocuments({
         setPendingFile(null);
         return;
       }
+      pendingIdempotencyKeyRef.current = createUploadIdempotencyKey();
       setPendingFile(file);
     },
-    [documentsState],
+    [clearError],
   );
+
+  const handleClose = useCallback(() => {
+    setOpen(false);
+    setPendingFile(null);
+    setSelectedScope(null);
+    setLocalError(null);
+    setSuccessNote(null);
+    pendingIdempotencyKeyRef.current = null;
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+    requestAnimationFrame(() => {
+      attachButtonRef.current?.focus();
+    });
+  }, []);
 
   useEffect(() => {
     if (!open) return;
     const rafId = requestAnimationFrame(() => {
       closeButtonRef.current?.focus();
     });
-    return () => cancelAnimationFrame(rafId);
-  }, [open]);
+    const onGlobalKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        handleClose();
+      }
+    };
+    document.addEventListener("keydown", onGlobalKeyDown);
+    return () => {
+      cancelAnimationFrame(rafId);
+      document.removeEventListener("keydown", onGlobalKeyDown);
+    };
+  }, [handleClose, open]);
 
   useEffect(() => {
     if (!formEl || !docsEnabled || isReadOnlyRoom) return;
@@ -454,6 +545,7 @@ export function useComposerDocuments({
       }
     };
     const onDrop = (event: Event) => {
+      if (!hasFiles(event)) return;
       event.preventDefault();
       dragDepthRef.current = 0;
       setDragActive(false);
@@ -480,20 +572,16 @@ export function useComposerDocuments({
     setSelectedScope(null);
     setLocalError(null);
     setSuccessNote(null);
+    pendingIdempotencyKeyRef.current = null;
     setOpen(true);
   }, []);
 
-  const handleClose = useCallback(() => {
-    setOpen(false);
-    setPendingFile(null);
-    setSelectedScope(null);
-    setLocalError(null);
-    setSuccessNote(null);
-    if (fileInputRef.current) {
-      fileInputRef.current.value = "";
-    }
-    requestAnimationFrame(() => {
-      attachButtonRef.current?.focus();
+  const handleSelectScope = useCallback((nextScope: DocumentScope) => {
+    setSelectedScope((prev) => {
+      if (prev !== nextScope) {
+        pendingIdempotencyKeyRef.current = createUploadIdempotencyKey();
+      }
+      return nextScope;
     });
   }, []);
 
@@ -508,6 +596,7 @@ export function useComposerDocuments({
     setPendingFile(null);
     setSelectedScope(null);
     setLocalError(null);
+    pendingIdempotencyKeyRef.current = null;
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
@@ -519,7 +608,9 @@ export function useComposerDocuments({
     }
     setLocalError(null);
     setSuccessNote(null);
-    const outcome = await documentsState.uploadDocument(pendingFile, selectedScope);
+    const key = pendingIdempotencyKeyRef.current ?? createUploadIdempotencyKey();
+    pendingIdempotencyKeyRef.current = key;
+    const outcome = await uploadDocument(pendingFile, selectedScope, key);
     if (outcome.ok) {
       setSuccessNote(
         `Attached ${outcome.document.filename} (${
@@ -528,11 +619,12 @@ export function useComposerDocuments({
       );
       setPendingFile(null);
       setSelectedScope(null);
+      pendingIdempotencyKeyRef.current = null;
       if (fileInputRef.current) {
         fileInputRef.current.value = "";
       }
     }
-  }, [canAttachDocuments, documentsState, pendingFile, selectedScope]);
+  }, [canAttachDocuments, documentsState.uploading, pendingFile, selectedScope, uploadDocument]);
 
   return {
     documentCount: documentsState.items.length,
@@ -547,12 +639,13 @@ export function useComposerDocuments({
       headingId,
       scopeGroupName,
       fileInputId,
+      acceptAttr: DOCUMENT_ACCEPT_ATTR,
       roomTitle,
       isSharedRoom,
       canUpload: canAttachDocuments && !isReadOnlyRoom,
       pendingFile: pendingFile ? { name: pendingFile.name, size: pendingFile.size } : null,
       selectedScope,
-      onSelectScope: setSelectedScope,
+      onSelectScope: handleSelectScope,
       successNote,
       onPickFileInput: handlePickFileInput,
       onClearPendingFile: handleClearPendingFile,
@@ -572,7 +665,7 @@ export function useComposerDocuments({
       error: documentsState.error,
       localError,
       onUpload: handleUpload,
-      onDelete: documentsState.deleteDocument,
+      onDelete: deleteDocument,
       onClose: handleClose,
     },
   };
