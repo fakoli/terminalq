@@ -327,6 +327,24 @@ async fn privacy_purge_deletion_coordinator_tracks_document_surfaces_and_clears_
     assert_eq!(docs_still_present, 1);
     assert!(blob_path.exists());
 
+    // If unlinking fails (e.g. non-directory vault root), the transaction rolls
+    // back so the DB row and blob stay intact for retry instead of orphaning.
+    let bad_root = dir.join("not-a-directory");
+    std::fs::write(&bad_root, b"file").expect("create non-dir file");
+    let worker_bad_root = PurgeWorker::new(pool.clone(), journal.clone(), PolicyMode::Synthetic)
+        .with_document_vault_root(bad_root);
+    let _ = worker_bad_root
+        .run_once("2026-01-10T11:00:03Z")
+        .await
+        .expect("run worker with failing unlink");
+    let docs_after_fail: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM documents WHERE room_id = 'room_temp_grid'")
+            .fetch_one(&pool)
+            .await
+            .expect("docs still present after unlink failure");
+    assert_eq!(docs_after_fail, 1);
+    assert!(blob_path.exists());
+
     // With document_vault_root configured, PurgeWorker removes DB rows, FTS5,
     // and the unreferenced blob file on disk atomically.
     let worker = PurgeWorker::new(pool.clone(), journal, PolicyMode::Synthetic)

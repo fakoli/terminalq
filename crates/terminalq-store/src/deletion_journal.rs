@@ -2864,25 +2864,13 @@ impl DeletionCoordinator {
             }
         }
 
-        if !gc_blob_shas.is_empty() && self.document_vault_root.is_none() {
-            return Err(DeletionJournalError::Validation(DeletionValidationError {
-                field: "document_vault_root",
-                code: "missing_vault_root",
-                detail: "unreferenced document blobs require DeletionCoordinator::with_document_vault_root",
-            }));
-        }
+        unlink_gc_blobs_before_commit(
+            self.document_vault_root.as_deref(),
+            &gc_blob_shas,
+            "unreferenced document blobs require DeletionCoordinator::with_document_vault_root",
+        )?;
 
         tx.commit().await?;
-
-        if let Some(root) = self.document_vault_root.as_deref() {
-            for sha in &gc_blob_shas {
-                crate::documents::unlink_blob_nofollow(root, sha).map_err(|err| {
-                    DeletionJournalError::IntegrityViolation(format!(
-                        "failed to unlink document blob {sha}: {err}"
-                    ))
-                })?;
-            }
-        }
 
         // Re-verify FTS5 indexes cannot retain tombstoned rows.
         if !memory_tombstones.is_empty() {
@@ -4303,6 +4291,31 @@ async fn purge_saved_memory_replay_payloads(
     Ok(())
 }
 
+fn unlink_gc_blobs_before_commit(
+    document_vault_root: Option<&std::path::Path>,
+    gc_shas: &[String],
+    missing_root_detail: &'static str,
+) -> Result<(), DeletionJournalError> {
+    if gc_shas.is_empty() {
+        return Ok(());
+    }
+    let Some(root) = document_vault_root else {
+        return Err(DeletionJournalError::Validation(DeletionValidationError {
+            field: "document_vault_root",
+            code: "missing_vault_root",
+            detail: missing_root_detail,
+        }));
+    };
+    for sha in gc_shas {
+        crate::documents::unlink_blob_nofollow(root, sha).map_err(|err| {
+            DeletionJournalError::IntegrityViolation(format!(
+                "failed to unlink document blob {sha}: {err}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 async fn purge_temporary_room_primary_surface(
     pool: &SqlitePool,
     target_id_digest: &str,
@@ -4315,23 +4328,12 @@ async fn purge_temporary_room_primary_surface(
     for room_id in room_ids {
         gc_shas.extend(purge_temporary_room_primary_tx(&mut tx, &room_id, now_iso).await?);
     }
-    if !gc_shas.is_empty() && document_vault_root.is_none() {
-        return Err(DeletionJournalError::Validation(DeletionValidationError {
-            field: "document_vault_root",
-            code: "missing_vault_root",
-            detail: "unreferenced document blobs require PurgeWorker::with_document_vault_root",
-        }));
-    }
+    unlink_gc_blobs_before_commit(
+        document_vault_root,
+        &gc_shas,
+        "unreferenced document blobs require PurgeWorker::with_document_vault_root",
+    )?;
     tx.commit().await?;
-    if let Some(root) = document_vault_root {
-        for sha in &gc_shas {
-            crate::documents::unlink_blob_nofollow(root, sha).map_err(|err| {
-                DeletionJournalError::IntegrityViolation(format!(
-                    "failed to unlink document blob {sha}: {err}"
-                ))
-            })?;
-        }
-    }
     Ok(())
 }
 
