@@ -7,6 +7,8 @@ pub mod fred;
 pub mod macro_extra;
 pub mod market_quotes;
 pub mod release_calendar;
+pub mod rss_atom;
+pub mod searxng;
 pub mod sec_edgar;
 pub mod sec_filings;
 pub mod sec_xbrl;
