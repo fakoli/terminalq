@@ -199,7 +199,7 @@ impl OptionalProviderConfig {
     /// Validates that enabling this provider uses a safe, non-secret `vault_ref`
     /// pointer and rejects raw API keys or env-var references.
     pub fn validate(&self) -> Result<(), OptionalProviderError> {
-        let id = self.provider_id.trim();
+        let id = self.provider_id.as_str();
         if id.is_empty()
             || id.len() > 64
             || !id
@@ -230,31 +230,27 @@ impl OptionalProviderConfig {
 /// Validates that a `vault_ref` uses an explicit keyring/vault URI scheme and
 /// rejects inline secrets, environment-variable shorthands, whitespace, or control chars.
 pub fn validate_optional_vault_ref(raw: &str) -> Result<(), OptionalProviderError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.is_empty() {
         return Err(OptionalProviderError::InvalidVaultRef {
             reason: "vault_ref cannot be empty",
         });
     }
-    if trimmed.len() > MAX_VAULT_REF_LEN {
+    if raw.len() > MAX_VAULT_REF_LEN {
         return Err(OptionalProviderError::InvalidVaultRef {
             reason: "vault_ref exceeds 256 characters",
         });
     }
-    if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+    if !raw.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(OptionalProviderError::InvalidVaultRef {
             reason: "vault_ref must be printable ASCII without whitespace or control characters",
         });
     }
-    if trimmed.to_ascii_lowercase().starts_with("env:")
-        || trimmed.to_ascii_lowercase().starts_with("env://")
-        || trimmed.starts_with('$')
-    {
+    if raw.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("env:")) || raw.starts_with('$') {
         return Err(OptionalProviderError::AmbientEnvForbidden);
     }
     let Some(rest) = ALLOWED_VAULT_SCHEMES
         .iter()
-        .find_map(|scheme| trimmed.strip_prefix(scheme))
+        .find_map(|scheme| raw.strip_prefix(scheme))
     else {
         return Err(OptionalProviderError::InvalidVaultRef {
             reason: "vault_ref must start with keyring://, keychain://, or vault://",
@@ -315,13 +311,7 @@ pub trait OptionalProviderAdapter: Send + Sync {
     fn licensing(&self) -> SourceLicensingMetadata;
     fn is_enabled(&self) -> bool;
 
-    fn status(&self) -> LiveProviderStatus {
-        if self.is_enabled() {
-            LiveProviderStatus::Healthy
-        } else {
-            LiveProviderStatus::Unconfigured
-        }
-    }
+    fn status(&self) -> LiveProviderStatus;
 
     fn fetch<'a>(&'a self, query: &'a OptionalProviderQuery) -> OptionalProviderFuture<'a>;
 }
@@ -469,6 +459,9 @@ mod tests {
             "https://example.test/key",
             "keyring://../escape",
             "keyring://bad space",
+            " keyring://terminalq/byo",
+            "keyring://terminalq/byo\r\n",
+            "keyring://terminalq/byo\t",
         ] {
             assert!(
                 matches!(
@@ -476,6 +469,27 @@ mod tests {
                     Err(OptionalProviderError::InvalidVaultRef { .. })
                 ),
                 "must reject {bad}"
+            );
+        }
+        let padded_over = format!("{}keyring://terminalq/ok", " ".repeat(MAX_VAULT_REF_LEN));
+        assert!(matches!(
+            validate_optional_vault_ref(&padded_over),
+            Err(OptionalProviderError::InvalidVaultRef { .. })
+        ));
+    }
+
+    #[test]
+    fn provider_id_rejects_surrounding_whitespace_and_control_chars() {
+        for bad_id in [" byo_quotes", "byo_quotes\n", "byo quotes", ""] {
+            let cfg = OptionalProviderConfig::disabled(
+                bad_id,
+                "BYO Quotes",
+                OptionalProviderCategory::ExchangeRealtimeQuotes,
+                "BYO commercial feed",
+            );
+            assert_eq!(
+                cfg.validate(),
+                Err(OptionalProviderError::InvalidProviderId)
             );
         }
     }
