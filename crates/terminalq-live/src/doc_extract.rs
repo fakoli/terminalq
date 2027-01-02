@@ -180,24 +180,26 @@ fn extract_markdown_or_text(
 
     for raw_line in text.lines() {
         let line = raw_line.trim_end_matches('\r');
-        if parse_headings && let Some(heading) = parse_md_heading(line) {
-            if !buffer.trim().is_empty() {
-                push_bounded_chunks(
-                    &mut chunks,
-                    section_idx,
-                    &format!("s.{section_idx}"),
-                    current_heading.clone(),
-                    &buffer,
-                    max_chunk_chars,
-                );
-                buffer.clear();
-                section_idx += 1;
+        if parse_headings {
+            if let Some(heading) = parse_md_heading(line) {
+                if !buffer.trim().is_empty() {
+                    push_bounded_chunks(
+                        &mut chunks,
+                        section_idx,
+                        &format!("s.{section_idx}"),
+                        current_heading.clone(),
+                        &buffer,
+                        max_chunk_chars,
+                    );
+                    buffer.clear();
+                    section_idx += 1;
+                }
+                current_heading = Some(heading.to_owned());
+                buffer.push_str(line);
+                buffer.push('\n');
+                saw_content = true;
+                continue;
             }
-            current_heading = Some(heading.to_owned());
-            buffer.push_str(line);
-            buffer.push('\n');
-            saw_content = true;
-            continue;
         }
         if !line.trim().is_empty() {
             saw_content = true;
@@ -268,15 +270,13 @@ pub fn parse_rfc4180_csv(input: &str) -> Result<Vec<Vec<String>>, DocExtractErro
                 } else {
                     in_quotes = false;
                     // After a closing quote, only ',', '\r', '\n', or EOF may follow.
-                    if let Some(&next) = chars.peek()
-                        && next != ','
-                        && next != '\r'
-                        && next != '\n'
-                    {
-                        return Err(DocExtractError::MalformedCsv {
-                            line,
-                            reason: "unexpected character after closing quote",
-                        });
+                    if let Some(&next) = chars.peek() {
+                        if next != ',' && next != '\r' && next != '\n' {
+                            return Err(DocExtractError::MalformedCsv {
+                                line,
+                                reason: "unexpected character after closing quote",
+                            });
+                        }
                     }
                 }
             } else {
