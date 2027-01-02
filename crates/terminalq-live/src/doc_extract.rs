@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
 use flate2::read::ZlibDecoder;
@@ -407,24 +408,94 @@ fn extract_csv(
 // Pure safe-Rust text PDF extractor (zero OCR, zero subprocesses)
 // ============================================================================
 
+fn is_pdf_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b'\r' | b'\n' | b'<' | b'>' | b'/' | b'[' | b']' | b'(' | b')' | b'%' | 0
+    )
+}
+
+fn has_pdf_name(slice: &[u8], name: &[u8]) -> bool {
+    let mut off = 0usize;
+    while let Some(rel) = find_subslice(&slice[off..], name) {
+        let start = off + rel;
+        let after = start + name.len();
+        let before_ok = start == 0 || is_pdf_delim(slice[start - 1]);
+        let after_ok = after >= slice.len() || is_pdf_delim(slice[after]);
+        if before_ok && after_ok {
+            return true;
+        }
+        off = after;
+    }
+    false
+}
+
+fn dict_has_key_name(dict: &[u8], key: &[u8], value: &[u8]) -> bool {
+    let mut off = 0usize;
+    while let Some(rel) = find_subslice(&dict[off..], key) {
+        let start = off + rel;
+        let mut cursor = start + key.len();
+        let before_ok = start == 0 || is_pdf_delim(dict[start - 1]);
+        if before_ok {
+            while cursor < dict.len() && dict[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if dict[cursor..].starts_with(value) {
+                let after = cursor + value.len();
+                if after >= dict.len() || is_pdf_delim(dict[after]) {
+                    return true;
+                }
+            }
+        }
+        off = start + key.len();
+    }
+    false
+}
+
+/// Extract the outermost `<< ... >>` dictionary immediately preceding a
+/// `stream` keyword by scanning backward with balanced `<<`/`>>` depth.
+fn extract_stream_dict(raw_dict: &[u8]) -> &[u8] {
+    let Some(close_rel) = find_last_subslice(raw_dict, b">>") else {
+        return raw_dict;
+    };
+    let mut depth = 1usize;
+    let mut i = close_rel;
+    while i >= 2 {
+        i -= 1;
+        if raw_dict[i - 1] == b'>' && raw_dict[i] == b'>' {
+            depth += 1;
+            i -= 1;
+        } else if raw_dict[i - 1] == b'<' && raw_dict[i] == b'<' {
+            depth -= 1;
+            if depth == 0 {
+                return &raw_dict[i - 1..close_rel + 2];
+            }
+            i -= 1;
+        }
+    }
+    raw_dict
+}
+
+fn is_non_page_resource_stream(dict: &[u8]) -> bool {
+    dict_has_key_name(dict, b"/Subtype", b"/Image")
+        || dict_has_key_name(dict, b"/Subtype", b"/XML")
+        || dict_has_key_name(dict, b"/Subtype", b"/Type1C")
+        || dict_has_key_name(dict, b"/Subtype", b"/CIDFontType0C")
+        || dict_has_key_name(dict, b"/Subtype", b"/OpenType")
+        || dict_has_key_name(dict, b"/Type", b"/Metadata")
+        || dict_has_key_name(dict, b"/Type", b"/XRef")
+        || dict_has_key_name(dict, b"/Type", b"/ObjStm")
+        || has_pdf_name(dict, b"/Length1")
+}
+
 fn has_pdf_encrypt_entry(bytes: &[u8]) -> bool {
     let mut pos = 0usize;
     while pos < bytes.len() {
         let next_stream = find_subslice(&bytes[pos..], b"stream").map(|rel| pos + rel);
         let scan_end = next_stream.unwrap_or(bytes.len());
         let region = &bytes[pos..scan_end];
-        let mut off = 0usize;
-        while let Some(rel) = find_subslice(&region[off..], b"/Encrypt") {
-            let after = off + rel + b"/Encrypt".len();
-            let is_delim = after >= region.len()
-                || matches!(
-                    region[after],
-                    b' ' | b'\t' | b'\r' | b'\n' | b'<' | b'>' | b'/' | b'[' | b']' | b'(' | b')'
-                );
-            if is_delim {
-                return true;
-            }
-            off = after;
+        if region_has_pdf_encrypt(region) {
+            return true;
         }
         let Some(stream_start) = next_stream else {
             break;
@@ -438,6 +509,258 @@ fn has_pdf_encrypt_entry(bytes: &[u8]) -> bool {
     false
 }
 
+fn region_has_pdf_encrypt(region: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < region.len() {
+        let b = region[i];
+        if b == b'%' {
+            while i < region.len() && region[i] != b'\n' && region[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            let mut depth = 1usize;
+            i += 1;
+            while i < region.len() && depth > 0 {
+                let c = region[i];
+                if c == b'\\' && i + 1 < region.len() {
+                    i += 2;
+                    continue;
+                }
+                if c == b'(' {
+                    depth += 1;
+                } else if c == b')' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if region[i..].starts_with(b"/Encrypt") {
+            let after = i + b"/Encrypt".len();
+            if after >= region.len() || is_pdf_delim(region[after]) {
+                return true;
+            }
+            i = after;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+struct PdfStreamSpan<'a> {
+    dict: &'a [u8],
+    raw: &'a [u8],
+}
+
+fn parse_u32_ascii(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+    let mut end = start;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    let s = std::str::from_utf8(&bytes[start..end]).ok()?;
+    let n = s.parse::<u32>().ok()?;
+    Some((n, end))
+}
+
+fn parse_indirect_ref(bytes: &[u8], start: usize) -> Option<(u32, usize)> {
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let (obj_num, after_num) = parse_u32_ascii(bytes, i)?;
+    i = after_num;
+    if i >= bytes.len() || !bytes[i].is_ascii_whitespace() {
+        return None;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let (_gen, after_gen) = parse_u32_ascii(bytes, i)?;
+    i = after_gen;
+    if i >= bytes.len() || !bytes[i].is_ascii_whitespace() {
+        return None;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'R' {
+        let after = i + 1;
+        if after >= bytes.len() || is_pdf_delim(bytes[after]) {
+            return Some((obj_num, after));
+        }
+    }
+    None
+}
+
+fn parse_indirect_refs_value(dict: &[u8], key: &[u8]) -> Vec<u32> {
+    let mut refs = Vec::new();
+    let Some(rel) = find_subslice(dict, key) else {
+        return refs;
+    };
+    let mut i = rel + key.len();
+    while i < dict.len() && dict[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i < dict.len() && dict[i] == b'[' {
+        i += 1;
+        while i < dict.len() {
+            while i < dict.len() && dict[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= dict.len() || dict[i] == b']' {
+                break;
+            }
+            if let Some((obj_num, next_i)) = parse_indirect_ref(dict, i) {
+                refs.push(obj_num);
+                i = next_i;
+            } else {
+                i += 1;
+            }
+        }
+    } else if let Some((obj_num, _)) = parse_indirect_ref(dict, i) {
+        refs.push(obj_num);
+    }
+    refs
+}
+
+fn parse_obj_header_at(bytes: &[u8], pos: usize) -> Option<(u32, usize)> {
+    if pos > 0 && !bytes[pos - 1].is_ascii_whitespace() {
+        return None;
+    }
+    let (obj_num, after_num) = parse_u32_ascii(bytes, pos)?;
+    let mut i = after_num;
+    if i >= bytes.len() || !bytes[i].is_ascii_whitespace() {
+        return None;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let (_gen, after_gen) = parse_u32_ascii(bytes, i)?;
+    i = after_gen;
+    if i >= bytes.len() || !bytes[i].is_ascii_whitespace() {
+        return None;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes[i..].starts_with(b"obj") {
+        let after = i + 3;
+        if after >= bytes.len() || is_pdf_delim(bytes[after]) {
+            return Some((obj_num, after));
+        }
+    }
+    None
+}
+
+fn parse_stream_span_after<'a>(
+    bytes: &'a [u8],
+    start: usize,
+    end: usize,
+) -> Option<(PdfStreamSpan<'a>, usize)> {
+    let rel = find_subslice(&bytes[start..end], b"stream")?;
+    let stream_kw = start + rel;
+    let lookback = stream_kw.saturating_sub(4096).max(start);
+    let dict = extract_stream_dict(&bytes[lookback..stream_kw]);
+    let mut data_start = stream_kw + b"stream".len();
+    if data_start < end && bytes[data_start] == b'\r' {
+        data_start += 1;
+    }
+    if data_start < end && bytes[data_start] == b'\n' {
+        data_start += 1;
+    }
+    let end_rel = find_subslice(&bytes[data_start..end], b"endstream")?;
+    let mut data_end = data_start + end_rel;
+    if data_end > data_start && bytes[data_end - 1] == b'\n' {
+        data_end -= 1;
+    }
+    if data_end > data_start && bytes[data_end - 1] == b'\r' {
+        data_end -= 1;
+    }
+    let next_pos = data_start + end_rel + b"endstream".len();
+    Some((
+        PdfStreamSpan {
+            dict,
+            raw: &bytes[data_start..data_end],
+        },
+        next_pos,
+    ))
+}
+
+fn decode_pdf_stream<'a>(
+    span: &PdfStreamSpan<'a>,
+    total_decompressed: &mut usize,
+) -> Result<Option<Vec<u8>>, DocExtractError> {
+    if !has_pdf_name(span.dict, b"/FlateDecode") {
+        return Ok(Some(span.raw.to_vec()));
+    }
+    let remaining = MAX_TOTAL_DECOMPRESSED_BYTES.saturating_sub(*total_decompressed);
+    let limit = MAX_DECOMPRESSED_STREAM_BYTES.min(remaining);
+    if limit == 0 {
+        return Err(DocExtractError::StreamDecompressionLimit);
+    }
+    match decompress_zlib_bounded(span.raw, limit) {
+        Ok(decompressed) => {
+            *total_decompressed += decompressed.len();
+            Ok(Some(decompressed))
+        }
+        Err(StreamDecodeError::SizeLimit) => Err(DocExtractError::StreamDecompressionLimit),
+        Err(StreamDecodeError::Corrupt) => Ok(None),
+    }
+}
+
+fn collect_ordered_pages(
+    pages_kids: &HashMap<u32, Vec<u32>>,
+    pages_order: &[u32],
+    page_contents: &HashMap<u32, Vec<u32>>,
+    page_doc_order: &[u32],
+) -> Vec<u32> {
+    let mut child_ids = HashSet::new();
+    for kids in pages_kids.values() {
+        for kid in kids {
+            child_ids.insert(*kid);
+        }
+    }
+    let mut ordered = Vec::new();
+    let mut visited = HashSet::new();
+    fn visit(
+        node_id: u32,
+        pages_kids: &HashMap<u32, Vec<u32>>,
+        page_contents: &HashMap<u32, Vec<u32>>,
+        visited: &mut HashSet<u32>,
+        ordered: &mut Vec<u32>,
+    ) {
+        if !visited.insert(node_id) {
+            return;
+        }
+        if page_contents.contains_key(&node_id) {
+            ordered.push(node_id);
+            return;
+        }
+        if let Some(kids) = pages_kids.get(&node_id) {
+            for kid in kids {
+                visit(*kid, pages_kids, page_contents, visited, ordered);
+            }
+        }
+    }
+    for root in pages_order {
+        if !child_ids.contains(root) {
+            visit(*root, pages_kids, page_contents, &mut visited, &mut ordered);
+        }
+    }
+    for page_id in page_doc_order {
+        if visited.insert(*page_id) {
+            ordered.push(*page_id);
+        }
+    }
+    ordered
+}
+
 fn extract_pdf(
     bytes: &[u8],
     max_chunk_chars: usize,
@@ -449,72 +772,122 @@ fn extract_pdf(
         return Err(DocExtractError::EncryptedPdf);
     }
 
-    // Parse streams in document order, retaining empty page slots across
-    // textless streams so later pages keep their true 1-based page numbers.
+    // Index indirect objects so real PDFs map /Type /Page -> /Contents streams
+    // accurately without counting images, fonts, metadata, or XRef/ObjStm as pages.
+    let mut streams_by_obj: HashMap<u32, PdfStreamSpan<'_>> = HashMap::new();
+    let mut pages_kids: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut pages_order: Vec<u32> = Vec::new();
+    let mut page_contents: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut page_doc_order: Vec<u32> = Vec::new();
+
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos].is_ascii_digit() {
+            if let Some((obj_num, body_start)) = parse_obj_header_at(bytes, pos) {
+                let mut scan = body_start;
+                let mut found_endobj = bytes.len();
+                let mut stream_span: Option<PdfStreamSpan<'_>> = None;
+                while scan < bytes.len() {
+                    let next_stream = find_subslice(&bytes[scan..], b"stream").map(|r| scan + r);
+                    let next_endobj = find_subslice(&bytes[scan..], b"endobj").map(|r| scan + r);
+                    if let Some(s_pos) = next_stream {
+                        let before_endobj = match next_endobj {
+                            Some(e_pos) => s_pos < e_pos,
+                            None => true,
+                        };
+                        if before_endobj {
+                            if let Some((span, after_endstream)) =
+                                parse_stream_span_after(bytes, scan, bytes.len())
+                            {
+                                stream_span = Some(span);
+                                scan = after_endstream;
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(e_pos) = next_endobj {
+                        found_endobj = e_pos;
+                        break;
+                    }
+                    break;
+                }
+                if let Some(span) = stream_span {
+                    streams_by_obj.insert(obj_num, span);
+                } else {
+                    let dict = &bytes[body_start..found_endobj];
+                    if dict_has_key_name(dict, b"/Type", b"/Pages") {
+                        let kids = parse_indirect_refs_value(dict, b"/Kids");
+                        pages_kids.insert(obj_num, kids);
+                        pages_order.push(obj_num);
+                    } else if dict_has_key_name(dict, b"/Type", b"/Page") {
+                        let contents = parse_indirect_refs_value(dict, b"/Contents");
+                        page_contents.insert(obj_num, contents);
+                        page_doc_order.push(obj_num);
+                    }
+                }
+                pos = (found_endobj + b"endobj".len()).min(bytes.len());
+                continue;
+            }
+        }
+        pos += 1;
+    }
+
     let mut total_decompressed = 0usize;
     let mut pages_text: Vec<Option<String>> = Vec::new();
-    let mut search_from = 0usize;
+    let ordered_pages =
+        collect_ordered_pages(&pages_kids, &pages_order, &page_contents, &page_doc_order);
 
-    while let Some(stream_rel) = find_subslice(&bytes[search_from..], b"stream") {
-        let stream_kw = search_from + stream_rel;
-        let lookback = stream_kw.saturating_sub(512).max(search_from);
-        let raw_dict = &bytes[lookback..stream_kw];
-        let dict_slice = match find_last_subslice(raw_dict, b"<<") {
-            Some(open) => &raw_dict[open..],
-            None => raw_dict,
-        };
-        let is_flate = dict_slice.windows(12).any(|w| w == b"/FlateDecode");
-
-        let mut data_start = stream_kw + b"stream".len();
-        if data_start < bytes.len() && bytes[data_start] == b'\r' {
-            data_start += 1;
-        }
-        if data_start < bytes.len() && bytes[data_start] == b'\n' {
-            data_start += 1;
-        }
-        let Some(end_rel) = find_subslice(&bytes[data_start..], b"endstream") else {
-            break;
-        };
-        let mut data_end = data_start + end_rel;
-        if data_end > data_start && bytes[data_end - 1] == b'\n' {
-            data_end -= 1;
-        }
-        if data_end > data_start && bytes[data_end - 1] == b'\r' {
-            data_end -= 1;
-        }
-        search_from = data_start + end_rel + b"endstream".len();
-
-        let raw_stream = &bytes[data_start..data_end];
-        let decoded_owned: Vec<u8>;
-        let stream_bytes: &[u8] = if is_flate {
-            let remaining = MAX_TOTAL_DECOMPRESSED_BYTES.saturating_sub(total_decompressed);
-            let limit = MAX_DECOMPRESSED_STREAM_BYTES.min(remaining);
-            if limit == 0 {
-                return Err(DocExtractError::StreamDecompressionLimit);
-            }
-            match decompress_zlib_bounded(raw_stream, limit) {
-                Ok(decompressed) => {
-                    total_decompressed += decompressed.len();
-                    decoded_owned = decompressed;
-                    &decoded_owned
-                }
-                Err(StreamDecodeError::SizeLimit) => {
-                    return Err(DocExtractError::StreamDecompressionLimit);
-                }
-                Err(StreamDecodeError::Corrupt) => {
-                    pages_text.push(None);
+    if !ordered_pages.is_empty() {
+        for page_id in ordered_pages {
+            let Some(refs) = page_contents.get(&page_id) else {
+                pages_text.push(None);
+                continue;
+            };
+            let mut combined = String::new();
+            for content_id in refs {
+                let Some(span) = streams_by_obj.get(content_id) else {
+                    continue;
+                };
+                if is_non_page_resource_stream(span.dict) {
                     continue;
                 }
+                let Some(decoded) = decode_pdf_stream(span, &mut total_decompressed)? else {
+                    continue;
+                };
+                let text = parse_pdf_text_operators(&decoded);
+                if !text.trim().is_empty() {
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&text);
+                }
             }
-        } else {
-            raw_stream
-        };
-
-        let extracted = parse_pdf_text_operators(stream_bytes);
-        if extracted.trim().is_empty() {
-            pages_text.push(None);
-        } else {
-            pages_text.push(Some(extracted));
+            if combined.trim().is_empty() {
+                pages_text.push(None);
+            } else {
+                pages_text.push(Some(combined));
+            }
+        }
+    } else {
+        // Fallback for minimal headerless fixtures without /Type /Page objects:
+        // skip known non-page resource streams so they never shift page numbers.
+        let mut search_from = 0usize;
+        while let Some((span, next_pos)) = parse_stream_span_after(bytes, search_from, bytes.len())
+        {
+            search_from = next_pos;
+            if is_non_page_resource_stream(span.dict) {
+                continue;
+            }
+            let Some(decoded) = decode_pdf_stream(&span, &mut total_decompressed)? else {
+                pages_text.push(None);
+                continue;
+            };
+            let extracted = parse_pdf_text_operators(&decoded);
+            if extracted.trim().is_empty() {
+                pages_text.push(None);
+            } else {
+                pages_text.push(Some(extracted));
+            }
         }
     }
 
@@ -875,6 +1248,73 @@ mod tests {
         );
         let parsed = parse_rfc4180_csv("\"\"").unwrap();
         assert_eq!(parsed, vec![vec!["".to_owned()]]);
+    }
+
+    #[test]
+    fn extracts_flate_stream_with_nested_decode_parms_dict() {
+        let text = b"BT /F1 12 Tf (Nested DecodeParms stream works.) Tj ET";
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(text).unwrap();
+        let payload = enc.finish().unwrap();
+        let mut pdf = Vec::from(&b"%PDF-1.4\n1 0 obj\n<< /Length "[..]);
+        pdf.extend_from_slice(payload.len().to_string().as_bytes());
+        pdf.extend_from_slice(
+            b" /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 5 >> >>\nstream\n",
+        );
+        pdf.extend_from_slice(&payload);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+        let res = extract_document(DocumentKind::Pdf, &pdf, DEFAULT_CHUNK_MAX_CHARS).unwrap();
+        assert_eq!(res.status, DocumentExtractionStatus::Extracted);
+        assert_eq!(res.unit_count, 1);
+        assert!(
+            res.chunks[0]
+                .text
+                .contains("Nested DecodeParms stream works.")
+        );
+    }
+
+    #[test]
+    fn maps_real_page_objects_skipping_image_metadata_and_font_streams() {
+        let page2_content = b"BT /F1 12 Tf (Real page two text.) Tj ET";
+        let pdf = format!(
+            "%PDF-1.4\n\
+             1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+             2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n\
+             3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 8 0 R >>\nendobj\n\
+             4 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 9 0 R >>\nendobj\n\
+             5 0 obj\n<< /Type /XObject /Subtype /Image /Length 12 >>\nstream\nimagebytes!!\nendstream\nendobj\n\
+             6 0 obj\n<< /Type /Metadata /Subtype /XML /Length 18 >>\nstream\n<x:xmpmeta></x>\nendstream\nendobj\n\
+             7 0 obj\n<< /Length 10 /Length1 10 >>\nstream\nfontdata!!\nendstream\nendobj\n\
+             8 0 obj\n<< /Length 28 >>\nstream\nq 10 0 0 10 0 0 cm /Im0 Do Q\nendstream\nendobj\n\
+             9 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n%%EOF\n",
+            page2_content.len(),
+            std::str::from_utf8(page2_content).unwrap()
+        );
+        let res =
+            extract_document(DocumentKind::Pdf, pdf.as_bytes(), DEFAULT_CHUNK_MAX_CHARS).unwrap();
+        assert_eq!(res.status, DocumentExtractionStatus::Extracted);
+        assert_eq!(res.unit_count, 2);
+        assert_eq!(res.chunks.len(), 1);
+        assert_eq!(res.chunks[0].page_or_row, 2);
+        assert_eq!(res.chunks[0].locator_label, "p.2");
+        assert!(res.chunks[0].text.contains("Real page two text."));
+    }
+
+    #[test]
+    fn ignores_encrypt_in_comments_and_literal_strings_but_rejects_trailer_encrypt() {
+        let safe_pdf = b"%PDF-1.4\n\
+            % comment mentioning /Encrypt safely\n\
+            1 0 obj\n<< /Title (Notes on /Encrypt and \\(/Encrypt\\)) >>\nendobj\n\
+            2 0 obj\n<< /Length 42 >>\nstream\nBT /F1 12 Tf (Safe unencrypted doc.) Tj ET\nendstream\nendobj\n%%EOF\n";
+        let res = extract_document(DocumentKind::Pdf, safe_pdf, DEFAULT_CHUNK_MAX_CHARS).unwrap();
+        assert_eq!(res.status, DocumentExtractionStatus::Extracted);
+        assert!(res.chunks[0].text.contains("Safe unencrypted doc."));
+
+        let encrypted_pdf = b"%PDF-1.7\n1 0 obj\n<< /Title (Ok) >>\nendobj\ntrailer\n<< /Root 1 0 R /Encrypt 9 0 R >>\n%%EOF\n";
+        assert_eq!(
+            extract_document(DocumentKind::Pdf, encrypted_pdf, DEFAULT_CHUNK_MAX_CHARS),
+            Err(DocExtractError::EncryptedPdf)
+        );
     }
 
     #[test]
