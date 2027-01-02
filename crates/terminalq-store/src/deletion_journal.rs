@@ -1683,6 +1683,7 @@ pub struct DeletionCoordinator {
     journal: PrivacyJournal,
     mode: PolicyMode,
     policy: PolicyService,
+    document_vault_root: Option<std::path::PathBuf>,
 }
 
 impl DeletionCoordinator {
@@ -1692,7 +1693,15 @@ impl DeletionCoordinator {
             journal,
             mode,
             policy: PolicyService::new(mode),
+            document_vault_root: None,
         }
+    }
+
+    /// Configure the local document vault root so anti-resurrection room purges
+    /// unlink zero-refcount SHA-256 blobs post-commit.
+    pub fn with_document_vault_root(mut self, root_dir: std::path::PathBuf) -> Self {
+        self.document_vault_root = Some(root_dir);
+        self
     }
 
     pub fn pool(&self) -> &SqlitePool {
@@ -2094,7 +2103,9 @@ impl DeletionCoordinator {
 
             for (surface, derivative_ref) in [
                 (DeletionSurfaceKind::PrimaryStore, "room_messages"),
+                (DeletionSurfaceKind::PrimaryStore, "documents"),
                 (DeletionSurfaceKind::Fts5Index, "room_search_fts"),
+                (DeletionSurfaceKind::Fts5Index, "document_chunks_fts"),
                 (DeletionSurfaceKind::Summaries, "room_mandate_versions"),
                 (DeletionSurfaceKind::Caches, "room_runtime_caches"),
                 (DeletionSurfaceKind::DerivedArtifacts, "room_snapshots"),
@@ -2853,6 +2864,13 @@ impl DeletionCoordinator {
 
         tx.commit().await?;
 
+        drain_document_blob_gc_queue(
+            &self.pool,
+            self.document_vault_root.as_deref(),
+            "unreferenced document blobs require DeletionCoordinator::with_document_vault_root",
+        )
+        .await?;
+
         // Re-verify FTS5 indexes cannot retain tombstoned rows.
         if !memory_tombstones.is_empty() {
             let _ = self.reindex_memories_fts_safely().await?;
@@ -3018,6 +3036,7 @@ pub struct PurgeWorker {
     hooks: HashMap<DeletionSurfaceKind, Arc<dyn SurfacePurgeHook>>,
     max_surfaces_per_run: Option<usize>,
     max_jobs_per_run: Option<usize>,
+    document_vault_root: Option<std::path::PathBuf>,
 }
 
 impl PurgeWorker {
@@ -3029,7 +3048,15 @@ impl PurgeWorker {
             hooks: HashMap::new(),
             max_surfaces_per_run: None,
             max_jobs_per_run: None,
+            document_vault_root: None,
         }
+    }
+
+    /// Configure the local document vault root so temporary-room purges unlink
+    /// zero-refcount SHA-256 blobs on disk post-commit before marking purged.
+    pub fn with_document_vault_root(mut self, root_dir: std::path::PathBuf) -> Self {
+        self.document_vault_root = Some(root_dir);
+        self
     }
 
     /// Registers an optional surface purge hook (e.g., embeddings, caches,
@@ -3430,9 +3457,14 @@ impl PurgeWorker {
                     .map_err(|err| err.to_string())?;
             }
             (DeletionTargetKind::TemporaryRoom, DeletionSurfaceKind::PrimaryStore) => {
-                purge_temporary_room_primary_surface(&self.pool, target_id_digest, now_iso)
-                    .await
-                    .map_err(|err| err.to_string())?;
+                purge_temporary_room_primary_surface(
+                    &self.pool,
+                    target_id_digest,
+                    now_iso,
+                    self.document_vault_root.as_deref(),
+                )
+                .await
+                .map_err(|err| err.to_string())?;
             }
             (DeletionTargetKind::TemporaryRoom, DeletionSurfaceKind::Fts5Index) => {
                 purge_temporary_room_fts5_surface(&self.pool, target_id_digest)
@@ -4258,10 +4290,62 @@ async fn purge_saved_memory_replay_payloads(
     Ok(())
 }
 
+async fn drain_document_blob_gc_queue(
+    pool: &SqlitePool,
+    document_vault_root: Option<&std::path::Path>,
+    missing_root_detail: &'static str,
+) -> Result<(), DeletionJournalError> {
+    let has_queue: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'document_blob_gc_queue'",
+    )
+    .fetch_one(pool)
+    .await?;
+    if has_queue == 0 {
+        return Ok(());
+    }
+    let pending: Vec<String> = sqlx::query_scalar(
+        "SELECT sha256 FROM document_blob_gc_queue ORDER BY enqueued_at ASC, sha256 ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let Some(root) = document_vault_root else {
+        return Err(DeletionJournalError::Validation(DeletionValidationError {
+            field: "document_vault_root",
+            code: "missing_vault_root",
+            detail: missing_root_detail,
+        }));
+    };
+    for sha in pending {
+        let mut tx = begin_immediate(pool).await?;
+        let live_refs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM document_blobs WHERE sha256 = ?1")
+                .bind(&sha)
+                .fetch_one(&mut *tx)
+                .await?;
+        if live_refs == 0 {
+            crate::documents::unlink_blob_nofollow(root, &sha).map_err(|err| {
+                DeletionJournalError::IntegrityViolation(format!(
+                    "failed to unlink document blob {sha}: {err}"
+                ))
+            })?;
+        }
+        sqlx::query("DELETE FROM document_blob_gc_queue WHERE sha256 = ?1")
+            .bind(&sha)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
 async fn purge_temporary_room_primary_surface(
     pool: &SqlitePool,
     target_id_digest: &str,
     now_iso: &str,
+    document_vault_root: Option<&std::path::Path>,
 ) -> Result<(), DeletionJournalError> {
     let mut tx = begin_immediate(pool).await?;
     let room_ids = find_room_ids_for_digest(&mut tx, target_id_digest).await?;
@@ -4269,6 +4353,12 @@ async fn purge_temporary_room_primary_surface(
         purge_temporary_room_primary_tx(&mut tx, &room_id, now_iso).await?;
     }
     tx.commit().await?;
+    drain_document_blob_gc_queue(
+        pool,
+        document_vault_root,
+        "unreferenced document blobs require PurgeWorker::with_document_vault_root",
+    )
+    .await?;
     Ok(())
 }
 
@@ -4347,6 +4437,34 @@ async fn purge_temporary_room_primary_tx(
         .execute(&mut *conn)
         .await?;
 
+    let has_documents_table: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'documents'",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if has_documents_table > 0 {
+        let gc_shas = crate::documents::purge_room_document_rows_tx(conn, room_id).await?;
+        if !gc_shas.is_empty() {
+            let has_gc_queue: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'document_blob_gc_queue'",
+            )
+            .fetch_one(&mut *conn)
+            .await?;
+            if has_gc_queue > 0 {
+                for sha in gc_shas {
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO document_blob_gc_queue (sha256, enqueued_at)
+                         VALUES (?1, ?2)",
+                    )
+                    .bind(&sha)
+                    .bind(now_iso)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+            }
+        }
+    }
+
     // Scrub any room-scoped memories attached to the expired temporary room.
     let room_mems = sqlx::query(
         "SELECT memory_id, owner_principal_id, revision, policy_version
@@ -4404,6 +4522,14 @@ async fn purge_temporary_room_fts5_surface(
             .bind(&room_id)
             .execute(&mut *tx)
             .await?;
+        let has_chunks_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'document_chunks'",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if has_chunks_table > 0 {
+            crate::document_search::delete_room_document_chunks_tx(&mut tx, &room_id).await?;
+        }
     }
     tx.commit().await?;
     Ok(())

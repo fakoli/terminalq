@@ -27,6 +27,8 @@ static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| {
                 migration.version = 7;
             } else if migration.version == 42 {
                 migration.version = 8;
+            } else if migration.version == 43 {
+                migration.version = 9;
             }
             migration
         })
@@ -49,6 +51,7 @@ static CANONICAL_V5: OnceCell<Vec<(String, String, String, String)>> = OnceCell:
 static CANONICAL_V6: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_V7: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_V8: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
+static CANONICAL_V9: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_LEDGER: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 
 /// Stable local owner identity and deterministic seed values shared by setup
@@ -148,6 +151,25 @@ const V7_TABLES: &[&str] = &[
     "room_chart_snapshot_idempotency",
 ];
 const V8_TABLES: &[&str] = &["document_blobs", "documents"];
+const V9_TABLES: &[&str] = &[
+    "document_chunks",
+    "document_chunks_fts",
+    "document_chunks_fts_config",
+    "document_chunks_fts_data",
+    "document_chunks_fts_docsize",
+    "document_chunks_fts_idx",
+    "document_blob_gc_queue",
+];
+const V9_INDEXES: &[(&str, &str)] = &[
+    ("document_chunks_doc_seq_idx", "document_chunks"),
+    ("document_chunks_room_scope_idx", "document_chunks"),
+    ("document_chunks_doc_page_idx", "document_chunks"),
+];
+const V9_TRIGGERS: &[(&str, &str)] = &[
+    ("document_chunks_fts_insert", "document_chunks"),
+    ("document_chunks_fts_delete", "document_chunks"),
+    ("document_chunks_fts_update", "document_chunks"),
+];
 const V2_VERSIONED_TRIGGERS: &[(&str, &str)] = &[(
     "room_mutation_heads_create_retention_floor",
     "room_mutation_heads",
@@ -1266,6 +1288,9 @@ fn validate_exact_application_tables(
         if schema_version >= 8 {
             expected.extend_from_slice(V8_TABLES);
         }
+        if schema_version >= 9 {
+            expected.extend_from_slice(V9_TABLES);
+        }
         expected.sort_unstable();
         actual.len() == expected.len()
             && actual
@@ -1345,6 +1370,11 @@ async fn validate_required_schema(
             require_schema_object(pool, "table", name, name).await?;
         }
     }
+    if schema_version >= 9 {
+        for name in V9_TABLES.iter().copied() {
+            require_schema_object(pool, "table", name, name).await?;
+        }
+    }
     for (name, table) in REQUIRED_INDEXES.iter().copied() {
         require_schema_object(pool, "index", name, table).await?;
     }
@@ -1368,6 +1398,11 @@ async fn validate_required_schema(
             require_schema_object(pool, "index", name, table).await?;
         }
     }
+    if schema_version >= 9 {
+        for (name, table) in V9_INDEXES.iter().copied() {
+            require_schema_object(pool, "index", name, table).await?;
+        }
+    }
     for (name, table) in REQUIRED_TRIGGERS.iter().copied() {
         require_schema_object(pool, "trigger", name, table).await?;
     }
@@ -1388,6 +1423,11 @@ async fn validate_required_schema(
     }
     if schema_version >= 6 {
         for (name, table) in V6_TRIGGERS.iter().copied() {
+            require_schema_object(pool, "trigger", name, table).await?;
+        }
+    }
+    if schema_version >= 9 {
+        for (name, table) in V9_TRIGGERS.iter().copied() {
             require_schema_object(pool, "trigger", name, table).await?;
         }
     }
@@ -1504,6 +1544,19 @@ async fn validate_required_schema(
             sqlx::query(probe).fetch_optional(pool).await?;
         }
     }
+    if schema_version >= 9 {
+        sqlx::query(
+            "SELECT chunk_rowid, chunk_id, document_id, room_id, scope, owner_principal_id, chunk_seq, page_or_row, char_start, char_end, text FROM document_chunks LIMIT 0",
+        )
+        .fetch_optional(pool)
+        .await?;
+        sqlx::query("SELECT text FROM document_chunks_fts LIMIT 0")
+            .fetch_optional(pool)
+            .await?;
+        sqlx::query("SELECT sha256, enqueued_at FROM document_blob_gc_queue LIMIT 0")
+            .fetch_optional(pool)
+            .await?;
+    }
     Ok(())
 }
 
@@ -1536,6 +1589,7 @@ async fn canonical_application_schema_objects(
         (6, _) => &CANONICAL_V6,
         (7, _) => &CANONICAL_V7,
         (8, _) => &CANONICAL_V8,
+        (9, _) => &CANONICAL_V9,
         _ => return Err(incompatible_schema()),
     };
     cell.get_or_try_init(|| async move {
