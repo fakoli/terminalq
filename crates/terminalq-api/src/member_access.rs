@@ -45,7 +45,8 @@ pub(crate) fn member_route_allowed(method: &str, path: &str) -> bool {
         (
             "POST",
             ["rooms", id, "messages" | "chart-snapshots" | "documents"]
-            | ["rooms", id, "messages", "preview"],
+            | ["rooms", id, "messages", "preview"]
+            | ["rooms", id, "workflows", "run"],
         ) => safe_id("room_", id),
         ("DELETE", ["rooms", id, "documents", doc_id]) => {
             safe_id("room_", id) && safe_id("doc_", doc_id)
@@ -105,6 +106,7 @@ mod tests {
             "/api/v1/rooms/room_a1/messages/preview",
             "/api/v1/rooms/room_a1/chart-snapshots",
             "/api/v1/rooms/room_a1/documents",
+            "/api/v1/rooms/room_a1/workflows/run",
         ] {
             assert!(post(path), "POST {path}");
         }
@@ -168,6 +170,7 @@ mod tests {
             "/api/v1/session/password",
             "/api/v1/invitations/inv_a/accept",
             "/api/v1/rooms/room_a/messages/preview",
+            "/api/v1/rooms/room_a/workflows/run",
         ] {
             assert!(post(path), "POST {path}");
             assert!(!get(path), "GET {path}");
