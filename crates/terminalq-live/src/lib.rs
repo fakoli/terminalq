@@ -9,6 +9,7 @@
 pub mod adapters;
 pub mod archival_cache;
 pub mod cache;
+pub mod catalysts;
 pub mod conflict_ledger;
 pub mod disclosure;
 pub mod doc_extract;
@@ -51,6 +52,16 @@ pub use archival_cache::{
 pub use cache::{
     AdapterCacheKey, AuthPartitionedCache, CacheError, CacheLookup, DEFAULT_MAX_CACHE_ENTRIES,
     RevocationBus, RevocationEvent, RevocationReason,
+};
+pub use catalysts::{
+    ByoCatalystInput, CatalystCategory, CatalystConfidence, CatalystError, CatalystEvent,
+    CatalystFeed, CatalystFeedMode, CatalystFeedRequest, CatalystTickerOrigin,
+    DEFAULT_CATALYST_HORIZON_DAYS, HistoricalSecFiling, MAX_CATALYST_HORIZON_DAYS,
+    MAX_CATALYST_ITEMS, MAX_WATCHED_TICKERS, MIN_CATALYST_HORIZON_DAYS, RecommendedWorkflow,
+    SYNTHETIC_CATALYSTS_NOW_RFC3339, SYNTHETIC_DEFAULT_WATCHED_TICKERS, build_catalyst_feed,
+    catalysts_from_release_calendar, estimate_next_sec_filing_window, format_utc_rfc3339,
+    normalize_validated_ticker, parse_byo_calendar_json, parse_rfc3339_utc,
+    synthetic_official_release_calendar, synthetic_sec_filing_history,
 };
 pub use conflict_ledger::{
     ConflictKind, ConflictLedgerConfig, ConflictLedgerError, ConflictLedgerReport,
