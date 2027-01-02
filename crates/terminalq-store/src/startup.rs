@@ -25,6 +25,8 @@ static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| {
                 migration.version = 6;
             } else if migration.version == 41 {
                 migration.version = 7;
+            } else if migration.version == 42 {
+                migration.version = 8;
             }
             migration
         })
@@ -46,6 +48,7 @@ static CANONICAL_V4: OnceCell<Vec<(String, String, String, String)>> = OnceCell:
 static CANONICAL_V5: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_V6: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_V7: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
+static CANONICAL_V8: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_LEDGER: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 
 /// Stable local owner identity and deterministic seed values shared by setup
@@ -144,6 +147,7 @@ const V7_TABLES: &[&str] = &[
     "room_chart_snapshots",
     "room_chart_snapshot_idempotency",
 ];
+const V8_TABLES: &[&str] = &["document_blobs", "documents"];
 const V2_VERSIONED_TRIGGERS: &[(&str, &str)] = &[(
     "room_mutation_heads_create_retention_floor",
     "room_mutation_heads",
@@ -1259,6 +1263,9 @@ fn validate_exact_application_tables(
         if schema_version >= 7 {
             expected.extend_from_slice(V7_TABLES);
         }
+        if schema_version >= 8 {
+            expected.extend_from_slice(V8_TABLES);
+        }
         expected.sort_unstable();
         actual.len() == expected.len()
             && actual
@@ -1330,6 +1337,11 @@ async fn validate_required_schema(
     }
     if schema_version >= 7 {
         for name in V7_TABLES.iter().copied() {
+            require_schema_object(pool, "table", name, name).await?;
+        }
+    }
+    if schema_version >= 8 {
+        for name in V8_TABLES.iter().copied() {
             require_schema_object(pool, "table", name, name).await?;
         }
     }
@@ -1484,6 +1496,14 @@ async fn validate_required_schema(
             sqlx::query(probe).fetch_optional(pool).await?;
         }
     }
+    if schema_version >= 8 {
+        for probe in [
+            "SELECT sha256, byte_size, ref_count, relative_path, created_at FROM document_blobs LIMIT 0",
+            "SELECT document_id, room_id, owner_principal_id, filename, mime_type, kind, scope, sha256, byte_size, extraction_status, unit_count, chunk_count, license_class, warnings_json, room_seq, created_at FROM documents LIMIT 0",
+        ] {
+            sqlx::query(probe).fetch_optional(pool).await?;
+        }
+    }
     Ok(())
 }
 
@@ -1515,6 +1535,7 @@ async fn canonical_application_schema_objects(
         (5, _) => &CANONICAL_V5,
         (6, _) => &CANONICAL_V6,
         (7, _) => &CANONICAL_V7,
+        (8, _) => &CANONICAL_V8,
         _ => return Err(incompatible_schema()),
     };
     cell.get_or_try_init(|| async move {

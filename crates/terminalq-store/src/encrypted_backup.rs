@@ -1600,6 +1600,8 @@ pub async fn sync_sqlx_migration_ledger(pool: &SqlitePool) -> Result<(), Encrypt
             6_i64
         } else if migration.version == 41 {
             7_i64
+        } else if migration.version == 42 {
+            8_i64
         } else {
             migration.version
         };
@@ -1936,6 +1938,9 @@ async fn scrub_one_temporary_room_tx(
             .execute(&mut *conn)
             .await?;
     }
+    if schema_version >= 8 {
+        let _ = crate::documents::purge_room_document_rows_tx(conn, room_id).await?;
+    }
 
     // 4. Retain only a minimal non-content tombstone for the excluded temp room.
     sqlx::query(
@@ -2062,6 +2067,20 @@ async fn assert_no_temporary_room_content(
         if temp_snapshot_idem > 0 {
             return Err(EncryptedBackupError::TemporaryRoomLeakDetected(format!(
                 "backup snapshot contains {temp_snapshot_idem} temporary-room chart snapshot idempotency row(s)"
+            )));
+        }
+    }
+    if schema_version >= 8 {
+        let temp_docs_vault: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM documents d
+             JOIN room_settings rs ON rs.room_id = d.room_id
+             WHERE rs.room_kind = 'temporary'",
+        )
+        .fetch_one(pool)
+        .await?;
+        if temp_docs_vault > 0 {
+            return Err(EncryptedBackupError::TemporaryRoomLeakDetected(format!(
+                "backup snapshot contains {temp_docs_vault} temporary-room vault document(s)"
             )));
         }
     }
