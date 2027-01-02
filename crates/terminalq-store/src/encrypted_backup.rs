@@ -1604,6 +1604,8 @@ pub async fn sync_sqlx_migration_ledger(pool: &SqlitePool) -> Result<(), Encrypt
             8_i64
         } else if migration.version == 43 {
             9_i64
+        } else if migration.version == 44 {
+            10_i64
         } else {
             migration.version
         };
@@ -1948,6 +1950,9 @@ async fn scrub_one_temporary_room_tx(
             .execute(&mut *conn)
             .await?;
     }
+    if schema_version >= 10 {
+        let _ = crate::thesis_journal::purge_room_theses_tx(conn, room_id).await?;
+    }
 
     // 4. Retain only a minimal non-content tombstone for the excluded temp room.
     sqlx::query(
@@ -2102,6 +2107,32 @@ async fn assert_no_temporary_room_content(
         if temp_doc_chunks > 0 {
             return Err(EncryptedBackupError::TemporaryRoomLeakDetected(format!(
                 "backup snapshot contains {temp_doc_chunks} temporary-room document chunk(s)"
+            )));
+        }
+    }
+    if schema_version >= 10 {
+        let temp_theses: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM thesis_entries t
+             JOIN room_settings rs ON rs.room_id = t.room_id
+             WHERE rs.room_kind = 'temporary'",
+        )
+        .fetch_one(pool)
+        .await?;
+        if temp_theses > 0 {
+            return Err(EncryptedBackupError::TemporaryRoomLeakDetected(format!(
+                "backup snapshot contains {temp_theses} temporary-room thesis journal entr(y/ies)"
+            )));
+        }
+        let temp_thesis_idem: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM thesis_idempotency i
+             JOIN room_settings rs ON rs.room_id = i.room_id
+             WHERE rs.room_kind = 'temporary'",
+        )
+        .fetch_one(pool)
+        .await?;
+        if temp_thesis_idem > 0 {
+            return Err(EncryptedBackupError::TemporaryRoomLeakDetected(format!(
+                "backup snapshot contains {temp_thesis_idem} temporary-room thesis idempotency row(s)"
             )));
         }
     }
@@ -3698,6 +3729,113 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(snap_after, 0);
+        assert_eq!(idem_after, 0);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn scrubs_and_detects_temporary_room_thesis_entries() {
+        let dir = TestDir::new("temp-thesis-scrub");
+        let db_path = dir.join("store.sqlite3");
+        let pool = open_local(&db_path, true).await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO rooms (id, owner_principal_id, title, created_at)
+             VALUES ('room_temp_ths1', ?1, 'Temp Thesis Room', '2026-06-01T12:00:00Z')",
+        )
+        .bind(SEED_OWNER_PRINCIPAL_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE room_settings
+             SET room_kind = 'temporary',
+                 room_status = 'active',
+                 expires_at = '2026-06-02T12:00:00Z',
+                 backup_excluded = 1,
+                 durable_memory_enabled = 0,
+                 updated_at = '2026-06-01T12:00:00Z'
+             WHERE room_id = 'room_temp_ths1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO thesis_entries (
+                 thesis_id, room_id, author_principal_id, ticker, topic, stance,
+                 thesis_summary, invalidation_trigger, target_review_at,
+                 review_status, revision, created_at, updated_at
+             ) VALUES (
+                 'ths_temp_0001', 'room_temp_ths1', ?1, 'NVDA', 'Temporary Thesis',
+                 'hold', 'Temp summary', 'Temp trigger', '2026-07-01T12:00:00Z',
+                 'upcoming', 1, '2026-06-01T12:00:00Z', '2026-06-01T12:00:00Z'
+             )",
+        )
+        .bind(SEED_OWNER_PRINCIPAL_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO thesis_idempotency (
+                 room_id, principal_id, operation, idempotency_key,
+                 request_sha256, response_json, created_at
+             ) VALUES (
+                 'room_temp_ths1', ?1, 'create', 'tmp-ths-idem-01',
+                 '0000000000000000000000000000000000000000000000000000000000000000',
+                 '{\"thesis_id\":\"ths_temp_0001\"}', '2026-06-01T12:00:00Z'
+             )",
+        )
+        .bind(SEED_OWNER_PRINCIPAL_ID)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Mark room expired without scrubbing content yet so assert_no_temporary_room_content
+        // specifically exercises the v10 thesis_entries check.
+        sqlx::query(
+            "UPDATE room_settings SET room_status = 'expired' WHERE room_id = 'room_temp_ths1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let leak = assert_no_temporary_room_content(&pool, STORE_SCHEMA_VERSION)
+            .await
+            .expect_err("surviving temp room thesis entry must trigger leak detector");
+        assert!(matches!(
+            leak,
+            EncryptedBackupError::TemporaryRoomLeakDetected(_)
+        ));
+
+        let mut conn = pool.acquire().await.unwrap();
+        scrub_one_temporary_room_tx(
+            &mut conn,
+            STORE_SCHEMA_VERSION,
+            "room_temp_ths1",
+            "2026-06-02T12:00:00Z",
+            1,
+            "2026-06-02T12:00:00Z",
+        )
+        .await
+        .unwrap();
+        drop(conn);
+
+        assert_no_temporary_room_content(&pool, STORE_SCHEMA_VERSION)
+            .await
+            .expect("temp room thesis rows must be absent after scrub");
+        let entries_after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM thesis_entries WHERE room_id = 'room_temp_ths1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let idem_after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM thesis_idempotency WHERE room_id = 'room_temp_ths1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(entries_after, 0);
         assert_eq!(idem_after, 0);
         pool.close().await;
     }

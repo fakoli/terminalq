@@ -22,6 +22,7 @@ const PORTFOLIO_AND_CHART_SNAPSHOTS_MIGRATION: &str =
     include_str!("../migrations/0041_portfolio_and_chart_snapshots.sql");
 const DOCUMENT_VAULT_MIGRATION: &str = include_str!("../migrations/0042_document_vault.sql");
 const DOCUMENT_FTS5_MIGRATION: &str = include_str!("../migrations/0043_document_fts5.sql");
+const THESIS_JOURNAL_MIGRATION: &str = include_str!("../migrations/0044_thesis_journal.sql");
 
 #[derive(Clone, Copy)]
 pub(crate) struct Migration {
@@ -75,6 +76,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         version: 9,
         name: "document_fts5",
         sql: DOCUMENT_FTS5_MIGRATION,
+    },
+    Migration {
+        version: 10,
+        name: "thesis_journal",
+        sql: THESIS_JOURNAL_MIGRATION,
     },
 ];
 
@@ -171,6 +177,7 @@ struct ExpectedSchemas {
     version_seven: Vec<SchemaObject>,
     version_eight: Vec<SchemaObject>,
     version_nine: Vec<SchemaObject>,
+    version_ten: Vec<SchemaObject>,
 }
 
 /// Validates a supported schema without migrating or writing to it.
@@ -241,7 +248,8 @@ static FRESH_SCHEMA_SQL: LazyLock<String> = LazyLock::new(|| {
             + PORTFOLIO_AND_CHART_SNAPSHOTS_MIGRATION.len()
             + DOCUMENT_VAULT_MIGRATION.len()
             + DOCUMENT_FTS5_MIGRATION.len()
-            + 12,
+            + THESIS_JOURNAL_MIGRATION.len()
+            + 13,
     );
     for sql in [
         INITIAL_MIGRATION,
@@ -254,6 +262,7 @@ static FRESH_SCHEMA_SQL: LazyLock<String> = LazyLock::new(|| {
         PORTFOLIO_AND_CHART_SNAPSHOTS_MIGRATION,
         DOCUMENT_VAULT_MIGRATION,
         DOCUMENT_FTS5_MIGRATION,
+        THESIS_JOURNAL_MIGRATION,
     ] {
         script.push_str(sql);
         script.push('\n');
@@ -532,6 +541,17 @@ async fn detect_version(
     }
 
     if actual == expected.version_nine {
+        if declared != 9 {
+            return Err(incompatible(
+                declared,
+                "version 9 schema must declare user_version 9",
+            ));
+        }
+        validate_migration_history_up_to(connection, 9).await?;
+        return Ok(9);
+    }
+
+    if actual == expected.version_ten {
         if declared != i64::from(STORE_SCHEMA_VERSION) {
             return Err(incompatible(
                 declared,
@@ -780,6 +800,10 @@ async fn build_expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
         .execute(&pool)
         .await?;
     let version_nine = schema_objects_from_pool(&pool).await?;
+    sqlx::raw_sql(THESIS_JOURNAL_MIGRATION)
+        .execute(&pool)
+        .await?;
+    let version_ten = schema_objects_from_pool(&pool).await?;
     pool.close().await;
 
     let dispatch_pool = SqlitePoolOptions::new()
@@ -807,6 +831,7 @@ async fn build_expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
         version_seven,
         version_eight,
         version_nine,
+        version_ten,
     })
 }
 

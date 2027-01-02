@@ -3114,6 +3114,14 @@ pub(crate) async fn purge_room_content(
     } else {
         Vec::new()
     };
+    let has_thesis_table: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'thesis_entries'",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if has_thesis_table > 0 {
+        let _ = crate::thesis_journal::purge_room_theses_tx(&mut *conn, room_id_str).await?;
+    }
     let resource_states_deleted = sqlx::query("DELETE FROM resource_states WHERE room_id = ?")
         .bind(room_id_str)
         .execute(&mut *conn)
