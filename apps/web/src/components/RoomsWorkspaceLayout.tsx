@@ -1,4 +1,5 @@
 import { MarketChartButton, type MarketChartExternalRequest } from "./MarketChart";
+import { PortfolioCapsButton } from "./PortfolioCapsDrawer";
 import { MarketTickerRibbon } from "./MarketTickerRibbon";
 import { AccountButton } from "../accounts/AccountButton";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
@@ -1174,6 +1175,14 @@ export function RoomsWorkspaceLayoutView({
               </div>
             </div>
             <div className="tq-rooms-main-actions">
+              {!sharedRole && (
+                <PortfolioCapsButton
+                  compact={effectiveViewport === "mobile"}
+                  roomId={activeRoomId}
+                  roomTitle={activeRoomTitle}
+                  mode={activeRoomMode}
+                />
+              )}
               {!sharedRole && activeRoomMode === "live" && (
                 <MarketChartButton
                   compact={effectiveViewport === "mobile"}
