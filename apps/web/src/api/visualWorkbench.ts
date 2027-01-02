@@ -280,7 +280,7 @@ function isYieldTenor(value: unknown): boolean {
     typeof value.yield_display === "string" &&
     value.yield_display.length > 0 &&
     typeof value.status === "string" &&
-    BREAKEVEN_STATUSES.has(value.status)
+    QUANT_STATUSES.has(value.status)
   );
 }
 

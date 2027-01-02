@@ -36,9 +36,12 @@ export function useYieldCurve(initialAsOf = ""): YieldCurveControls {
 
   const mountedRef = useRef(true);
   const abortRef = useRef<AbortController | null>(null);
+  const activeAsOfRef = useRef(initialAsOf);
+  const prevInitialRef = useRef(initialAsOf);
 
   const runFetch = useCallback(
     async (requestedDate: string) => {
+      activeAsOfRef.current = requestedDate;
       const trimmed = requestedDate.trim();
       if (trimmed !== "" && !DATE_PATTERN.test(trimmed)) {
         abortRef.current?.abort();
@@ -85,7 +88,12 @@ export function useYieldCurve(initialAsOf = ""): YieldCurveControls {
 
   useEffect(() => {
     mountedRef.current = true;
-    void runFetch(initialAsOf);
+    if (prevInitialRef.current !== initialAsOf) {
+      prevInitialRef.current = initialAsOf;
+      activeAsOfRef.current = initialAsOf;
+      setAsOf(initialAsOf);
+    }
+    void runFetch(activeAsOfRef.current);
     return () => {
       mountedRef.current = false;
       abortRef.current?.abort();

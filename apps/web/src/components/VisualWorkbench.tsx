@@ -102,7 +102,7 @@ export function VisualWorkbenchTabs({
             role="tab"
             id={`${panelPrefix}-tab-${tab.id}`}
             aria-selected={selected}
-            aria-controls={`${panelPrefix}-panel-${tab.id}`}
+            aria-controls={selected ? `${panelPrefix}-panel-${tab.id}` : undefined}
             tabIndex={selected ? 0 : -1}
             className={`tq-wb-tab${selected ? " is-active" : ""}`}
             onClick={() => onSelectTab(tab.id)}

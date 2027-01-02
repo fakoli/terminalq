@@ -219,9 +219,13 @@ describe("Tabbed flat Visual Workbench (T1307)", () => {
     const tabBook = screen.getByRole("tab", { name: "Book vs. Caps" });
 
     expect(tabPrice.getAttribute("aria-selected")).toBe("true");
+    expect(tabPrice.getAttribute("aria-controls")).toBeTruthy();
+    expect(tabCompare.getAttribute("aria-controls")).toBeNull();
 
     fireEvent.keyDown(tabPrice, { key: "ArrowRight" });
     expect(tabCompare.getAttribute("aria-selected")).toBe("true");
+    expect(tabCompare.getAttribute("aria-controls")).toBeTruthy();
+    expect(tabPrice.getAttribute("aria-controls")).toBeNull();
     expect(document.activeElement).toBe(tabCompare);
     expect(await screen.findByText("Omitted sessions: 1")).toBeTruthy();
     expect(screen.getByText("+2.99%")).toBeTruthy();

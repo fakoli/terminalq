@@ -51,9 +51,16 @@ export function useMarketCompare(initialSymbols = "NVDA,AMD"): MarketCompareCont
 
   const mountedRef = useRef(true);
   const abortRef = useRef<AbortController | null>(null);
+  const activeQueryRef = useRef<{ symbols: string; range: CompareRange }>({
+    symbols: initialSymbols,
+    range: "3mo",
+  });
+  const prevInitialRef = useRef(initialSymbols);
 
   const runCompare = useCallback(
     async (rawSymbols: string, nextRange: CompareRange) => {
+      activeQueryRef.current = { symbols: rawSymbols, range: nextRange };
+      setData(null);
       const parsed = parseSymbols(rawSymbols);
       if (!parsed) {
         abortRef.current?.abort();
@@ -100,7 +107,14 @@ export function useMarketCompare(initialSymbols = "NVDA,AMD"): MarketCompareCont
 
   useEffect(() => {
     mountedRef.current = true;
-    void runCompare(initialSymbols, "3mo");
+    if (prevInitialRef.current !== initialSymbols) {
+      prevInitialRef.current = initialSymbols;
+      activeQueryRef.current = { symbols: initialSymbols, range: "3mo" };
+      setSymbolsText(initialSymbols);
+      setRange("3mo");
+    }
+    const { symbols, range: activeRange } = activeQueryRef.current;
+    void runCompare(symbols, activeRange);
     return () => {
       mountedRef.current = false;
       abortRef.current?.abort();
@@ -110,16 +124,18 @@ export function useMarketCompare(initialSymbols = "NVDA,AMD"): MarketCompareCont
 
   const chooseRange = useCallback(
     (next: CompareRange) => {
-      if (next === range) return;
+      if (next === range && data?.range === next && !error) return;
       setRange(next);
       void runCompare(symbolsText, next);
     },
-    [range, runCompare, symbolsText],
+    [data?.range, error, range, runCompare, symbolsText],
   );
 
   const load = useCallback(() => {
     void runCompare(symbolsText, range);
   }, [range, runCompare, symbolsText]);
+
+  const visibleData = data && data.range === range ? data : null;
 
   return {
     symbolsText,
@@ -128,7 +144,7 @@ export function useMarketCompare(initialSymbols = "NVDA,AMD"): MarketCompareCont
     chooseRange,
     sessionIndex,
     setSessionIndex,
-    data,
+    data: visibleData,
     busy,
     error,
     load,
