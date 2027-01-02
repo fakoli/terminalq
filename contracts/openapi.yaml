@@ -3099,6 +3099,511 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/workflows/run:
+    post:
+      operationId: roomWorkflowRun
+      tags: [rooms]
+      summary: Execute a server-planned slash research workflow inside a room.
+      description: |
+        Validates and executes a structured slash workflow (`/brief`,
+        `/compare`, `/earnings`, `/macro`) through the Desk Chief and specialist
+        swarm (`Mara`, `Quill`, `Ledger`, `Vigil` -> `Atlas` synthesis). Runs
+        against deterministic offline fixtures in synthetic mode with zero
+        outbound network calls, and against authorized PRD 12–14 read-only tools
+        in live mode. Invalid ticker arguments or unsupported commands fail
+        closed with HTTP `400 ValidationProblem` without spawning partial turns.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomWorkflowRunRequest'
+      responses:
+        '201':
+          description: Completed slash workflow plan, specialist receipts, dissent, and recalled theses.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomWorkflowRunResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/briefs:
+    get:
+      operationId: roomBriefsList
+      tags: [rooms]
+      summary: List compiled investment briefs stored for an authorized room.
+      description: |
+        Returns immutable versioned `CompiledBrief` artifacts visible to the
+        calling principal in newest-first version order without exposing
+        unapproved owner-private holdings or `owner_private` document excerpts.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Versioned compiled investment briefs for the room.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompiledBriefListResponse'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      operationId: roomBriefCompile
+      tags: [rooms]
+      summary: Compile an immutable versioned Investment Brief from room-visible evidence.
+      description: |
+        Compiles a structured `CompiledBrief` (`Verdict`, `Bull Case`,
+        `Dissent / Bear Case`, `Key Numbers Table`, `Cited Sources`,
+        `Open Risks`, `License & Disclaimers`) strictly from room-visible
+        evidence. On shared rooms, unapproved owner-private portfolio positions
+        and `owner_private` document excerpts are automatically excluded without
+        leaking identifiers or counts.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompiledBriefCompileRequest'
+      responses:
+        '201':
+          description: Newly compiled immutable investment brief artifact.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompiledBrief'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/briefs/{brief_id}/markdown:
+    get:
+      operationId: roomBriefMarkdownGet
+      tags: [rooms]
+      summary: Download an offline, redaction-safe Markdown export of a CompiledBrief.
+      description: |
+        Serves deterministic UTF-8 Markdown for a stored `CompiledBrief`
+        artifact with `Cache-Control: no-store`. Shared-room exports never
+        include unapproved owner-private holdings or `owner_private` document
+        excerpts.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: brief_id
+        in: path
+        required: true
+        description: Stable compiled brief artifact identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      responses:
+        '200':
+          description: Deterministic offline Markdown export of the compiled brief.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+            Content-Type:
+              description: UTF-8 Markdown media type (`text/markdown`).
+              schema:
+                type: string
+                const: text/markdown
+            Content-Disposition:
+              description: Safe attachment filename for local Markdown download.
+              schema:
+                type: string
+                pattern: '^attachment; filename="[A-Za-z0-9._-]+\.md"$'
+            X-Content-Type-Options:
+              $ref: '#/components/headers/XContentTypeOptions'
+          content:
+            text/markdown:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/theses:
+    get:
+      operationId: roomThesesList
+      tags: [rooms]
+      summary: List Thesis & Decision Journal entries scoped to an authorized room.
+      description: |
+        Returns dated thesis entries with server-computed review status and
+        due-for-review counts. Supports optional filtering by ticker, stance,
+        or due-for-review status.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: ticker
+        in: query
+        required: false
+        description: Optional uppercase ticker symbol filter.
+        schema:
+          $ref: '#/components/schemas/MarketSymbol'
+      - name: stance
+        in: query
+        required: false
+        description: Optional thesis stance filter.
+        schema:
+          $ref: '#/components/schemas/ThesisStance'
+      - name: due_only
+        in: query
+        required: false
+        description: When true, return only entries whose `target_review_at` is due.
+        schema:
+          type: boolean
+      responses:
+        '200':
+          description: Authorized room thesis journal entries and server-computed due count.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ThesisEntryListResponse'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      operationId: roomThesisCreate
+      tags: [rooms]
+      summary: Record a dated Thesis & Decision Journal entry in an authorized room.
+      description: |
+        Creates a thesis entry with normalized RFC3339 UTC timestamps, validated
+        room/brief artifact references, and server-verified reference price
+        snapshot. Read-only `viewer` principals are denied with HTTP `403`.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ThesisCreateRequest'
+      responses:
+        '201':
+          description: Persisted thesis journal entry.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ThesisEntry'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/theses/{thesis_id}:
+    patch:
+      operationId: roomThesisUpdate
+      tags: [rooms]
+      summary: Update a Thesis & Decision Journal entry with optimistic concurrency.
+      description: |
+        Updates stance, invalidation trigger, review date, review outcome, or
+        validated artifact links for a room thesis entry. Requires a matching
+        `expected_revision` and denies read-only `viewer` principals with HTTP `403`.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: thesis_id
+        in: path
+        required: true
+        description: Stable thesis journal entry identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ThesisUpdateRequest'
+      responses:
+        '200':
+          description: Updated thesis journal entry.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ThesisEntry'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      operationId: roomThesisDelete
+      tags: [rooms]
+      summary: Delete a Thesis & Decision Journal entry from an authorized room.
+      description: |
+        Removes a thesis journal entry atomically. Read-only `viewer` principals
+        are denied with HTTP `403`.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: thesis_id
+        in: path
+        required: true
+        description: Stable thesis journal entry identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      responses:
+        '200':
+          description: Thesis entry deletion confirmation.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ThesisDeleteResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/catalysts:
+    get:
+      operationId: roomCatalystsList
+      tags: [rooms]
+      summary: Read upcoming local catalysts for an authorized room.
+      description: |
+        Aggregates official Federal Reserve FOMC and BLS release schedules,
+        estimated next-filing windows derived from historical SEC EDGAR
+        10-Q/10-K/8-K filing cadences (explicitly carrying
+        `confidence: "estimated_from_filing_history"`), and optional opt-in BYO
+        calendar dates in RFC3339 UTC. Portfolio-held tickers are included only
+        when the room's portfolio bot-read `ServiceBinding` grant is enabled.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: horizon_days
+        in: query
+        required: false
+        description: Forward lookahead window in days (1..365).
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 365
+      - name: ticker
+        in: query
+        required: false
+        description: Optional uppercase ticker filter.
+        schema:
+          $ref: '#/components/schemas/MarketSymbol'
+      - name: category
+        in: query
+        required: false
+        description: Optional catalyst category filter.
+        schema:
+          $ref: '#/components/schemas/CatalystCategory'
+      responses:
+        '200':
+          description: Authorized room upcoming catalyst events in RFC3339 UTC.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomCatalystsResponse'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/catalyst-heartbeat:
+    get:
+      operationId: roomCatalystHeartbeatGet
+      tags: [rooms]
+      summary: Read room Catalyst Heartbeat schedule, quiet hours, and IANA timezone config.
+      description: |
+        Returns the room's Catalyst Heartbeat configuration, including whether
+        it is enabled (auto-enabled on newly created owner-private rooms and
+        opt-in on shared or migrated rooms), `22:00–07:00` quiet hours,
+        persisted IANA timezone (defaulting to `UTC`), watched tickers,
+        portfolio grant status, daily budget guard state, and last run status.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Room Catalyst Heartbeat and timezone configuration.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomCatalystHeartbeatConfig'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    put:
+      operationId: roomCatalystHeartbeatUpdate
+      tags: [rooms]
+      summary: Update room Catalyst Heartbeat settings, quiet hours, and IANA timezone.
+      description: |
+        Persists room Catalyst Heartbeat enablement, validated IANA timezone
+        (defaulting to `UTC` with deterministic DST handling), quiet-hours
+        bounds (`22:00–07:00` default), watched tickers, and budget guard
+        settings with optimistic concurrency (`expected_revision`). Never
+        enables paid upstream spend or grants portfolio access implicitly.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoomCatalystHeartbeatUpdateRequest'
+      responses:
+        '200':
+          description: Updated room Catalyst Heartbeat configuration.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoomCatalystHeartbeatConfig'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/rooms/{room_id}/read-state:
     get:
       operationId: roomReadStateGet
@@ -16195,3 +16700,833 @@ components:
         vault_used_bytes:
           type: integer
           minimum: 0
+    ResearchWorkflowCommand:
+      type: string
+      enum: [brief, compare, earnings, macro]
+      description: Supported keyboard-first composer slash research workflow verb.
+    ResearchWorkflowStepStatus:
+      type: string
+      enum: [planned, completed, skipped, failed]
+    ResearchWorkflowStep:
+      type: object
+      additionalProperties: false
+      required: [step_order, bot_id, role_label, tool_ids, status, summary]
+      properties:
+        step_order:
+          type: integer
+          minimum: 1
+        bot_id:
+          $ref: '#/components/schemas/Identifier'
+        role_label:
+          type: string
+          minLength: 1
+          maxLength: 80
+        tool_ids:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            minLength: 1
+            maxLength: 80
+        status:
+          $ref: '#/components/schemas/ResearchWorkflowStepStatus'
+        contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        receipt_ids:
+          type: array
+          maxItems: 32
+          items:
+            $ref: '#/components/schemas/Identifier'
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 600
+        is_dissent:
+          type: boolean
+    ResearchWorkflowPriorThesisRecall:
+      type: object
+      additionalProperties: false
+      description: Authorized prior room thesis recalled during a `/brief` or `/earnings` workflow run.
+      required: [thesis_id, ticker, stance, invalidation_trigger, recorded_at]
+      properties:
+        thesis_id:
+          $ref: '#/components/schemas/Identifier'
+        ticker:
+          $ref: '#/components/schemas/MarketSymbol'
+        stance:
+          $ref: '#/components/schemas/ThesisStance'
+        reference_price_display:
+          type: [string, 'null']
+          maxLength: 40
+        invalidation_trigger:
+          type: string
+          minLength: 1
+          maxLength: 600
+        recorded_at:
+          $ref: '#/components/schemas/Timestamp'
+        target_review_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+    RoomWorkflowRunRequest:
+      type: object
+      additionalProperties: false
+      required: [command]
+      properties:
+        command:
+          $ref: '#/components/schemas/ResearchWorkflowCommand'
+        tickers:
+          type: array
+          maxItems: 5
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/MarketSymbol'
+        raw_input:
+          type: string
+          minLength: 1
+          maxLength: 240
+        focus_note:
+          type: [string, 'null']
+          maxLength: 500
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+        expected_revision:
+          type: integer
+          minimum: 0
+    RoomWorkflowRunResult:
+      type: object
+      additionalProperties: false
+      required:
+      - workflow_run_id
+      - room_id
+      - command
+      - tickers
+      - mode
+      - status
+      - turn_id
+      - trigger_contribution_id
+      - revision
+      - steps
+      - conflict_count
+      - dissent_present
+      - prior_theses_recalled
+      - artifact_ids
+      - created_at
+      - completed_at
+      properties:
+        workflow_run_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        command:
+          $ref: '#/components/schemas/ResearchWorkflowCommand'
+        tickers:
+          type: array
+          maxItems: 5
+          items:
+            $ref: '#/components/schemas/MarketSymbol'
+        mode:
+          type: string
+          enum: [synthetic, live]
+        status:
+          type: string
+          enum: [completed, failed, rejected]
+        turn_id:
+          $ref: '#/components/schemas/Identifier'
+        trigger_contribution_id:
+          $ref: '#/components/schemas/Identifier'
+        revision:
+          type: integer
+          minimum: 0
+        steps:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            $ref: '#/components/schemas/ResearchWorkflowStep'
+        conflict_count:
+          type: integer
+          minimum: 0
+        dissent_present:
+          type: boolean
+        prior_theses_recalled:
+          type: array
+          maxItems: 16
+          items:
+            $ref: '#/components/schemas/ResearchWorkflowPriorThesisRecall'
+        artifact_ids:
+          type: array
+          maxItems: 16
+          items:
+            $ref: '#/components/schemas/Identifier'
+        warnings:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            minLength: 1
+            maxLength: 320
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        completed_at:
+          $ref: '#/components/schemas/Timestamp'
+    CompiledBriefRedactionMode:
+      type: string
+      enum: [owner_private_excluded, approved_disclosure_included, owner_room_unredacted]
+      description: Fail-closed redaction policy applied when compiling or exporting a brief; never discloses private item identifiers or counts.
+    CompiledBriefKeyNumber:
+      type: object
+      additionalProperties: false
+      required: [metric, value_display, source_label]
+      properties:
+        metric:
+          type: string
+          minLength: 1
+          maxLength: 120
+        value_display:
+          type: string
+          minLength: 1
+          maxLength: 120
+        as_of:
+          type: [string, 'null']
+          maxLength: 64
+        source_label:
+          type: string
+          minLength: 1
+          maxLength: 160
+        citation_id:
+          type: [string, 'null']
+          maxLength: 160
+    CompiledBriefCitation:
+      type: object
+      additionalProperties: false
+      required: [citation_id, title, source_label, license_class, redistribution_allowed]
+      properties:
+        citation_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        source_label:
+          type: string
+          minLength: 1
+          maxLength: 160
+        provider_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9_.-]{0,63}$'
+        locator:
+          type: [string, 'null']
+          maxLength: 120
+        source_url:
+          type: [string, 'null']
+          format: uri
+        license_class:
+          $ref: '#/components/schemas/SourceLicenseClass'
+        redistribution_allowed:
+          type: boolean
+        observed_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+    CompiledBriefCompileRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 160
+        subject_tickers:
+          type: array
+          maxItems: 5
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/MarketSymbol'
+        supersedes_brief_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        include_approved_disclosures:
+          type: boolean
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    CompiledBrief:
+      type: object
+      additionalProperties: false
+      description: Immutable versioned investment brief compiled strictly from room-visible evidence.
+      required:
+      - brief_id
+      - room_id
+      - version
+      - supersedes_brief_id
+      - title
+      - subject_tickers
+      - compiled_by_principal_id
+      - room_visibility
+      - redaction_mode
+      - verdict
+      - stance_label
+      - bull_case
+      - dissent_bear_case
+      - key_numbers
+      - cited_sources
+      - open_risks
+      - disclaimers
+      - source_watermark_seq
+      - markdown_url
+      - compiled_at
+      properties:
+        brief_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        version:
+          type: integer
+          minimum: 1
+        supersedes_brief_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        title:
+          type: string
+          minLength: 1
+          maxLength: 160
+        subject_tickers:
+          type: array
+          maxItems: 5
+          items:
+            $ref: '#/components/schemas/MarketSymbol'
+        compiled_by_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        room_visibility:
+          type: string
+          enum: [owner_private, shared]
+        redaction_mode:
+          $ref: '#/components/schemas/CompiledBriefRedactionMode'
+        verdict:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        stance_label:
+          type: [string, 'null']
+          maxLength: 64
+        bull_case:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 600
+        dissent_bear_case:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 600
+        key_numbers:
+          type: array
+          maxItems: 40
+          items:
+            $ref: '#/components/schemas/CompiledBriefKeyNumber'
+        cited_sources:
+          type: array
+          maxItems: 64
+          items:
+            $ref: '#/components/schemas/CompiledBriefCitation'
+        open_risks:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 600
+        disclaimers:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            type: string
+            minLength: 1
+            maxLength: 400
+        source_watermark_seq:
+          type: integer
+          minimum: 0
+        markdown_url:
+          type: string
+          pattern: '^/api/v1/rooms/[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*/briefs/[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*/markdown$'
+        compiled_at:
+          $ref: '#/components/schemas/Timestamp'
+    CompiledBriefListResponse:
+      type: object
+      additionalProperties: false
+      required: [room_id, items, total]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        items:
+          type: array
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/CompiledBrief'
+        total:
+          type: integer
+          minimum: 0
+    ThesisStance:
+      type: string
+      enum: [watch, hold, trim, pass]
+      description: Dated conviction stance recorded in the local Thesis & Decision Journal.
+    ThesisReviewStatus:
+      type: string
+      enum: [upcoming, due, reviewed, invalidated, archived]
+      description: Server-computed review lifecycle state for a thesis journal entry.
+    ThesisEntry:
+      type: object
+      additionalProperties: false
+      description: Local SQLite Thesis & Decision Journal entry with server-verified reference figures and UTC timestamps.
+      required:
+      - thesis_id
+      - room_id
+      - author_principal_id
+      - ticker
+      - topic
+      - stance
+      - stance_label
+      - reference_price_cents
+      - reference_price_display
+      - reference_price_currency
+      - reference_as_of
+      - thesis_summary
+      - invalidation_trigger
+      - target_review_at
+      - review_status
+      - review_status_label
+      - linked_brief_id
+      - linked_artifact_id
+      - revision
+      - created_at
+      - updated_at
+      properties:
+        thesis_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        author_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        ticker:
+          type: [string, 'null']
+          pattern: '^[A-Z0-9][A-Z0-9.-]{0,15}$'
+        topic:
+          type: string
+          minLength: 1
+          maxLength: 160
+        stance:
+          $ref: '#/components/schemas/ThesisStance'
+        stance_label:
+          type: string
+          enum: [Watch, Hold, Trim, Pass]
+        reference_price_cents:
+          type: [integer, 'null']
+          minimum: 0
+        reference_price_display:
+          type: [string, 'null']
+          maxLength: 40
+        reference_price_currency:
+          type: [string, 'null']
+          pattern: '^[A-Z]{3}$'
+        reference_as_of:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        thesis_summary:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        invalidation_trigger:
+          type: string
+          minLength: 1
+          maxLength: 600
+        target_review_at:
+          $ref: '#/components/schemas/Timestamp'
+        review_status:
+          $ref: '#/components/schemas/ThesisReviewStatus'
+        review_status_label:
+          type: string
+          minLength: 1
+          maxLength: 64
+        reviewed_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        outcome_note:
+          type: [string, 'null']
+          maxLength: 1000
+        linked_brief_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        linked_artifact_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        revision:
+          type: integer
+          minimum: 1
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+    ThesisEntryListResponse:
+      type: object
+      additionalProperties: false
+      required: [room_id, items, total, due_count]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        items:
+          type: array
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/ThesisEntry'
+        total:
+          type: integer
+          minimum: 0
+        due_count:
+          type: integer
+          minimum: 0
+    ThesisCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [topic, stance, thesis_summary, invalidation_trigger, target_review_at]
+      properties:
+        ticker:
+          type: [string, 'null']
+          pattern: '^[A-Z0-9][A-Z0-9.-]{0,15}$'
+        topic:
+          type: string
+          minLength: 1
+          maxLength: 160
+        stance:
+          $ref: '#/components/schemas/ThesisStance'
+        thesis_summary:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        invalidation_trigger:
+          type: string
+          minLength: 1
+          maxLength: 600
+        target_review_at:
+          $ref: '#/components/schemas/Timestamp'
+        linked_brief_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        linked_artifact_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    ThesisUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_revision]
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 1
+        topic:
+          type: string
+          minLength: 1
+          maxLength: 160
+        stance:
+          $ref: '#/components/schemas/ThesisStance'
+        thesis_summary:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        invalidation_trigger:
+          type: string
+          minLength: 1
+          maxLength: 600
+        target_review_at:
+          $ref: '#/components/schemas/Timestamp'
+        review_status:
+          type: string
+          enum: [upcoming, reviewed, invalidated, archived]
+        outcome_note:
+          type: [string, 'null']
+          maxLength: 1000
+        linked_brief_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        linked_artifact_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    ThesisDeleteResult:
+      type: object
+      additionalProperties: false
+      required: [thesis_id, room_id, deleted]
+      properties:
+        thesis_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        deleted:
+          type: boolean
+    CatalystCategory:
+      type: string
+      enum: [fomc, bls_macro, sec_filing_window, earnings_byo, custom_byo]
+      description: Local catalyst event category.
+    CatalystConfidence:
+      type: string
+      enum: [official_schedule, estimated_from_filing_history, user_supplied]
+      description: Explicit provenance confidence; historical SEC filing cadence estimates always carry `estimated_from_filing_history`.
+    CatalystTickerOrigin:
+      type: string
+      enum: [macro_public, room_watched, portfolio_granted]
+      description: Origin authorizing inclusion of this catalyst in the room feed.
+    CatalystEvent:
+      type: object
+      additionalProperties: false
+      description: Upcoming catalyst item emitted in RFC3339 UTC with explicit confidence provenance.
+      required:
+      - catalyst_id
+      - dedupe_key
+      - category
+      - title
+      - ticker
+      - ticker_origin
+      - scheduled_at
+      - window_start_at
+      - window_end_at
+      - confidence
+      - confidence_label
+      - source_provider_id
+      - license_class
+      - attribution_text
+      - source_url
+      - filing_cadence_basis
+      - recommended_workflow
+      properties:
+        catalyst_id:
+          $ref: '#/components/schemas/Identifier'
+        dedupe_key:
+          type: string
+          minLength: 1
+          maxLength: 160
+        category:
+          $ref: '#/components/schemas/CatalystCategory'
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        ticker:
+          type: [string, 'null']
+          pattern: '^[A-Z0-9][A-Z0-9.-]{0,15}$'
+        ticker_origin:
+          $ref: '#/components/schemas/CatalystTickerOrigin'
+        scheduled_at:
+          $ref: '#/components/schemas/Timestamp'
+        window_start_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        window_end_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        confidence:
+          $ref: '#/components/schemas/CatalystConfidence'
+        confidence_label:
+          type: string
+          minLength: 1
+          maxLength: 120
+        source_provider_id:
+          $ref: '#/components/schemas/LiveProviderId'
+        license_class:
+          $ref: '#/components/schemas/SourceLicenseClass'
+        attribution_text:
+          type: string
+          minLength: 1
+          maxLength: 320
+        source_url:
+          type: [string, 'null']
+          format: uri
+        filing_cadence_basis:
+          type: [string, 'null']
+          maxLength: 240
+        recommended_workflow:
+          anyOf:
+          - $ref: '#/components/schemas/ResearchWorkflowCommand'
+          - type: 'null'
+    RoomCatalystsResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - room_id
+      - mode
+      - generated_at
+      - horizon_days
+      - portfolio_grant_active
+      - watched_tickers
+      - items
+      - total
+      - disclaimers
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        mode:
+          type: string
+          enum: [synthetic, live]
+        generated_at:
+          $ref: '#/components/schemas/Timestamp'
+        horizon_days:
+          type: integer
+          minimum: 1
+          maximum: 365
+        portfolio_grant_active:
+          type: boolean
+        watched_tickers:
+          type: array
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/MarketSymbol'
+        items:
+          type: array
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/CatalystEvent'
+        total:
+          type: integer
+          minimum: 0
+        disclaimers:
+          type: array
+          minItems: 1
+          maxItems: 8
+          items:
+            type: string
+            minLength: 1
+            maxLength: 320
+    CatalystHeartbeatDefaultPolicy:
+      type: string
+      enum: [auto_enabled_owner_private, opt_in_shared, opt_in_migrated]
+      description: Room Catalyst Heartbeat default enablement policy applied at room creation or upgrade migration.
+    CatalystHeartbeatRunStatus:
+      type: string
+      enum: [idle, completed, deferred_quiet_hours, deferred_budget, deduplicated, skipped_disabled]
+    QuietHoursTime:
+      type: string
+      pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+      description: 24-hour local wall-clock time (`HH:MM`) evaluated in the room's configured IANA timezone (`22:00`–`07:00` default).
+    IanaTimezone:
+      type: string
+      minLength: 2
+      maxLength: 64
+      pattern: '^(UTC|Etc/UTC|[A-Za-z][A-Za-z0-9_+.-]*(/[A-Za-z0-9_+.-]+){1,2})$'
+      description: Persisted IANA timezone identifier (defaults to `UTC`).
+    RoomCatalystHeartbeatConfig:
+      type: object
+      additionalProperties: false
+      description: Room Catalyst Heartbeat schedule, quiet-hours (`22:00`–`07:00`), IANA timezone, and daily budget guard configuration.
+      required:
+      - room_id
+      - enabled
+      - default_policy
+      - timezone
+      - quiet_hours_start
+      - quiet_hours_end
+      - watched_tickers
+      - include_portfolio_tickers
+      - portfolio_grant_active
+      - lead_time_hours
+      - daily_budget_guard_enabled
+      - paid_spend_allowed
+      - last_run_status
+      - last_run_at
+      - last_catalyst_id
+      - last_deferred_reason
+      - revision
+      - updated_at
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        enabled:
+          type: boolean
+        default_policy:
+          $ref: '#/components/schemas/CatalystHeartbeatDefaultPolicy'
+        timezone:
+          $ref: '#/components/schemas/IanaTimezone'
+        quiet_hours_start:
+          $ref: '#/components/schemas/QuietHoursTime'
+        quiet_hours_end:
+          $ref: '#/components/schemas/QuietHoursTime'
+        watched_tickers:
+          type: array
+          maxItems: 50
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/MarketSymbol'
+        include_portfolio_tickers:
+          type: boolean
+        portfolio_grant_active:
+          type: boolean
+        lead_time_hours:
+          type: integer
+          minimum: 1
+          maximum: 168
+        daily_budget_guard_enabled:
+          type: boolean
+        paid_spend_allowed:
+          type: boolean
+          const: false
+        last_run_status:
+          $ref: '#/components/schemas/CatalystHeartbeatRunStatus'
+        last_run_at:
+          type: [string, 'null']
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+        last_catalyst_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        last_deferred_reason:
+          type: [string, 'null']
+          maxLength: 240
+        revision:
+          type: integer
+          minimum: 0
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+    RoomCatalystHeartbeatUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_revision]
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 0
+        enabled:
+          type: boolean
+        timezone:
+          $ref: '#/components/schemas/IanaTimezone'
+        quiet_hours_start:
+          $ref: '#/components/schemas/QuietHoursTime'
+        quiet_hours_end:
+          $ref: '#/components/schemas/QuietHoursTime'
+        watched_tickers:
+          type: array
+          maxItems: 50
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/MarketSymbol'
+        include_portfolio_tickers:
+          type: boolean
+        lead_time_hours:
+          type: integer
+          minimum: 1
+          maximum: 168
+        daily_budget_guard_enabled:
+          type: boolean
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
