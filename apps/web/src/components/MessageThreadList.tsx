@@ -1114,7 +1114,15 @@ export function MessageThreadListView({
                 </button>
               ) : null}
             </div>
-            <MessageBody body={item.body} contributionId={item.contribution_id} />
+            <MessageBody
+            body={item.body}
+            contributionId={item.contribution_id}
+            onSelectCitation={
+              onSelectEvidence
+                ? (citationId) => onSelectEvidence(citationId, item.contribution_id)
+                : undefined
+            }
+          />
           </div>
         </article>
       );
@@ -1288,7 +1296,15 @@ export function MessageThreadListView({
             </p>
           ) : null}
 
-          <MessageBody body={item.body} contributionId={item.contribution_id} />
+          <MessageBody
+            body={item.body}
+            contributionId={item.contribution_id}
+            onSelectCitation={
+              onSelectEvidence
+                ? (citationId) => onSelectEvidence(citationId, item.contribution_id)
+                : undefined
+            }
+          />
 
           {renderInlineApprovalsAndDisclosures(item)}
           {renderInlineReceipts(item)}

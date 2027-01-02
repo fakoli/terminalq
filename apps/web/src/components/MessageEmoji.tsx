@@ -1,5 +1,7 @@
 import { Fragment, type ReactNode } from "react";
 
+import { splitInlineCitations } from "./citationParser";
+
 import emoji2139 from "../assets/emoji/2139.svg";
 import emoji23f1 from "../assets/emoji/23f1.svg";
 import emoji2696 from "../assets/emoji/2696.svg";
@@ -260,12 +262,60 @@ function renderRichSymbols(segment: string, keyPrefix: string): ReactNode {
   });
 }
 
+function renderTextWithCitations(
+  segment: string,
+  keyPrefix: string,
+  onSelectCitation?: (citationId: string) => void,
+): ReactNode {
+  const tokens = splitInlineCitations(segment);
+  if (tokens.length === 1 && typeof tokens[0] === "string") {
+    return renderRichSymbols(segment, keyPrefix);
+  }
+  return tokens.map((token, idx) => {
+    if (typeof token === "string") {
+      return (
+        <Fragment key={`${keyPrefix}-txt-${idx}`}>
+          {renderRichSymbols(token, `${keyPrefix}-c${idx}`)}
+        </Fragment>
+      );
+    }
+    if (onSelectCitation) {
+      return (
+        <button
+          key={`${keyPrefix}-cit-${idx}`}
+          type="button"
+          className="tq-inline-citation-btn"
+          data-citation-kind={token.kind}
+          data-citation-id={token.raw}
+          aria-label={`Inspect source ${token.label}`}
+          onClick={() => onSelectCitation(token.raw)}
+        >
+          {token.label}
+        </button>
+      );
+    }
+    return (
+      <span
+        key={`${keyPrefix}-cit-${idx}`}
+        className="tq-inline-citation-chip"
+        data-citation-kind={token.kind}
+        data-citation-id={token.raw}
+      >
+        {token.label}
+      </span>
+    );
+  });
+}
+
 /**
- * Renders inline message prose with @mention chips, TerminalQ-palette
- * green-up/red-down/flat trend icons, and self-hosted Twemoji CC-BY 4.0 SVGs.
+ * Renders inline message prose with @mention chips, clickable citation chips,
+ * TerminalQ-palette green-up/red-down/flat trend icons, and self-hosted Twemoji CC-BY 4.0 SVGs.
  * Never invoked on code spans or fenced code blocks.
  */
-function renderInlineRichText(text: string): ReactNode {
+function renderInlineRichText(
+  text: string,
+  onSelectCitation?: (citationId: string) => void,
+): ReactNode {
   const mentionParts = text.split(mentionPattern);
   return mentionParts.map((chunk, index) => {
     if (index % 2 === 1) {
@@ -275,12 +325,22 @@ function renderInlineRichText(text: string): ReactNode {
         </span>
       );
     }
-    return <Fragment key={`p-${index}`}>{renderRichSymbols(chunk, `p${index}`)}</Fragment>;
+    return (
+      <Fragment key={`p-${index}`}>
+        {renderTextWithCitations(chunk, `p${index}`, onSelectCitation)}
+      </Fragment>
+    );
   });
 }
 
-export function InlineRichText({ text }: { readonly text: string }) {
-  return <>{renderInlineRichText(text)}</>;
+export function InlineRichText({
+  text,
+  onSelectCitation,
+}: {
+  readonly text: string;
+  readonly onSelectCitation?: (citationId: string) => void;
+}) {
+  return <>{renderInlineRichText(text, onSelectCitation)}</>;
 }
 
 interface ComposerPickerItem {

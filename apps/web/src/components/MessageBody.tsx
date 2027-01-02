@@ -89,9 +89,15 @@ function extractCallout(
 }
 
 // Only tokenize. An author cannot inject HTML, remote images, or executable URLs.
-function format(nodes: Token[], depth = 0, contributionId?: string): ReactNode {
+function format(
+  nodes: Token[],
+  depth = 0,
+  contributionId?: string,
+  onSelectCitation?: (citationId: string) => void,
+): ReactNode {
   if (depth > 24) throw new RangeError("Excessive message nesting");
-  const children = (items: Token[]) => format(items, depth + 1, contributionId);
+  const children = (items: Token[]) =>
+    format(items, depth + 1, contributionId, onSelectCitation);
   return nodes.map((node, i) => {
     const part = node as MarkedToken;
     switch (part.type) {
@@ -187,23 +193,32 @@ function format(nodes: Token[], depth = 0, contributionId?: string): ReactNode {
       }
       case "text":
         if (part.tokens) return <Fragment key={i}>{children(part.tokens)}</Fragment>;
-        return <InlineRichText key={i} text={part.text} />;
+        return <InlineRichText key={i} text={part.text} onSelectCitation={onSelectCitation} />;
       case "escape": return part.text;
       default: return part.raw;
     }
   });
 }
 
+export interface MessageBodyProps {
+  readonly body: string;
+  readonly contributionId?: string;
+  readonly onSelectCitation?: (citationId: string) => void;
+}
+
 export const MessageBody = memo(function MessageBody({
   body,
   contributionId,
-}: {
-  body: string;
-  contributionId?: string;
-}) {
+  onSelectCitation,
+}: MessageBodyProps) {
   let content: ReactNode;
   try {
-    content = format(lexer(body, { gfm: true, breaks: true }), 0, contributionId);
+    content = format(
+      lexer(body, { gfm: true, breaks: true }),
+      0,
+      contributionId,
+      onSelectCitation,
+    );
   } catch {
     // An unparseable post stays readable in its original form.
     content = <pre>{body}</pre>;
