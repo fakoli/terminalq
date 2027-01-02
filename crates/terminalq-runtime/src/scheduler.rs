@@ -2622,7 +2622,7 @@ pub mod catalyst_heartbeat {
             }
             let version = bytes[4];
             let v1_hdr = parse_tzif_header(&bytes[0..44])?;
-            if matches!(version, b'2' | b'3' | b'4') {
+            if matches!(version, b'2'..=b'4') {
                 // Skip v1 data block (32-bit timestamps) to reach v2/v3/v4 64-bit block.
                 let v1_data_len = tzif_block_byte_len(v1_hdr, false)?;
                 let v2_offset = 44usize.checked_add(v1_data_len).ok_or_else(|| {

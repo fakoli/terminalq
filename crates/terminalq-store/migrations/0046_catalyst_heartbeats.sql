@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS catalyst_heartbeat_runs (
     status TEXT NOT NULL
         CHECK (
             status IN (
+                'in_progress',
                 'completed',
                 'deferred_quiet_hours',
                 'deferred_budget',
@@ -161,6 +162,10 @@ CREATE INDEX IF NOT EXISTS catalyst_heartbeat_runs_room_status_idx
 
 CREATE INDEX IF NOT EXISTS catalyst_heartbeat_runs_room_dedupe_idx
     ON catalyst_heartbeat_runs(room_id, bot_id, dedupe_key);
+
+CREATE UNIQUE INDEX IF NOT EXISTS catalyst_heartbeat_runs_active_dedupe_uidx
+    ON catalyst_heartbeat_runs(room_id, bot_id, dedupe_key)
+    WHERE status IN ('in_progress', 'completed');
 
 CREATE TABLE IF NOT EXISTS room_catalyst_heartbeat_idempotency (
     room_id TEXT NOT NULL

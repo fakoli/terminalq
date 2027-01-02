@@ -970,12 +970,18 @@ where
         return Ok(CatalystHeartbeatExecutionOutcome::SkippedDisabled);
     }
     if room_kind == "temporary" {
-        if let Some(exp_raw) = expires_at.as_deref() {
-            if let Some(exp_dt) = parse_utc_timestamp(exp_raw) {
-                if now_utc >= exp_dt {
-                    return Ok(CatalystHeartbeatExecutionOutcome::SkippedDisabled);
-                }
-            }
+        let Some(exp_raw) = expires_at.as_deref() else {
+            return Err(CatalystHeartbeatError::LedgerFailure(
+                "temporary room is missing expires_at".to_owned(),
+            ));
+        };
+        let Some(exp_dt) = parse_utc_timestamp(exp_raw) else {
+            return Err(CatalystHeartbeatError::LedgerFailure(
+                "corrupt temporary room expires_at timestamp".to_owned(),
+            ));
+        };
+        if now_utc >= exp_dt {
+            return Ok(CatalystHeartbeatExecutionOutcome::SkippedDisabled);
         }
     }
 
@@ -1093,26 +1099,19 @@ where
             dedupe_key,
             local_wall_clock,
         } => {
-            // Re-verify inside BEGIN IMMEDIATE before publishing so concurrent
-            // workers cannot double-fire.
-            let mut check_tx = pool
-                .begin_with("BEGIN IMMEDIATE")
-                .await
-                .map_err(|e| CatalystHeartbeatError::LedgerFailure(e.to_string()))?;
-            let raced_completed = is_catalyst_completed_conn(
-                &mut check_tx,
+            // Atomically claim the `(room_id, bot_id, catalyst_id)` / `dedupe_key`
+            // slot as `in_progress` inside `BEGIN IMMEDIATE` BEFORE invoking
+            // `publish_brief` so concurrent workers can never double-fire.
+            let claimed = claim_catalyst_run_in_flight(
+                pool,
                 room_id,
                 bot_id,
                 &catalyst_id,
                 &dedupe_key,
+                &now_str,
             )
-            .await
-            .map_err(|e| CatalystHeartbeatError::LedgerFailure(e.to_string()))?;
-            check_tx
-                .commit()
-                .await
-                .map_err(|e| CatalystHeartbeatError::LedgerFailure(e.to_string()))?;
-            if raced_completed {
+            .await?;
+            if !claimed {
                 update_room_last_run_status(
                     pool,
                     room_id,
@@ -1125,7 +1124,13 @@ where
                 return Ok(CatalystHeartbeatExecutionOutcome::Deduplicated { catalyst_id });
             }
 
-            let contribution_id = publish_brief(candidate, local_wall_clock).await?;
+            let contribution_id = match publish_brief(candidate, local_wall_clock).await {
+                Ok(cid) => cid,
+                Err(err) => {
+                    let _ = release_in_flight_claim(pool, room_id, bot_id, &catalyst_id).await;
+                    return Err(err);
+                }
+            };
             persist_completed_run(
                 pool,
                 room_id,
@@ -1221,7 +1226,7 @@ async fn is_catalyst_completed_conn(
          FROM catalyst_heartbeat_runs
          WHERE room_id = ?1
            AND bot_id = ?2
-           AND status = 'completed'
+           AND status IN ('in_progress', 'completed')
            AND (catalyst_id = ?3 OR dedupe_key = ?4)
          LIMIT 1",
     )
@@ -1232,6 +1237,89 @@ async fn is_catalyst_completed_conn(
     .fetch_optional(&mut *conn)
     .await?;
     Ok(found.is_some())
+}
+
+async fn claim_catalyst_run_in_flight(
+    pool: &SqlitePool,
+    room_id: &str,
+    bot_id: &str,
+    catalyst_id: &str,
+    dedupe_key: &str,
+    now_str: &str,
+) -> Result<bool, CatalystHeartbeatError> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| CatalystHeartbeatError::LedgerFailure(e.to_string()))?;
+
+    let already_active =
+        is_catalyst_completed_conn(&mut tx, room_id, bot_id, catalyst_id, dedupe_key)
+            .await
+            .map_err(|e| CatalystHeartbeatError::LedgerFailure(e.to_string()))?;
+    if already_active {
+        tx.commit()
+            .await
+            .map_err(|e| CatalystHeartbeatError::LedgerFailure(e.to_string()))?;
+        return Ok(false);
+    }
+
+    let claim_res = sqlx::query(
+        "INSERT INTO catalyst_heartbeat_runs (
+             room_id, bot_id, catalyst_id, dedupe_key, status, defer_reason,
+             published_contribution_id, attempt_count, first_seen_at,
+             last_evaluated_at, completed_at
+         ) VALUES (?1, ?2, ?3, ?4, 'in_progress', NULL, NULL, 1, ?5, ?5, NULL)
+         ON CONFLICT(room_id, bot_id, catalyst_id) DO UPDATE SET
+             status = 'in_progress',
+             defer_reason = NULL,
+             attempt_count = catalyst_heartbeat_runs.attempt_count + 1,
+             last_evaluated_at = excluded.last_evaluated_at
+         WHERE catalyst_heartbeat_runs.status NOT IN ('in_progress', 'completed')",
+    )
+    .bind(room_id)
+    .bind(bot_id)
+    .bind(catalyst_id)
+    .bind(dedupe_key)
+    .bind(now_str)
+    .execute(&mut *tx)
+    .await;
+
+    let claimed = match claim_res {
+        Ok(done) => done.rows_affected() == 1,
+        Err(sqlx::Error::Database(db_err)) if db_err.is_unique_violation() => false,
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return Err(CatalystHeartbeatError::LedgerFailure(err.to_string()));
+        }
+    };
+
+    tx.commit()
+        .await
+        .map_err(|e| CatalystHeartbeatError::LedgerFailure(e.to_string()))?;
+    Ok(claimed)
+}
+
+async fn release_in_flight_claim(
+    pool: &SqlitePool,
+    room_id: &str,
+    bot_id: &str,
+    catalyst_id: &str,
+) -> Result<(), CatalystHeartbeatError> {
+    sqlx::query(
+        "DELETE FROM catalyst_heartbeat_runs
+         WHERE room_id = ?1
+           AND bot_id = ?2
+           AND catalyst_id = ?3
+           AND status = 'in_progress'
+           AND published_contribution_id IS NULL",
+    )
+    .bind(room_id)
+    .bind(bot_id)
+    .bind(catalyst_id)
+    .execute(pool)
+    .await
+    .map_err(|e| CatalystHeartbeatError::LedgerFailure(e.to_string()))?;
+    Ok(())
 }
 
 async fn update_room_last_run_status(
@@ -1289,7 +1377,7 @@ async fn persist_deferred_run(
              defer_reason = excluded.defer_reason,
              attempt_count = catalyst_heartbeat_runs.attempt_count + 1,
              last_evaluated_at = excluded.last_evaluated_at
-         WHERE catalyst_heartbeat_runs.status <> 'completed'",
+         WHERE catalyst_heartbeat_runs.status NOT IN ('in_progress', 'completed')",
     )
     .bind(room_id)
     .bind(bot_id)
@@ -1330,7 +1418,7 @@ async fn persist_completed_run(
     room_id: &str,
     bot_id: &str,
     catalyst_id: &str,
-    dedupe_key: &str,
+    _dedupe_key: &str,
     contribution_id: &str,
     now_str: &str,
 ) -> Result<(), CatalystHeartbeatError> {
@@ -1339,30 +1427,34 @@ async fn persist_completed_run(
         .await
         .map_err(|e| CatalystHeartbeatError::LedgerFailure(e.to_string()))?;
 
-    sqlx::query(
-        "INSERT INTO catalyst_heartbeat_runs (
-             room_id, bot_id, catalyst_id, dedupe_key, status, defer_reason,
-             published_contribution_id, attempt_count, first_seen_at,
-             last_evaluated_at, completed_at
-         ) VALUES (?1, ?2, ?3, ?4, 'completed', NULL, ?5, 1, ?6, ?6, ?6)
-         ON CONFLICT(room_id, bot_id, catalyst_id) DO UPDATE SET
-             status = 'completed',
+    let updated = sqlx::query(
+        "UPDATE catalyst_heartbeat_runs
+         SET status = 'completed',
              defer_reason = NULL,
-             published_contribution_id = excluded.published_contribution_id,
-             attempt_count = catalyst_heartbeat_runs.attempt_count + 1,
-             last_evaluated_at = excluded.last_evaluated_at,
-             completed_at = excluded.completed_at
-         WHERE catalyst_heartbeat_runs.status <> 'completed'",
+             published_contribution_id = ?4,
+             last_evaluated_at = ?5,
+             completed_at = ?5
+         WHERE room_id = ?1
+           AND bot_id = ?2
+           AND catalyst_id = ?3
+           AND status = 'in_progress'",
     )
     .bind(room_id)
     .bind(bot_id)
     .bind(catalyst_id)
-    .bind(dedupe_key)
     .bind(contribution_id)
     .bind(now_str)
     .execute(&mut *tx)
     .await
     .map_err(|e| CatalystHeartbeatError::LedgerFailure(e.to_string()))?;
+
+    if updated.rows_affected() != 1 {
+        let _ = tx.rollback().await;
+        return Err(CatalystHeartbeatError::LedgerFailure(
+            "expected active in_progress catalyst heartbeat claim when finalizing completion"
+                .to_owned(),
+        ));
+    }
 
     sqlx::query(
         "UPDATE room_catalyst_heartbeats
@@ -2061,5 +2153,149 @@ mod tests {
         )
         .await;
         assert_eq!(viewer_put, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn concurrent_workers_claim_atomically_and_never_double_publish() {
+        let (_dir, pool, _owner_cookie, _app) = setup_fixture().await;
+
+        sqlx::query(
+            "INSERT INTO rooms (id, owner_principal_id, title, created_at)
+             VALUES ('room_race_test', ?1, 'Race Room', '2026-01-12T10:00:00Z')",
+        )
+        .bind(LOCAL_OWNER_PRINCIPAL_ID)
+        .execute(&pool)
+        .await
+        .expect("create room");
+        sqlx::query(
+            "INSERT INTO room_members (room_id, principal_id, role)
+             VALUES ('room_race_test', 'prn_bot_mara', 'member')",
+        )
+        .execute(&pool)
+        .await
+        .expect("add bot");
+
+        let candidate = CatalystCandidate {
+            catalyst_id: "cat_fomc_race_20260318".to_owned(),
+            dedupe_key: "fomc:race:2026-03-18".to_owned(),
+            title: "FOMC Concurrent Test".to_owned(),
+            ticker: None,
+            is_portfolio_granted: false,
+            scheduled_at_utc: parse_utc("2026-03-18T18:00:00Z"),
+            window_end_at_utc: None,
+            required_upstream_providers: vec!["fred".to_owned()],
+        };
+        let now = parse_utc("2026-03-17T13:30:00Z");
+        let healthy = UpstreamBudgetSnapshot::default().with_remaining("fred", 50);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let run_one = {
+            let pool = pool.clone();
+            let pool_for_pub = pool.clone();
+            let cand = candidate.clone();
+            let healthy = healthy.clone();
+            let calls = Arc::clone(&calls);
+            async move {
+                evaluate_and_run_catalyst_heartbeat(
+                    &pool,
+                    "room_race_test",
+                    "bot_mara",
+                    &cand,
+                    now,
+                    "local_anvil",
+                    0,
+                    &healthy,
+                    move |c, _| {
+                        let c = c.clone();
+                        let pool_inner = pool_for_pub.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            publish_catalyst_brief_message(
+                                &pool_inner,
+                                None,
+                                "room_race_test",
+                                "prn_bot_mara",
+                                "Mara",
+                                &c,
+                                now,
+                            )
+                            .await
+                        }
+                    },
+                )
+                .await
+            }
+        };
+
+        let run_two = {
+            let pool = pool.clone();
+            let pool_for_pub = pool.clone();
+            let cand = candidate.clone();
+            let healthy = healthy.clone();
+            let calls = Arc::clone(&calls);
+            async move {
+                evaluate_and_run_catalyst_heartbeat(
+                    &pool,
+                    "room_race_test",
+                    "bot_mara",
+                    &cand,
+                    now,
+                    "local_anvil",
+                    0,
+                    &healthy,
+                    move |c, _| {
+                        let c = c.clone();
+                        let pool_inner = pool_for_pub.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            publish_catalyst_brief_message(
+                                &pool_inner,
+                                None,
+                                "room_race_test",
+                                "prn_bot_mara",
+                                "Mara",
+                                &c,
+                                now,
+                            )
+                            .await
+                        }
+                    },
+                )
+                .await
+            }
+        };
+
+        let (r1, r2) = tokio::join!(run_one, run_two);
+        let o1 = r1.expect("worker 1 succeeds");
+        let o2 = r2.expect("worker 2 succeeds");
+
+        let outcomes = [o1, o2];
+        let completed_count = outcomes
+            .iter()
+            .filter(|o| matches!(o, CatalystHeartbeatExecutionOutcome::Completed { .. }))
+            .count();
+        let deduped_count = outcomes
+            .iter()
+            .filter(|o| matches!(o, CatalystHeartbeatExecutionOutcome::Deduplicated { .. }))
+            .count();
+        assert_eq!(
+            completed_count, 1,
+            "exactly one concurrent worker completes"
+        );
+        assert_eq!(deduped_count, 1, "losing concurrent worker deduplicates");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "publish_brief must run at most once under concurrency"
+        );
+        let msg_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM room_messages WHERE room_id = 'room_race_test'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count room messages");
+        assert_eq!(msg_count, 1, "exactly one brief posted to room_messages");
     }
 }

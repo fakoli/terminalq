@@ -204,6 +204,10 @@ const V12_INDEXES: &[(&str, &str)] = &[
         "catalyst_heartbeat_runs_room_dedupe_idx",
         "catalyst_heartbeat_runs",
     ),
+    (
+        "catalyst_heartbeat_runs_active_dedupe_uidx",
+        "catalyst_heartbeat_runs",
+    ),
 ];
 const V12_TRIGGERS: &[(&str, &str)] = &[
     ("rooms_default_catalyst_heartbeat", "rooms"),

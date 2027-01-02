@@ -466,7 +466,7 @@ async fn list_room_catalysts(
     let watched_tickers = match state.room_watched_tickers.get(&room_id) {
         Some(configured) => configured.clone(),
         None => {
-            let persisted = sqlx::query(
+            let persisted = match sqlx::query(
                 "SELECT watched_tickers_json, revision
                  FROM room_catalyst_heartbeats
                  WHERE room_id = ?1
@@ -475,15 +475,24 @@ async fn list_room_catalysts(
             .bind(&room_id)
             .fetch_optional(&state.pool)
             .await
-            .ok()
-            .flatten();
+            {
+                Ok(row) => row,
+                Err(_) => return ProblemDetails::unavailable(&instance).into_response(),
+            };
             match persisted {
                 Some(row) => {
-                    let raw_json: String = row
-                        .try_get("watched_tickers_json")
-                        .unwrap_or_else(|_| "[]".to_owned());
-                    let revision: i64 = row.try_get("revision").unwrap_or(0);
-                    let parsed: Vec<String> = serde_json::from_str(&raw_json).unwrap_or_default();
+                    let raw_json: String = match row.try_get("watched_tickers_json") {
+                        Ok(v) => v,
+                        Err(_) => return internal_problem(&instance),
+                    };
+                    let revision: i64 = match row.try_get("revision") {
+                        Ok(v) => v,
+                        Err(_) => return internal_problem(&instance),
+                    };
+                    let parsed: Vec<String> = match serde_json::from_str(&raw_json) {
+                        Ok(v) => v,
+                        Err(_) => return internal_problem(&instance),
+                    };
                     if !parsed.is_empty() || revision > 0 {
                         parsed
                     } else {
