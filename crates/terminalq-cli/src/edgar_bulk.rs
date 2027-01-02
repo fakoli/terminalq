@@ -146,7 +146,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
             },
         };
-        if let Err(msg) = resolve_live_mode_from_raw(false, raw_env_mode.as_deref()) {
+        if let Err(msg) = resolve_live_mode_from_raw(raw_env_mode.as_deref()) {
             eprintln!("error: {msg}");
             return 2;
         }
@@ -240,13 +240,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 }
 
-fn resolve_live_mode_from_raw(
-    mode_explicit_live: bool,
-    env_mode: Option<&str>,
-) -> Result<(), String> {
-    if mode_explicit_live {
-        return Ok(());
-    }
+fn resolve_live_mode_from_raw(env_mode: Option<&str>) -> Result<(), String> {
     match env_mode.map(str::trim) {
         None | Some("") | Some("live") => Ok(()),
         Some("synthetic") => Err(
@@ -509,11 +503,11 @@ pub async fn sync_archive_to_sqlite(
     let mut companies_indexed = 0u64;
     let mut companies_skipped = 0u64;
     let mut total_decompressed = 0u64;
-    let existing_disk_bytes = sqlite_family_bytes(&db_path);
-    if existing_disk_bytes > cache_cap_bytes {
+    let existing_logical_bytes = sqlite_logical_bytes(&mut tx).await?;
+    if existing_logical_bytes > cache_cap_bytes {
         let _ = tx.rollback().await;
         return Err(format!(
-            "existing bulk SQLite storage ({existing_disk_bytes} bytes) already exceeds cache cap ({cache_cap_bytes} bytes)"
+            "existing bulk SQLite logical size ({existing_logical_bytes} bytes) already exceeds cache cap ({cache_cap_bytes} bytes)"
         ));
     }
 
@@ -626,9 +620,10 @@ pub async fn sync_archive_to_sqlite(
     .await
     .map_err(|e| format!("failed to record bulk sync run: {e}"))?;
 
-    // Check exact post-upsert stored payload total and current DB/WAL/SHM size
-    // before committing so idempotent re-syncs never double-count replaced CIKs
-    // and growth beyond cache_cap_bytes rolls back atomically.
+    // Check exact post-upsert stored payload total and SQLite logical size
+    // (PRAGMA page_count * PRAGMA page_size) before committing so idempotent
+    // re-syncs never double-count replaced CIKs and startup/pre-commit use
+    // the exact same metric.
     let post_stored_bytes: i64 = sqlx::query(
         "SELECT COALESCE(SUM(LENGTH(CAST(normalized_json AS BLOB))), 0) AS b FROM edgar_bulk_companies",
     )
@@ -644,17 +639,7 @@ pub async fn sync_archive_to_sqlite(
             "normalized index bytes ({post_stored_u64}) exceeded cache cap ({cache_cap_bytes})"
         ));
     }
-    let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| format!("failed to read SQLite page_count: {e}"))?;
-    let page_size: i64 = sqlx::query_scalar("PRAGMA page_size")
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| format!("failed to read SQLite page_size: {e}"))?;
-    let logical_db_bytes = u64::try_from(page_count)
-        .unwrap_or(u64::MAX)
-        .saturating_mul(u64::try_from(page_size).unwrap_or(u64::MAX));
+    let logical_db_bytes = sqlite_logical_bytes(&mut tx).await?;
     if logical_db_bytes > cache_cap_bytes {
         let _ = tx.rollback().await;
         return Err(format!(
@@ -665,12 +650,6 @@ pub async fn sync_archive_to_sqlite(
     tx.commit()
         .await
         .map_err(|e| format!("failed to commit bulk sync transaction: {e}"))?;
-
-    // Truncate idle WAL frames after commit so repeated syncs do not leave
-    // stale WAL overhead that could trigger the startup disk-cap check.
-    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(&pool)
-        .await;
 
     Ok(BulkSyncReport {
         ok: true,
@@ -894,16 +873,18 @@ fn read_zip_entry_bytes(
     Ok(decompressed)
 }
 
-fn sqlite_family_bytes(db_path: &Path) -> u64 {
-    ["", "-wal", "-shm"]
-        .iter()
-        .map(|suffix| {
-            let mut os = db_path.as_os_str().to_os_string();
-            os.push(suffix);
-            let p = PathBuf::from(os);
-            fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0)
-        })
-        .fold(0u64, u64::saturating_add)
+async fn sqlite_logical_bytes(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<u64, String> {
+    let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| format!("failed to read SQLite page_count: {e}"))?;
+    let page_size: i64 = sqlx::query_scalar("PRAGMA page_size")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| format!("failed to read SQLite page_size: {e}"))?;
+    Ok(u64::try_from(page_count)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(u64::try_from(page_size).unwrap_or(u64::MAX)))
 }
 
 fn read_u16(buf: &[u8], off: usize) -> u16 {
@@ -1179,10 +1160,9 @@ mod tests {
 
     #[test]
     fn synthetic_env_mode_is_rejected_without_explicit_live_override() {
-        assert!(resolve_live_mode_from_raw(false, Some("synthetic")).is_err());
-        assert!(resolve_live_mode_from_raw(true, Some("synthetic")).is_ok());
-        assert!(resolve_live_mode_from_raw(false, Some("live")).is_ok());
-        assert!(resolve_live_mode_from_raw(false, None).is_ok());
+        assert!(resolve_live_mode_from_raw(Some("synthetic")).is_err());
+        assert!(resolve_live_mode_from_raw(Some("live")).is_ok());
+        assert!(resolve_live_mode_from_raw(None).is_ok());
     }
 
     #[test]
