@@ -68,6 +68,20 @@ impl DocumentKind {
             _ => None,
         }
     }
+
+    /// Canonical citation locator prefix shared across REST excerpts and bot tools
+    /// (`p` for PDF pages; `r` for CSV rows and text/Markdown sections).
+    pub const fn locator_prefix(self) -> char {
+        match self {
+            Self::Pdf => 'p',
+            Self::Csv | Self::Markdown | Self::PlainText => 'r',
+        }
+    }
+
+    /// Human-readable locator label matching `locator_prefix` (`p.<N>` / `r.<N>`).
+    pub fn locator_label(self, page_or_row: u32) -> String {
+        format!("{}.{page_or_row}", self.locator_prefix())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +246,12 @@ impl From<io::Error> for DocumentVaultError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocumentDeleteOutcome {
+    pub deleted: bool,
+    pub blob_unlinked: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct DocumentVault {
     pool: SqlitePool,
@@ -287,11 +307,16 @@ impl DocumentVault {
     }
 
     /// Validate, deduplicate, atomically persist the blob on local disk, and
-    /// record document metadata in a single `BEGIN IMMEDIATE` transaction.
-    pub async fn store_document(
+    /// insert metadata inside a caller-managed `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Returns `(stored_document, newly_written_blob_sha256)`. If the caller
+    /// rolls back or fails to commit the transaction, it must invoke
+    /// [`Self::cleanup_uncommitted_blob`] with the returned digest.
+    pub async fn store_document_tx(
         &self,
+        conn: &mut SqliteConnection,
         req: StoreDocumentRequest,
-    ) -> Result<StoredDocument, DocumentVaultError> {
+    ) -> Result<(StoredDocument, Option<String>), DocumentVaultError> {
         if req.room_seq < 1 {
             return Err(DocumentVaultError::UnsafePath(
                 "room_seq must be >= 1".to_owned(),
@@ -319,37 +344,30 @@ impl DocumentVault {
         let warnings_json =
             serde_json::to_string(&req.warnings).unwrap_or_else(|_| "[]".to_owned());
 
-        // Verify vault root is not a symlink before any write.
         ensure_dir_nofollow(&self.root_dir)?;
         let blobs_dir = self.root_dir.join("blobs");
         ensure_dir_nofollow(&blobs_dir)?;
         let prefix_dir = blobs_dir.join(&sha256[..2]);
         ensure_dir_nofollow(&prefix_dir)?;
 
-        let mut conn = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let existing_ref: Option<i64> =
+            sqlx::query_scalar("SELECT ref_count FROM document_blobs WHERE sha256 = ?1")
+                .bind(&sha256)
+                .fetch_optional(&mut *conn)
+                .await?;
 
         let mut wrote_new_blob = false;
-        let outcome = async {
-            let existing_ref: Option<i64> =
-                sqlx::query_scalar("SELECT ref_count FROM document_blobs WHERE sha256 = ?1")
-                    .bind(&sha256)
-                    .fetch_optional(&mut *conn)
-                    .await?;
-
+        let res: Result<(), DocumentVaultError> = async {
             if existing_ref.is_some() {
-                sqlx::query(
-                    "UPDATE document_blobs SET ref_count = ref_count + 1 WHERE sha256 = ?1",
-                )
-                .bind(&sha256)
-                .execute(&mut *conn)
-                .await?;
+                sqlx::query("UPDATE document_blobs SET ref_count = ref_count + 1 WHERE sha256 = ?1")
+                    .bind(&sha256)
+                    .execute(&mut *conn)
+                    .await?;
             } else {
-                let used: i64 = sqlx::query_scalar(
-                    "SELECT COALESCE(SUM(byte_size), 0) FROM document_blobs",
-                )
-                .fetch_one(&mut *conn)
-                .await?;
+                let used: i64 =
+                    sqlx::query_scalar("SELECT COALESCE(SUM(byte_size), 0) FROM document_blobs")
+                        .fetch_one(&mut *conn)
+                        .await?;
                 let used_u64 = u64::try_from(used).unwrap_or(u64::MAX);
                 let next_total = used_u64.saturating_add(byte_size);
                 if next_total > self.vault_cap_bytes {
@@ -413,44 +431,73 @@ impl DocumentVault {
             .bind(&req.created_at)
             .execute(&mut *conn)
             .await?;
-
-            Ok::<(), DocumentVaultError>(())
+            Ok(())
         }
         .await;
 
-        match outcome {
-            Ok(()) => {
+        if let Err(err) = res {
+            if wrote_new_blob {
+                let _ = unlink_blob_nofollow(&self.root_dir, &sha256);
+            }
+            return Err(err);
+        }
+
+        let written_sha = if wrote_new_blob {
+            Some(sha256.clone())
+        } else {
+            None
+        };
+        Ok((
+            StoredDocument {
+                document_id: req.document_id,
+                room_id: req.room_id,
+                owner_principal_id: req.owner_principal_id,
+                filename: req.filename,
+                mime_type: req.mime_type,
+                kind,
+                scope: req.scope,
+                sha256,
+                byte_size,
+                extraction_status: req.extraction_status,
+                unit_count: req.unit_count,
+                chunk_count: req.chunk_count,
+                license_class: USER_SUPPLIED_LICENSE.to_owned(),
+                warnings: req.warnings,
+                room_seq: req.room_seq,
+                created_at: req.created_at,
+            },
+            written_sha,
+        ))
+    }
+
+    /// Best-effort cleanup of a newly written blob when a surrounding
+    /// transaction rolls back prior to commit.
+    pub fn cleanup_uncommitted_blob(&self, sha256: Option<&str>) {
+        if let Some(sha) = sha256 {
+            let _ = unlink_blob_nofollow(&self.root_dir, sha);
+        }
+    }
+
+    /// Validate, deduplicate, atomically persist the blob on local disk, and
+    /// record document metadata in a single `BEGIN IMMEDIATE` transaction.
+    pub async fn store_document(
+        &self,
+        req: StoreDocumentRequest,
+    ) -> Result<StoredDocument, DocumentVaultError> {
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+
+        match self.store_document_tx(&mut conn, req).await {
+            Ok((doc, written_sha)) => {
                 if let Err(err) = sqlx::query("COMMIT").execute(&mut *conn).await {
                     let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                    if wrote_new_blob {
-                        let _ = unlink_blob_nofollow(&self.root_dir, &sha256);
-                    }
+                    self.cleanup_uncommitted_blob(written_sha.as_deref());
                     return Err(DocumentVaultError::Database(err));
                 }
-                Ok(StoredDocument {
-                    document_id: req.document_id,
-                    room_id: req.room_id,
-                    owner_principal_id: req.owner_principal_id,
-                    filename: req.filename,
-                    mime_type: req.mime_type,
-                    kind,
-                    scope: req.scope,
-                    sha256,
-                    byte_size,
-                    extraction_status: req.extraction_status,
-                    unit_count: req.unit_count,
-                    chunk_count: req.chunk_count,
-                    license_class: USER_SUPPLIED_LICENSE.to_owned(),
-                    warnings: req.warnings,
-                    room_seq: req.room_seq,
-                    created_at: req.created_at,
-                })
+                Ok(doc)
             }
             Err(err) => {
                 let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                if wrote_new_blob {
-                    let _ = unlink_blob_nofollow(&self.root_dir, &sha256);
-                }
                 Err(err)
             }
         }
@@ -501,6 +548,19 @@ impl DocumentVault {
         room_id: &str,
         document_id: &str,
     ) -> Result<bool, DocumentVaultError> {
+        Ok(self
+            .delete_document_detailed(room_id, document_id)
+            .await?
+            .deleted)
+    }
+
+    /// Variant of [`Self::delete_document`] that also reports atomically whether
+    /// the underlying content-addressed blob reached refcount zero and was unlinked.
+    pub async fn delete_document_detailed(
+        &self,
+        room_id: &str,
+        document_id: &str,
+    ) -> Result<DocumentDeleteOutcome, DocumentVaultError> {
         let mut conn = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
@@ -539,14 +599,23 @@ impl DocumentVault {
         match result {
             Ok(None) => {
                 let _ = sqlx::query("COMMIT").execute(&mut *conn).await;
-                Ok(false)
+                Ok(DocumentDeleteOutcome {
+                    deleted: false,
+                    blob_unlinked: false,
+                })
             }
             Ok(Some(gc_sha)) => {
                 sqlx::query("COMMIT").execute(&mut *conn).await?;
-                if !gc_sha.is_empty() {
+                let blob_unlinked = if !gc_sha.is_empty() {
                     unlink_blob_nofollow(&self.root_dir, &gc_sha)?;
-                }
-                Ok(true)
+                    true
+                } else {
+                    false
+                };
+                Ok(DocumentDeleteOutcome {
+                    deleted: true,
+                    blob_unlinked,
+                })
             }
             Err(err) => {
                 let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
@@ -1265,6 +1334,50 @@ mod tests {
             ));
             assert!(victim_file.exists());
         }
+
+        pool.close().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unlinks_new_blob_when_document_blobs_insert_fails() {
+        let (dir, pool, vault) = setup_vault("insert-fail", DEFAULT_VAULT_CAP_BYTES).await;
+        sqlx::query(
+            "CREATE TRIGGER fail_blob_insert
+             BEFORE INSERT ON document_blobs
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected failure');
+             END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let payload = b"rollback orphan check payload";
+        let sha = sha256_hex(payload);
+        let err = vault
+            .store_document(StoreDocumentRequest {
+                document_id: "doc_fail01".to_owned(),
+                room_id: "room_doc_a".to_owned(),
+                owner_principal_id: "prn_doc_owner".to_owned(),
+                filename: "fail.txt".to_owned(),
+                mime_type: "text/plain".to_owned(),
+                scope: DocumentScope::OwnerPrivate,
+                bytes: payload.to_vec(),
+                room_seq: 1,
+                created_at: "2026-06-01T12:00:00Z".to_owned(),
+                extraction_status: DocumentExtractionStatus::Extracted,
+                unit_count: 1,
+                chunk_count: 1,
+                warnings: Vec::new(),
+            })
+            .await
+            .expect_err("trigger must fail insert");
+        assert!(matches!(err, DocumentVaultError::Database(_)));
+        let blob_path = vault.root_dir().join(blob_relative_path(&sha).unwrap());
+        assert!(
+            !blob_path.exists(),
+            "blob must be unlinked when document_blobs INSERT fails"
+        );
 
         pool.close().await;
         let _ = fs::remove_dir_all(&dir);

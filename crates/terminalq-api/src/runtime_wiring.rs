@@ -19,7 +19,9 @@
 use crate::auth::{LOCAL_OWNER_DISPLAY_NAME, LOCAL_OWNER_PRINCIPAL_ID};
 use crate::bot_extensions_store::BotExtensionsStore;
 use crate::bot_heartbeat::spawn_bot_heartbeat_supervisor;
-use crate::bot_tools_live::{execute_live_tool, plan_live_tool_calls};
+use crate::bot_tools_live::{
+    LocalDocumentToolContext, execute_live_tool_with_context, plan_live_tool_calls,
+};
 use crate::config::Mode;
 use crate::runtime_routes::{ActiveHarnessEntry, ActiveWorkerEntry, RuntimeCancellationRegistry};
 use crate::server::ServerError;
@@ -1416,8 +1418,71 @@ impl ServerRuntimeExecutor {
                         .effective_tool_ids
                         .iter()
                         .any(|t| t == "deterministic_calculate");
+                    let document_retrieve_equipped = resolved
+                        .effective_tool_ids
+                        .iter()
+                        .any(|t| t == "document_retrieve");
+                    let (local_doc_ctx, has_local_doc_tool) = if document_retrieve_equipped {
+                        let caller_pid = initiating_user.id().as_str().to_owned();
+                        let allow_owner_private = if caller_pid == owner_pid.as_str() {
+                            crate::documents_api::room_is_strictly_owner_private(
+                                &self.pool,
+                                ctx.room_id.as_str(),
+                                owner_pid.as_str(),
+                            )
+                            .await
+                            .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        let history_visible_from_seq = if caller_pid == owner_pid.as_str() {
+                            1
+                        } else {
+                            sqlx::query_scalar::<_, i64>(
+                                "SELECT history_visible_from_seq FROM room_member_details
+                                 WHERE room_id = ?1 AND principal_id = ?2 LIMIT 1",
+                            )
+                            .bind(ctx.room_id.as_str())
+                            .bind(&caller_pid)
+                            .fetch_optional(&self.pool)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|v| u64::try_from(v).ok())
+                            .unwrap_or(u64::MAX)
+                            .max(1)
+                        };
+                        let has_docs = sqlx::query_scalar::<_, i64>(
+                            "SELECT COUNT(*) FROM documents
+                             WHERE room_id = ?1
+                               AND (
+                                   (scope = 'room_shared' AND room_seq >= ?4)
+                                   OR (?3 = 1 AND scope = 'owner_private' AND owner_principal_id = ?2)
+                               )
+                             LIMIT 1",
+                        )
+                        .bind(ctx.room_id.as_str())
+                        .bind(&caller_pid)
+                        .bind(i64::from(allow_owner_private))
+                        .bind(i64::try_from(history_visible_from_seq).unwrap_or(i64::MAX))
+                        .fetch_one(&self.pool)
+                        .await
+                        .unwrap_or(0)
+                            > 0;
+                        let ctx_opt = has_docs.then(|| LocalDocumentToolContext {
+                            pool: self.pool.clone(),
+                            room_id: ctx.room_id.as_str().to_owned(),
+                            caller_principal_id: caller_pid,
+                            allow_owner_private,
+                            history_visible_from_seq,
+                        });
+                        (ctx_opt, has_docs)
+                    } else {
+                        (None, false)
+                    };
                     let should_plan_tools = has_live_web_tool
                         || has_mcp_tools
+                        || has_local_doc_tool
                         || (has_calc_tool && prompt_has_calculation_cue(trigger_body));
                     if should_plan_tools
                         && !trigger_body.trim().is_empty()
@@ -1444,11 +1509,12 @@ impl ServerRuntimeExecutor {
                             if lifecycle.is_cancelled() {
                                 break;
                             }
-                            let outcome = execute_live_tool(
+                            let outcome = execute_live_tool_with_context(
                                 call,
                                 &resolved.effective_tool_ids,
                                 &resolved.effective_egress_policy,
                                 &mcp_configs,
+                                local_doc_ctx.as_ref(),
                             )
                             .await;
                             supplemental_evidence.push(outcome.to_supplemental_evidence(
