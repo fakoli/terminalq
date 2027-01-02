@@ -1,0 +1,157 @@
+{
+  "mode": "synthetic",
+  "as_of": "2026-12-31T22:00:00Z",
+  "nominal_today": {
+    "label": "Today",
+    "as_of_date": "2026-12-31",
+    "tenors": [
+      {
+        "tenor_label": "2Y",
+        "maturity_months": 24,
+        "yield_pct": 4.24,
+        "yield_display": "4.24%",
+        "status": "ok"
+      },
+      {
+        "tenor_label": "5Y",
+        "maturity_months": 60,
+        "yield_pct": 4.38,
+        "yield_display": "4.38%",
+        "status": "ok"
+      },
+      {
+        "tenor_label": "10Y",
+        "maturity_months": 120,
+        "yield_pct": 4.57,
+        "yield_display": "4.57%",
+        "status": "ok"
+      }
+    ]
+  },
+  "nominal_1m_ago": {
+    "label": "1M Ago",
+    "as_of_date": "2026-11-30",
+    "tenors": [
+      {
+        "tenor_label": "2Y",
+        "maturity_months": 24,
+        "yield_pct": 4.18,
+        "yield_display": "4.18%",
+        "status": "ok"
+      },
+      {
+        "tenor_label": "5Y",
+        "maturity_months": 60,
+        "yield_pct": 4.29,
+        "yield_display": "4.29%",
+        "status": "ok"
+      },
+      {
+        "tenor_label": "10Y",
+        "maturity_months": 120,
+        "yield_pct": 4.42,
+        "yield_display": "4.42%",
+        "status": "ok"
+      }
+    ]
+  },
+  "nominal_1y_ago": {
+    "label": "1Y Ago",
+    "as_of_date": "2025-12-31",
+    "tenors": [
+      {
+        "tenor_label": "2Y",
+        "maturity_months": 24,
+        "yield_pct": 4.25,
+        "yield_display": "4.25%",
+        "status": "ok"
+      },
+      {
+        "tenor_label": "5Y",
+        "maturity_months": 60,
+        "yield_pct": 4.02,
+        "yield_display": "4.02%",
+        "status": "ok"
+      },
+      {
+        "tenor_label": "10Y",
+        "maturity_months": 120,
+        "yield_pct": 3.98,
+        "yield_display": "3.98%",
+        "status": "ok"
+      }
+    ]
+  },
+  "tips_real": {
+    "label": "TIPS Real",
+    "as_of_date": "2026-12-31",
+    "tenors": [
+      {
+        "tenor_label": "5Y",
+        "maturity_months": 60,
+        "yield_pct": 2.04,
+        "yield_display": "2.04%",
+        "status": "ok"
+      },
+      {
+        "tenor_label": "10Y",
+        "maturity_months": 120,
+        "yield_pct": 2.21,
+        "yield_display": "2.21%",
+        "status": "ok"
+      }
+    ]
+  },
+  "breakeven_inflation": [
+    {
+      "tenor_label": "2Y",
+      "maturity_months": 24,
+      "nominal_pct": 4.24,
+      "tips_real_pct": null,
+      "breakeven_pct": null,
+      "breakeven_display": "Unavailable",
+      "status": "unavailable"
+    },
+    {
+      "tenor_label": "5Y",
+      "maturity_months": 60,
+      "nominal_pct": 4.38,
+      "tips_real_pct": 2.04,
+      "breakeven_pct": 2.34,
+      "breakeven_display": "2.34%",
+      "status": "ok"
+    },
+    {
+      "tenor_label": "10Y",
+      "maturity_months": 120,
+      "nominal_pct": 4.57,
+      "tips_real_pct": 2.21,
+      "breakeven_pct": 2.36,
+      "breakeven_display": "2.36%",
+      "status": "ok"
+    }
+  ],
+  "recent_macro_prints": [
+    {
+      "series_id": "CPIAUCSL",
+      "label": "CPI All Items (YoY)",
+      "value_display": "2.7%",
+      "delta_display": "+0.1 pp",
+      "period_label": "Nov 2026",
+      "released_at": "2026-12-10T13:30:00Z",
+      "source_name": "FRED / BLS (Synthetic fixture)",
+      "status": "ok"
+    }
+  ],
+  "formula_id": "tq.macro.breakeven.v1",
+  "source_attributions": [
+    {
+      "provider_id": "fred_macro",
+      "license_class": "open_government",
+      "redistribution_allowed": true,
+      "attribution_text": "Public-domain U.S. Treasury and FRED benchmark fixture series.",
+      "source_url": "https://fred.stlouisfed.org/",
+      "observed_at": "2026-12-31T22:00:00Z"
+    }
+  ]
+}

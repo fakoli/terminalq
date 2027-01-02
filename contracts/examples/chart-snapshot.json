@@ -1,0 +1,72 @@
+{
+  "snapshot_id": "snap_cmp_0001",
+  "room_id": "room_night_wire",
+  "contribution_id": "ctb_snap_0001",
+  "view": "compare",
+  "title": "NVDA vs AMD (3mo Base-100)",
+  "subtitle": "Aligned on 4 intersecting sessions; 1 non-overlapping session omitted.",
+  "summary_metrics": [
+    {
+      "label": "NVDA return",
+      "value_display": "+2.99%",
+      "tone": "positive"
+    },
+    {
+      "label": "AMD return",
+      "value_display": "+1.67%",
+      "tone": "positive"
+    },
+    {
+      "label": "Omitted sessions",
+      "value_display": "1",
+      "tone": "neutral"
+    }
+  ],
+  "series_preview": [
+    {
+      "series_label": "NVDA",
+      "points": [
+        {
+          "x_label": "2026-12-28",
+          "y_value": 100.0
+        },
+        {
+          "x_label": "2026-12-31",
+          "y_value": 102.99
+        }
+      ]
+    },
+    {
+      "series_label": "AMD",
+      "points": [
+        {
+          "x_label": "2026-12-28",
+          "y_value": 100.0
+        },
+        {
+          "x_label": "2026-12-31",
+          "y_value": 101.67
+        }
+      ]
+    }
+  ],
+  "formula_ids": [
+    "tq.compare.base100.v1"
+  ],
+  "source_attributions": [
+    {
+      "provider_id": "market_quotes",
+      "license_class": "open_reference",
+      "redistribution_allowed": true,
+      "attribution_text": "Synthetic fixture tape for offline reproducible snapshot.",
+      "source_url": "https://example.test/synthetic/market-compare",
+      "observed_at": "2026-12-31T22:00:00Z"
+    }
+  ],
+  "disclaimers": [
+    "Price-return comparison excludes dividends and represents a dated snapshot."
+  ],
+  "created_at": "2026-12-31T22:05:00Z",
+  "disclosure_status": "not_required",
+  "disclosure_id": null
+}

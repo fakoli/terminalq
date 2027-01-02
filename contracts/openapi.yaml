@@ -2881,6 +2881,51 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/chart-snapshots:
+    post:
+      operationId: roomChartSnapshotCreate
+      tags: [rooms]
+      summary: Compute and persist a dated server-authored chart snapshot card in a room.
+      description: |
+        Accepts view parameters only (never client-supplied series values). The
+        server computes and persists a dated `chart_snapshot` card referencing
+        exact formula IDs, provider attributions, licensing notices and
+        disclaimers. Pinning owner-private `book_vs_caps` into a shared room
+        blocks publication until explicit disclosure approval is granted.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChartSnapshotRequest'
+      responses:
+        '201':
+          description: Server-authored chart snapshot card persisted for the room.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChartSnapshotCard'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/rooms/{room_id}/read-state:
     get:
       operationId: roomReadStateGet
@@ -4937,6 +4982,78 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/portfolio/positions:
+    get:
+      operationId: portfolioPositionsGet
+      tags: [portfolio]
+      summary: Read the owner's portfolio positions, target mix, drift, and cap breaches.
+      description: |
+        Owner only. Returns server-computed weights, drift summary, single-name
+        cap breaches and explicit per-room bot read flags (defaulting off for
+        every room). Non-owner callers are denied with HTTP `403`. Never falls
+        back to synthetic demo holdings in live mode.
+      security:
+      - cookieAuth: []
+      responses:
+        '200':
+          description: Owner-scoped portfolio positions, drift and cap-breach snapshot.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioPositionsResponse'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    put:
+      operationId: portfolioPositionsUpdate
+      tags: [portfolio]
+      summary: Replace the owner's portfolio positions, target mix and single-name cap with optimistic concurrency.
+      description: |
+        Owner only. Requires `expected_revision` matching the current stored
+        revision; stale writes or conflicting `idempotency_key` reuse fail
+        closed with HTTP `409` (`PortfolioConflictProblem`). Invalid currencies,
+        negative quantities or prices, or target mixes outside `100.0 +/- 0.1`
+        fail closed with HTTP `400` (`ValidationProblem`) without partial writes.
+      security:
+      - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PortfolioPositionsUpdateRequest'
+      responses:
+        '200':
+          description: Updated owner-scoped portfolio positions, drift and cap-breach snapshot.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioPositionsResponse'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/PortfolioConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/catalog:
     get:
       operationId: catalogGet
@@ -5596,6 +5713,94 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/market/compare:
+    get:
+      operationId: marketCompare
+      tags: [live]
+      summary: Compare 2 to 5 ticker symbols aligned strictly on intersecting sessions indexed to 100.
+      description: |
+        Computes normalized base-100 multi-ticker comparisons, omitted-session
+        counts, realized volatility, max drawdown and pairwise correlation on
+        the server. In synthetic mode, returns deterministic fixture series with
+        zero outbound network calls. Fails closed with HTTP `400` on invalid
+        symbol counts, malformed symbols or unsupported ranges.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: symbols
+        in: query
+        required: true
+        description: Comma-separated list of 2 to 5 ticker symbols (for example `NVDA,AMD,SPY`).
+        schema:
+          type: string
+          minLength: 3
+          maxLength: 90
+      - name: range
+        in: query
+        required: true
+        description: Historical lookback window for shared-session comparison.
+        schema:
+          $ref: '#/components/schemas/MarketPeriod'
+      responses:
+        '200':
+          description: Server-computed shared-session base-100 comparison and risk summary.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketCompareResponse'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/macro/yield-curve:
+    get:
+      operationId: macroYieldCurve
+      tags: [live]
+      summary: Read Treasury nominal par curves, TIPS real yields, breakevens and recent macro prints.
+      description: |
+        Returns today, 1M-ago and 1Y-ago nominal Treasury par curves alongside
+        TIPS real yields, matching-tenor breakeven inflation (`nominal - TIPS`,
+        reporting `unavailable` without interpolation when a pair is missing)
+        and recent macro releases. Synthetic mode returns deterministic local
+        fixtures with zero outbound network calls.
+      security:
+      - cookieAuth: []
+      parameters:
+      - name: as_of
+        in: query
+        required: false
+        description: Optional valuation date (`YYYY-MM-DD`); defaults to the latest available session.
+        schema:
+          $ref: '#/components/schemas/PortfolioDate'
+      responses:
+        '200':
+          description: Treasury curve comparison, breakeven inflation and recent macro prints.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/YieldCurveResponse'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/voice/status:
     get:
       operationId: voiceStatusGet
@@ -5836,6 +6041,15 @@ components:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/PortfolioImportConflictProblem'
+    PortfolioConflict:
+      description: Portfolio optimistic-concurrency revision or idempotency conflict (HTTP 409).
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/CacheControlNoStore'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/PortfolioConflictProblem'
     InternalError:
       description: Safe internal failure with stable machine-readable code.
       headers:
@@ -6535,6 +6749,27 @@ components:
             const: Conflict
           type:
             const: https://terminalq.local/problems/portfolio-import-conflict
+        not:
+          required:
+          - errors
+    PortfolioConflictProblem:
+      description: RFC 9457 portfolio positions optimistic-concurrency revision or idempotency conflict (HTTP 409).
+      allOf:
+      - $ref: '#/components/schemas/Problem'
+      - type: object
+        properties:
+          status:
+            const: 409
+          code:
+            enum:
+            - stale_revision
+            - conflicting_idempotency_key
+          detail:
+            const: The portfolio update could not be completed because of a conflict.
+          title:
+            const: Conflict
+          type:
+            const: https://terminalq.local/problems/portfolio-conflict
         not:
           required:
           - errors
@@ -14822,3 +15057,765 @@ components:
           type: string
         cleaned:
           type: boolean
+    QuantMetricStatus:
+      type: string
+      enum: [ok, insufficient_data, unavailable]
+      description: Explicit availability state for server-computed quantitative metrics and series.
+    QuantSourceAttribution:
+      type: object
+      additionalProperties: false
+      description: Explicit source-licensing and redistribution attribution attached to quant and workbench payloads.
+      required: [provider_id, license_class, redistribution_allowed, attribution_text, observed_at]
+      properties:
+        provider_id:
+          $ref: '#/components/schemas/LiveProviderId'
+        license_class:
+          $ref: '#/components/schemas/SourceLicenseClass'
+        redistribution_allowed:
+          type: boolean
+        attribution_text:
+          type: string
+          minLength: 1
+          maxLength: 320
+        source_url:
+          type: [string, 'null']
+          format: uri
+        observed_at:
+          $ref: '#/components/schemas/Timestamp'
+    MarketComparePoint:
+      type: object
+      additionalProperties: false
+      required: [date, normalized_index, close]
+      properties:
+        date:
+          type: string
+          format: date
+        normalized_index:
+          type: number
+          description: Base-100 normalized price index aligned to session zero.
+        close:
+          $ref: '#/components/schemas/MarketPrice'
+    MarketCompareSeries:
+      type: object
+      additionalProperties: false
+      required: [symbol, currency, points, return_pct, return_display, status]
+      properties:
+        symbol:
+          $ref: '#/components/schemas/MarketSymbol'
+        name:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 120
+        currency:
+          type: string
+          pattern: '^[A-Za-z]{3}$'
+        points:
+          type: array
+          maxItems: 370
+          items:
+            $ref: '#/components/schemas/MarketComparePoint'
+        return_pct:
+          type: [number, 'null']
+        return_display:
+          type: string
+          minLength: 1
+          maxLength: 32
+        status:
+          $ref: '#/components/schemas/QuantMetricStatus'
+    MarketCompareRiskMetric:
+      type: object
+      additionalProperties: false
+      required: [symbol, annualized_volatility_pct, max_drawdown_pct, observations, status]
+      properties:
+        symbol:
+          $ref: '#/components/schemas/MarketSymbol'
+        annualized_volatility_pct:
+          type: [number, 'null']
+          minimum: 0
+        annualized_volatility_display:
+          type: [string, 'null']
+          maxLength: 32
+        max_drawdown_pct:
+          type: [number, 'null']
+          maximum: 0
+        max_drawdown_display:
+          type: [string, 'null']
+          maxLength: 32
+        sharpe_ratio:
+          type: [number, 'null']
+        sortino_ratio:
+          type: [number, 'null']
+        beta_vs_benchmark:
+          type: [number, 'null']
+        observations:
+          type: integer
+          minimum: 0
+        status:
+          $ref: '#/components/schemas/QuantMetricStatus'
+    MarketCompareCorrelationCell:
+      type: object
+      additionalProperties: false
+      required: [row_symbol, col_symbol, correlation, status]
+      properties:
+        row_symbol:
+          $ref: '#/components/schemas/MarketSymbol'
+        col_symbol:
+          $ref: '#/components/schemas/MarketSymbol'
+        correlation:
+          type: [number, 'null']
+          minimum: -1
+          maximum: 1
+        correlation_display:
+          type: [string, 'null']
+          maxLength: 16
+        status:
+          $ref: '#/components/schemas/QuantMetricStatus'
+    MarketCompareRiskSummary:
+      type: object
+      additionalProperties: false
+      required: [status, metrics, correlation_matrix]
+      properties:
+        status:
+          $ref: '#/components/schemas/QuantMetricStatus'
+        benchmark_symbol:
+          type: [string, 'null']
+          pattern: '^[A-Z0-9][A-Z0-9.-]{0,15}$'
+        risk_free_rate_pct:
+          type: [number, 'null']
+        metrics:
+          type: array
+          maxItems: 5
+          items:
+            $ref: '#/components/schemas/MarketCompareRiskMetric'
+        correlation_matrix:
+          type: array
+          maxItems: 25
+          items:
+            $ref: '#/components/schemas/MarketCompareCorrelationCell'
+    MarketCompareResponse:
+      type: object
+      additionalProperties: false
+      description: Shared-session base-100 multi-ticker comparison and risk summary computed strictly on the server.
+      required:
+      - mode
+      - symbols
+      - range
+      - base_index
+      - aligned_sessions
+      - omitted_sessions_count
+      - series
+      - risk_summary
+      - formula_id
+      - currency
+      - price_return_disclaimer
+      - source_attributions
+      - as_of
+      properties:
+        mode:
+          type: string
+          enum: [synthetic, live]
+        symbols:
+          type: array
+          minItems: 2
+          maxItems: 5
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/MarketSymbol'
+        range:
+          $ref: '#/components/schemas/MarketPeriod'
+        base_index:
+          type: number
+          const: 100
+        aligned_sessions:
+          type: array
+          maxItems: 370
+          items:
+            type: string
+            format: date
+        omitted_sessions_count:
+          type: integer
+          minimum: 0
+        series:
+          type: array
+          minItems: 2
+          maxItems: 5
+          items:
+            $ref: '#/components/schemas/MarketCompareSeries'
+        risk_summary:
+          $ref: '#/components/schemas/MarketCompareRiskSummary'
+        formula_id:
+          type: string
+          minLength: 1
+          maxLength: 80
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        price_return_disclaimer:
+          type: string
+          minLength: 1
+          maxLength: 320
+        source_attributions:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            $ref: '#/components/schemas/QuantSourceAttribution'
+        as_of:
+          $ref: '#/components/schemas/Timestamp'
+    YieldCurveTenor:
+      type: object
+      additionalProperties: false
+      required: [tenor_label, maturity_months, yield_pct, yield_display, status]
+      properties:
+        tenor_label:
+          type: string
+          minLength: 1
+          maxLength: 16
+        maturity_months:
+          type: integer
+          minimum: 1
+          maximum: 600
+        yield_pct:
+          type: [number, 'null']
+        yield_display:
+          type: string
+          minLength: 1
+          maxLength: 24
+        status:
+          $ref: '#/components/schemas/QuantMetricStatus'
+    YieldCurveSnapshot:
+      type: object
+      additionalProperties: false
+      required: [label, as_of_date, tenors]
+      properties:
+        label:
+          type: string
+          minLength: 1
+          maxLength: 32
+        as_of_date:
+          type: [string, 'null']
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+        tenors:
+          type: array
+          maxItems: 20
+          items:
+            $ref: '#/components/schemas/YieldCurveTenor'
+    BreakevenTenorPoint:
+      type: object
+      additionalProperties: false
+      description: Matching-tenor breakeven inflation (nominal minus TIPS real yield). Reports unavailable without interpolation when either side is missing.
+      required: [tenor_label, maturity_months, nominal_pct, tips_real_pct, breakeven_pct, breakeven_display, status]
+      properties:
+        tenor_label:
+          type: string
+          minLength: 1
+          maxLength: 16
+        maturity_months:
+          type: integer
+          minimum: 1
+          maximum: 600
+        nominal_pct:
+          type: [number, 'null']
+        tips_real_pct:
+          type: [number, 'null']
+        breakeven_pct:
+          type: [number, 'null']
+        breakeven_display:
+          type: string
+          minLength: 1
+          maxLength: 24
+        status:
+          type: string
+          enum: [ok, unavailable]
+    MacroPrintItem:
+      type: object
+      additionalProperties: false
+      required: [series_id, label, value_display, period_label, released_at, source_name, status]
+      properties:
+        series_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        label:
+          type: string
+          minLength: 1
+          maxLength: 120
+        value_display:
+          type: string
+          minLength: 1
+          maxLength: 48
+        delta_display:
+          type: [string, 'null']
+          maxLength: 48
+        period_label:
+          type: string
+          minLength: 1
+          maxLength: 48
+        released_at:
+          $ref: '#/components/schemas/Timestamp'
+        source_name:
+          type: string
+          minLength: 1
+          maxLength: 80
+        status:
+          $ref: '#/components/schemas/QuantMetricStatus'
+    YieldCurveResponse:
+      type: object
+      additionalProperties: false
+      description: Treasury nominal curves, TIPS real yields, breakeven inflation and recent macro prints.
+      required:
+      - mode
+      - as_of
+      - nominal_today
+      - nominal_1m_ago
+      - nominal_1y_ago
+      - tips_real
+      - breakeven_inflation
+      - recent_macro_prints
+      - formula_id
+      - source_attributions
+      properties:
+        mode:
+          type: string
+          enum: [synthetic, live]
+        as_of:
+          $ref: '#/components/schemas/Timestamp'
+        nominal_today:
+          $ref: '#/components/schemas/YieldCurveSnapshot'
+        nominal_1m_ago:
+          $ref: '#/components/schemas/YieldCurveSnapshot'
+        nominal_1y_ago:
+          $ref: '#/components/schemas/YieldCurveSnapshot'
+        tips_real:
+          $ref: '#/components/schemas/YieldCurveSnapshot'
+        breakeven_inflation:
+          type: array
+          maxItems: 20
+          items:
+            $ref: '#/components/schemas/BreakevenTenorPoint'
+        recent_macro_prints:
+          type: array
+          maxItems: 20
+          items:
+            $ref: '#/components/schemas/MacroPrintItem'
+        formula_id:
+          type: string
+          minLength: 1
+          maxLength: 80
+        source_attributions:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            $ref: '#/components/schemas/QuantSourceAttribution'
+    PortfolioPositionEntry:
+      type: object
+      additionalProperties: false
+      required:
+      - symbol
+      - name
+      - asset_class
+      - shares
+      - market_value_cents
+      - last_price_cents
+      - weight_tenths_pct
+      - weight_display
+      - cap_eligible
+      - cap_status
+      properties:
+        symbol:
+          $ref: '#/components/schemas/PortfolioSymbol'
+        name:
+          type: string
+          minLength: 1
+          maxLength: 160
+        asset_class:
+          $ref: '#/components/schemas/PortfolioAssetClass'
+        shares:
+          type: number
+          minimum: 0
+        market_value_cents:
+          type: integer
+          minimum: 0
+        last_price_cents:
+          type: integer
+          minimum: 0
+        cost_basis_cents:
+          type: [integer, 'null']
+          minimum: 0
+        sector:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 80
+        weight_tenths_pct:
+          type: integer
+          minimum: 0
+          maximum: 1000
+        weight_display:
+          type: string
+          minLength: 1
+          maxLength: 24
+        cap_eligible:
+          type: boolean
+        cap_status:
+          type: string
+          enum: [within_cap, over_cap, not_applicable]
+    PortfolioPositionInput:
+      type: object
+      additionalProperties: false
+      required: [symbol, name, asset_class, shares, last_price_cents]
+      properties:
+        symbol:
+          $ref: '#/components/schemas/PortfolioSymbol'
+        name:
+          type: string
+          minLength: 1
+          maxLength: 160
+        asset_class:
+          $ref: '#/components/schemas/PortfolioAssetClass'
+        shares:
+          type: number
+          minimum: 0
+        last_price_cents:
+          type: integer
+          minimum: 0
+        cost_basis_cents:
+          type: [integer, 'null']
+          minimum: 0
+        sector:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 80
+    PortfolioPositionsTargetMix:
+      type: object
+      additionalProperties: false
+      description: Target allocation percentages that must sum to 100.0 within +/- 0.1.
+      required: [equity_pct, fixed_income_pct, cash_pct]
+      properties:
+        equity_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        fixed_income_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        cash_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+    PortfolioDriftRow:
+      type: object
+      additionalProperties: false
+      required: [asset_class_group, actual_tenths_pct, target_tenths_pct, drift_tenths_pct, display]
+      properties:
+        asset_class_group:
+          type: string
+          enum: [equity, fixed_income, cash]
+        actual_tenths_pct:
+          type: integer
+          minimum: 0
+          maximum: 1000
+        target_tenths_pct:
+          type: integer
+          minimum: 0
+          maximum: 1000
+        drift_tenths_pct:
+          type: integer
+          minimum: -1000
+          maximum: 1000
+        display:
+          type: string
+          minLength: 1
+          maxLength: 120
+    PortfolioDriftSummary:
+      type: object
+      additionalProperties: false
+      required: [max_abs_drift_tenths_pct, summary_display, rows]
+      properties:
+        max_abs_drift_tenths_pct:
+          type: integer
+          minimum: 0
+          maximum: 1000
+        summary_display:
+          type: string
+          minLength: 1
+          maxLength: 200
+        rows:
+          type: array
+          maxItems: 3
+          items:
+            $ref: '#/components/schemas/PortfolioDriftRow'
+    PortfolioCapBreach:
+      type: object
+      additionalProperties: false
+      required: [symbol, weight_tenths_pct, cap_tenths_pct, over_tenths_pct, display]
+      properties:
+        symbol:
+          $ref: '#/components/schemas/PortfolioSymbol'
+        weight_tenths_pct:
+          type: integer
+          minimum: 0
+          maximum: 1000
+        cap_tenths_pct:
+          type: integer
+          minimum: 0
+          maximum: 1000
+        over_tenths_pct:
+          type: integer
+          minimum: 1
+          maximum: 1000
+        display:
+          type: string
+          minLength: 1
+          maxLength: 200
+    PortfolioRoomBotReadGrant:
+      type: object
+      additionalProperties: false
+      required: [room_id, bot_read_allowed, disclosure_approval_required]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        bot_read_allowed:
+          type: boolean
+        disclosure_approval_required:
+          type: boolean
+          const: true
+    PortfolioPositionsResponse:
+      type: object
+      additionalProperties: false
+      description: Owner-only portfolio positions, target mix, drift summary and single-name cap breaches.
+      required:
+      - revision
+      - base_currency
+      - positions
+      - target_mix
+      - single_name_cap_tenths_pct
+      - drift
+      - breaches
+      - total_market_value_cents
+      - total_market_value_display
+      - disclaimer
+      - updated_at
+      properties:
+        revision:
+          type: integer
+          minimum: 0
+        base_currency:
+          $ref: '#/components/schemas/PortfolioCurrency'
+        positions:
+          type: array
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/PortfolioPositionEntry'
+        target_mix:
+          $ref: '#/components/schemas/PortfolioPositionsTargetMix'
+        single_name_cap_tenths_pct:
+          type: integer
+          minimum: 10
+          maximum: 1000
+        drift:
+          $ref: '#/components/schemas/PortfolioDriftSummary'
+        breaches:
+          type: array
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/PortfolioCapBreach'
+        total_market_value_cents:
+          type: integer
+          minimum: 0
+        total_market_value_display:
+          type: string
+          minLength: 1
+          maxLength: 64
+        room_bot_read_grants:
+          type: array
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/PortfolioRoomBotReadGrant'
+        disclaimer:
+          type: string
+          minLength: 1
+          maxLength: 320
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+    PortfolioPositionsUpdateRequest:
+      type: object
+      additionalProperties: false
+      description: Optimistic-concurrency replacement payload for owner-only portfolio positions and cap policy.
+      required: [expected_revision, positions, target_mix, single_name_cap_tenths_pct, base_currency]
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 0
+        positions:
+          type: array
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/PortfolioPositionInput'
+        target_mix:
+          $ref: '#/components/schemas/PortfolioPositionsTargetMix'
+        single_name_cap_tenths_pct:
+          type: integer
+          minimum: 10
+          maximum: 1000
+        base_currency:
+          $ref: '#/components/schemas/PortfolioCurrency'
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    ChartSnapshotView:
+      type: string
+      enum: [price_technicals, compare, yield_curve, book_vs_caps]
+    ChartSnapshotIndicator:
+      type: string
+      enum: [sma_20, sma_50, ema_12, ema_26, rsi_14, macd, bollinger_20_2, atr_14]
+    ChartSnapshotRequest:
+      type: object
+      additionalProperties: false
+      description: Parameters for a server-authored chart snapshot card. Client-supplied series values are never accepted.
+      required: [view]
+      properties:
+        view:
+          $ref: '#/components/schemas/ChartSnapshotView'
+        symbols:
+          type: array
+          minItems: 1
+          maxItems: 5
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/MarketSymbol'
+        range:
+          $ref: '#/components/schemas/MarketPeriod'
+        indicators:
+          type: array
+          maxItems: 8
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/ChartSnapshotIndicator'
+        as_of:
+          $ref: '#/components/schemas/PortfolioDate'
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+        expected_roster_revision:
+          type: integer
+          minimum: 0
+        expected_policy_revision:
+          type: integer
+          minimum: 0
+    ChartSnapshotMetricRow:
+      type: object
+      additionalProperties: false
+      required: [label, value_display]
+      properties:
+        label:
+          type: string
+          minLength: 1
+          maxLength: 80
+        value_display:
+          type: string
+          minLength: 1
+          maxLength: 120
+        tone:
+          type: string
+          enum: [neutral, positive, negative, warning]
+    ChartSnapshotSeriesPoint:
+      type: object
+      additionalProperties: false
+      required: [x_label, y_value]
+      properties:
+        x_label:
+          type: string
+          minLength: 1
+          maxLength: 32
+        y_value:
+          type: number
+    ChartSnapshotSeriesPreview:
+      type: object
+      additionalProperties: false
+      required: [series_label, points]
+      properties:
+        series_label:
+          type: string
+          minLength: 1
+          maxLength: 64
+        points:
+          type: array
+          maxItems: 370
+          items:
+            $ref: '#/components/schemas/ChartSnapshotSeriesPoint'
+    ChartSnapshotDisclosureStatus:
+      type: string
+      enum: [not_required, approved, pending_approval]
+    ChartSnapshotCard:
+      type: object
+      additionalProperties: false
+      description: Dated, server-authored visual workbench snapshot card pinned into a room.
+      required:
+      - snapshot_id
+      - room_id
+      - view
+      - title
+      - subtitle
+      - summary_metrics
+      - series_preview
+      - formula_ids
+      - source_attributions
+      - disclaimers
+      - created_at
+      - disclosure_status
+      properties:
+        snapshot_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        contribution_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+        view:
+          $ref: '#/components/schemas/ChartSnapshotView'
+        title:
+          type: string
+          minLength: 1
+          maxLength: 160
+        subtitle:
+          type: string
+          minLength: 1
+          maxLength: 240
+        summary_metrics:
+          type: array
+          maxItems: 24
+          items:
+            $ref: '#/components/schemas/ChartSnapshotMetricRow'
+        series_preview:
+          type: array
+          maxItems: 5
+          items:
+            $ref: '#/components/schemas/ChartSnapshotSeriesPreview'
+        formula_ids:
+          type: array
+          maxItems: 16
+          uniqueItems: true
+          items:
+            type: string
+            minLength: 1
+            maxLength: 80
+        source_attributions:
+          type: array
+          minItems: 1
+          maxItems: 10
+          items:
+            $ref: '#/components/schemas/QuantSourceAttribution'
+        disclaimers:
+          type: array
+          maxItems: 10
+          items:
+            type: string
+            minLength: 1
+            maxLength: 320
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        disclosure_status:
+          $ref: '#/components/schemas/ChartSnapshotDisclosureStatus'
+        disclosure_id:
+          type: [string, 'null']
+          pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'

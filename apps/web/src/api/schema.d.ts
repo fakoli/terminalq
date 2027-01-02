@@ -1341,6 +1341,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/rooms/{room_id}/chart-snapshots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Compute and persist a dated server-authored chart snapshot card in a room.
+         * @description Accepts view parameters only (never client-supplied series values). The
+         *     server computes and persists a dated `chart_snapshot` card referencing
+         *     exact formula IDs, provider attributions, licensing notices and
+         *     disclaimers. Pinning owner-private `book_vs_caps` into a shared room
+         *     blocks publication until explicit disclosure approval is granted.
+         */
+        post: operations["roomChartSnapshotCreate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/rooms/{room_id}/read-state": {
         parameters: {
             query?: never;
@@ -2079,6 +2103,37 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/portfolio/positions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read the owner's portfolio positions, target mix, drift, and cap breaches.
+         * @description Owner only. Returns server-computed weights, drift summary, single-name
+         *     cap breaches and explicit per-room bot read flags (defaulting off for
+         *     every room). Non-owner callers are denied with HTTP `403`. Never falls
+         *     back to synthetic demo holdings in live mode.
+         */
+        get: operations["portfolioPositionsGet"];
+        /**
+         * Replace the owner's portfolio positions, target mix and single-name cap with optimistic concurrency.
+         * @description Owner only. Requires `expected_revision` matching the current stored
+         *     revision; stale writes or conflicting `idempotency_key` reuse fail
+         *     closed with HTTP `409` (`PortfolioConflictProblem`). Invalid currencies,
+         *     negative quantities or prices, or target mixes outside `100.0 +/- 0.1`
+         *     fail closed with HTTP `400` (`ValidationProblem`) without partial writes.
+         */
+        put: operations["portfolioPositionsUpdate"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/catalog": {
         parameters: {
             query?: never;
@@ -2368,6 +2423,54 @@ export interface paths {
          *     Owner-only portfolio symbols are never exposed to non-owner room members.
          */
         get: operations["marketTickerGet"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/market/compare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Compare 2 to 5 ticker symbols aligned strictly on intersecting sessions indexed to 100.
+         * @description Computes normalized base-100 multi-ticker comparisons, omitted-session
+         *     counts, realized volatility, max drawdown and pairwise correlation on
+         *     the server. In synthetic mode, returns deterministic fixture series with
+         *     zero outbound network calls. Fails closed with HTTP `400` on invalid
+         *     symbol counts, malformed symbols or unsupported ranges.
+         */
+        get: operations["marketCompare"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/macro/yield-curve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read Treasury nominal par curves, TIPS real yields, breakevens and recent macro prints.
+         * @description Returns today, 1M-ago and 1Y-ago nominal Treasury par curves alongside
+         *     TIPS real yields, matching-tenor breakeven inflation (`nominal - TIPS`,
+         *     reporting `unavailable` without interpolation when a pair is missing)
+         *     and recent macro releases. Synthetic mode returns deterministic local
+         *     fixtures with zero outbound network calls.
+         */
+        get: operations["macroYieldCurve"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2927,6 +3030,19 @@ export interface components {
             title?: "Conflict";
             /** @constant */
             type?: "https://terminalq.local/problems/portfolio-import-conflict";
+        };
+        /** @description RFC 9457 portfolio positions optimistic-concurrency revision or idempotency conflict (HTTP 409). */
+        PortfolioConflictProblem: components["schemas"]["Problem"] & {
+            /** @constant */
+            status?: 409;
+            /** @enum {unknown} */
+            code?: "stale_revision" | "conflicting_idempotency_key";
+            /** @constant */
+            detail?: "The portfolio update could not be completed because of a conflict.";
+            /** @constant */
+            title?: "Conflict";
+            /** @constant */
+            type?: "https://terminalq.local/problems/portfolio-conflict";
         };
         /** @description RFC 9457 safe internal failure (HTTP 500). */
         InternalProblem: components["schemas"]["Problem"] & {
@@ -6171,6 +6287,256 @@ export interface components {
             raw_text: string;
             cleaned: boolean;
         };
+        /**
+         * @description Explicit availability state for server-computed quantitative metrics and series.
+         * @enum {string}
+         */
+        QuantMetricStatus: "ok" | "insufficient_data" | "unavailable";
+        /** @description Explicit source-licensing and redistribution attribution attached to quant and workbench payloads. */
+        QuantSourceAttribution: {
+            provider_id: components["schemas"]["LiveProviderId"];
+            license_class: components["schemas"]["SourceLicenseClass"];
+            redistribution_allowed: boolean;
+            attribution_text: string;
+            /** Format: uri */
+            source_url?: string | null;
+            observed_at: components["schemas"]["Timestamp"];
+        };
+        MarketComparePoint: {
+            /** Format: date */
+            date: string;
+            /** @description Base-100 normalized price index aligned to session zero. */
+            normalized_index: number;
+            close: components["schemas"]["MarketPrice"];
+        };
+        MarketCompareSeries: {
+            symbol: components["schemas"]["MarketSymbol"];
+            name?: string | null;
+            currency: string;
+            points: components["schemas"]["MarketComparePoint"][];
+            return_pct: number | null;
+            return_display: string;
+            status: components["schemas"]["QuantMetricStatus"];
+        };
+        MarketCompareRiskMetric: {
+            symbol: components["schemas"]["MarketSymbol"];
+            annualized_volatility_pct: number | null;
+            annualized_volatility_display?: string | null;
+            max_drawdown_pct: number | null;
+            max_drawdown_display?: string | null;
+            sharpe_ratio?: number | null;
+            sortino_ratio?: number | null;
+            beta_vs_benchmark?: number | null;
+            observations: number;
+            status: components["schemas"]["QuantMetricStatus"];
+        };
+        MarketCompareCorrelationCell: {
+            row_symbol: components["schemas"]["MarketSymbol"];
+            col_symbol: components["schemas"]["MarketSymbol"];
+            correlation: number | null;
+            correlation_display?: string | null;
+            status: components["schemas"]["QuantMetricStatus"];
+        };
+        MarketCompareRiskSummary: {
+            status: components["schemas"]["QuantMetricStatus"];
+            benchmark_symbol?: string | null;
+            risk_free_rate_pct?: number | null;
+            metrics: components["schemas"]["MarketCompareRiskMetric"][];
+            correlation_matrix: components["schemas"]["MarketCompareCorrelationCell"][];
+        };
+        /** @description Shared-session base-100 multi-ticker comparison and risk summary computed strictly on the server. */
+        MarketCompareResponse: {
+            /** @enum {string} */
+            mode: "synthetic" | "live";
+            symbols: components["schemas"]["MarketSymbol"][];
+            range: components["schemas"]["MarketPeriod"];
+            /** @constant */
+            base_index: 100;
+            aligned_sessions: string[];
+            omitted_sessions_count: number;
+            series: components["schemas"]["MarketCompareSeries"][];
+            risk_summary: components["schemas"]["MarketCompareRiskSummary"];
+            formula_id: string;
+            currency: string;
+            price_return_disclaimer: string;
+            source_attributions: components["schemas"]["QuantSourceAttribution"][];
+            as_of: components["schemas"]["Timestamp"];
+        };
+        YieldCurveTenor: {
+            tenor_label: string;
+            maturity_months: number;
+            yield_pct: number | null;
+            yield_display: string;
+            status: components["schemas"]["QuantMetricStatus"];
+        };
+        YieldCurveSnapshot: {
+            label: string;
+            as_of_date: string | null;
+            tenors: components["schemas"]["YieldCurveTenor"][];
+        };
+        /** @description Matching-tenor breakeven inflation (nominal minus TIPS real yield). Reports unavailable without interpolation when either side is missing. */
+        BreakevenTenorPoint: {
+            tenor_label: string;
+            maturity_months: number;
+            nominal_pct: number | null;
+            tips_real_pct: number | null;
+            breakeven_pct: number | null;
+            breakeven_display: string;
+            /** @enum {string} */
+            status: "ok" | "unavailable";
+        };
+        MacroPrintItem: {
+            series_id: string;
+            label: string;
+            value_display: string;
+            delta_display?: string | null;
+            period_label: string;
+            released_at: components["schemas"]["Timestamp"];
+            source_name: string;
+            status: components["schemas"]["QuantMetricStatus"];
+        };
+        /** @description Treasury nominal curves, TIPS real yields, breakeven inflation and recent macro prints. */
+        YieldCurveResponse: {
+            /** @enum {string} */
+            mode: "synthetic" | "live";
+            as_of: components["schemas"]["Timestamp"];
+            nominal_today: components["schemas"]["YieldCurveSnapshot"];
+            nominal_1m_ago: components["schemas"]["YieldCurveSnapshot"];
+            nominal_1y_ago: components["schemas"]["YieldCurveSnapshot"];
+            tips_real: components["schemas"]["YieldCurveSnapshot"];
+            breakeven_inflation: components["schemas"]["BreakevenTenorPoint"][];
+            recent_macro_prints: components["schemas"]["MacroPrintItem"][];
+            formula_id: string;
+            source_attributions: components["schemas"]["QuantSourceAttribution"][];
+        };
+        PortfolioPositionEntry: {
+            symbol: components["schemas"]["PortfolioSymbol"];
+            name: string;
+            asset_class: components["schemas"]["PortfolioAssetClass"];
+            shares: number;
+            market_value_cents: number;
+            last_price_cents: number;
+            cost_basis_cents?: number | null;
+            sector?: string | null;
+            weight_tenths_pct: number;
+            weight_display: string;
+            cap_eligible: boolean;
+            /** @enum {string} */
+            cap_status: "within_cap" | "over_cap" | "not_applicable";
+        };
+        PortfolioPositionInput: {
+            symbol: components["schemas"]["PortfolioSymbol"];
+            name: string;
+            asset_class: components["schemas"]["PortfolioAssetClass"];
+            shares: number;
+            last_price_cents: number;
+            cost_basis_cents?: number | null;
+            sector?: string | null;
+        };
+        /** @description Target allocation percentages that must sum to 100.0 within +/- 0.1. */
+        PortfolioPositionsTargetMix: {
+            equity_pct: number;
+            fixed_income_pct: number;
+            cash_pct: number;
+        };
+        PortfolioDriftRow: {
+            /** @enum {string} */
+            asset_class_group: "equity" | "fixed_income" | "cash";
+            actual_tenths_pct: number;
+            target_tenths_pct: number;
+            drift_tenths_pct: number;
+            display: string;
+        };
+        PortfolioDriftSummary: {
+            max_abs_drift_tenths_pct: number;
+            summary_display: string;
+            rows: components["schemas"]["PortfolioDriftRow"][];
+        };
+        PortfolioCapBreach: {
+            symbol: components["schemas"]["PortfolioSymbol"];
+            weight_tenths_pct: number;
+            cap_tenths_pct: number;
+            over_tenths_pct: number;
+            display: string;
+        };
+        PortfolioRoomBotReadGrant: {
+            room_id: components["schemas"]["Identifier"];
+            bot_read_allowed: boolean;
+            /** @constant */
+            disclosure_approval_required: true;
+        };
+        /** @description Owner-only portfolio positions, target mix, drift summary and single-name cap breaches. */
+        PortfolioPositionsResponse: {
+            revision: number;
+            base_currency: components["schemas"]["PortfolioCurrency"];
+            positions: components["schemas"]["PortfolioPositionEntry"][];
+            target_mix: components["schemas"]["PortfolioPositionsTargetMix"];
+            single_name_cap_tenths_pct: number;
+            drift: components["schemas"]["PortfolioDriftSummary"];
+            breaches: components["schemas"]["PortfolioCapBreach"][];
+            total_market_value_cents: number;
+            total_market_value_display: string;
+            room_bot_read_grants?: components["schemas"]["PortfolioRoomBotReadGrant"][];
+            disclaimer: string;
+            updated_at: components["schemas"]["Timestamp"];
+        };
+        /** @description Optimistic-concurrency replacement payload for owner-only portfolio positions and cap policy. */
+        PortfolioPositionsUpdateRequest: {
+            expected_revision: number;
+            positions: components["schemas"]["PortfolioPositionInput"][];
+            target_mix: components["schemas"]["PortfolioPositionsTargetMix"];
+            single_name_cap_tenths_pct: number;
+            base_currency: components["schemas"]["PortfolioCurrency"];
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+        };
+        /** @enum {string} */
+        ChartSnapshotView: "price_technicals" | "compare" | "yield_curve" | "book_vs_caps";
+        /** @enum {string} */
+        ChartSnapshotIndicator: "sma_20" | "sma_50" | "ema_12" | "ema_26" | "rsi_14" | "macd" | "bollinger_20_2" | "atr_14";
+        /** @description Parameters for a server-authored chart snapshot card. Client-supplied series values are never accepted. */
+        ChartSnapshotRequest: {
+            view: components["schemas"]["ChartSnapshotView"];
+            symbols?: components["schemas"]["MarketSymbol"][];
+            range?: components["schemas"]["MarketPeriod"];
+            indicators?: components["schemas"]["ChartSnapshotIndicator"][];
+            as_of?: components["schemas"]["PortfolioDate"];
+            idempotency_key?: components["schemas"]["IdempotencyKey"];
+            expected_roster_revision?: number;
+            expected_policy_revision?: number;
+        };
+        ChartSnapshotMetricRow: {
+            label: string;
+            value_display: string;
+            /** @enum {string} */
+            tone?: "neutral" | "positive" | "negative" | "warning";
+        };
+        ChartSnapshotSeriesPoint: {
+            x_label: string;
+            y_value: number;
+        };
+        ChartSnapshotSeriesPreview: {
+            series_label: string;
+            points: components["schemas"]["ChartSnapshotSeriesPoint"][];
+        };
+        /** @enum {string} */
+        ChartSnapshotDisclosureStatus: "not_required" | "approved" | "pending_approval";
+        /** @description Dated, server-authored visual workbench snapshot card pinned into a room. */
+        ChartSnapshotCard: {
+            snapshot_id: components["schemas"]["Identifier"];
+            room_id: components["schemas"]["Identifier"];
+            contribution_id?: string | null;
+            view: components["schemas"]["ChartSnapshotView"];
+            title: string;
+            subtitle: string;
+            summary_metrics: components["schemas"]["ChartSnapshotMetricRow"][];
+            series_preview: components["schemas"]["ChartSnapshotSeriesPreview"][];
+            formula_ids: string[];
+            source_attributions: components["schemas"]["QuantSourceAttribution"][];
+            disclaimers: string[];
+            created_at: components["schemas"]["Timestamp"];
+            disclosure_status: components["schemas"]["ChartSnapshotDisclosureStatus"];
+            disclosure_id?: string | null;
+        };
     };
     responses: {
         /** @description Request validation failed; fields are identified without echoing input values. */
@@ -6251,6 +6617,16 @@ export interface components {
             };
             content: {
                 "application/problem+json": components["schemas"]["PortfolioImportConflictProblem"];
+            };
+        };
+        /** @description Portfolio optimistic-concurrency revision or idempotency conflict (HTTP 409). */
+        PortfolioConflict: {
+            headers: {
+                "Cache-Control": components["headers"]["CacheControlNoStore"];
+                [name: string]: unknown;
+            };
+            content: {
+                "application/problem+json": components["schemas"]["PortfolioConflictProblem"];
             };
         };
         /** @description Safe internal failure with stable machine-readable code. */
@@ -8637,6 +9013,41 @@ export interface operations {
             503: components["responses"]["Unavailable"];
         };
     };
+    roomChartSnapshotCreate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stable room identifier. */
+                room_id: components["parameters"]["RoomId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChartSnapshotRequest"];
+            };
+        };
+        responses: {
+            /** @description Server-authored chart snapshot card persisted for the room. */
+            201: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChartSnapshotCard"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["RoomConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
     roomReadStateGet: {
         parameters: {
             query?: never;
@@ -10064,6 +10475,63 @@ export interface operations {
             503: components["responses"]["Unavailable"];
         };
     };
+    portfolioPositionsGet: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Owner-scoped portfolio positions, drift and cap-breach snapshot. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PortfolioPositionsResponse"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    portfolioPositionsUpdate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PortfolioPositionsUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated owner-scoped portfolio positions, drift and cap-breach snapshot. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PortfolioPositionsResponse"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["PortfolioConflict"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
     catalogGet: {
         parameters: {
             query?: never;
@@ -10563,6 +11031,66 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MarketTickerResponse"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    marketCompare: {
+        parameters: {
+            query: {
+                /** @description Comma-separated list of 2 to 5 ticker symbols (for example `NVDA,AMD,SPY`). */
+                symbols: string;
+                /** @description Historical lookback window for shared-session comparison. */
+                range: components["schemas"]["MarketPeriod"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Server-computed shared-session base-100 comparison and risk summary. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MarketCompareResponse"];
+                };
+            };
+            400: components["responses"]["ValidationProblem"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    macroYieldCurve: {
+        parameters: {
+            query?: {
+                /** @description Optional valuation date (`YYYY-MM-DD`); defaults to the latest available session. */
+                as_of?: components["schemas"]["PortfolioDate"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Treasury curve comparison, breakeven inflation and recent macro prints. */
+            200: {
+                headers: {
+                    "Cache-Control": components["headers"]["CacheControlNoStore"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["YieldCurveResponse"];
                 };
             };
             400: components["responses"]["ValidationProblem"];

@@ -1,0 +1,153 @@
+{
+  "mode": "synthetic",
+  "symbols": [
+    "NVDA",
+    "AMD"
+  ],
+  "range": "3mo",
+  "base_index": 100,
+  "aligned_sessions": [
+    "2026-12-28",
+    "2026-12-29",
+    "2026-12-30",
+    "2026-12-31"
+  ],
+  "omitted_sessions_count": 1,
+  "series": [
+    {
+      "symbol": "NVDA",
+      "name": "NVIDIA Corp.",
+      "currency": "USD",
+      "points": [
+        {
+          "date": "2026-12-28",
+          "normalized_index": 100.0,
+          "close": "134.00"
+        },
+        {
+          "date": "2026-12-29",
+          "normalized_index": 101.49,
+          "close": "136.00"
+        },
+        {
+          "date": "2026-12-30",
+          "normalized_index": 102.24,
+          "close": "137.00"
+        },
+        {
+          "date": "2026-12-31",
+          "normalized_index": 102.99,
+          "close": "138.00"
+        }
+      ],
+      "return_pct": 2.99,
+      "return_display": "+2.99%",
+      "status": "ok"
+    },
+    {
+      "symbol": "AMD",
+      "name": "Advanced Micro Devices Inc.",
+      "currency": "USD",
+      "points": [
+        {
+          "date": "2026-12-28",
+          "normalized_index": 100.0,
+          "close": "120.00"
+        },
+        {
+          "date": "2026-12-29",
+          "normalized_index": 99.17,
+          "close": "119.00"
+        },
+        {
+          "date": "2026-12-30",
+          "normalized_index": 100.83,
+          "close": "121.00"
+        },
+        {
+          "date": "2026-12-31",
+          "normalized_index": 101.67,
+          "close": "122.00"
+        }
+      ],
+      "return_pct": 1.67,
+      "return_display": "+1.67%",
+      "status": "ok"
+    }
+  ],
+  "risk_summary": {
+    "status": "ok",
+    "benchmark_symbol": null,
+    "risk_free_rate_pct": 4.25,
+    "metrics": [
+      {
+        "symbol": "NVDA",
+        "annualized_volatility_pct": 12.4,
+        "annualized_volatility_display": "12.40%",
+        "max_drawdown_pct": 0.0,
+        "max_drawdown_display": "0.00%",
+        "sharpe_ratio": null,
+        "sortino_ratio": null,
+        "beta_vs_benchmark": null,
+        "observations": 4,
+        "status": "insufficient_data"
+      },
+      {
+        "symbol": "AMD",
+        "annualized_volatility_pct": 19.8,
+        "annualized_volatility_display": "19.80%",
+        "max_drawdown_pct": -0.83,
+        "max_drawdown_display": "-0.83%",
+        "sharpe_ratio": null,
+        "sortino_ratio": null,
+        "beta_vs_benchmark": null,
+        "observations": 4,
+        "status": "insufficient_data"
+      }
+    ],
+    "correlation_matrix": [
+      {
+        "row_symbol": "NVDA",
+        "col_symbol": "NVDA",
+        "correlation": 1.0,
+        "correlation_display": "1.00",
+        "status": "ok"
+      },
+      {
+        "row_symbol": "NVDA",
+        "col_symbol": "AMD",
+        "correlation": -0.15,
+        "correlation_display": "-0.15",
+        "status": "ok"
+      },
+      {
+        "row_symbol": "AMD",
+        "col_symbol": "NVDA",
+        "correlation": -0.15,
+        "correlation_display": "-0.15",
+        "status": "ok"
+      },
+      {
+        "row_symbol": "AMD",
+        "col_symbol": "AMD",
+        "correlation": 1.0,
+        "correlation_display": "1.00",
+        "status": "ok"
+      }
+    ]
+  },
+  "formula_id": "tq.compare.base100.v1",
+  "currency": "USD",
+  "price_return_disclaimer": "Price-return comparison excludes dividends and splits not reflected in adjusted closes. Aligned strictly on intersecting sessions.",
+  "source_attributions": [
+    {
+      "provider_id": "market_quotes",
+      "license_class": "open_reference",
+      "redistribution_allowed": true,
+      "attribution_text": "Synthetic fixture tape for offline reproducible comparison.",
+      "source_url": "https://example.test/synthetic/market-compare",
+      "observed_at": "2026-12-31T22:00:00Z"
+    }
+  ],
+  "as_of": "2026-12-31T22:00:00Z"
+}
