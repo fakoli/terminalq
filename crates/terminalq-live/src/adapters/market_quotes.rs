@@ -73,19 +73,14 @@ const VALID_ISO_CURRENCIES: &[&str] = &[
 
 /// Brokered per-provider authentication material supplied explicitly by the caller
 /// (never loaded from ambient `*_API_KEY` environment variables).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub enum ProviderAuth {
+    #[default]
     None,
     /// Authentication header (for example `Authorization: Bearer ...` or `X-Api-Key`).
-    Header {
-        name: String,
-        value: String,
-    },
+    Header { name: String, value: String },
     /// Sensitive query parameter sent only on the wire and stripped from locators/queries.
-    QueryParam {
-        name: String,
-        value: String,
-    },
+    QueryParam { name: String, value: String },
 }
 
 impl fmt::Debug for ProviderAuth {
