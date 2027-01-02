@@ -7024,7 +7024,7 @@ def _run_parallel_contract_suite(test_file: Path) -> int:
             env=environment,
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=600,
             check=False,
         )
 

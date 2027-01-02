@@ -1,0 +1,17 @@
+{
+  "document_id": "doc_q3_transcript_0001",
+  "room_id": "room_night_wire",
+  "owner_principal_id": "prn_owner_human",
+  "filename": "Q3-transcript.pdf",
+  "mime_type": "application/pdf",
+  "kind": "pdf",
+  "scope": "room_shared",
+  "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "byte_size": 18432,
+  "extraction_status": "extracted",
+  "unit_count": 14,
+  "chunk_count": 28,
+  "license_class": "user_supplied",
+  "warnings": [],
+  "created_at": "2026-12-31T22:05:00Z"
+}

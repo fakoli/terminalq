@@ -69,6 +69,7 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "catalog-deletion.json",
   "change-required.json",
   "chart-snapshot.json",
+  "document-attached.json",
   "events.stream.txt",
   "health.json",
   "heartbeat-pulse.json",
@@ -271,7 +272,11 @@ type ExpectedOperationIds =
   | "macroYieldCurve"
   | "portfolioPositionsGet"
   | "portfolioPositionsUpdate"
-  | "roomChartSnapshotCreate";
+  | "roomChartSnapshotCreate"
+  | "roomDocumentsList"
+  | "roomDocumentUpload"
+  | "roomDocumentDelete"
+  | "roomDocumentExcerptsGet";
 
 type ExpectedApiPaths =
   | "/api/v1/health"
@@ -385,7 +390,10 @@ type ExpectedApiPaths =
   | "/api/v1/market/compare"
   | "/api/v1/macro/yield-curve"
   | "/api/v1/portfolio/positions"
-  | "/api/v1/rooms/{room_id}/chart-snapshots";
+  | "/api/v1/rooms/{room_id}/chart-snapshots"
+  | "/api/v1/rooms/{room_id}/documents"
+  | "/api/v1/rooms/{room_id}/documents/{document_id}"
+  | "/api/v1/rooms/{room_id}/documents/{document_id}/excerpts";
 
 type _ContractTypeAssertions = [
   AssertTrue<ExactType<keyof operations, ExpectedOperationIds>>,

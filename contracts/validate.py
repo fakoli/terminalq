@@ -357,6 +357,7 @@ OPERATION_CONFLICT_VARIANTS: dict[str, set[str]] = {
     "portfolioImportCreate": {"PortfolioImportConflictProblem"},
     "portfolioPositionsUpdate": {"PortfolioConflictProblem"},
     "roomChartSnapshotCreate": {"RoomConflictProblem"},
+    "roomDocumentUpload": {"RoomConflictProblem"},
 }
 for _problem_name, _problem_spec in PROBLEM_SCHEMA_SPECS.items():
     PROBLEM_SCHEMA_BY_STATUS.setdefault(str(_problem_spec[0]), set()).add(_problem_name)
@@ -504,6 +505,7 @@ EXAMPLE_SCHEMA_MAP = {
     "yield-curve": "YieldCurveResponse",
     "portfolio-positions": "PortfolioPositionsResponse",
     "chart-snapshot": "ChartSnapshotCard",
+    "document-attached": "DocumentRecord",
     "room-list-invalidation": "RoomListInvalidation",
     "rooms": "RoomList",
     "room-snapshot": "RoomSnapshot",

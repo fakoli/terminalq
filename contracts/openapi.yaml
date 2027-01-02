@@ -2926,6 +2926,179 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/documents:
+    get:
+      operationId: roomDocumentsList
+      tags: [rooms]
+      summary: List authorized documents attached to a room and workspace vault usage.
+      description: |
+        Returns documents authorized for the calling principal inside the room
+        (never leaking `owner_private` documents to other members or pre-history-grant
+        `room_shared` documents) plus total workspace vault byte usage vs. the cap.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      responses:
+        '200':
+          description: Authorized room documents and vault byte usage.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentListResponse'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      operationId: roomDocumentUpload
+      tags: [rooms]
+      summary: Upload, validate, extract, and index a local document in the room vault.
+      description: |
+        Requires explicit `scope` (`owner_private` or `room_shared`); never
+        defaults silently to shared visibility. Validates `%PDF-` magic bytes
+        for PDFs and strict UTF-8 / NUL-byte / RFC 4180 checks for text formats,
+        enforces the `25 MiB` per-file cap and `2 GiB` default vault cap, stores
+        content-addressed SHA-256 blobs locally, and indexes chunks in SQLite FTS5.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocumentUploadRequest'
+      responses:
+        '201':
+          description: Validated document stored and indexed in the local vault.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentRecord'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomConflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/documents/{document_id}:
+    delete:
+      operationId: roomDocumentDelete
+      tags: [rooms]
+      summary: Delete a document record, its FTS5 chunks, and decrement its blob refcount.
+      description: |
+        Removes document metadata and SQLite FTS5 chunks atomically. Shared SHA-256
+        blobs are unlinked from disk only when their reference count reaches zero.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: document_id
+        in: path
+        required: true
+        description: Stable local document vault identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      responses:
+        '200':
+          description: Document deleted and refcount updated atomically.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentDeleteResult'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /api/v1/rooms/{room_id}/documents/{document_id}/excerpts:
+    get:
+      operationId: roomDocumentExcerptsGet
+      tags: [rooms]
+      summary: Read authorized extracted excerpts for a document with page/row locators.
+      description: |
+        Returns ordered extracted chunks with 1-based page/row provenance and
+        `doc_<id>#p<N>` / `doc_<id>#r<N>` citation locators. Optional `page_or_row`
+        or `q` query filters narrow returned excerpts strictly within authorized scope.
+      security:
+      - cookieAuth: []
+      parameters:
+      - $ref: '#/components/parameters/RoomId'
+      - name: document_id
+        in: path
+        required: true
+        description: Stable local document vault identifier.
+        schema:
+          $ref: '#/components/schemas/Identifier'
+      - name: page_or_row
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 200
+      responses:
+        '200':
+          description: Authorized extracted document excerpts.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/CacheControlNoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentExcerptListResponse'
+        '400':
+          $ref: '#/components/responses/ValidationProblem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/rooms/{room_id}/read-state:
     get:
       operationId: roomReadStateGet
@@ -15821,3 +15994,204 @@ components:
         disclosure_id:
           type: [string, 'null']
           pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
+    DocumentScope:
+      type: string
+      enum: [owner_private, room_shared]
+    DocumentKind:
+      type: string
+      enum: [pdf, csv, markdown, plain_text]
+    DocumentExtractionStatus:
+      type: string
+      enum: [extracted, image_only_no_text]
+    DocumentUploadRequest:
+      type: object
+      additionalProperties: false
+      required: [filename, mime_type, scope, content_base64]
+      properties:
+        filename:
+          type: string
+          minLength: 1
+          maxLength: 160
+        mime_type:
+          type: string
+          enum: [application/pdf, text/csv, text/markdown, text/plain]
+        scope:
+          $ref: '#/components/schemas/DocumentScope'
+        content_base64:
+          type: string
+          minLength: 4
+          maxLength: 35000000
+        idempotency_key:
+          $ref: '#/components/schemas/IdempotencyKey'
+    DocumentRecord:
+      type: object
+      additionalProperties: false
+      required:
+      - document_id
+      - room_id
+      - owner_principal_id
+      - filename
+      - mime_type
+      - kind
+      - scope
+      - sha256
+      - byte_size
+      - extraction_status
+      - unit_count
+      - chunk_count
+      - license_class
+      - warnings
+      - created_at
+      properties:
+        document_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        owner_principal_id:
+          $ref: '#/components/schemas/Identifier'
+        filename:
+          type: string
+          minLength: 1
+          maxLength: 160
+        mime_type:
+          type: string
+          enum: [application/pdf, text/csv, text/markdown, text/plain]
+        kind:
+          $ref: '#/components/schemas/DocumentKind'
+        scope:
+          $ref: '#/components/schemas/DocumentScope'
+        sha256:
+          type: string
+          minLength: 64
+          maxLength: 64
+          pattern: '^[0-9a-f]{64}$'
+        byte_size:
+          type: integer
+          minimum: 1
+          maximum: 26214400
+        extraction_status:
+          $ref: '#/components/schemas/DocumentExtractionStatus'
+        unit_count:
+          type: integer
+          minimum: 0
+        chunk_count:
+          type: integer
+          minimum: 0
+        license_class:
+          type: string
+          const: user_supplied
+        warnings:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            minLength: 1
+            maxLength: 320
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+    DocumentListResponse:
+      type: object
+      additionalProperties: false
+      required: [room_id, items, vault_used_bytes, vault_cap_bytes]
+      properties:
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        items:
+          type: array
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/DocumentRecord'
+        vault_used_bytes:
+          type: integer
+          minimum: 0
+        vault_cap_bytes:
+          type: integer
+          minimum: 1
+    DocumentExcerpt:
+      type: object
+      additionalProperties: false
+      required:
+      - chunk_seq
+      - page_or_row
+      - locator_label
+      - section_title
+      - char_start
+      - char_end
+      - text
+      - citation_id
+      properties:
+        chunk_seq:
+          type: integer
+          minimum: 0
+        page_or_row:
+          type: integer
+          minimum: 1
+        locator_label:
+          type: string
+          minLength: 1
+          maxLength: 24
+        section_title:
+          type: [string, 'null']
+          maxLength: 240
+        char_start:
+          type: integer
+          minimum: 0
+        char_end:
+          type: integer
+          minimum: 0
+        text:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        citation_id:
+          type: string
+          minLength: 5
+          maxLength: 160
+    DocumentExcerptListResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - document_id
+      - room_id
+      - scope
+      - filename
+      - extraction_status
+      - license_class
+      - excerpts
+      properties:
+        document_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        scope:
+          $ref: '#/components/schemas/DocumentScope'
+        filename:
+          type: string
+          minLength: 1
+          maxLength: 160
+        extraction_status:
+          $ref: '#/components/schemas/DocumentExtractionStatus'
+        license_class:
+          type: string
+          const: user_supplied
+        excerpts:
+          type: array
+          maxItems: 500
+          items:
+            $ref: '#/components/schemas/DocumentExcerpt'
+    DocumentDeleteResult:
+      type: object
+      additionalProperties: false
+      required: [document_id, room_id, deleted, blob_unlinked, vault_used_bytes]
+      properties:
+        document_id:
+          $ref: '#/components/schemas/Identifier'
+        room_id:
+          $ref: '#/components/schemas/Identifier'
+        deleted:
+          type: boolean
+        blob_unlinked:
+          type: boolean
+        vault_used_bytes:
+          type: integer
+          minimum: 0
