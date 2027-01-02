@@ -3137,6 +3137,25 @@ pub(crate) async fn purge_room_content(
             .execute(&mut *conn)
             .await?;
     }
+    let has_catalyst_heartbeats_table: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'room_catalyst_heartbeats'",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if has_catalyst_heartbeats_table > 0 {
+        sqlx::query("DELETE FROM room_catalyst_heartbeat_idempotency WHERE room_id = ?1")
+            .bind(room_id_str)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM catalyst_heartbeat_runs WHERE room_id = ?1")
+            .bind(room_id_str)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM room_catalyst_heartbeats WHERE room_id = ?1")
+            .bind(room_id_str)
+            .execute(&mut *conn)
+            .await?;
+    }
     let resource_states_deleted = sqlx::query("DELETE FROM resource_states WHERE room_id = ?")
         .bind(room_id_str)
         .execute(&mut *conn)

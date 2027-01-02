@@ -36,7 +36,8 @@ pub(crate) fn member_route_allowed(method: &str, path: &str) -> bool {
             | [
                 "rooms",
                 id,
-                "members" | "messages" | "documents" | "catalysts" | "theses" | "briefs",
+                "members" | "messages" | "documents" | "catalysts" | "catalyst-heartbeat"
+                | "theses" | "briefs",
             ],
         ) => safe_id("room_", id),
         ("GET", ["rooms", id, "documents", doc_id, "excerpts"]) => {
@@ -96,6 +97,7 @@ mod tests {
             "/api/v1/rooms/room_a1/documents",
             "/api/v1/rooms/room_a1/documents/doc_a1/excerpts",
             "/api/v1/rooms/room_a1/catalysts",
+            "/api/v1/rooms/room_a1/catalyst-heartbeat",
             "/api/v1/rooms/room_a1/theses",
             "/api/v1/rooms/room_a1/briefs",
             "/api/v1/rooms/room_a1/briefs/brief_cmp_0001/markdown",
@@ -168,6 +170,22 @@ mod tests {
         assert!(!member_route_allowed(
             "DELETE",
             "/api/v1/rooms/room_a1/briefs/brief_cmp_0001"
+        ));
+        assert!(!member_route_allowed(
+            "PUT",
+            "/api/v1/rooms/room_a1/catalyst-heartbeat"
+        ));
+        assert!(!member_route_allowed(
+            "POST",
+            "/api/v1/rooms/room_a1/catalyst-heartbeat"
+        ));
+        assert!(!member_route_allowed(
+            "PATCH",
+            "/api/v1/rooms/room_a1/catalyst-heartbeat"
+        ));
+        assert!(!member_route_allowed(
+            "DELETE",
+            "/api/v1/rooms/room_a1/catalyst-heartbeat"
         ));
     }
 

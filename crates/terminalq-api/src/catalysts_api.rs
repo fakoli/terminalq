@@ -465,13 +465,55 @@ async fn list_room_catalysts(
 
     let watched_tickers = match state.room_watched_tickers.get(&room_id) {
         Some(configured) => configured.clone(),
-        None => match state.mode {
-            Mode::Synthetic => SYNTHETIC_DEFAULT_WATCHED_TICKERS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
-            Mode::Live => Vec::new(),
-        },
+        None => {
+            let persisted = match sqlx::query(
+                "SELECT watched_tickers_json, revision
+                 FROM room_catalyst_heartbeats
+                 WHERE room_id = ?1
+                 LIMIT 1",
+            )
+            .bind(&room_id)
+            .fetch_optional(&state.pool)
+            .await
+            {
+                Ok(row) => row,
+                Err(_) => return ProblemDetails::unavailable(&instance).into_response(),
+            };
+            match persisted {
+                Some(row) => {
+                    let raw_json: String = match row.try_get("watched_tickers_json") {
+                        Ok(v) => v,
+                        Err(_) => return internal_problem(&instance),
+                    };
+                    let revision: i64 = match row.try_get("revision") {
+                        Ok(v) => v,
+                        Err(_) => return internal_problem(&instance),
+                    };
+                    let parsed: Vec<String> = match serde_json::from_str(&raw_json) {
+                        Ok(v) => v,
+                        Err(_) => return internal_problem(&instance),
+                    };
+                    if !parsed.is_empty() || revision > 0 {
+                        parsed
+                    } else {
+                        match state.mode {
+                            Mode::Synthetic => SYNTHETIC_DEFAULT_WATCHED_TICKERS
+                                .iter()
+                                .map(|s| (*s).to_owned())
+                                .collect(),
+                            Mode::Live => Vec::new(),
+                        }
+                    }
+                }
+                None => match state.mode {
+                    Mode::Synthetic => SYNTHETIC_DEFAULT_WATCHED_TICKERS
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect(),
+                    Mode::Live => Vec::new(),
+                },
+            }
+        }
     };
 
     let release_events = match &state.custom_release_events {

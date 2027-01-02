@@ -24,6 +24,8 @@ const DOCUMENT_VAULT_MIGRATION: &str = include_str!("../migrations/0042_document
 const DOCUMENT_FTS5_MIGRATION: &str = include_str!("../migrations/0043_document_fts5.sql");
 const THESIS_JOURNAL_MIGRATION: &str = include_str!("../migrations/0044_thesis_journal.sql");
 const COMPILED_BRIEFS_MIGRATION: &str = include_str!("../migrations/0045_compiled_briefs.sql");
+const CATALYST_HEARTBEATS_MIGRATION: &str =
+    include_str!("../migrations/0046_catalyst_heartbeats.sql");
 
 #[derive(Clone, Copy)]
 pub(crate) struct Migration {
@@ -87,6 +89,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         version: 11,
         name: "compiled_briefs",
         sql: COMPILED_BRIEFS_MIGRATION,
+    },
+    Migration {
+        version: 12,
+        name: "catalyst_heartbeats",
+        sql: CATALYST_HEARTBEATS_MIGRATION,
     },
 ];
 
@@ -185,6 +192,7 @@ struct ExpectedSchemas {
     version_nine: Vec<SchemaObject>,
     version_ten: Vec<SchemaObject>,
     version_eleven: Vec<SchemaObject>,
+    version_twelve: Vec<SchemaObject>,
 }
 
 /// Validates a supported schema without migrating or writing to it.
@@ -257,7 +265,8 @@ static FRESH_SCHEMA_SQL: LazyLock<String> = LazyLock::new(|| {
             + DOCUMENT_FTS5_MIGRATION.len()
             + THESIS_JOURNAL_MIGRATION.len()
             + COMPILED_BRIEFS_MIGRATION.len()
-            + 14,
+            + CATALYST_HEARTBEATS_MIGRATION.len()
+            + 16,
     );
     for sql in [
         INITIAL_MIGRATION,
@@ -272,6 +281,7 @@ static FRESH_SCHEMA_SQL: LazyLock<String> = LazyLock::new(|| {
         DOCUMENT_FTS5_MIGRATION,
         THESIS_JOURNAL_MIGRATION,
         COMPILED_BRIEFS_MIGRATION,
+        CATALYST_HEARTBEATS_MIGRATION,
     ] {
         script.push_str(sql);
         script.push('\n');
@@ -572,6 +582,17 @@ async fn detect_version(
     }
 
     if actual == expected.version_eleven {
+        if declared != 11 {
+            return Err(incompatible(
+                declared,
+                "version 11 schema must declare user_version 11",
+            ));
+        }
+        validate_migration_history_up_to(connection, 11).await?;
+        return Ok(11);
+    }
+
+    if actual == expected.version_twelve {
         if declared != i64::from(STORE_SCHEMA_VERSION) {
             return Err(incompatible(
                 declared,
@@ -828,6 +849,10 @@ async fn build_expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
         .execute(&pool)
         .await?;
     let version_eleven = schema_objects_from_pool(&pool).await?;
+    sqlx::raw_sql(CATALYST_HEARTBEATS_MIGRATION)
+        .execute(&pool)
+        .await?;
+    let version_twelve = schema_objects_from_pool(&pool).await?;
     pool.close().await;
 
     let dispatch_pool = SqlitePoolOptions::new()
@@ -857,6 +882,7 @@ async fn build_expected_schemas() -> Result<ExpectedSchemas, MigrationError> {
         version_nine,
         version_ten,
         version_eleven,
+        version_twelve,
     })
 }
 
@@ -947,6 +973,175 @@ mod tests {
             99,
             "writer must commit during the inspection probe"
         );
+        pool.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn v11_to_v12_upgrade_defaults_existing_rooms_disabled_and_new_owner_private_enabled() {
+        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+        let path: PathBuf = std::env::temp_dir().join(format!(
+            "terminalq-v11-to-v12-{}-{sequence}.sqlite3",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .busy_timeout(crate::SQLITE_BUSY_TIMEOUT);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+
+        // Build a complete V11 database with one pre-existing owner-private room.
+        for sql in [
+            INITIAL_MIGRATION,
+            PREFERENCES_MIGRATION,
+            VERSIONED_MIGRATION,
+            DISPATCH_MIGRATION,
+            ROOMS_MULTI_BOT_MIGRATION,
+            RUNTIME_SCHEMA_MIGRATION,
+            PRIVACY_SERVICES_MEMORY_MIGRATION,
+            PORTFOLIO_AND_CHART_SNAPSHOTS_MIGRATION,
+            DOCUMENT_VAULT_MIGRATION,
+            DOCUMENT_FTS5_MIGRATION,
+            THESIS_JOURNAL_MIGRATION,
+            COMPILED_BRIEFS_MIGRATION,
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        }
+        for migration in MIGRATIONS.iter().filter(|m| m.version <= 11) {
+            let checksum = Sha256::digest(migration.sql.as_bytes());
+            sqlx::query(
+                "INSERT INTO terminalq_schema_migrations (version, name, checksum) VALUES (?, ?, ?)",
+            )
+            .bind(i64::from(migration.version))
+            .bind(migration.name)
+            .bind(checksum.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("PRAGMA user_version = 11")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Insert owner + guest + pre-existing room BEFORE migrating to V12.
+        sqlx::query(
+            "INSERT INTO principals (id, kind, display_name, created_at) VALUES
+             ('prn_owner_v11', 'human', 'Owner', '2026-01-10T09:00:00Z'),
+             ('prn_guest_v11', 'human', 'Guest', '2026-01-10T09:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO rooms (id, owner_principal_id, title, created_at)
+             VALUES ('room_preexisting', 'prn_owner_v11', 'Existing Room', '2026-01-10T09:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Upgrade V11 -> V12.
+        let report = migrate(&pool).await.expect("V11 -> V12 migration succeeds");
+        assert_eq!(report.from_version, 11);
+        assert_eq!(report.to_version, STORE_SCHEMA_VERSION);
+        assert_eq!(report.applied_versions, vec![12]);
+
+        // Pre-existing room MUST default to disabled (`opt_in_migrated`).
+        let (pre_enabled, pre_policy, pre_tz, pre_start, pre_end): (
+            i64,
+            String,
+            String,
+            String,
+            String,
+        ) = sqlx::query_as(
+            "SELECT enabled, default_policy, timezone, quiet_hours_start, quiet_hours_end
+                 FROM room_catalyst_heartbeats WHERE room_id = 'room_preexisting'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(pre_enabled, 0);
+        assert_eq!(pre_policy, "opt_in_migrated");
+        assert_eq!(pre_tz, "UTC");
+        assert_eq!(pre_start, "22:00");
+        assert_eq!(pre_end, "07:00");
+
+        // Newly created owner-private room MUST auto-enable (`auto_enabled_owner_private`)
+        // with include_portfolio_tickers = 0.
+        sqlx::query(
+            "INSERT INTO rooms (id, owner_principal_id, title, created_at)
+             VALUES ('room_new_priv', 'prn_owner_v11', 'New Private', '2026-01-11T09:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (priv_enabled, priv_policy, priv_port): (i64, String, i64) = sqlx::query_as(
+            "SELECT enabled, default_policy, include_portfolio_tickers
+             FROM room_catalyst_heartbeats WHERE room_id = 'room_new_priv'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(priv_enabled, 1);
+        assert_eq!(priv_policy, "auto_enabled_owner_private");
+        assert_eq!(priv_port, 0);
+
+        // Newly created shared room (second human added before explicit config) MUST switch to opt-in disabled.
+        sqlx::query(
+            "INSERT INTO rooms (id, owner_principal_id, title, created_at)
+             VALUES ('room_new_shared', 'prn_owner_v11', 'New Shared', '2026-01-11T09:05:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO room_members (room_id, principal_id, role)
+             VALUES ('room_new_shared', 'prn_guest_v11', 'member')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (shared_enabled, shared_policy): (i64, String) = sqlx::query_as(
+            "SELECT enabled, default_policy
+             FROM room_catalyst_heartbeats WHERE room_id = 'room_new_shared'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(shared_enabled, 0);
+        assert_eq!(shared_policy, "opt_in_shared");
+
+        // Completed run cannot be downgraded back to deferred.
+        sqlx::query(
+            "INSERT INTO catalyst_heartbeat_runs (
+                 room_id, bot_id, catalyst_id, dedupe_key, status,
+                 published_contribution_id, attempt_count, first_seen_at,
+                 last_evaluated_at, completed_at
+             ) VALUES (
+                 'room_new_priv', 'bot_mara', 'cat_fomc_20260318', 'fomc:2026-03-18', 'completed',
+                 'msg_001', 1, '2026-03-17T13:00:00Z', '2026-03-17T13:00:00Z', '2026-03-17T13:00:00Z'
+             )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let downgrade = sqlx::query(
+            "UPDATE catalyst_heartbeat_runs
+             SET status = 'deferred_quiet_hours'
+             WHERE room_id = 'room_new_priv' AND bot_id = 'bot_mara' AND catalyst_id = 'cat_fomc_20260318'",
+        )
+        .execute(&pool)
+        .await;
+        assert!(downgrade.is_err(), "completed run must be immutable");
+
         pool.close().await;
         let _ = std::fs::remove_file(path);
     }

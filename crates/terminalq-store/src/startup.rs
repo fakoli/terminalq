@@ -33,6 +33,8 @@ static MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| {
                 migration.version = 10;
             } else if migration.version == 45 {
                 migration.version = 11;
+            } else if migration.version == 46 {
+                migration.version = 12;
             }
             migration
         })
@@ -58,6 +60,7 @@ static CANONICAL_V8: OnceCell<Vec<(String, String, String, String)>> = OnceCell:
 static CANONICAL_V9: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_V10: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_V11: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
+static CANONICAL_V12: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 static CANONICAL_LEDGER: OnceCell<Vec<(String, String, String, String)>> = OnceCell::const_new();
 
 /// Stable local owner identity and deterministic seed values shared by setup
@@ -186,6 +189,34 @@ const V11_TABLES: &[&str] = &["compiled_briefs", "compiled_brief_idempotency"];
 const V11_INDEXES: &[(&str, &str)] = &[
     ("compiled_briefs_room_version_idx", "compiled_briefs"),
     ("compiled_briefs_room_compiled_at_idx", "compiled_briefs"),
+];
+const V12_TABLES: &[&str] = &[
+    "room_catalyst_heartbeats",
+    "catalyst_heartbeat_runs",
+    "room_catalyst_heartbeat_idempotency",
+];
+const V12_INDEXES: &[(&str, &str)] = &[
+    (
+        "catalyst_heartbeat_runs_room_status_idx",
+        "catalyst_heartbeat_runs",
+    ),
+    (
+        "catalyst_heartbeat_runs_room_dedupe_idx",
+        "catalyst_heartbeat_runs",
+    ),
+    (
+        "catalyst_heartbeat_runs_active_dedupe_uidx",
+        "catalyst_heartbeat_runs",
+    ),
+];
+const V12_TRIGGERS: &[(&str, &str)] = &[
+    ("rooms_default_catalyst_heartbeat", "rooms"),
+    ("room_settings_shared_catalyst_opt_in", "room_settings"),
+    ("room_members_shared_catalyst_opt_in", "room_members"),
+    (
+        "catalyst_heartbeat_runs_completed_immutable",
+        "catalyst_heartbeat_runs",
+    ),
 ];
 const V2_VERSIONED_TRIGGERS: &[(&str, &str)] = &[(
     "room_mutation_heads_create_retention_floor",
@@ -1314,6 +1345,9 @@ fn validate_exact_application_tables(
         if schema_version >= 11 {
             expected.extend_from_slice(V11_TABLES);
         }
+        if schema_version >= 12 {
+            expected.extend_from_slice(V12_TABLES);
+        }
         expected.sort_unstable();
         actual.len() == expected.len()
             && actual
@@ -1408,6 +1442,11 @@ async fn validate_required_schema(
             require_schema_object(pool, "table", name, name).await?;
         }
     }
+    if schema_version >= 12 {
+        for name in V12_TABLES.iter().copied() {
+            require_schema_object(pool, "table", name, name).await?;
+        }
+    }
     for (name, table) in REQUIRED_INDEXES.iter().copied() {
         require_schema_object(pool, "index", name, table).await?;
     }
@@ -1446,6 +1485,11 @@ async fn validate_required_schema(
             require_schema_object(pool, "index", name, table).await?;
         }
     }
+    if schema_version >= 12 {
+        for (name, table) in V12_INDEXES.iter().copied() {
+            require_schema_object(pool, "index", name, table).await?;
+        }
+    }
     for (name, table) in REQUIRED_TRIGGERS.iter().copied() {
         require_schema_object(pool, "trigger", name, table).await?;
     }
@@ -1471,6 +1515,11 @@ async fn validate_required_schema(
     }
     if schema_version >= 9 {
         for (name, table) in V9_TRIGGERS.iter().copied() {
+            require_schema_object(pool, "trigger", name, table).await?;
+        }
+    }
+    if schema_version >= 12 {
+        for (name, table) in V12_TRIGGERS.iter().copied() {
             require_schema_object(pool, "trigger", name, table).await?;
         }
     }
@@ -1616,6 +1665,15 @@ async fn validate_required_schema(
             sqlx::query(probe).fetch_optional(pool).await?;
         }
     }
+    if schema_version >= 12 {
+        for probe in [
+            "SELECT room_id, enabled, default_policy, timezone, quiet_hours_start, quiet_hours_end, watched_tickers_json, include_portfolio_tickers, lead_time_hours, daily_budget_guard_enabled, paid_spend_allowed, last_run_status, last_run_at, last_catalyst_id, last_deferred_reason, revision, updated_at FROM room_catalyst_heartbeats LIMIT 0",
+            "SELECT room_id, bot_id, catalyst_id, dedupe_key, status, defer_reason, published_contribution_id, attempt_count, first_seen_at, last_evaluated_at, completed_at FROM catalyst_heartbeat_runs LIMIT 0",
+            "SELECT room_id, principal_id, idempotency_key, request_sha256, response_json, created_at FROM room_catalyst_heartbeat_idempotency LIMIT 0",
+        ] {
+            sqlx::query(probe).fetch_optional(pool).await?;
+        }
+    }
     Ok(())
 }
 
@@ -1651,6 +1709,7 @@ async fn canonical_application_schema_objects(
         (9, _) => &CANONICAL_V9,
         (10, _) => &CANONICAL_V10,
         (11, _) => &CANONICAL_V11,
+        (12, _) => &CANONICAL_V12,
         _ => return Err(incompatible_schema()),
     };
     cell.get_or_try_init(|| async move {

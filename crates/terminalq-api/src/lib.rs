@@ -23,6 +23,7 @@ pub mod config;
 pub mod documents_api;
 pub mod errors;
 pub mod health;
+pub mod heartbeat_catalysts;
 pub mod live_night_wire;
 pub mod live_portfolio;
 pub mod live_starter_seed;
