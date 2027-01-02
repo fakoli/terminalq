@@ -3,6 +3,13 @@ import type { MarketHistory } from "../api/marketHistory";
 import { useMarketHistory, type MarketHistoryControls } from "../hooks/useMarketHistory";
 import { CloseIcon } from "./Icons";
 import { ModalFrame } from "./ModalFrame";
+import {
+  BookVsCapsTabContainer,
+  CompareTabContainer,
+  VisualWorkbenchTabs,
+  YieldCurveTabContainer,
+  type VisualWorkbenchTabId,
+} from "./VisualWorkbench";
 
 const periods = [["1mo", "1M"], ["3mo", "3M"], ["6mo", "6M"], ["1y", "1Y"]] as const;
 const movement = { up: "Higher", down: "Lower", flat: "Unchanged" };
@@ -16,9 +23,13 @@ export interface MarketChartExternalRequest {
 export function MarketChartButton({
   compact,
   externalRequest,
+  roomId = null,
+  isOwner = true,
 }: {
   compact: boolean;
   externalRequest?: MarketChartExternalRequest | null;
+  roomId?: string | null;
+  isOwner?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
@@ -37,6 +48,8 @@ export function MarketChartButton({
       compact={compact}
       open={open}
       initialSymbol={selectedSymbol}
+      roomId={roomId}
+      isOwner={isOwner}
       setOpen={(next) => {
         setOpen(next);
         if (!next) setSelectedSymbol(null);
@@ -45,75 +58,217 @@ export function MarketChartButton({
   );
 }
 
-function MarketChartView({ compact, open, initialSymbol, setOpen }: {
+function MarketChartView({
+  compact,
+  open,
+  initialSymbol,
+  roomId,
+  isOwner,
+  setOpen,
+}: {
   compact: boolean;
   open: boolean;
   initialSymbol?: string | null;
+  roomId: string | null;
+  isOwner: boolean;
   setOpen: (open: boolean) => void;
 }) {
-  return <>
-    <button type="button" className="tq-market-trigger" aria-label="Market chart"
-      aria-haspopup="dialog" title="Market chart" onClick={() => setOpen(true)}>
-      <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
-        <path d="M3 6v3m0 5v2M9 2v2m0 6v3m6-9v3m0 5v3M1.5 9h3v5h-3zM7.5 4h3v6h-3zM13.5 7h3v5h-3z" />
-      </svg>
-      {!compact && <span>Chart</span>}
-    </button>
-    {open && <MarketDialog key={initialSymbol ?? "manual"} initialSymbol={initialSymbol} dismiss={() => setOpen(false)} />}
-  </>;
+  return (
+    <>
+      <button
+        type="button"
+        className="tq-market-trigger"
+        aria-label="Market chart"
+        aria-haspopup="dialog"
+        title="Market chart"
+        onClick={() => setOpen(true)}
+      >
+        <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+          <path d="M3 6v3m0 5v2M9 2v2m0 6v3m6-9v3m0 5v3M1.5 9h3v5h-3zM7.5 4h3v6h-3zM13.5 7h3v5h-3z" />
+        </svg>
+        {!compact && <span>Chart</span>}
+      </button>
+      {open && (
+        <MarketDialog
+          key={initialSymbol ?? "manual"}
+          initialSymbol={initialSymbol}
+          roomId={roomId}
+          isOwner={isOwner}
+          dismiss={() => setOpen(false)}
+        />
+      )}
+    </>
+  );
 }
 
-function MarketDialog({ initialSymbol, dismiss }: { initialSymbol?: string | null; dismiss: () => void }) {
+function MarketDialog({
+  initialSymbol,
+  roomId,
+  isOwner,
+  dismiss,
+}: {
+  initialSymbol?: string | null;
+  roomId: string | null;
+  isOwner: boolean;
+  dismiss: () => void;
+}) {
   const titleId = useId();
+  const panelPrefix = useId();
+  const [activeTab, setActiveTab] = useState<VisualWorkbenchTabId>("price_technicals");
   const field = useRef<HTMLInputElement>(null);
-  useEffect(() => { field.current?.focus(); }, []);
+  useEffect(() => {
+    field.current?.focus();
+  }, []);
   const chart = useMarketHistory(initialSymbol);
-  return <MarketDialogView titleId={titleId} field={field} chart={chart} dismiss={dismiss} />;
+  return (
+    <MarketDialogView
+      titleId={titleId}
+      panelPrefix={panelPrefix}
+      activeTab={activeTab}
+      setActiveTab={setActiveTab}
+      roomId={roomId}
+      isOwner={isOwner}
+      field={field}
+      chart={chart}
+      dismiss={dismiss}
+    />
+  );
 }
 
-function MarketDialogView({ titleId, field, chart, dismiss }: {
+function MarketDialogView({
+  titleId,
+  panelPrefix,
+  activeTab,
+  setActiveTab,
+  roomId,
+  isOwner,
+  field,
+  chart,
+  dismiss,
+}: {
   titleId: string;
+  panelPrefix: string;
+  activeTab: VisualWorkbenchTabId;
+  setActiveTab: (tab: VisualWorkbenchTabId) => void;
+  roomId: string | null;
+  isOwner: boolean;
   field: { current: HTMLInputElement | null };
   chart: MarketHistoryControls;
   dismiss: () => void;
 }) {
   const { ticker, range, candles, busy, error, history } = chart;
+  const effectiveTab: VisualWorkbenchTabId =
+    !isOwner && activeTab === "book_vs_caps" ? "price_technicals" : activeTab;
   return (
     <ModalFrame titleId={titleId} onDismiss={dismiss} dismissOnBackdrop>
-      <section className="tq-modal tq-market">
+      <section className="tq-modal tq-market tq-workbench" data-testid="visual-workbench-dialog">
         <header className="tq-modal-header">
           <h2 className="tq-modal-title" id={titleId}>Market chart</h2>
           <button type="button" className="tq-icon-btn" aria-label="Close chart" onClick={dismiss}>
             <CloseIcon size={18} />
           </button>
         </header>
+        <VisualWorkbenchTabs
+          activeTab={effectiveTab}
+          isOwner={isOwner}
+          panelPrefix={panelPrefix}
+          onSelectTab={setActiveTab}
+        />
         <div className="tq-market-body">
-          <form onSubmit={event => {
-            event.preventDefault();
-            chart.load();
-          }}>
-            <label className="tq-form-field"><span>Stock or ETF ticker</span>
-              <input ref={field} value={ticker} autoComplete="off" autoCapitalize="characters" spellCheck={false}
-                placeholder="e.g. MSFT" maxLength={16} onChange={event => chart.setTicker(event.target.value)} />
-            </label>
-            <button className="tq-button tq-button-primary" type="submit" aria-disabled={busy}>View chart</button>
-          </form>
-          <p className="tq-market-note">Yahoo Finance receives the ticker and period. This chart stays private to you.</p>
-          <div className="tq-market-tools">
-            <div role="group" aria-label="Chart period">
-              {periods.map(([period, label]) => (
-                <button type="button" key={period} aria-disabled={busy} aria-pressed={range === period}
-                  onClick={() => chart.choosePeriod(period)}>{label}</button>
-              ))}
+          {effectiveTab === "price_technicals" && (
+            <div
+              role="tabpanel"
+              id={`${panelPrefix}-panel-price_technicals`}
+              aria-labelledby={`${panelPrefix}-tab-price_technicals`}
+              tabIndex={0}
+            >
+              <form
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  chart.load();
+                }}
+              >
+                <label className="tq-form-field">
+                  <span>Stock or ETF ticker</span>
+                  <input
+                    ref={field}
+                    value={ticker}
+                    autoComplete="off"
+                    autoCapitalize="characters"
+                    spellCheck={false}
+                    placeholder="e.g. MSFT"
+                    maxLength={16}
+                    onChange={(event) => chart.setTicker(event.target.value)}
+                  />
+                </label>
+                <button className="tq-button tq-button-primary" type="submit" aria-disabled={busy}>
+                  View chart
+                </button>
+              </form>
+              <p className="tq-market-note">
+                Yahoo Finance receives the ticker and period. This chart stays private to you.
+              </p>
+              <div className="tq-market-tools">
+                <div role="group" aria-label="Chart period">
+                  {periods.map(([period, label]) => (
+                    <button
+                      type="button"
+                      key={period}
+                      aria-disabled={busy}
+                      aria-pressed={range === period}
+                      onClick={() => chart.choosePeriod(period)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div role="group" aria-label="Chart style">
+                  <button type="button" aria-pressed={candles} onClick={() => chart.setCandles(true)}>
+                    Candles
+                  </button>
+                  <button type="button" aria-pressed={!candles} onClick={() => chart.setCandles(false)}>
+                    Line
+                  </button>
+                </div>
+              </div>
+              {busy && <p role="status">Loading daily prices…</p>}
+              {error && <p className="tq-market-error" role="alert">{error}</p>}
+              {history && <DailyChart history={history} candles={candles} index={chart.index} setIndex={chart.setIndex} />}
             </div>
-            <div role="group" aria-label="Chart style">
-              <button type="button" aria-pressed={candles} onClick={() => chart.setCandles(true)}>Candles</button>
-              <button type="button" aria-pressed={!candles} onClick={() => chart.setCandles(false)}>Line</button>
+          )}
+
+          {effectiveTab === "compare" && (
+            <div
+              role="tabpanel"
+              id={`${panelPrefix}-panel-compare`}
+              aria-labelledby={`${panelPrefix}-tab-compare`}
+              tabIndex={0}
+            >
+              <CompareTabContainer initialSymbols="NVDA,AMD" />
             </div>
-          </div>
-          {busy && <p role="status">Loading daily prices…</p>}
-          {error && <p className="tq-market-error" role="alert">{error}</p>}
-          {history && <DailyChart history={history} candles={candles} index={chart.index} setIndex={chart.setIndex} />}
+          )}
+
+          {effectiveTab === "yield_curve" && (
+            <div
+              role="tabpanel"
+              id={`${panelPrefix}-panel-yield_curve`}
+              aria-labelledby={`${panelPrefix}-tab-yield_curve`}
+              tabIndex={0}
+            >
+              <YieldCurveTabContainer initialAsOf="" />
+            </div>
+          )}
+
+          {isOwner && effectiveTab === "book_vs_caps" && (
+            <div
+              role="tabpanel"
+              id={`${panelPrefix}-panel-book_vs_caps`}
+              aria-labelledby={`${panelPrefix}-tab-book_vs_caps`}
+              tabIndex={0}
+            >
+              <BookVsCapsTabContainer roomId={roomId} />
+            </div>
+          )}
         </div>
       </section>
     </ModalFrame>

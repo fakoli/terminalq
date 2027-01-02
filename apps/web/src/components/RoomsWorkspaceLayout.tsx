@@ -1187,6 +1187,8 @@ export function RoomsWorkspaceLayoutView({
                 <MarketChartButton
                   compact={effectiveViewport === "mobile"}
                   externalRequest={chartRequest}
+                  roomId={activeRoomId}
+                  isOwner={!sharedRole}
                 />
               )}
               {primaryHeaderPin ? (
