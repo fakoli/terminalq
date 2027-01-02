@@ -31,12 +31,13 @@ use tokio::time::Instant as TokioInstant;
 pub const USAGE: &str = "\
 SEC EDGAR bulk companyfacts sync (live mode only)\n\n\
 Usage:\n\
-  tq edgar sync-bulk --archive <PATH> [--home <PATH>] [--cache-cap-bytes <N>] [--json]\n\
-  tq edgar sync-bulk --download [--home <PATH>] [--cache-cap-bytes <N>] [--json]\n\n\
+  tq edgar sync-bulk --archive <PATH> [--home <PATH>] [--mode live] [--cache-cap-bytes <N>] [--json]\n\
+  tq edgar sync-bulk --download [--home <PATH>] [--mode live] [--cache-cap-bytes <N>] [--json]\n\n\
 Options:\n\
   --archive <PATH>        Index a local offline companyfacts.zip (no network, no User-Agent needed)\n\
   --download              Politely download nightly companyfacts.zip (requires TERMINALQ_SEC_USER_AGENT)\n\
   --home <PATH>           Workspace home override ($TERMINALQ_HOME or ~/.terminalq-standalone)\n\
+  --mode live             Explicitly select live mode (overrides TERMINALQ_MODE=synthetic)\n\
   --cache-cap-bytes <N>   Hard storage cap in bytes (default: 10737418240 / 10 GiB)\n\
   --json                  Emit machine-readable JSON summary";
 
@@ -132,10 +133,19 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     };
 
-    if let Err(msg) = resolve_live_mode_from_raw(
-        parsed.mode_explicit_live,
-        std::env::var("TERMINALQ_MODE").ok().as_deref(),
-    ) {
+    let raw_env_mode = match std::env::var_os("TERMINALQ_MODE") {
+        None => None,
+        Some(os) => match os.into_string() {
+            Ok(s) => Some(s),
+            Err(_) if parsed.mode_explicit_live => None,
+            Err(_) => {
+                eprintln!("error: TERMINALQ_MODE is not valid UTF-8; use live or pass --mode live");
+                return 2;
+            }
+        },
+    };
+    if let Err(msg) = resolve_live_mode_from_raw(parsed.mode_explicit_live, raw_env_mode.as_deref())
+    {
         eprintln!("error: {msg}");
         return 2;
     }
@@ -497,15 +507,6 @@ pub async fn sync_archive_to_sqlite(
     let mut companies_indexed = 0u64;
     let mut companies_skipped = 0u64;
     let mut total_decompressed = 0u64;
-    let existing_stored_bytes: i64 = sqlx::query(
-        "SELECT COALESCE(SUM(LENGTH(CAST(normalized_json AS BLOB))), 0) AS b FROM edgar_bulk_companies",
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| format!("failed to measure existing bulk index bytes: {e}"))?
-    .try_get("b")
-    .map_err(|e| format!("failed to decode existing bulk index bytes: {e}"))?;
-    let mut total_normalized_bytes = u64::try_from(existing_stored_bytes).unwrap_or(0);
     let existing_disk_bytes = sqlite_family_bytes(&db_path);
     if existing_disk_bytes > cache_cap_bytes {
         let _ = tx.rollback().await;
@@ -563,12 +564,6 @@ pub async fn sync_archive_to_sqlite(
             };
         let normalized_json = serde_json::to_string(&facts)
             .map_err(|e| format!("failed to serialize normalized facts: {e}"))?;
-        total_normalized_bytes =
-            total_normalized_bytes.saturating_add(normalized_json.len() as u64);
-        if total_normalized_bytes > cache_cap_bytes {
-            let _ = tx.rollback().await;
-            return Err("normalized index bytes exceeded cache cap".to_owned());
-        }
 
         let indexed_at = now_rfc3339();
         let annual_count = i64::try_from(facts.annual.len()).unwrap_or(i64::MAX);
@@ -628,6 +623,32 @@ pub async fn sync_archive_to_sqlite(
     .execute(&mut *tx)
     .await
     .map_err(|e| format!("failed to record bulk sync run: {e}"))?;
+
+    // Check exact post-upsert stored payload total and current DB/WAL/SHM size
+    // before committing so idempotent re-syncs never double-count replaced CIKs
+    // and growth beyond cache_cap_bytes rolls back atomically.
+    let post_stored_bytes: i64 = sqlx::query(
+        "SELECT COALESCE(SUM(LENGTH(CAST(normalized_json AS BLOB))), 0) AS b FROM edgar_bulk_companies",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| format!("failed to measure post-sync bulk index bytes: {e}"))?
+    .try_get("b")
+    .map_err(|e| format!("failed to decode post-sync bulk index bytes: {e}"))?;
+    let post_stored_u64 = u64::try_from(post_stored_bytes).unwrap_or(u64::MAX);
+    if post_stored_u64 > cache_cap_bytes {
+        let _ = tx.rollback().await;
+        return Err(format!(
+            "normalized index bytes ({post_stored_u64}) exceeded cache cap ({cache_cap_bytes})"
+        ));
+    }
+    let pre_commit_disk_bytes = sqlite_family_bytes(&db_path);
+    if pre_commit_disk_bytes > cache_cap_bytes {
+        let _ = tx.rollback().await;
+        return Err(format!(
+            "bulk SQLite storage ({pre_commit_disk_bytes} bytes) exceeded cache cap ({cache_cap_bytes} bytes)"
+        ));
+    }
 
     tx.commit()
         .await
@@ -856,11 +877,12 @@ fn read_zip_entry_bytes(
 }
 
 fn sqlite_family_bytes(db_path: &Path) -> u64 {
-    let base = db_path.as_os_str().to_string_lossy();
     ["", "-wal", "-shm"]
         .iter()
         .map(|suffix| {
-            let p = PathBuf::from(format!("{base}{suffix}"));
+            let mut os = db_path.as_os_str().to_os_string();
+            os.push(suffix);
+            let p = PathBuf::from(os);
             fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0)
         })
         .fold(0u64, u64::saturating_add)
@@ -1115,21 +1137,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tq-edgar-deflate-cap-{}", now_nanos()));
         fs::create_dir_all(&dir).expect("mkdir");
         let cache_dir = dir.join("cache");
-        // Compress repetitive JSON so archive file size is smaller than cap while
-        // decompressed size exceeds cap.
+        // Use a cap comfortably larger than the empty WAL/SHM SQLite baseline (~36 KiB)
+        // while compressing a ~200 KiB payload down to < 2 KiB.
+        let cap = 128 * 1024u64;
         let mut padded = SAMPLE_FACTS_A.to_vec();
-        padded.extend_from_slice(&[b' '; 4096]);
+        padded.extend_from_slice(&[b' '; 200 * 1024]);
         let zip_bytes = build_test_zip(&[("CIK0000320193.json", &padded, true)]);
         assert!(
-            zip_bytes.len() < 1024,
-            "expected compressed archive < 1024 bytes"
+            (zip_bytes.len() as u64) < cap,
+            "expected compressed archive < {cap} bytes"
         );
         let cap_path = dir.join("bomb.zip");
         fs::write(&cap_path, &zip_bytes).expect("write bomb");
+        let err = sync_archive_to_sqlite(&cap_path, &cache_dir, cap, "archive")
+            .await
+            .expect_err("expected deflate cap rejection");
         assert!(
-            sync_archive_to_sqlite(&cap_path, &cache_dir, 1024, "archive")
-                .await
-                .is_err()
+            err.contains("deflate") || err.contains("size cap"),
+            "unexpected error (should exercise decompression cap, not SQLite baseline): {err}"
         );
         let _ = fs::remove_dir_all(&dir);
     }
