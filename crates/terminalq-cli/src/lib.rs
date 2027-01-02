@@ -5,6 +5,7 @@
 pub mod backup;
 pub mod config;
 pub mod diagnose;
+pub mod edgar_bulk;
 pub mod portfolio_import;
 pub mod privacy_admin;
 pub mod setup;
