@@ -239,7 +239,7 @@ pub async fn plan_live_tool_calls(
     }
     if has_internet && enabled_tools.contains(LIVE_TOOL_COMPARE_TICKERS) {
         descriptors.push(
-            r#"- compare_tickers: Align 2 to 5 stock/ETF tickers on shared trading sessions, index each to 100.0, and compute returns, volatility, max drawdown, Sharpe, Sortino, optional benchmark beta, and pairwise correlation matrix from Yahoo Finance. Use range 1mo, 3mo, 6mo or 1y (default 3mo), optional finite risk_free_annual_rate (default 0.0), and optional benchmark_symbol. Args: {"symbols":["NVDA","AMD","SPY"],"range":"3mo","risk_free_annual_rate":0.0,"benchmark_symbol":"SPY"}"#.to_owned(),
+            r#"- compare_tickers: Align 2 to 5 stock/ETF tickers on shared trading sessions, index each to 100.0, and compute returns, volatility, max drawdown, Sharpe, Sortino, optional benchmark beta, and pairwise correlation matrix from Yahoo Finance. Use range 1mo, 3mo, 6mo or 1y (default 3mo), optional finite risk_free_annual_rate (default 0.0), and optional benchmark_symbol (must be included in symbols). Args: {"symbols":["NVDA","AMD","SPY"],"range":"3mo","risk_free_annual_rate":0.0,"benchmark_symbol":"SPY"}"#.to_owned(),
         );
     }
     if has_internet && enabled_tools.contains(LIVE_TOOL_FRED_MACRO) {
@@ -1201,7 +1201,7 @@ fn parse_yahoo_ohlcv_bars(
     if currency_raw.len() != 3 || !currency_raw.bytes().all(|b| b.is_ascii_alphabetic()) {
         return Err("Yahoo Finance chart response contained invalid currency code.".to_owned());
     }
-    let currency = currency_raw.to_ascii_uppercase();
+    let currency = currency_raw.to_owned();
     let offset = meta["gmtoffset"]
         .as_i64()
         .filter(|o| (-43_200..=50_400).contains(o))
@@ -1280,9 +1280,8 @@ fn parse_yahoo_ohlcv_bars(
             Value::Null => None,
             v => {
                 let vol = v
-                    .as_u64()
-                    .map(|n| n as f64)
-                    .or_else(|| v.as_f64().filter(|n| n.is_finite() && *n >= 0.0))
+                    .as_f64()
+                    .filter(|n| n.is_finite() && *n >= 0.0)
                     .ok_or_else(|| "Yahoo Finance chart contained invalid volume.".to_owned())?;
                 Some(vol)
             }
@@ -1477,7 +1476,7 @@ async fn execute_quant_metrics_with_base(
 
     let bars = &parsed.bars;
     let currency = &parsed.currency;
-    let precision = parsed.precision.max(2);
+    let precision = parsed.precision;
     let window_start = bars[0].date.as_str();
     let window_end = bars[bars.len() - 1].date.as_str();
 
@@ -1717,9 +1716,10 @@ async fn execute_compare_tickers_with_base(
         }
     };
 
-    let fetched = DateTime::<Utc>::from(SystemTime::now());
     let mut inputs = Vec::with_capacity(symbols.len());
     let mut source_urls = Vec::with_capacity(symbols.len());
+    let mut symbol_meta = Vec::with_capacity(symbols.len());
+    let mut latest_fetched: Option<DateTime<Utc>> = None;
     for symbol in &symbols {
         let url = market_chart_url_with_base(base_url, symbol, range);
         let (final_url, body) =
@@ -1736,7 +1736,10 @@ async fn execute_compare_tickers_with_base(
                     );
                 }
             };
-        let parsed = match parse_yahoo_ohlcv_bars(symbol, range, &body, fetched) {
+        let symbol_fetched = DateTime::<Utc>::from(SystemTime::now());
+        latest_fetched =
+            Some(latest_fetched.map_or(symbol_fetched, |prev| prev.max(symbol_fetched)));
+        let parsed = match parse_yahoo_ohlcv_bars(symbol, range, &body, symbol_fetched) {
             Ok(p) => p,
             Err(msg) => {
                 return failed_outcome(
@@ -1768,6 +1771,7 @@ async fn execute_compare_tickers_with_base(
             }
         };
         source_urls.push(final_url);
+        symbol_meta.push((parsed.precision, parsed.omitted_incomplete_sessions));
         inputs.push(CompareSymbolInput::new(
             symbol.clone(),
             parsed.name,
@@ -1775,6 +1779,7 @@ async fn execute_compare_tickers_with_base(
             closes,
         ));
     }
+    let fetched = latest_fetched.unwrap_or_else(|| DateTime::<Utc>::from(SystemTime::now()));
 
     let comparison = match compare_normalized_base_100(
         &inputs,
@@ -1835,18 +1840,24 @@ async fn execute_compare_tickers_with_base(
         ),
     ];
 
-    for item in &comparison.series {
+    for (idx, item) in comparison.series.iter().enumerate() {
+        let (precision, omitted_incomplete) = symbol_meta.get(idx).copied().unwrap_or((2, 0));
         let end_index = item
             .points
             .last()
             .map(|p| format!("{:.2}", p.index))
             .unwrap_or_else(|| "unavailable".to_owned());
         let price_range = match (item.start_close, item.end_close) {
-            (Some(s), Some(e)) => format!("{s:.2} -> {e:.2} {}", item.currency),
+            (Some(s), Some(e)) => format!("{s:.precision$} -> {e:.precision$} {}", item.currency),
             _ => "unavailable".to_owned(),
         };
+        let incomplete_note = if omitted_incomplete > 0 {
+            format!(" | incomplete_dropped={omitted_incomplete}")
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "Series {} | original={} aligned={} omitted={} | close {price_range} | index_end={end_index} | return={}",
+            "Series {} | original={} aligned={} omitted={}{incomplete_note} | close {price_range} | index_end={end_index} | return={}",
             item.symbol,
             item.original_sessions_count,
             item.aligned_sessions_count,
@@ -4784,5 +4795,41 @@ mod tests {
         assert!(env.content.contains("LIVE TOOL RESULT: compare_tickers"));
 
         server.abort();
+    }
+
+    #[test]
+    fn parse_yahoo_ohlcv_bars_preserves_subunit_currency_casing() {
+        let raw = r#"{
+          "chart": {
+            "result": [{
+              "meta": {
+                "symbol": "SHEL.L",
+                "instrumentType": "EQUITY",
+                "currency": "GBp",
+                "range": "1mo",
+                "dataGranularity": "1d",
+                "gmtoffset": 0,
+                "priceHint": 2
+              },
+              "timestamp": [1767312000, 1767398400],
+              "indicators": {
+                "quote": [{
+                  "open": [2500.0, 2510.0],
+                  "high": [2520.0, 2530.0],
+                  "low": [2490.0, 2500.0],
+                  "close": [2515.0, 2525.0],
+                  "volume": [1000, 1200]
+                }]
+              }
+            }],
+            "error": null
+          }
+        }"#;
+        let fetched = DateTime::parse_from_rfc3339("2026-12-31T00:00:00Z")
+            .expect("ts")
+            .with_timezone(&Utc);
+        let parsed = parse_yahoo_ohlcv_bars("SHEL.L", "1mo", raw, fetched).expect("parse GBp");
+        assert_eq!(parsed.currency, "GBp");
+        assert_ne!(parsed.currency, "GBP");
     }
 }
