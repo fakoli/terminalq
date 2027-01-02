@@ -1,11 +1,13 @@
 //! Independently authored, read-only, closed-schema live financial data adapters
 //! and shared [`EvidenceEnvelope`] contracts (PRD R008 / D001).
 
+pub mod frankfurter_fx;
 pub mod fred;
 pub mod market_quotes;
 pub mod sec_edgar;
 pub mod sec_filings;
 pub mod sec_xbrl;
+pub mod treasury;
 
 use std::time::Duration;
 
