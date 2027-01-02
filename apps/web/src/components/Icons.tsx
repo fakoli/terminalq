@@ -432,3 +432,21 @@ export function StopSquareIcon({ size = 14, className, style }: IconProps) {
     </svg>
   );
 }
+
+/** Paperclip icon for attaching local documents to a room. */
+export function PaperclipIcon({ size = 16, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <path d="M13.2 7.4L7.7 12.9a3.2 3.2 0 0 1-4.5-4.5L9.1 2.5a2.1 2.1 0 0 1 3 3L6.2 11.4a1 1 0 0 1-1.4-1.4l5.4-5.4" />
+    </svg>
+  );
+}
+
+/** Trash icon for deleting attached room documents. */
+export function TrashIcon({ size = 15, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <path d="M2.5 4h11M6 4V2.5h4V4M4.5 4l.6 9.5h5.8L11.5 4" />
+    </svg>
+  );
+}

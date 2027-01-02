@@ -1,7 +1,10 @@
 import { useId, useState } from "react";
 import type { CSSProperties, FormEventHandler, KeyboardEventHandler } from "react";
 
+import type { RoomDocumentsApiClient } from "../api/roomDocuments";
+import { useComposerDocuments } from "../hooks/useRoomDocuments";
 import { BotAvatar, type BotCharacterId } from "./BotAvatar";
+import { DocumentUploadSheet, type DocumentUploadSheetProps } from "./DocumentUploadSheet";
 import { ComposerEmojiPicker } from "./MessageEmoji";
 import { MessageFormatting, type FormatPanel } from "./MessageFormatting";
 import {
@@ -10,6 +13,7 @@ import {
   FormatIcon,
   LockIcon,
   MicIcon,
+  PaperclipIcon,
   PeopleIcon,
   SlidersIcon,
   SmileIcon,
@@ -215,6 +219,13 @@ export interface RoomComposerViewProps {
   readonly confirmationRequired: boolean;
   readonly broadcastConfirmed: boolean;
   readonly canSend: boolean;
+  readonly canAttachDocuments?: boolean;
+  readonly documentCount?: number;
+  readonly documentDragActive?: boolean;
+  readonly onAttachDocumentClick?: () => void;
+  readonly onAttachButtonElement?: (element: HTMLButtonElement | null) => void;
+  readonly onComposerFormElement?: (element: HTMLElement | null) => void;
+  readonly documentSheet?: DocumentUploadSheetProps | null;
   readonly onTextareaElement?: (element: HTMLTextAreaElement | null) => void;
   readonly onDraftChange: (nextBody: string, selectionStart?: number | null) => void;
   readonly onStarterClick: (starter: ComposerScenarioStarter) => void;
@@ -284,6 +295,10 @@ export interface RoomComposerProps {
   readonly baseUrl?: string;
   readonly transport?: ComposerPreviewTransport;
   readonly onMessageSent?: (result: ComposerMessageCreated) => void;
+  /** Hide document attachment button & dropzone for read-only viewers. */
+  readonly canAttachDocuments?: boolean;
+  /** Optional injectable document API client for tests. */
+  readonly documentsClient?: RoomDocumentsApiClient;
 }
 
 const ROW_STYLE: CSSProperties = {
@@ -467,6 +482,13 @@ export function RoomComposerView({
   confirmationRequired,
   broadcastConfirmed,
   canSend,
+  canAttachDocuments = false,
+  documentCount = 0,
+  documentDragActive = false,
+  onAttachDocumentClick,
+  onAttachButtonElement,
+  onComposerFormElement,
+  documentSheet = null,
   onTextareaElement,
   onDraftChange,
   onStarterClick,
@@ -917,10 +939,17 @@ export function RoomComposerView({
       ) : null}
 
       <form
+        ref={onComposerFormElement}
         onSubmit={onSubmit}
-        className="tq-composer-form"
+        className={`tq-composer-form${documentDragActive ? " is-drag-over" : ""}`}
         style={{ position: "relative", display: "flex", flexDirection: "column", gap: "6px" }}
+        data-testid="composer-form"
       >
+        {documentDragActive ? (
+          <div className="tq-composer-dropzone-overlay" aria-hidden="true" data-testid="composer-dropzone-overlay">
+            Drop PDF, CSV, Markdown, or TXT to choose visibility scope
+          </div>
+        ) : null}
         {mentionMenuOpen ? (
           <div
             id={mentionListboxId}
@@ -1206,6 +1235,30 @@ export function RoomComposerView({
               <FormatIcon size={15} />
             </button>
 
+            {canAttachDocuments && onAttachDocumentClick ? (
+              <button
+                ref={onAttachButtonElement}
+                type="button"
+                className={`tq-icon-btn tq-meta-tool-btn tq-doc-attach-btn${documentCount > 0 ? " has-docs" : ""}`}
+                data-testid="composer-attach-btn"
+                aria-label={
+                  documentCount > 0
+                    ? `Attach document (${documentCount} attached)`
+                    : "Attach document"
+                }
+                data-tooltip="Attach document (PDF, CSV, MD, TXT)"
+                disabled={disabled || isReadOnlyRoom || sending}
+                onClick={() => {
+                  if (controlsOpen) onToggleControls();
+                  onCloseEmoji();
+                  onFormatPanelChange("closed");
+                  onAttachDocumentClick();
+                }}
+              >
+                <PaperclipIcon size={15} />
+              </button>
+            ) : null}
+
             {activeBots.length > 0 && !isReadOnlyRoom && !humansOnly ? (
               <button
                 type="button"
@@ -1244,6 +1297,7 @@ export function RoomComposerView({
           ) : null}
         </div>
       </form>
+      {documentSheet ? <DocumentUploadSheet {...documentSheet} /> : null}
     </section>
   );
 }
@@ -1283,6 +1337,8 @@ export function RoomComposer({
   baseUrl,
   transport,
   onMessageSent,
+  canAttachDocuments = true,
+  documentsClient,
 }: RoomComposerProps) {
   const controlsPanelId = useId();
   const [controlsOpen, setControlsOpen] = useState(false);
@@ -1290,6 +1346,18 @@ export function RoomComposer({
   const [formatPanel, setFormatPanel] = useState<FormatPanel>("closed");
   const [deskChiefUpdating, setDeskChiefUpdating] = useState(false);
   const [deskChiefError, setDeskChiefError] = useState<string | null>(null);
+  const activeHumans = members.filter(
+    (member) => member.kind === "human" && member.status === "active",
+  );
+  const docCtrl = useComposerDocuments({
+    roomId,
+    roomTitle,
+    isSharedRoom: activeHumans.length > 1,
+    canAttachDocuments,
+    disabled,
+    isReadOnlyRoom: policy.room_status !== "active",
+    client: documentsClient,
+  });
 
   const activeBots = members.filter(
     (member) => member.kind === "bot" && member.status === "active",
@@ -1412,6 +1480,13 @@ export function RoomComposer({
       confirmationRequired={controller.confirmationRequired}
       broadcastConfirmed={controller.broadcastConfirmed}
       canSend={controller.canSend}
+      canAttachDocuments={canAttachDocuments}
+      documentCount={docCtrl.documentCount}
+      documentDragActive={docCtrl.documentDragActive}
+      onAttachDocumentClick={docCtrl.onAttachDocumentClick}
+      onAttachButtonElement={docCtrl.onAttachButtonElement}
+      onComposerFormElement={docCtrl.onComposerFormElement}
+      documentSheet={docCtrl.sheetProps}
       onTextareaElement={controller.handleTextareaElement}
       onDraftChange={controller.updateDraft}
       onStarterClick={controller.handleStarterClick}
