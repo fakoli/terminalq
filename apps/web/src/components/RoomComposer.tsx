@@ -8,6 +8,11 @@ import { DocumentUploadSheet, type DocumentUploadSheetProps } from "./DocumentUp
 import { ComposerEmojiPicker } from "./MessageEmoji";
 import { MessageFormatting, type FormatPanel } from "./MessageFormatting";
 import {
+  SlashCommandMenu,
+  type SlashCommandOption,
+  type SlashCommandValidation,
+} from "./SlashCommandMenu";
+import {
   ArrowUpIcon,
   BotIcon,
   FormatIcon,
@@ -166,6 +171,8 @@ export interface RoomComposerViewProps {
   readonly previewRegionId: string;
   readonly controlsPanelId: string;
   readonly mentionListboxId: string;
+  readonly slashListboxId: string;
+  readonly slashValidationId: string;
   readonly controlsOpen: boolean;
   readonly emojiOpen: boolean;
   readonly onToggleEmoji: () => void;
@@ -204,6 +211,11 @@ export interface RoomComposerViewProps {
   readonly mentionOptions: readonly ComposerMentionOption[];
   readonly activeMentionIndex: number;
   readonly onSelectMention: (option: ComposerMentionOption) => void;
+  readonly slashMenuOpen: boolean;
+  readonly slashOptions: readonly SlashCommandOption[];
+  readonly activeSlashIndex: number;
+  readonly slashValidation: SlashCommandValidation | null;
+  readonly onSelectSlashCommand: (option: SlashCommandOption) => void;
   readonly onCursorActivity: (selectionStart: number | null) => void;
   readonly parentContributionId: string | null;
   readonly parentSummary: ComposerParentSummary | null;
@@ -430,6 +442,8 @@ export function RoomComposerView({
   previewRegionId,
   controlsPanelId,
   mentionListboxId,
+  slashListboxId,
+  slashValidationId,
   controlsOpen,
   emojiOpen,
   onToggleEmoji,
@@ -467,6 +481,11 @@ export function RoomComposerView({
   mentionOptions,
   activeMentionIndex,
   onSelectMention,
+  slashMenuOpen,
+  slashOptions,
+  activeSlashIndex,
+  slashValidation,
+  onSelectSlashCommand,
   onCursorActivity,
   parentContributionId,
   parentSummary,
@@ -561,22 +580,38 @@ export function RoomComposerView({
   const clampedActiveMentionIndex =
     mentionOptions.length > 0 ? Math.min(activeMentionIndex, mentionOptions.length - 1) : 0;
   const activeMentionOption = mentionMenuOpen ? mentionOptions[clampedActiveMentionIndex] : null;
+  const clampedActiveSlashIndex =
+    slashOptions.length > 0 ? Math.min(activeSlashIndex, slashOptions.length - 1) : 0;
+  const activeSlashOption = slashMenuOpen ? slashOptions[clampedActiveSlashIndex] : null;
+  const activeMenuOpen = slashMenuOpen || mentionMenuOpen;
+  const activeListboxId = slashMenuOpen
+    ? slashListboxId
+    : mentionMenuOpen
+      ? mentionListboxId
+      : undefined;
+  const activeDescendantId = slashMenuOpen
+    ? activeSlashOption?.id
+    : activeMentionOption?.id;
+  const describedByIds =
+    !slashMenuOpen && slashValidation !== null
+      ? `${previewRegionId} ${slashValidationId}`
+      : previewRegionId;
 
   return (
     <section aria-label="Room addressing composer" className="tq-room-composer"
       data-room-kind={roomKind}
       onKeyDown={(event) => {
-        if (event.key === "Escape" && emojiOpen && !mentionMenuOpen && !event.defaultPrevented) {
+        if (event.key === "Escape" && emojiOpen && !activeMenuOpen && !event.defaultPrevented) {
           event.preventDefault();
           onCloseEmoji();
           event.currentTarget.querySelector<HTMLButtonElement>('[data-testid="composer-emoji-btn"]')?.focus();
         }
-        if (event.key === "Escape" && formatting && !mentionMenuOpen && !event.defaultPrevented) {
+        if (event.key === "Escape" && formatting && !activeMenuOpen && !event.defaultPrevented) {
           event.preventDefault();
           onFormatPanelChange("closed");
           event.currentTarget.querySelector<HTMLButtonElement>(".tq-format-trigger")?.focus();
         }
-        if (event.key === "Escape" && controlsOpen && !mentionMenuOpen && !event.defaultPrevented) {
+        if (event.key === "Escape" && controlsOpen && !activeMenuOpen && !event.defaultPrevented) {
           event.preventDefault();
           onToggleControls();
           event.currentTarget.querySelector<HTMLButtonElement>(".tq-composer-controls-btn")?.focus();
@@ -950,6 +985,16 @@ export function RoomComposerView({
             Drop PDF, CSV, Markdown, or TXT to choose visibility scope
           </div>
         ) : null}
+        <SlashCommandMenu
+          listboxId={slashListboxId}
+          open={slashMenuOpen}
+          options={slashOptions}
+          activeIndex={activeSlashIndex}
+          onSelect={onSelectSlashCommand}
+          validationId={slashValidationId}
+          validation={slashValidation}
+        />
+
         {mentionMenuOpen ? (
           <div
             id={mentionListboxId}
@@ -1075,12 +1120,12 @@ export function RoomComposerView({
             value={draft}
             maxLength={8000}
             disabled={disabled || isReadOnlyRoom || sending}
-            role={mentionMenuOpen ? "combobox" : undefined}
-            aria-expanded={mentionMenuOpen ? true : undefined}
-            aria-controls={mentionMenuOpen ? mentionListboxId : undefined}
-            aria-activedescendant={activeMentionOption?.id}
-            aria-autocomplete={mentionMenuOpen ? "list" : undefined}
-            aria-describedby={previewRegionId}
+            role={activeMenuOpen ? "combobox" : undefined}
+            aria-expanded={activeMenuOpen ? true : undefined}
+            aria-controls={activeListboxId}
+            aria-activedescendant={activeDescendantId}
+            aria-autocomplete={activeMenuOpen ? "list" : undefined}
+            aria-describedby={describedByIds}
             placeholder={
               humansOnly
                 ? "Message humans only (hidden from bots)…"
@@ -1427,6 +1472,8 @@ export function RoomComposer({
       previewRegionId={controller.previewRegionId}
       controlsPanelId={controlsPanelId}
       mentionListboxId={controller.mentionListboxId}
+      slashListboxId={controller.slashListboxId}
+      slashValidationId={controller.slashValidationId}
       controlsOpen={controlsOpen}
       emojiOpen={emojiOpen}
       onToggleEmoji={() => setEmojiOpen((open) => !open)}
@@ -1465,6 +1512,11 @@ export function RoomComposer({
       mentionOptions={controller.mentionOptions}
       activeMentionIndex={controller.activeMentionIndex}
       onSelectMention={controller.handleSelectMention}
+      slashMenuOpen={controller.slashMenuOpen}
+      slashOptions={controller.slashOptions}
+      activeSlashIndex={controller.activeSlashIndex}
+      slashValidation={controller.slashValidation}
+      onSelectSlashCommand={controller.handleSelectSlashCommand}
       onCursorActivity={controller.handleCursorActivity}
       parentContributionId={parentContributionId}
       parentSummary={parentSummary}
