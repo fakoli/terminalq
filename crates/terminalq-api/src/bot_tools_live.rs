@@ -1903,9 +1903,14 @@ async fn execute_sec_insiders_with_bases(
         "SEC Form 4 insider filings for {company_title} ({label}, CIK {cik:010}):"
     )];
     let mut fetched = 0usize;
+    let mut attempted = 0usize;
+    let mut last_failure_code: Option<&'static str> = None;
     let mut first_doc_url: Option<String> = None;
 
     for (idx, form_val) in forms.iter().enumerate() {
+        if attempted >= limit {
+            break;
+        }
         let form = form_val.as_str().unwrap_or("");
         if !matches!(form, "4" | "4/A") {
             continue;
@@ -1919,6 +1924,7 @@ async fn execute_sec_insiders_with_bases(
         let Some(filename) = sanitize_sec_archive_filename(primary_doc, "xml") else {
             continue;
         };
+        attempted += 1;
         let doc_url = format!("{www_base}/Archives/edgar/data/{cik}/{accn_nodashes}/{filename}");
         match hardened_sec_get(
             &doc_url,
@@ -1986,22 +1992,38 @@ async fn execute_sec_insiders_with_bases(
                     }
                 }
                 Err(err) => {
+                    last_failure_code = Some("xml_parse_error");
                     lines.push(format!("- {form} {accn}: XML parse rejected ({err})"));
                 }
             },
             Err(denial) => {
+                last_failure_code = Some(denial.code);
                 lines.push(format!(
                     "- {form} {accn}: fetch failed ({}: {})",
                     denial.code, denial.message
                 ));
+                if matches!(
+                    denial.code,
+                    "sec_rate_limited"
+                        | "domain_not_allowlisted"
+                        | "internet_disabled"
+                        | "sec_host_disallowed"
+                ) {
+                    break;
+                }
             }
         }
     }
 
     if fetched == 0 {
+        let code = if attempted > 0 {
+            last_failure_code.unwrap_or("http_status_error")
+        } else {
+            "form4_not_found"
+        };
         return failed_outcome(
             LIVE_TOOL_SEC_INSIDERS,
-            "form4_not_found",
+            code,
             "SEC Form 4",
             &final_sub_url,
             lines.join("\n"),
@@ -2037,16 +2059,28 @@ fn parse_narrative_section_arg(raw: &str) -> Option<(SecNarrativeSection, &'stat
 }
 
 fn is_exhibit_99_1_filename(name: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "ex99-1",
+        "ex99_1",
+        "ex99.1",
+        "ex991",
+        "ex-99-1",
+        "ex_99_1",
+        "exhibit99-1",
+        "exhibit99_1",
+        "exhibit99.1",
+        "exhibit991",
+        "99-1",
+        "99_1",
+        "99.1",
+    ];
     let lower = name.to_ascii_lowercase();
-    lower.contains("ex99-1")
-        || lower.contains("ex99_1")
-        || lower.contains("ex991")
-        || lower.contains("ex-99-1")
-        || lower.contains("ex_99_1")
-        || lower.contains("exhibit99")
-        || lower.contains("99-1")
-        || lower.contains("99_1")
-        || lower.contains("99.1")
+    PATTERNS.iter().any(|pat| {
+        lower.match_indices(pat).any(|(start, _)| {
+            let after = lower.as_bytes().get(start + pat.len()).copied();
+            !after.is_some_and(|b| b.is_ascii_digit())
+        })
+    })
 }
 
 async fn execute_sec_filing_section(
@@ -2211,20 +2245,48 @@ async fn execute_sec_filing_section_with_bases(
     };
 
     let target_filename = if section == SecNarrativeSection::Form8KExhibit991 {
-        let index_url = format!("{www_base}/Archives/edgar/data/{cik}/{accn_nodashes}/index.json");
-        let from_index = hardened_sec_get(
-            &index_url,
-            policy,
-            "application/json",
-            sec_ua,
-            MAX_SEC_INDEX_JSON_BYTES,
-            allow_loopback,
-        )
-        .await
-        .ok()
-        .and_then(|(_, idx_body)| serde_json::from_str::<Value>(&idx_body).ok())
-        .and_then(|v| {
-            v.pointer("/directory/item")
+        if is_exhibit_99_1_filename(&primary_filename) {
+            primary_filename
+        } else {
+            let index_url =
+                format!("{www_base}/Archives/edgar/data/{cik}/{accn_nodashes}/index.json");
+            let (final_index_url, idx_body) = match hardened_sec_get(
+                &index_url,
+                policy,
+                "application/json",
+                sec_ua,
+                MAX_SEC_INDEX_JSON_BYTES,
+                allow_loopback,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(denial) => {
+                    return failed_outcome(
+                        LIVE_TOOL_SEC_FILING_SECTION,
+                        denial.code,
+                        "SEC EDGAR Filings",
+                        &index_url,
+                        denial.message,
+                        started,
+                    );
+                }
+            };
+            let idx_json = match serde_json::from_str::<Value>(&idx_body) {
+                Ok(v) => v,
+                Err(_) => {
+                    return failed_outcome(
+                        LIVE_TOOL_SEC_FILING_SECTION,
+                        "parse_error",
+                        "SEC EDGAR Filings",
+                        &final_index_url,
+                        format!("Could not parse SEC index.json for accession {accn}."),
+                        started,
+                    );
+                }
+            };
+            let found = idx_json
+                .pointer("/directory/item")
                 .and_then(Value::as_array)
                 .and_then(|items| {
                     items.iter().find_map(|item| {
@@ -2235,23 +2297,21 @@ async fn execute_sec_filing_section_with_bases(
                             None
                         }
                     })
-                })
-        });
-
-        match from_index {
-            Some(ex_name) => ex_name,
-            None if is_exhibit_99_1_filename(&primary_filename) => primary_filename,
-            None => {
-                return failed_outcome(
-                    LIVE_TOOL_SEC_FILING_SECTION,
-                    "section_not_found",
-                    "SEC EDGAR Filings",
-                    &index_url,
-                    format!(
-                        "No Exhibit 99.1 HTML document found for {form_type} accession {accn}."
-                    ),
-                    started,
-                );
+                });
+            match found {
+                Some(ex_name) => ex_name,
+                None => {
+                    return failed_outcome(
+                        LIVE_TOOL_SEC_FILING_SECTION,
+                        "section_not_found",
+                        "SEC EDGAR Filings",
+                        &final_index_url,
+                        format!(
+                            "No Exhibit 99.1 HTML document found for {form_type} accession {accn}."
+                        ),
+                        started,
+                    );
+                }
             }
         }
     } else {
@@ -2956,6 +3016,143 @@ mod tests {
         assert_eq!(env.kind, UntrustedEvidenceKind::ToolResult);
         assert!(env.content.contains("LIVE TOOL RESULT: sec_filing_section"));
 
+        server.abort();
+    }
+
+    #[test]
+    fn exhibit_99_1_matcher_excludes_99_2_and_99_10() {
+        for ok in [
+            "ex99-1.htm",
+            "ex99_1.html",
+            "ex991.htm",
+            "exhibit99-1.htm",
+            "exhibit99_1.htm",
+            "exhibit99.1.html",
+            "exhibit991.htm",
+            "acme_99-1.htm",
+            "d99.1.htm",
+        ] {
+            assert!(is_exhibit_99_1_filename(ok), "expected match for {ok}");
+        }
+        for bad in [
+            "exhibit992.htm",
+            "exhibit99-2.htm",
+            "ex99-10.htm",
+            "ex9912.htm",
+            "ex99-11.html",
+            "primary-8k.htm",
+        ] {
+            assert!(!is_exhibit_99_1_filename(bad), "must reject {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sec_insiders_bounds_attempts_and_preserves_failure_code() {
+        use axum::{Router, http::StatusCode, routing::get};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let submissions = r#"{
+          "filings": {
+            "recent": {
+              "form": ["4", "4", "4", "4"],
+              "filingDate": ["2026-12-16", "2026-12-15", "2026-12-14", "2026-12-13"],
+              "accessionNumber": [
+                "0000320193-26-000101",
+                "0000320193-26-000102",
+                "0000320193-26-000103",
+                "0000320193-26-000104"
+              ],
+              "primaryDocument": ["f1.xml", "f2.xml", "f3.xml", "f4.xml"]
+            }
+          }
+        }"#;
+        let app = Router::new()
+            .route(
+                "/submissions/CIK0000320193.json",
+                get(move || async move { submissions }),
+            )
+            .fallback(get(move || {
+                let h = Arc::clone(&hits_c);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::NOT_FOUND, "missing")
+                }
+            }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let policy = BotEgressPolicy::local_only();
+        let ua = SecUserAgent::parse("TerminalQ-UnitTest/1.0 (ops@terminalq.org)").expect("ua");
+        let out = execute_sec_insiders_with_bases(
+            &json!({"cik": "0000320193", "limit": 2}),
+            &policy,
+            &ua,
+            &base,
+            &base,
+            true,
+            Instant::now(),
+        )
+        .await;
+        assert!(!out.ok);
+        assert_eq!(out.status_code, "http_status_error");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sec_exhibit_99_1_surfaces_index_json_fetch_and_parse_errors() {
+        use axum::{Router, routing::get};
+        use tokio::net::TcpListener;
+
+        let submissions = r#"{
+          "filings": {
+            "recent": {
+              "form": ["8-K"],
+              "filingDate": ["2026-10-30"],
+              "accessionNumber": ["0000320193-26-000088"],
+              "primaryDocument": ["acme-8k.htm"]
+            }
+          }
+        }"#;
+        let app = Router::new()
+            .route(
+                "/submissions/CIK0000320193.json",
+                get(move || async move { submissions }),
+            )
+            .route(
+                "/Archives/edgar/data/320193/000032019326000088/index.json",
+                get(|| async { "{not valid json" }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let policy = BotEgressPolicy::local_only();
+        let ua = SecUserAgent::parse("TerminalQ-UnitTest/1.0 (ops@terminalq.org)").expect("ua");
+        let out = execute_sec_filing_section_with_bases(
+            &json!({"cik": "0000320193", "section": "8k_exhibit_99_1"}),
+            &policy,
+            &ua,
+            &base,
+            &base,
+            true,
+            Instant::now(),
+        )
+        .await;
+        assert!(!out.ok);
+        assert_eq!(out.status_code, "parse_error");
         server.abort();
     }
 }

@@ -744,7 +744,7 @@ CREATE TABLE IF NOT EXISTS bot_loadouts (
                 "plugin_sec_research",
                 "SEC Filings Pack",
                 "fundamentals",
-                "Equips SEC EDGAR filing lookups, HTTPS page reader, local documents, and SEC Deep Read skill.",
+                "Equips SEC EDGAR filing lookups, XBRL financials, Form 4 insider filings, filing section excerpts, HTTPS page reader, local documents, and SEC Deep Read skill.",
                 vec![
                     LIVE_TOOL_SEC_EDGAR,
                     LIVE_TOOL_SEC_FINANCIALS,
