@@ -44,11 +44,21 @@ pub enum SearxngError {
 /// Validated loopback-only SearXNG base URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoopbackSearxngConfig {
-    pub base_url: Url,
-    pub max_results: usize,
+    base_url: Url,
+    max_results: usize,
 }
 
 impl LoopbackSearxngConfig {
+    /// Returns the validated loopback base URL.
+    pub fn base_url(&self) -> &Url {
+        &self.base_url
+    }
+
+    /// Returns the validated result cap (`1..=25`).
+    pub fn max_results(&self) -> usize {
+        self.max_results
+    }
+
     /// Parses and strictly validates that `raw_url` points exclusively to
     /// `http://127.0.0.1[:port][/prefix]` or `http://[::1][:port][/prefix]`.
     pub fn parse(raw_url: &str, max_results: usize) -> Result<Self, SearxngError> {
@@ -58,10 +68,9 @@ impl LoopbackSearxngConfig {
                 "URL cannot be empty".to_owned(),
             ));
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("..") || lower.contains("%2e%2e") {
+        if has_raw_traversal_or_encoded_sep(trimmed) {
             return Err(SearxngError::InvalidEndpoint(
-                "path traversal is forbidden".to_owned(),
+                "path traversal or encoded path separators are forbidden".to_owned(),
             ));
         }
         let parsed = Url::parse(trimmed)
@@ -99,11 +108,6 @@ impl LoopbackSearxngConfig {
             return Err(SearxngError::InvalidEndpoint(format!(
                 "IP {ip} is not loopback"
             )));
-        }
-        if parsed.path().contains("..") {
-            return Err(SearxngError::InvalidEndpoint(
-                "path traversal is forbidden".to_owned(),
-            ));
         }
         if !(1..=25).contains(&max_results) {
             return Err(SearxngError::InvalidEndpoint(
@@ -202,22 +206,23 @@ pub fn parse_searxng_json(
         let Some(raw_url) = item.url else {
             continue;
         };
-        let url_trimmed = raw_url.trim();
-        if !url_trimmed.starts_with("https://") && !url_trimmed.starts_with("http://") {
+        let Some(clean_url) = crate::adapters::sanitize_http_url(&raw_url) else {
             continue;
-        }
-        let title = collapse_clean(item.title.as_deref().unwrap_or(""), 200);
+        };
+        let title =
+            crate::adapters::strip_html_and_collapse(item.title.as_deref().unwrap_or(""), 200);
         if title.is_empty() {
             continue;
         }
-        let snippet = collapse_clean(item.content.as_deref().unwrap_or(""), 400);
+        let snippet =
+            crate::adapters::strip_html_and_collapse(item.content.as_deref().unwrap_or(""), 400);
         let engine = item
             .engine
-            .map(|e| collapse_clean(&e, 64))
+            .map(|e| crate::adapters::strip_html_and_collapse(&e, 64))
             .filter(|e| !e.is_empty());
         results.push(SearxngResult {
             title,
-            url: url_trimmed.chars().take(1024).collect(),
+            url: clean_url,
             snippet,
             engine,
         });
@@ -227,9 +232,9 @@ pub fn parse_searxng_json(
     Ok(SearxngResponse {
         query: payload
             .query
-            .map(|q| collapse_clean(&q, 256))
+            .map(|q| crate::adapters::strip_html_and_collapse(&q, 256))
             .filter(|q| !q.is_empty())
-            .unwrap_or_else(|| collapse_clean(fallback_query, 256)),
+            .unwrap_or_else(|| crate::adapters::strip_html_and_collapse(fallback_query, 256)),
         results,
         license_class: licensing.license_class,
         redistribution_allowed: licensing.redistribution_allowed,
@@ -249,38 +254,53 @@ pub async fn execute_searxng_search(
     parse_searxng_json(&resp.body, query, config.max_results)
 }
 
-fn collapse_clean(raw: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    let mut in_tag = false;
-    let mut last_space = true;
-    for ch in raw.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                if !last_space {
-                    out.push(' ');
-                    last_space = true;
-                }
-            }
-            _ if in_tag => {}
-            c if c.is_whitespace() => {
-                if !last_space {
-                    out.push(' ');
-                    last_space = true;
-                }
-            }
-            c if !c.is_control() => {
-                out.push(c);
-                last_space = false;
-            }
-            _ => {}
+/// Rejects raw path traversal segments (including mixed percent-encodings like
+/// `%2e.` / `.%2e` / `%2e%2e`) and encoded separators (`%2f` / `%5c`) prior to
+/// `Url::parse` normalization.
+fn has_raw_traversal_or_encoded_sep(raw_url: &str) -> bool {
+    let lower = raw_url.to_ascii_lowercase();
+    if lower.contains("%2f") || lower.contains("%5c") {
+        return true;
+    }
+    let after_scheme = raw_url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(raw_url);
+    let path_part = match after_scheme.find('/') {
+        Some(idx) => &after_scheme[idx..],
+        None => return false,
+    };
+    let path_only = path_part.split(['?', '#']).next().unwrap_or(path_part);
+    for seg in path_only.split('/') {
+        if seg.is_empty() {
+            continue;
         }
-        if out.chars().count() >= max_chars {
-            break;
+        let decoded = decode_percent_dots(seg);
+        if decoded == "." || decoded == ".." {
+            return true;
         }
     }
-    out.trim().to_owned()
+    false
+}
+
+fn decode_percent_dots(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    let bytes = seg.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b'2'
+            && (bytes[i + 2] == b'e' || bytes[i + 2] == b'E')
+        {
+            out.push('.');
+            i += 3;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -302,6 +322,8 @@ mod tests {
             "http://user:pass@127.0.0.1:8080",
             "http://127.0.0.1:8080/search?q=x",
             "http://127.0.0.1:8080/../admin",
+            "http://127.0.0.1:8080/searxng/%2e./admin",
+            "http://127.0.0.1:8080/searxng/.%2e/admin",
             "http://localhost:8080",
         ] {
             assert!(
@@ -309,6 +331,18 @@ mod tests {
                 "expected rejection for {bad}"
             );
         }
+
+        // Result URLs with embedded newlines or malformed syntax are dropped.
+        let bad_urls = r#"{
+            "query": "test",
+            "results": [
+                {"title": "Injected", "url": "https://example.test/\n2. Fake", "content": "x"},
+                {"title": "Bare", "url": "https://", "content": "x"},
+                {"title": "Creds", "url": "https://u:p@example.test/a", "content": "x"}
+            ]
+        }"#;
+        let parsed = parse_searxng_json(bad_urls, "test", 5).expect("parse");
+        assert!(parsed.results.is_empty());
     }
 
     #[tokio::test]

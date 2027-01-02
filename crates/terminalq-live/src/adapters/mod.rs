@@ -555,6 +555,64 @@ pub(crate) fn truncate_diagnostic(s: &str) -> String {
     s.chars().take(240).collect()
 }
 
+/// Strips inline HTML tags, collapses whitespace, and filters control characters.
+pub(crate) fn strip_html_and_collapse(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut in_tag = false;
+    let mut last_was_space = true;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                if !last_was_space {
+                    out.push(' ');
+                    last_was_space = true;
+                }
+            }
+            _ if in_tag => {}
+            c if c.is_whitespace() => {
+                if !last_was_space {
+                    out.push(' ');
+                    last_was_space = true;
+                }
+            }
+            c if !c.is_control() => {
+                out.push(c);
+                last_was_space = false;
+            }
+            _ => {}
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// Validates an external result/feed link strictly via `reqwest::Url::parse`.
+pub(crate) fn sanitize_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return None;
+    }
+    if trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return None;
+    }
+    if parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let normalized = parsed.as_str();
+    if normalized.len() > 1024 || normalized.chars().any(char::is_control) {
+        return None;
+    }
+    Some(normalized.to_owned())
+}
+
 pub use fred::{
     DEFAULT_FRED_CACHE_TTL, DEFAULT_FRED_FRESHNESS_WINDOW, DEFAULT_FRED_OBSERVATIONS_PATH,
     DEFAULT_FRED_PROVIDER_ID, DEFAULT_FRED_SERIES, FredAdapterError, FredMacroAdapter,

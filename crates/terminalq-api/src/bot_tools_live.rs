@@ -690,7 +690,7 @@ async fn execute_web_search_with_searxng(
                         LIVE_TOOL_WEB_SEARCH,
                         "searxng_client_error",
                         "SearXNG (loopback)",
-                        searxng_cfg.base_url.as_str(),
+                        searxng_cfg.base_url().as_str(),
                         format!("Failed to initialize loopback HTTP client: {err}"),
                         started,
                     );
@@ -698,18 +698,27 @@ async fn execute_web_search_with_searxng(
             };
             return match execute_searxng_search(&searxng_cfg, &http, query).await {
                 Ok(resp) => {
+                    let allowed_results: Vec<_> = resp
+                        .results
+                        .into_iter()
+                        .filter(|item| {
+                            evaluate_url_against_policy(&item.url, policy, false).is_ok()
+                        })
+                        .collect();
                     let elapsed_ms =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    if resp.results.is_empty() {
+                    if allowed_results.is_empty() {
                         LiveToolExecutionOutcome {
                             tool_id: LIVE_TOOL_WEB_SEARCH.to_owned(),
                             ok: true,
                             status_code: "no_results".to_owned(),
                             source_name: "SearXNG (loopback)".to_owned(),
-                            source_locator: searxng_cfg.base_url.as_str().to_owned(),
-                            summary: format!("No SearXNG loopback results found for '{query}'."),
+                            source_locator: searxng_cfg.base_url().as_str().to_owned(),
+                            summary: format!(
+                                "No permitted loopback SearXNG results found for '{query}'."
+                            ),
                             content: format!(
-                                "Loopback SearXNG search for '{query}' returned 0 results."
+                                "Loopback SearXNG search for '{query}' returned 0 results matching this bot's egress policy."
                             ),
                             elapsed_ms,
                         }
@@ -718,7 +727,7 @@ async fn execute_web_search_with_searxng(
                             "Loopback SearXNG search results for \"{query}\" ({}):",
                             resp.attribution_text
                         )];
-                        for (idx, item) in resp.results.iter().enumerate() {
+                        for (idx, item) in allowed_results.iter().enumerate() {
                             lines.push(format!(
                                 "{}. {} — {}\n   {}",
                                 idx + 1,
@@ -727,19 +736,19 @@ async fn execute_web_search_with_searxng(
                                 item.snippet
                             ));
                         }
-                        let first_url = resp.results[0].url.clone();
+                        let first_url = allowed_results[0].url.clone();
                         LiveToolExecutionOutcome {
                             tool_id: LIVE_TOOL_WEB_SEARCH.to_owned(),
                             ok: true,
                             status_code: "ok".to_owned(),
                             source_name: format!(
                                 "SearXNG (loopback, {} results)",
-                                resp.results.len()
+                                allowed_results.len()
                             ),
                             source_locator: first_url,
                             summary: format!(
                                 "Found {} loopback SearXNG results for '{query}'.",
-                                resp.results.len()
+                                allowed_results.len()
                             ),
                             content: lines.join("\n"),
                             elapsed_ms,
@@ -750,7 +759,7 @@ async fn execute_web_search_with_searxng(
                     LIVE_TOOL_WEB_SEARCH,
                     "searxng_request_failed",
                     "SearXNG (loopback)",
-                    searxng_cfg.base_url.as_str(),
+                    searxng_cfg.base_url().as_str(),
                     format!("Loopback SearXNG query failed: {err}"),
                     started,
                 ),
@@ -2944,9 +2953,11 @@ mod tests {
         assert_eq!(rejected.status_code, "searxng_endpoint_invalid");
 
         let body = r#"{
-            "query": "treasury curve",
+            "query": "sec filings",
             "results": [
-                {"title": "<b>Par</b> Yields", "url": "https://home.treasury.gov/rates", "content": "<p>Daily table</p>", "engine": "gov"},
+                {"title": "<b>EDGAR</b> Search", "url": "https://www.sec.gov/edgar/search/", "content": "<p>Allowed filing</p>", "engine": "gov"},
+                {"title": "Disallowed Domain", "url": "https://home.treasury.gov/rates", "content": "drop"},
+                {"title": "Metadata SSRF", "url": "http://169.254.169.254/latest/meta-data/", "content": "drop"},
                 {"title": "Drop Me", "url": "javascript:void(0)", "content": "bad"}
             ]
         }"#;
@@ -2966,7 +2977,7 @@ mod tests {
         });
 
         let ok = execute_web_search_with_searxng(
-            &serde_json::json!({ "query": "treasury curve" }),
+            &serde_json::json!({ "query": "sec filings" }),
             &policy,
             Some(&format!("http://{addr}")),
             Instant::now(),
@@ -2974,7 +2985,9 @@ mod tests {
         .await;
         assert!(ok.ok);
         assert_eq!(ok.status_code, "ok");
-        assert!(ok.content.contains("Par Yields"));
+        assert!(ok.content.contains("EDGAR Search"));
+        assert!(!ok.content.contains("home.treasury.gov"));
+        assert!(!ok.content.contains("169.254.169.254"));
         assert!(!ok.content.contains("javascript:"));
         assert!(!ok.content.contains("<b>"));
         server.abort();

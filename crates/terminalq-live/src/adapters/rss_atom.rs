@@ -1,5 +1,5 @@
 //! Polite pure-Rust RSS 2.0 and Atom 1.0 feed reader with a hard `>= 15 minute`
-//! per-feed polling floor and conditional-GET archival caching
+//! per-feed polling floor and TTL-bounded archival caching
 //! (PRD-12 R007 / D003).
 //!
 //! Guarantees:
@@ -89,7 +89,9 @@ pub fn parse_feed_xml(
     let (feed_title, feed_format, entries) = match root_name.as_str() {
         "rss" => {
             let channel = root.child("channel").unwrap_or(&root);
-            let title = channel.child_text("title").map(|s| sanitize_text(&s, 200));
+            let title = channel
+                .child_text("title")
+                .map(|s| crate::adapters::strip_html_and_collapse(&s, 200));
             let entries = channel
                 .children_named("item")
                 .take(MAX_FEED_ITEMS)
@@ -101,7 +103,7 @@ pub fn parse_feed_xml(
             let title = root
                 .child("channel")
                 .and_then(|c| c.child_text("title"))
-                .map(|s| sanitize_text(&s, 200));
+                .map(|s| crate::adapters::strip_html_and_collapse(&s, 200));
             let entries = root
                 .children_named("item")
                 .take(MAX_FEED_ITEMS)
@@ -110,15 +112,13 @@ pub fn parse_feed_xml(
             (title, "rss_rdf".to_owned(), entries)
         }
         "feed" => {
-            let title = root.child_text("title").map(|s| sanitize_text(&s, 200));
-            let atom_links = extract_atom_entry_hrefs(raw_xml);
+            let title = root
+                .child_text("title")
+                .map(|s| crate::adapters::strip_html_and_collapse(&s, 200));
             let entries = root
                 .children_named("entry")
                 .take(MAX_FEED_ITEMS)
-                .enumerate()
-                .map(|(idx, el)| {
-                    parse_atom_entry(el, atom_links.get(idx).and_then(|o| o.as_deref()))
-                })
+                .map(parse_atom_entry)
                 .collect();
             (title, "atom_1_0".to_owned(), entries)
         }
@@ -219,16 +219,22 @@ fn feed_cache_key(feed_url: &str) -> String {
 fn parse_rss_item(el: &XmlElement) -> FeedEntry {
     let title = el
         .child_text("title")
-        .map(|s| sanitize_text(&s, 200))
+        .map(|s| crate::adapters::strip_html_and_collapse(&s, 200))
         .unwrap_or_default();
-    let link = el.child_text("link").and_then(sanitize_http_url);
-    let published_at = el.child_text("pubDate").map(|s| sanitize_text(&s, 80));
+    let link = el
+        .child_text("link")
+        .and_then(|s| crate::adapters::sanitize_http_url(&s));
+    let published_at = el
+        .child_text("pubDate")
+        .map(|s| crate::adapters::strip_html_and_collapse(&s, 80));
     let summary = el
         .child_text("description")
         .or_else(|| el.child_text("encoded"))
-        .map(|s| sanitize_text(&s, MAX_FEED_SUMMARY_CHARS))
+        .map(|s| crate::adapters::strip_html_and_collapse(&s, MAX_FEED_SUMMARY_CHARS))
         .filter(|s| !s.is_empty());
-    let guid = el.child_text("guid").map(|s| sanitize_text(&s, 240));
+    let guid = el
+        .child_text("guid")
+        .map(|s| crate::adapters::strip_html_and_collapse(&s, 240));
     FeedEntry {
         title,
         link,
@@ -238,25 +244,24 @@ fn parse_rss_item(el: &XmlElement) -> FeedEntry {
     }
 }
 
-fn parse_atom_entry(el: &XmlElement, attr_href: Option<&str>) -> FeedEntry {
+fn parse_atom_entry(el: &XmlElement) -> FeedEntry {
     let title = el
         .child_text("title")
-        .map(|s| sanitize_text(&s, 200))
+        .map(|s| crate::adapters::strip_html_and_collapse(&s, 200))
         .unwrap_or_default();
-    let link = attr_href
-        .map(str::to_owned)
-        .or_else(|| el.child_text("link"))
-        .and_then(sanitize_http_url);
+    let link = select_atom_entry_link(el).and_then(crate::adapters::sanitize_http_url);
     let published_at = el
         .child_text("updated")
         .or_else(|| el.child_text("published"))
-        .map(|s| sanitize_text(&s, 80));
+        .map(|s| crate::adapters::strip_html_and_collapse(&s, 80));
     let summary = el
         .child_text("summary")
         .or_else(|| el.child_text("content"))
-        .map(|s| sanitize_text(&s, MAX_FEED_SUMMARY_CHARS))
+        .map(|s| crate::adapters::strip_html_and_collapse(&s, MAX_FEED_SUMMARY_CHARS))
         .filter(|s| !s.is_empty());
-    let guid = el.child_text("id").map(|s| sanitize_text(&s, 240));
+    let guid = el
+        .child_text("id")
+        .map(|s| crate::adapters::strip_html_and_collapse(&s, 240));
     FeedEntry {
         title,
         link,
@@ -266,97 +271,23 @@ fn parse_atom_entry(el: &XmlElement, attr_href: Option<&str>) -> FeedEntry {
     }
 }
 
-/// Extracts the first `<link ... href="..."/>` attribute inside each `<entry>...</entry>`
-/// block on XML already validated by `parse_safe_xml`.
-fn extract_atom_entry_hrefs(raw_xml: &str) -> Vec<Option<String>> {
-    let mut out = Vec::new();
-    let mut rest = raw_xml;
-    while out.len() < MAX_FEED_ITEMS {
-        let Some(start_idx) = rest.find("<entry") else {
-            break;
-        };
-        let after_start = &rest[start_idx..];
-        let Some(end_rel) = after_start.find("</entry>") else {
-            break;
-        };
-        let block = &after_start[..end_rel];
-        let href = extract_first_link_href(block);
-        out.push(href);
-        rest = &after_start[end_rel + "</entry>".len()..];
-    }
-    out
-}
-
-fn extract_first_link_href(entry_xml: &str) -> Option<String> {
-    let mut rest = entry_xml;
-    while let Some(pos) = rest.find("<link") {
-        let after = &rest[pos + "<link".len()..];
-        let Some(next_char) = after.chars().next() else {
-            break;
-        };
-        if !next_char.is_ascii_whitespace() && next_char != '/' && next_char != '>' {
-            rest = after;
+/// Selects the best Atom `<link href="..."/>` from the parsed safe XML tree,
+/// preferring `rel="alternate"` or absent `rel`, with entities already decoded.
+fn select_atom_entry_link(el: &XmlElement) -> Option<&str> {
+    let mut fallback: Option<&str> = None;
+    for link_el in el.children_named("link") {
+        let Some(href) = link_el.attr("href") else {
             continue;
+        };
+        let rel = link_el.attr("rel");
+        if rel.is_none() || rel.is_some_and(|r| r.eq_ignore_ascii_case("alternate")) {
+            return Some(href);
         }
-        let tag_end = after.find('>')?;
-        let attrs = &after[..tag_end];
-        if let Some(href_pos) = attrs.find("href=") {
-            let val_part = &attrs[href_pos + "href=".len()..];
-            let mut chars = val_part.chars();
-            let quote = chars.next()?;
-            if quote == '"' || quote == '\'' {
-                let inner = &val_part[1..];
-                if let Some(close) = inner.find(quote) {
-                    return Some(inner[..close].trim().to_owned());
-                }
-            }
-        }
-        rest = &after[tag_end + 1..];
-    }
-    None
-}
-
-fn sanitize_http_url(raw: String) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        Some(trimmed.chars().take(1024).collect())
-    } else {
-        None
-    }
-}
-
-fn sanitize_text(raw: &str, max_chars: usize) -> String {
-    let mut out = String::with_capacity(raw.len().min(max_chars));
-    let mut in_tag = false;
-    let mut last_was_space = true;
-    for ch in raw.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                if !last_was_space {
-                    out.push(' ');
-                    last_was_space = true;
-                }
-            }
-            _ if in_tag => {}
-            c if c.is_whitespace() => {
-                if !last_was_space {
-                    out.push(' ');
-                    last_was_space = true;
-                }
-            }
-            c if !c.is_control() => {
-                out.push(c);
-                last_was_space = false;
-            }
-            _ => {}
-        }
-        if out.chars().count() >= max_chars {
-            break;
+        if fallback.is_none() {
+            fallback = Some(href);
         }
     }
-    out.trim().to_owned()
+    fallback
 }
 
 #[cfg(test)]
@@ -415,6 +346,24 @@ mod tests {
         assert_eq!(
             atom.entries[0].link.as_deref(),
             Some("https://example.test/notes/1")
+        );
+
+        // Decodes XML entities (&amp;), handles atom: namespace prefix, prefers
+        // rel="alternate", and ignores commented-out <entry> blocks.
+        let ns_atom = r#"<?xml version="1.0" encoding="UTF-8"?>
+<atom:feed xmlns:atom="http://www.w3.org/2005/Atom">
+  <atom:title>SEC Feed</atom:title>
+  <!-- <entry><link href="https://example.test/wrong"/></entry> -->
+  <atom:entry>
+    <atom:title>8-K Filing</atom:title>
+    <atom:link rel="via" data-href="https://example.test/ignored" href="https://example.test/via"/>
+    <atom:link rel="alternate" href="https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&amp;CIK=0000320193"/>
+  </atom:entry>
+</atom:feed>"#;
+        let parsed_ns = parse_feed_xml(ns_atom, now).expect("ns atom");
+        assert_eq!(
+            parsed_ns.entries[0].link.as_deref(),
+            Some("https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000320193")
         );
 
         let xxe = r#"<!DOCTYPE rss [<!ENTITY x SYSTEM "file:///etc/passwd">]><rss><channel><item><title>&x;</title></item></channel></rss>"#;
