@@ -249,7 +249,7 @@ fn parse_atom_entry(el: &XmlElement) -> FeedEntry {
         .child_text("title")
         .map(|s| crate::adapters::strip_html_and_collapse(&s, 200))
         .unwrap_or_default();
-    let link = select_atom_entry_link(el).and_then(crate::adapters::sanitize_http_url);
+    let link = select_atom_entry_link(el);
     let published_at = el
         .child_text("updated")
         .or_else(|| el.child_text("published"))
@@ -271,12 +271,16 @@ fn parse_atom_entry(el: &XmlElement) -> FeedEntry {
     }
 }
 
-/// Selects the best Atom `<link href="..."/>` from the parsed safe XML tree,
-/// preferring `rel="alternate"` or absent `rel`, with entities already decoded.
-fn select_atom_entry_link(el: &XmlElement) -> Option<&str> {
-    let mut fallback: Option<&str> = None;
+/// Selects the best sanitized Atom `<link href="..."/>` from the parsed safe
+/// XML tree, preferring `rel="alternate"` or absent `rel`, skipping unsafe or
+/// malformed URLs so a later valid link can still be chosen.
+fn select_atom_entry_link(el: &XmlElement) -> Option<String> {
+    let mut fallback: Option<String> = None;
     for link_el in el.children_named("link") {
-        let Some(href) = link_el.attr("href") else {
+        let Some(href) = link_el
+            .attr("href")
+            .and_then(crate::adapters::sanitize_http_url)
+        else {
             continue;
         };
         let rel = link_el.attr("rel");
@@ -357,6 +361,7 @@ mod tests {
   <atom:entry>
     <atom:title>8-K Filing</atom:title>
     <atom:link rel="via" data-href="https://example.test/ignored" href="https://example.test/via"/>
+    <atom:link rel="alternate" href="javascript:alert(1)"/>
     <atom:link rel="alternate" href="https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&amp;CIK=0000320193"/>
   </atom:entry>
 </atom:feed>"#;
@@ -364,6 +369,21 @@ mod tests {
         assert_eq!(
             parsed_ns.entries[0].link.as_deref(),
             Some("https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000320193")
+        );
+
+        let fallback_atom = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Fallback Feed</title>
+  <entry>
+    <title>Fallback Entry</title>
+    <link rel="via" href="javascript:void(0)"/>
+    <link rel="related" href="https://example.test/related"/>
+  </entry>
+</feed>"#;
+        let parsed_fb = parse_feed_xml(fallback_atom, now).expect("fallback atom");
+        assert_eq!(
+            parsed_fb.entries[0].link.as_deref(),
+            Some("https://example.test/related")
         );
 
         let xxe = r#"<!DOCTYPE rss [<!ENTITY x SYSTEM "file:///etc/passwd">]><rss><channel><item><title>&x;</title></item></channel></rss>"#;

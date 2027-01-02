@@ -620,7 +620,9 @@ fn resolve_searxng_config_from_raw(
     if trimmed.is_empty() {
         return Ok(None);
     }
-    LoopbackSearxngConfig::parse(trimmed, DEFAULT_MAX_SEARCH_RESULTS)
+    // Parse up to SearXNG's full cap (25) so per-bot egress filtering does
+    // not hide permitted results that appear after disallowed ones.
+    LoopbackSearxngConfig::parse(trimmed, 25)
         .map(Some)
         .map_err(|err| {
             Box::new(failed_outcome(
@@ -704,6 +706,7 @@ async fn execute_web_search_with_searxng(
                         .filter(|item| {
                             evaluate_url_against_policy(&item.url, policy, false).is_ok()
                         })
+                        .take(DEFAULT_MAX_SEARCH_RESULTS)
                         .collect();
                     let elapsed_ms =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2990,6 +2993,69 @@ mod tests {
         assert!(!ok.content.contains("169.254.169.254"));
         assert!(!ok.content.contains("javascript:"));
         assert!(!ok.content.contains("<b>"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn web_search_searxng_filters_egress_before_applying_result_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let policy = BotEgressPolicy {
+            internet_enabled: true,
+            mode: crate::bot_egress::EgressMode::Allowlist,
+            domains: vec!["sec.gov".to_owned()],
+        };
+        let mut results = Vec::new();
+        for i in 0..9 {
+            results.push(serde_json::json!({
+                "title": format!("Blocked {i}"),
+                "url": format!("https://home.treasury.gov/doc-{i}"),
+                "content": "drop"
+            }));
+        }
+        for i in 0..10 {
+            results.push(serde_json::json!({
+                "title": format!("Allowed {i}"),
+                "url": format!("https://www.sec.gov/Archives/doc-{i}"),
+                "content": "keep"
+            }));
+        }
+        let body = serde_json::json!({
+            "query": "sec filings",
+            "results": results,
+        })
+        .to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let ok = execute_web_search_with_searxng(
+            &serde_json::json!({ "query": "sec filings" }),
+            &policy,
+            Some(&format!("http://{addr}")),
+            Instant::now(),
+        )
+        .await;
+        assert!(ok.ok);
+        assert_eq!(ok.status_code, "ok");
+        assert!(ok.source_name.contains("8 results"));
+        assert!(ok.content.contains("Allowed 0"));
+        assert!(ok.content.contains("Allowed 7"));
+        assert!(!ok.content.contains("Allowed 8"));
+        assert!(!ok.content.contains("Blocked 0"));
         server.abort();
     }
 

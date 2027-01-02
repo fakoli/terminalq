@@ -255,9 +255,12 @@ pub async fn execute_searxng_search(
 }
 
 /// Rejects raw path traversal segments (including mixed percent-encodings like
-/// `%2e.` / `.%2e` / `%2e%2e`) and encoded separators (`%2f` / `%5c`) prior to
-/// `Url::parse` normalization.
+/// `%2e.` / `.%2e` / `%2e%2e`), backslashes, ASCII/Unicode control characters,
+/// and encoded separators (`%2f` / `%5c`) prior to `Url::parse` normalization.
 fn has_raw_traversal_or_encoded_sep(raw_url: &str) -> bool {
+    if raw_url.contains('\\') || raw_url.chars().any(char::is_control) {
+        return true;
+    }
     let lower = raw_url.to_ascii_lowercase();
     if lower.contains("%2f") || lower.contains("%5c") {
         return true;
@@ -324,6 +327,9 @@ mod tests {
             "http://127.0.0.1:8080/../admin",
             "http://127.0.0.1:8080/searxng/%2e./admin",
             "http://127.0.0.1:8080/searxng/.%2e/admin",
+            "http://127.0.0.1:8080/searxng\\..\\admin",
+            "http://127.0.0.1:8080\\..\\admin",
+            "http://127.0.0.1:8080/searxng/.\t./admin",
             "http://localhost:8080",
         ] {
             assert!(
