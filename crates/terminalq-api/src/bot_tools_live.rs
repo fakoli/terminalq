@@ -1,7 +1,7 @@
 //! Live read-only bot tools (`web_search`, `web_fetch`, `market_quotes`, `market_history`,
-//! `fred_macro`, `sec_edgar`, `sec_financials`, `sec_insiders`, `sec_filing_section`,
-//! `deterministic_calculate`, plus equipped MCPs) and bounded local LLM tool-call planning
-//! for `Mode::Live`.
+//! `quant_metrics`, `compare_tickers`, `fred_macro`, `sec_edgar`, `sec_financials`,
+//! `sec_insiders`, `sec_filing_section`, `deterministic_calculate`, plus equipped MCPs)
+//! and bounded local LLM tool-call planning for `Mode::Live`.
 //!
 //! Zero paid API keys required: all web and financial lookups use free public
 //! read-only endpoints gated strictly by [`crate::bot_egress`].
@@ -12,13 +12,27 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::policy::ObjectVisibility;
 use terminalq_domain::room::RoomId;
+use terminalq_finance::compare::{
+    CompareSymbolInput, MAX_COMPARE_SYMBOLS, MIN_COMPARE_SYMBOLS, compare_normalized_base_100,
+};
+use terminalq_finance::risk::{
+    ClosePoint, CorrelationMatrix, MaxDrawdownSummary, RiskMetricResult, TRADING_DAYS_PER_YEAR,
+    compute_annualized_volatility, compute_max_drawdown, compute_sharpe_ratio,
+    compute_simple_returns_from_bars, compute_sortino_ratio,
+};
+use terminalq_finance::technicals::{
+    DEFAULT_BOLLINGER_PERIOD, DEFAULT_BOLLINGER_STD_DEV, DEFAULT_MACD_FAST, DEFAULT_MACD_SIGNAL,
+    DEFAULT_MACD_SLOW, IndicatorSeries, OhlcvBar, PRICE_RETURN_DISCLAIMER, SeriesSummaryStatus,
+    SeriesValueStatus, compute_atr, compute_bollinger_bands, compute_ema, compute_macd,
+    compute_sma, compute_wilder_rsi,
+};
 use terminalq_live::adapters::searxng::{
     DEFAULT_MAX_SEARCH_RESULTS, LoopbackSearxngConfig, execute_searxng_search,
 };
@@ -49,7 +63,12 @@ pub const SEARXNG_URL_ENV_VAR: &str = "TERMINALQ_SEARXNG_URL";
 pub const LIVE_TOOL_WEB_FETCH: &str = "web_fetch";
 pub const LIVE_TOOL_MARKET_QUOTES: &str = "market_quotes";
 pub const LIVE_TOOL_MARKET_HISTORY: &str = "market_history";
+pub const LIVE_TOOL_QUANT_METRICS: &str = "quant_metrics";
+pub const LIVE_TOOL_COMPARE_TICKERS: &str = "compare_tickers";
 pub const LIVE_TOOL_FRED_MACRO: &str = "fred_macro";
+
+/// Default base URL for live Yahoo Finance chart requests.
+const YAHOO_FINANCE_BASE_URL: &str = "https://query1.finance.yahoo.com";
 pub const LIVE_TOOL_SEC_EDGAR: &str = "sec_edgar";
 pub const LIVE_TOOL_SEC_FINANCIALS: &str = "sec_financials";
 pub const LIVE_TOOL_SEC_INSIDERS: &str = "sec_insiders";
@@ -211,6 +230,16 @@ pub async fn plan_live_tool_calls(
     if has_internet && enabled_tools.contains(LIVE_TOOL_MARKET_HISTORY) {
         descriptors.push(
             r#"- market_history: Use for stock or ETF trends, historical prices and performance over time. Fetch dated daily closes and price changes from Yahoo Finance. Use range 1mo, 3mo, 6mo or 1y. For a trend with no period specified use 3mo. Args: {"symbol":"AAPL","range":"3mo"}"#.to_owned(),
+        );
+    }
+    if has_internet && enabled_tools.contains(LIVE_TOOL_QUANT_METRICS) {
+        descriptors.push(
+            r#"- quant_metrics: Compute server-side technical indicators (SMA-20/50, EMA-12/26, Wilder RSI-14, MACD 12/26/9, Bollinger Bands 20/2.0, ATR-14) and risk statistics (annualized volatility, max drawdown, Sharpe, Sortino) from daily Yahoo Finance OHLCV bars. Use range 1mo, 3mo, 6mo or 1y (default 3mo) and optional finite risk_free_annual_rate (default 0.0). Args: {"symbol":"AAPL","range":"3mo","risk_free_annual_rate":0.0}"#.to_owned(),
+        );
+    }
+    if has_internet && enabled_tools.contains(LIVE_TOOL_COMPARE_TICKERS) {
+        descriptors.push(
+            r#"- compare_tickers: Align 2 to 5 stock/ETF tickers on shared trading sessions, index each to 100.0, and compute returns, volatility, max drawdown, Sharpe, Sortino, optional benchmark beta, and pairwise correlation matrix from Yahoo Finance. Use range 1mo, 3mo, 6mo or 1y (default 3mo), optional finite risk_free_annual_rate (default 0.0), and optional benchmark_symbol (must be included in symbols). Args: {"symbols":["NVDA","AMD","SPY"],"range":"3mo","risk_free_annual_rate":0.0,"benchmark_symbol":"SPY"}"#.to_owned(),
         );
     }
     if has_internet && enabled_tools.contains(LIVE_TOOL_FRED_MACRO) {
@@ -485,11 +514,17 @@ pub async fn execute_live_tool(
                     tool,
                     denial.code,
                     "Yahoo Finance",
-                    "https://query1.finance.yahoo.com",
+                    YAHOO_FINANCE_BASE_URL,
                     denial.message,
                     started,
                 ),
             }
+        }
+        LIVE_TOOL_QUANT_METRICS => {
+            execute_quant_metrics(&call.arguments, egress_policy, started).await
+        }
+        LIVE_TOOL_COMPARE_TICKERS => {
+            execute_compare_tickers(&call.arguments, egress_policy, started).await
         }
         LIVE_TOOL_FRED_MACRO => execute_fred_macro(&call.arguments, egress_policy, started).await,
         LIVE_TOOL_SEC_EDGAR => execute_sec_edgar(&call.arguments, egress_policy, started).await,
@@ -540,9 +575,19 @@ async fn hardened_https_get(
     accept: &str,
     user_agent: Option<&str>,
 ) -> Result<(String, String), EgressDenial> {
+    hardened_http_get(raw_url, policy, accept, user_agent, false).await
+}
+
+async fn hardened_http_get(
+    raw_url: &str,
+    policy: &BotEgressPolicy,
+    accept: &str,
+    user_agent: Option<&str>,
+    allow_loopback: bool,
+) -> Result<(String, String), EgressDenial> {
     let mut current_url = raw_url.to_owned();
     for _hop in 0..=MAX_VALIDATED_REDIRECTS {
-        let target = evaluate_url_against_policy(&current_url, policy, false)?;
+        let target = evaluate_url_against_policy(&current_url, policy, allow_loopback)?;
         let client =
             build_hardened_client_for_target(&target, DEFAULT_EGRESS_TOTAL_TIMEOUT, user_agent)
                 .await?;
@@ -981,20 +1026,897 @@ fn prior_session_close(result: &Value) -> Option<f64> {
 }
 
 pub(crate) fn market_chart_url(symbol: &str, range: &str) -> String {
-    format!("https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1d&range={range}")
+    market_chart_url_with_base(YAHOO_FINANCE_BASE_URL, symbol, range)
+}
+
+fn market_chart_url_with_base(base: &str, symbol: &str, range: &str) -> String {
+    let trimmed_base = base.trim_end_matches('/');
+    format!("{trimmed_base}/v8/finance/chart/{symbol}?interval=1d&range={range}")
 }
 
 pub(crate) async fn fetch_market_chart(
     url: &str,
     policy: &BotEgressPolicy,
 ) -> Result<(String, String), EgressDenial> {
-    hardened_https_get(
+    fetch_market_chart_with_policy(url, policy, false).await
+}
+
+async fn fetch_market_chart_with_policy(
+    url: &str,
+    policy: &BotEgressPolicy,
+    allow_loopback: bool,
+) -> Result<(String, String), EgressDenial> {
+    hardened_http_get(
         url,
         policy,
         "application/json",
         Some("Mozilla/5.0 (compatible; TerminalQ-Quotes/0.1)"),
+        allow_loopback,
     )
     .await
+}
+
+struct ParsedYahooOhlcv {
+    currency: String,
+    name: Option<String>,
+    precision: usize,
+    omitted_incomplete_sessions: usize,
+    bars: Vec<OhlcvBar>,
+}
+
+fn validate_quant_symbol(raw: &str) -> Result<String, &'static str> {
+    let symbol = raw.trim().to_ascii_uppercase();
+    if symbol.is_empty()
+        || symbol.len() > 16
+        || !symbol
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || !symbol
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+    {
+        return Err("Provide a valid stock or ETF ticker symbol (1-16 chars, A-Z/0-9/./-).");
+    }
+    Ok(symbol)
+}
+
+fn parse_quant_range(args: &Value) -> Result<&'static str, String> {
+    match args.get("range") {
+        None | Some(Value::Null) => Ok("3mo"),
+        Some(Value::String(raw)) => match raw.trim() {
+            "1mo" => Ok("1mo"),
+            "3mo" => Ok("3mo"),
+            "6mo" => Ok("6mo"),
+            "1y" => Ok("1y"),
+            _ => Err("range must be one of: 1mo, 3mo, 6mo, 1y.".to_owned()),
+        },
+        Some(_) => Err("range must be a string (1mo, 3mo, 6mo, or 1y).".to_owned()),
+    }
+}
+
+fn parse_risk_free_annual_rate(args: &Value) -> Result<f64, String> {
+    match args.get("risk_free_annual_rate") {
+        None | Some(Value::Null) => Ok(0.0),
+        Some(Value::Number(num)) => num
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| "risk_free_annual_rate must be a finite number.".to_owned()),
+        Some(_) => Err("risk_free_annual_rate must be a finite number.".to_owned()),
+    }
+}
+
+fn parse_compare_symbols(args: &Value) -> Result<Vec<String>, String> {
+    let Some(arr) = args.get("symbols").and_then(Value::as_array) else {
+        return Err("compare_tickers requires a 'symbols' array of 2 to 5 tickers.".to_owned());
+    };
+    if arr.len() < MIN_COMPARE_SYMBOLS || arr.len() > MAX_COMPARE_SYMBOLS {
+        return Err(format!(
+            "compare_tickers requires between {MIN_COMPARE_SYMBOLS} and {MAX_COMPARE_SYMBOLS} symbols."
+        ));
+    }
+    let mut deduped = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(raw) = entry.as_str() else {
+            return Err("Each entry in 'symbols' must be a ticker string.".to_owned());
+        };
+        let sym = validate_quant_symbol(raw).map_err(str::to_owned)?;
+        if !deduped.contains(&sym) {
+            deduped.push(sym);
+        }
+    }
+    if deduped.len() < MIN_COMPARE_SYMBOLS {
+        return Err(format!(
+            "compare_tickers requires at least {MIN_COMPARE_SYMBOLS} distinct symbols."
+        ));
+    }
+    Ok(deduped)
+}
+
+fn parse_benchmark_symbol(args: &Value, symbols: &[String]) -> Result<Option<String>, String> {
+    match args.get("benchmark_symbol") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let sym = validate_quant_symbol(raw).map_err(str::to_owned)?;
+            if !symbols.contains(&sym) {
+                return Err(format!(
+                    "benchmark_symbol '{sym}' must match one of the compared symbols."
+                ));
+            }
+            Ok(Some(sym))
+        }
+        Some(_) => Err("benchmark_symbol must be a ticker string.".to_owned()),
+    }
+}
+
+fn parse_yahoo_ohlcv_bars(
+    symbol: &str,
+    range: &str,
+    body: &str,
+    fetched: DateTime<Utc>,
+) -> Result<ParsedYahooOhlcv, String> {
+    serde_json::from_str::<crate::routes::StrictNoDuplicateKeys>(body).map_err(|_| {
+        "Yahoo Finance chart response contained invalid or duplicate JSON keys.".to_owned()
+    })?;
+    let data: Value = serde_json::from_str(body)
+        .map_err(|_| "Yahoo Finance chart response was malformed JSON.".to_owned())?;
+    let chart = &data["chart"];
+    if !chart.get("error").is_some_and(Value::is_null) {
+        return Err("Yahoo Finance chart response reported an upstream error.".to_owned());
+    }
+    let result = chart["result"]
+        .as_array()
+        .ok_or_else(|| "Yahoo Finance chart response lacked result array.".to_owned())?;
+    let [series] = result.as_slice() else {
+        return Err(format!("No chart series returned for symbol '{symbol}'."));
+    };
+    let meta = &series["meta"];
+    if meta["symbol"]
+        .as_str()
+        .is_none_or(|s| !s.eq_ignore_ascii_case(symbol))
+    {
+        return Err(format!(
+            "Yahoo Finance chart symbol did not match requested '{symbol}'."
+        ));
+    }
+    if meta["range"].as_str() != Some(range) {
+        return Err(format!(
+            "Yahoo Finance chart range did not match requested '{range}'."
+        ));
+    }
+    if meta["dataGranularity"].as_str() != Some("1d") {
+        return Err("Yahoo Finance chart response did not provide 1d daily bars.".to_owned());
+    }
+    if !meta["instrumentType"]
+        .as_str()
+        .is_some_and(|t| matches!(t, "EQUITY" | "ETF"))
+    {
+        return Err(format!(
+            "Symbol '{symbol}' is not a supported EQUITY or ETF series."
+        ));
+    }
+    let currency_raw = meta["currency"]
+        .as_str()
+        .ok_or_else(|| "Yahoo Finance chart response lacked currency metadata.".to_owned())?;
+    if currency_raw.len() != 3 || !currency_raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err("Yahoo Finance chart response contained invalid currency code.".to_owned());
+    }
+    let currency = currency_raw.to_owned();
+    let offset = meta["gmtoffset"]
+        .as_i64()
+        .filter(|o| (-43_200..=50_400).contains(o))
+        .ok_or_else(|| "Yahoo Finance chart response lacked valid gmtoffset.".to_owned())?;
+    let precision = meta["priceHint"]
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .map(|v| v.clamp(2, 8))
+        .unwrap_or(2);
+    let name = meta
+        .get("longName")
+        .or_else(|| meta.get("shortName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let times = series["timestamp"]
+        .as_array()
+        .ok_or_else(|| "Yahoo Finance chart response lacked timestamp array.".to_owned())?;
+    let quotes = &series["indicators"]["quote"][0];
+    if !(1..=370).contains(&times.len()) {
+        return Err("Yahoo Finance chart response returned an out-of-range bar count.".to_owned());
+    }
+    for field in ["open", "high", "low", "close", "volume"] {
+        if quotes[field].as_array().map(Vec::len) != Some(times.len()) {
+            return Err(format!(
+                "Yahoo Finance chart response column '{field}' length did not match timestamps."
+            ));
+        }
+    }
+
+    let round_price = |raw: &Value| -> Result<f64, String> {
+        let number = raw
+            .as_f64()
+            .filter(|n| n.is_finite() && *n > 0.0 && *n < 1e12)
+            .ok_or_else(|| {
+                "Yahoo Finance chart contained non-positive or non-finite price.".to_owned()
+            })?;
+        format!("{number:.precision$}")
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite() && *n > 0.0 && *n < 1e12)
+            .ok_or_else(|| "Rounded OHLC price was out of valid finite range.".to_owned())
+    };
+
+    let mut bars = Vec::with_capacity(times.len());
+    let mut previous_day = None;
+    for (slot, timestamp) in times.iter().enumerate() {
+        let seconds = timestamp
+            .as_i64()
+            .filter(|&s| s >= 0 && s <= fetched.timestamp())
+            .ok_or_else(|| {
+                "Yahoo Finance chart contained invalid or future timestamp.".to_owned()
+            })?;
+        let shifted = seconds
+            .checked_add(offset)
+            .ok_or_else(|| "Timestamp offset overflow.".to_owned())?;
+        let date = DateTime::from_timestamp(shifted, 0)
+            .ok_or_else(|| "Timestamp could not be converted to UTC date.".to_owned())?
+            .date_naive();
+        if previous_day >= Some(date) {
+            return Err("Yahoo Finance chart dates were not strictly ascending.".to_owned());
+        }
+        previous_day = Some(date);
+
+        let raw_ohlc = ["open", "high", "low", "close"].map(|field| &quotes[field][slot]);
+        if raw_ohlc.iter().any(|v| v.is_null()) {
+            continue;
+        }
+        let open = round_price(raw_ohlc[0])?;
+        let high = round_price(raw_ohlc[1])?;
+        let low = round_price(raw_ohlc[2])?;
+        let close = round_price(raw_ohlc[3])?;
+        let volume = match &quotes["volume"][slot] {
+            Value::Null => None,
+            v => {
+                let vol = v
+                    .as_f64()
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .ok_or_else(|| "Yahoo Finance chart contained invalid volume.".to_owned())?;
+                Some(vol)
+            }
+        };
+        let bar = OhlcvBar::new(
+            date.format("%Y-%m-%d").to_string(),
+            open,
+            high,
+            low,
+            close,
+            volume,
+        )
+        .map_err(|err| format!("Invalid OHLCV bar for {symbol}: {err}"))?;
+        bars.push(bar);
+    }
+
+    if bars.is_empty() {
+        return Err(format!(
+            "Yahoo Finance returned no complete daily OHLCV bars for '{symbol}'."
+        ));
+    }
+
+    let omitted_incomplete_sessions = times.len().saturating_sub(bars.len());
+    Ok(ParsedYahooOhlcv {
+        currency,
+        name,
+        precision,
+        omitted_incomplete_sessions,
+        bars,
+    })
+}
+
+fn format_scalar_indicator_line(
+    label: &str,
+    series: &IndicatorSeries<f64>,
+    precision: usize,
+) -> String {
+    let latest = series.points.last().map(|p| (&p.date, &p.outcome));
+    let value_str = match latest {
+        Some((date, SeriesValueStatus::Available { value })) => {
+            format!("{value:.precision$} as of {date} ({})", series.currency)
+        }
+        Some((_, SeriesValueStatus::InsufficientData { required, actual })) => {
+            format!("insufficient_data (required {required}, actual {actual})")
+        }
+        Some((_, SeriesValueStatus::Unavailable { reason })) => {
+            format!("unavailable ({reason})")
+        }
+        None => "insufficient_data (0 bars)".to_owned(),
+    };
+    let summary_note = match &series.summary {
+        SeriesSummaryStatus::Available {
+            available_points,
+            warmup_points,
+        } => format!(" [{available_points} pts, {warmup_points} warmup]"),
+        SeriesSummaryStatus::InsufficientData { .. } | SeriesSummaryStatus::Unavailable { .. } => {
+            String::new()
+        }
+    };
+    format!(
+        "- {label} [{}]: {value_str}{summary_note}",
+        series.formula_id
+    )
+}
+
+fn format_risk_scalar_line(label: &str, result: &RiskMetricResult<f64>, as_pct: bool) -> String {
+    let status_text = match &result.outcome {
+        SeriesValueStatus::Available { value } if as_pct => format!("{:.2}%", value * 100.0),
+        SeriesValueStatus::Available { value } => format!("{value:.4}"),
+        SeriesValueStatus::InsufficientData { required, actual } => {
+            format!("insufficient_data (required {required}, actual {actual})")
+        }
+        SeriesValueStatus::Unavailable { reason } => format!("unavailable ({reason})"),
+    };
+    format!("- {label} [{}]: {status_text}", result.formula_id)
+}
+
+fn format_max_drawdown_line(result: &RiskMetricResult<MaxDrawdownSummary>) -> String {
+    let status_text = match &result.outcome {
+        SeriesValueStatus::Available { value } => {
+            let rec = value
+                .recovery_date
+                .as_deref()
+                .unwrap_or("unrecovered in window");
+            format!(
+                "{:.2}% (peak {} on {} to trough {} on {}; recovery: {rec})",
+                value.max_drawdown_pct,
+                value.peak_close,
+                value.peak_date,
+                value.trough_close,
+                value.trough_date
+            )
+        }
+        SeriesValueStatus::InsufficientData { required, actual } => {
+            format!("insufficient_data (required {required}, actual {actual})")
+        }
+        SeriesValueStatus::Unavailable { reason } => format!("unavailable ({reason})"),
+    };
+    format!("- Max Drawdown [{}]: {status_text}", result.formula_id)
+}
+
+async fn execute_quant_metrics(
+    args: &Value,
+    policy: &BotEgressPolicy,
+    started: Instant,
+) -> LiveToolExecutionOutcome {
+    execute_quant_metrics_with_base(args, policy, YAHOO_FINANCE_BASE_URL, false, started).await
+}
+
+async fn execute_quant_metrics_with_base(
+    args: &Value,
+    policy: &BotEgressPolicy,
+    base_url: &str,
+    allow_loopback: bool,
+    started: Instant,
+) -> LiveToolExecutionOutcome {
+    let raw_symbol = args
+        .get("symbol")
+        .or_else(|| args.get("ticker"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let symbol = match validate_quant_symbol(raw_symbol) {
+        Ok(s) => s,
+        Err(msg) => {
+            return failed_outcome(
+                LIVE_TOOL_QUANT_METRICS,
+                "invalid_symbol",
+                "TerminalQ Quant",
+                base_url,
+                msg.to_owned(),
+                started,
+            );
+        }
+    };
+    let range = match parse_quant_range(args) {
+        Ok(r) => r,
+        Err(msg) => {
+            return failed_outcome(
+                LIVE_TOOL_QUANT_METRICS,
+                "invalid_range",
+                "TerminalQ Quant",
+                base_url,
+                msg,
+                started,
+            );
+        }
+    };
+    let risk_free_annual_rate = match parse_risk_free_annual_rate(args) {
+        Ok(r) => r,
+        Err(msg) => {
+            return failed_outcome(
+                LIVE_TOOL_QUANT_METRICS,
+                "invalid_risk_free_rate",
+                "TerminalQ Quant",
+                base_url,
+                msg,
+                started,
+            );
+        }
+    };
+
+    let url = market_chart_url_with_base(base_url, &symbol, range);
+    let (final_url, body) = match fetch_market_chart_with_policy(&url, policy, allow_loopback).await
+    {
+        Ok(v) => v,
+        Err(denial) => {
+            return failed_outcome(
+                LIVE_TOOL_QUANT_METRICS,
+                denial.code,
+                "Yahoo Finance",
+                &url,
+                denial.message,
+                started,
+            );
+        }
+    };
+
+    let fetched = DateTime::<Utc>::from(SystemTime::now());
+    let parsed = match parse_yahoo_ohlcv_bars(&symbol, range, &body, fetched) {
+        Ok(p) => p,
+        Err(msg) => {
+            return failed_outcome(
+                LIVE_TOOL_QUANT_METRICS,
+                "history_unavailable",
+                "Yahoo Finance",
+                &final_url,
+                msg,
+                started,
+            );
+        }
+    };
+
+    let bars = &parsed.bars;
+    let currency = &parsed.currency;
+    let precision = parsed.precision;
+    let window_start = bars[0].date.as_str();
+    let window_end = bars[bars.len() - 1].date.as_str();
+
+    let compute_res = (|| -> Result<String, terminalq_finance::technicals::QuantError> {
+        let sma_20 = compute_sma(bars, 20, currency)?;
+        let sma_50 = compute_sma(bars, 50, currency)?;
+        let ema_12 = compute_ema(bars, 12, currency)?;
+        let ema_26 = compute_ema(bars, 26, currency)?;
+        let rsi_14 = compute_wilder_rsi(bars, 14, currency)?;
+        let macd = compute_macd(
+            bars,
+            DEFAULT_MACD_FAST,
+            DEFAULT_MACD_SLOW,
+            DEFAULT_MACD_SIGNAL,
+            currency,
+        )?;
+        let bollinger = compute_bollinger_bands(
+            bars,
+            DEFAULT_BOLLINGER_PERIOD,
+            DEFAULT_BOLLINGER_STD_DEV,
+            currency,
+        )?;
+        let atr_14 = compute_atr(bars, 14, currency)?;
+
+        let return_points = compute_simple_returns_from_bars(bars)?;
+        let returns: Vec<f64> = return_points.iter().map(|r| r.value).collect();
+        let close_points: Vec<ClosePoint> = bars
+            .iter()
+            .map(|b| ClosePoint::new(&b.date, b.close))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let vol = compute_annualized_volatility(&returns, TRADING_DAYS_PER_YEAR)?
+            .with_window(window_start, window_end)
+            .with_currency(currency);
+        let mdd = compute_max_drawdown(&close_points)?
+            .with_window(window_start, window_end)
+            .with_currency(currency);
+        let sharpe = compute_sharpe_ratio(&returns, risk_free_annual_rate, TRADING_DAYS_PER_YEAR)?
+            .with_window(window_start, window_end)
+            .with_currency(currency);
+        let sortino =
+            compute_sortino_ratio(&returns, risk_free_annual_rate, TRADING_DAYS_PER_YEAR)?
+                .with_window(window_start, window_end)
+                .with_currency(currency);
+
+        let title = match &parsed.name {
+            Some(n) => format!("{n} ({symbol})"),
+            None => symbol.clone(),
+        };
+        let last_close = bars[bars.len() - 1].close;
+        let macd_line_str = match macd.points.last().map(|p| (&p.date, &p.outcome)) {
+            Some((date, SeriesValueStatus::Available { value })) => format!(
+                "macd={:.4}, signal={:.4}, histogram={:.4} as of {date} ({currency})",
+                value.macd_line, value.signal_line, value.histogram
+            ),
+            Some((_, SeriesValueStatus::InsufficientData { required, actual })) => {
+                format!("insufficient_data (required {required}, actual {actual})")
+            }
+            Some((_, SeriesValueStatus::Unavailable { reason })) => {
+                format!("unavailable ({reason})")
+            }
+            None => "insufficient_data (0 bars)".to_owned(),
+        };
+        let bb_line_str = match bollinger.points.last().map(|p| (&p.date, &p.outcome)) {
+            Some((date, SeriesValueStatus::Available { value })) => format!(
+                "middle={:.precision$}, upper={:.precision$}, lower={:.precision$} as of {date} ({currency})",
+                value.middle, value.upper, value.lower
+            ),
+            Some((_, SeriesValueStatus::InsufficientData { required, actual })) => {
+                format!("insufficient_data (required {required}, actual {actual})")
+            }
+            Some((_, SeriesValueStatus::Unavailable { reason })) => {
+                format!("unavailable ({reason})")
+            }
+            None => "insufficient_data (0 bars)".to_owned(),
+        };
+
+        let lines = vec![
+            format!(
+                "Quant metrics for {title} | range {range} | window {window_start} to {window_end} | {} daily bars | omitted incomplete: {} | currency {currency}",
+                bars.len(),
+                parsed.omitted_incomplete_sessions
+            ),
+            format!(
+                "Latest close: {last_close:.precision$} {currency} ({window_end}) | Retrieved {} | risk_free_annual_rate={risk_free_annual_rate:.4} | periods_per_year={TRADING_DAYS_PER_YEAR}",
+                fetched.to_rfc3339_opts(SecondsFormat::Secs, true)
+            ),
+            "Technical indicators:".to_owned(),
+            format_scalar_indicator_line("SMA(20)", &sma_20, precision),
+            format_scalar_indicator_line("SMA(50)", &sma_50, precision),
+            format_scalar_indicator_line("EMA(12)", &ema_12, precision),
+            format_scalar_indicator_line("EMA(26)", &ema_26, precision),
+            format_scalar_indicator_line("Wilder RSI(14)", &rsi_14, 2),
+            format!(
+                "- MACD({DEFAULT_MACD_FAST},{DEFAULT_MACD_SLOW},{DEFAULT_MACD_SIGNAL}) [{}]: {macd_line_str}",
+                macd.formula_id
+            ),
+            format!(
+                "- Bollinger Bands({DEFAULT_BOLLINGER_PERIOD},{DEFAULT_BOLLINGER_STD_DEV:.1}) [{}]: {bb_line_str}",
+                bollinger.formula_id
+            ),
+            format_scalar_indicator_line("ATR(14)", &atr_14, precision),
+            "Risk statistics:".to_owned(),
+            format_risk_scalar_line("Annualized Volatility", &vol, true),
+            format_max_drawdown_line(&mdd),
+            format_risk_scalar_line("Sharpe Ratio", &sharpe, false),
+            format_risk_scalar_line("Sortino Ratio", &sortino, false),
+            format!("Disclaimer: {PRICE_RETURN_DISCLAIMER}"),
+        ];
+        Ok(lines.join("\n"))
+    })();
+
+    match compute_res {
+        Ok(content) => {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            LiveToolExecutionOutcome {
+                tool_id: LIVE_TOOL_QUANT_METRICS.to_owned(),
+                ok: true,
+                status_code: "ok".to_owned(),
+                source_name: format!("Yahoo Finance + TerminalQ Quant ({symbol})"),
+                source_locator: final_url,
+                summary: format!(
+                    "Computed quant metrics for {symbol} ({window_start} to {window_end}, {} bars, {currency}).",
+                    bars.len()
+                ),
+                content,
+                elapsed_ms,
+            }
+        }
+        Err(err) => failed_outcome(
+            LIVE_TOOL_QUANT_METRICS,
+            "quant_computation_error",
+            "TerminalQ Quant",
+            &final_url,
+            format!("Quant metrics calculation rejected: {err}"),
+            started,
+        ),
+    }
+}
+
+fn format_correlation_matrix_lines(corr: &RiskMetricResult<CorrelationMatrix>) -> Vec<String> {
+    let mut lines = vec![format!("Correlation matrix [{}]:", corr.formula_id)];
+    match &corr.outcome {
+        SeriesValueStatus::Available { value } => {
+            lines.push(format!("  {}", value.labels.join(" | ")));
+            for (i, row_label) in value.labels.iter().enumerate() {
+                let cells: Vec<String> = value.matrix[i]
+                    .iter()
+                    .map(|cell| match cell {
+                        SeriesValueStatus::Available { value } => format!("{value:.4}"),
+                        SeriesValueStatus::InsufficientData { .. } => {
+                            "insufficient_data".to_owned()
+                        }
+                        SeriesValueStatus::Unavailable { .. } => "unavailable".to_owned(),
+                    })
+                    .collect();
+                lines.push(format!("  {row_label}: {}", cells.join(" | ")));
+            }
+        }
+        SeriesValueStatus::InsufficientData { required, actual } => {
+            lines.push(format!(
+                "  insufficient_data (required {required}, actual {actual})"
+            ));
+        }
+        SeriesValueStatus::Unavailable { reason } => {
+            lines.push(format!("  unavailable ({reason})"));
+        }
+    }
+    lines
+}
+
+async fn execute_compare_tickers(
+    args: &Value,
+    policy: &BotEgressPolicy,
+    started: Instant,
+) -> LiveToolExecutionOutcome {
+    execute_compare_tickers_with_base(args, policy, YAHOO_FINANCE_BASE_URL, false, started).await
+}
+
+async fn execute_compare_tickers_with_base(
+    args: &Value,
+    policy: &BotEgressPolicy,
+    base_url: &str,
+    allow_loopback: bool,
+    started: Instant,
+) -> LiveToolExecutionOutcome {
+    let symbols = match parse_compare_symbols(args) {
+        Ok(v) => v,
+        Err(msg) => {
+            return failed_outcome(
+                LIVE_TOOL_COMPARE_TICKERS,
+                "invalid_symbols",
+                "TerminalQ Compare",
+                base_url,
+                msg,
+                started,
+            );
+        }
+    };
+    let range = match parse_quant_range(args) {
+        Ok(r) => r,
+        Err(msg) => {
+            return failed_outcome(
+                LIVE_TOOL_COMPARE_TICKERS,
+                "invalid_range",
+                "TerminalQ Compare",
+                base_url,
+                msg,
+                started,
+            );
+        }
+    };
+    let risk_free_annual_rate = match parse_risk_free_annual_rate(args) {
+        Ok(r) => r,
+        Err(msg) => {
+            return failed_outcome(
+                LIVE_TOOL_COMPARE_TICKERS,
+                "invalid_risk_free_rate",
+                "TerminalQ Compare",
+                base_url,
+                msg,
+                started,
+            );
+        }
+    };
+    let benchmark_symbol = match parse_benchmark_symbol(args, &symbols) {
+        Ok(b) => b,
+        Err(msg) => {
+            return failed_outcome(
+                LIVE_TOOL_COMPARE_TICKERS,
+                "invalid_benchmark_symbol",
+                "TerminalQ Compare",
+                base_url,
+                msg,
+                started,
+            );
+        }
+    };
+
+    let mut inputs = Vec::with_capacity(symbols.len());
+    let mut source_urls = Vec::with_capacity(symbols.len());
+    let mut symbol_meta = Vec::with_capacity(symbols.len());
+    let mut latest_fetched: Option<DateTime<Utc>> = None;
+    for symbol in &symbols {
+        let url = market_chart_url_with_base(base_url, symbol, range);
+        let (final_url, body) =
+            match fetch_market_chart_with_policy(&url, policy, allow_loopback).await {
+                Ok(v) => v,
+                Err(denial) => {
+                    return failed_outcome(
+                        LIVE_TOOL_COMPARE_TICKERS,
+                        denial.code,
+                        "Yahoo Finance",
+                        &url,
+                        denial.message,
+                        started,
+                    );
+                }
+            };
+        let symbol_fetched = DateTime::<Utc>::from(SystemTime::now());
+        latest_fetched =
+            Some(latest_fetched.map_or(symbol_fetched, |prev| prev.max(symbol_fetched)));
+        let parsed = match parse_yahoo_ohlcv_bars(symbol, range, &body, symbol_fetched) {
+            Ok(p) => p,
+            Err(msg) => {
+                return failed_outcome(
+                    LIVE_TOOL_COMPARE_TICKERS,
+                    "history_unavailable",
+                    "Yahoo Finance",
+                    &final_url,
+                    msg,
+                    started,
+                );
+            }
+        };
+        let closes = match parsed
+            .bars
+            .iter()
+            .map(|b| ClosePoint::new(&b.date, b.close))
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(c) => c,
+            Err(err) => {
+                return failed_outcome(
+                    LIVE_TOOL_COMPARE_TICKERS,
+                    "history_unavailable",
+                    "TerminalQ Compare",
+                    &final_url,
+                    format!("Invalid close point for {symbol}: {err}"),
+                    started,
+                );
+            }
+        };
+        source_urls.push(final_url);
+        symbol_meta.push((parsed.precision, parsed.omitted_incomplete_sessions));
+        inputs.push(CompareSymbolInput::new(
+            symbol.clone(),
+            parsed.name,
+            parsed.currency,
+            closes,
+        ));
+    }
+    let fetched = latest_fetched.unwrap_or_else(|| DateTime::<Utc>::from(SystemTime::now()));
+
+    let comparison = match compare_normalized_base_100(
+        &inputs,
+        risk_free_annual_rate,
+        TRADING_DAYS_PER_YEAR,
+        benchmark_symbol.as_deref(),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            return failed_outcome(
+                LIVE_TOOL_COMPARE_TICKERS,
+                "compare_error",
+                "TerminalQ Compare",
+                source_urls.first().map(String::as_str).unwrap_or(base_url),
+                format!("Comparison rejected: {err}"),
+                started,
+            );
+        }
+    };
+
+    let window_label = match (&comparison.window_start, &comparison.window_end) {
+        (Some(start), Some(end)) => format!("{start} to {end}"),
+        _ => "no overlapping sessions".to_owned(),
+    };
+    let status_label = match &comparison.status {
+        SeriesSummaryStatus::Available {
+            available_points, ..
+        } => format!("available ({available_points} aligned sessions)"),
+        SeriesSummaryStatus::InsufficientData { required, actual } => {
+            format!("insufficient_data (required {required}, actual {actual})")
+        }
+        SeriesSummaryStatus::Unavailable { reason } => format!("unavailable ({reason})"),
+    };
+    let bench_note = comparison
+        .benchmark_symbol
+        .as_deref()
+        .map(|b| format!(" | benchmark {b}"))
+        .unwrap_or_default();
+
+    let mut lines = vec![
+        format!(
+            "Ticker comparison [{}] | symbols {} | range {range} | base_index={:.1} | currency {} | window {window_label}",
+            comparison.formula_id,
+            symbols.join(", "),
+            comparison.base_index,
+            comparison.currency
+        ),
+        format!(
+            "Status: {status_label} | union_sessions={} | aligned_sessions={} | omitted_sessions_count={} | risk_free_annual_rate={risk_free_annual_rate:.4} | periods_per_year={TRADING_DAYS_PER_YEAR}{bench_note}",
+            comparison.union_sessions,
+            comparison.aligned_sessions,
+            comparison.omitted_sessions_count
+        ),
+        format!(
+            "Retrieved {} | Sources: {}",
+            fetched.to_rfc3339_opts(SecondsFormat::Secs, true),
+            source_urls.join(", ")
+        ),
+    ];
+
+    for (idx, item) in comparison.series.iter().enumerate() {
+        let (precision, omitted_incomplete) = symbol_meta.get(idx).copied().unwrap_or((2, 0));
+        let end_index = item
+            .points
+            .last()
+            .map(|p| format!("{:.2}", p.index))
+            .unwrap_or_else(|| "unavailable".to_owned());
+        let price_range = match (item.start_close, item.end_close) {
+            (Some(s), Some(e)) => format!("{s:.precision$} -> {e:.precision$} {}", item.currency),
+            _ => "unavailable".to_owned(),
+        };
+        let incomplete_note = if omitted_incomplete > 0 {
+            format!(" | incomplete_dropped={omitted_incomplete}")
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "Series {} | original={} aligned={} omitted={}{incomplete_note} | close {price_range} | index_end={end_index} | return={}",
+            item.symbol,
+            item.original_sessions_count,
+            item.aligned_sessions_count,
+            item.omitted_sessions_count,
+            item.return_display
+        ));
+        lines.push(format!(
+            "  {}",
+            format_risk_scalar_line(
+                "Annualized Volatility",
+                &item.risk.annualized_volatility,
+                true
+            )
+        ));
+        lines.push(format!(
+            "  {}",
+            format_max_drawdown_line(&item.risk.max_drawdown)
+        ));
+        lines.push(format!(
+            "  {}",
+            format_risk_scalar_line("Sharpe Ratio", &item.risk.sharpe_ratio, false)
+        ));
+        lines.push(format!(
+            "  {}",
+            format_risk_scalar_line("Sortino Ratio", &item.risk.sortino_ratio, false)
+        ));
+        if let Some(beta) = &item.risk.beta {
+            lines.push(format!(
+                "  {}",
+                format_risk_scalar_line("Beta", beta, false)
+            ));
+        }
+    }
+
+    lines.extend(format_correlation_matrix_lines(
+        &comparison.correlation_matrix,
+    ));
+    lines.push(format!("Disclaimer: {}", comparison.disclaimer));
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    LiveToolExecutionOutcome {
+        tool_id: LIVE_TOOL_COMPARE_TICKERS.to_owned(),
+        ok: true,
+        status_code: "ok".to_owned(),
+        source_name: format!("Yahoo Finance + TerminalQ Compare ({})", symbols.join(", ")),
+        source_locator: source_urls
+            .first()
+            .cloned()
+            .unwrap_or_else(|| base_url.to_owned()),
+        summary: format!(
+            "Compared {} across {} aligned sessions ({} omitted; {window_label}, {}).",
+            symbols.join(", "),
+            comparison.aligned_sessions,
+            comparison.omitted_sessions_count,
+            comparison.currency
+        ),
+        content: lines.join("\n"),
+        elapsed_ms,
+    }
 }
 
 async fn execute_market_quotes(
@@ -3510,5 +4432,404 @@ mod tests {
             fcf_line.contains("; "),
             "citations must be joined with '; ': {fcf_line}"
         );
+    }
+
+    fn build_yahoo_chart_fixture(
+        symbol: &str,
+        name: &str,
+        range: &str,
+        currency: &str,
+        sessions: &[(i64, f64, f64, f64, f64, u64)],
+    ) -> String {
+        let ts: Vec<i64> = sessions.iter().map(|s| s.0).collect();
+        let opens: Vec<f64> = sessions.iter().map(|s| s.1).collect();
+        let highs: Vec<f64> = sessions.iter().map(|s| s.2).collect();
+        let lows: Vec<f64> = sessions.iter().map(|s| s.3).collect();
+        let closes: Vec<f64> = sessions.iter().map(|s| s.4).collect();
+        let volumes: Vec<u64> = sessions.iter().map(|s| s.5).collect();
+        json!({
+            "chart": {
+                "result": [{
+                    "meta": {
+                        "symbol": symbol,
+                        "longName": name,
+                        "currency": currency,
+                        "instrumentType": "EQUITY",
+                        "gmtoffset": 0,
+                        "priceHint": 2,
+                        "range": range,
+                        "dataGranularity": "1d"
+                    },
+                    "timestamp": ts,
+                    "indicators": {
+                        "quote": [{
+                            "open": opens,
+                            "high": highs,
+                            "low": lows,
+                            "close": closes,
+                            "volume": volumes
+                        }]
+                    }
+                }],
+                "error": null
+            }
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn quant_and_compare_tools_enforce_equip_egress_and_argument_validation() {
+        let mut tools = BTreeSet::from([LIVE_TOOL_MARKET_HISTORY.to_owned()]);
+        let offline = BotEgressPolicy::local_only();
+        let restricted = BotEgressPolicy::allowlist(["example.org"]);
+
+        for (tool, args) in [
+            (LIVE_TOOL_QUANT_METRICS, json!({"symbol": "NVDA"})),
+            (
+                LIVE_TOOL_COMPARE_TICKERS,
+                json!({"symbols": ["NVDA", "AMD"]}),
+            ),
+        ] {
+            let call = PlannedLiveToolCall {
+                tool: tool.to_owned(),
+                arguments: args.clone(),
+            };
+            let unequipped = execute_live_tool(&call, &tools, &offline, &[]).await;
+            assert!(!unequipped.ok);
+            assert_eq!(unequipped.status_code, "tool_not_equipped");
+
+            tools.insert(tool.to_owned());
+            for (policy, expected_code) in [
+                (&offline, "internet_disabled"),
+                (&restricted, "domain_not_allowlisted"),
+            ] {
+                let denied = execute_live_tool(&call, &tools, policy, &[]).await;
+                assert!(!denied.ok);
+                assert_eq!(denied.status_code, expected_code);
+            }
+        }
+
+        // Invalid quant_metrics arguments fail closed without network access.
+        for (args, expected_code) in [
+            (json!({"symbol": "BAD TICKER"}), "invalid_symbol"),
+            (json!({"symbol": "../etc/passwd"}), "invalid_symbol"),
+            (json!({"symbol": "NVDA", "range": "5y"}), "invalid_range"),
+            (
+                json!({"symbol": "NVDA", "risk_free_annual_rate": "0.04"}),
+                "invalid_risk_free_rate",
+            ),
+        ] {
+            let call = PlannedLiveToolCall {
+                tool: LIVE_TOOL_QUANT_METRICS.to_owned(),
+                arguments: args,
+            };
+            let out = execute_live_tool(&call, &tools, &offline, &[]).await;
+            assert!(!out.ok);
+            assert_eq!(out.status_code, expected_code);
+        }
+
+        // Invalid compare_tickers arguments fail closed without network access.
+        for (args, expected_code) in [
+            (json!({"symbols": ["NVDA"]}), "invalid_symbols"),
+            (json!({"symbols": ["NVDA", "nvda"]}), "invalid_symbols"),
+            (
+                json!({"symbols": ["A", "B", "C", "D", "E", "F"]}),
+                "invalid_symbols",
+            ),
+            (json!({"symbols": ["NVDA", "BAD$"]}), "invalid_symbols"),
+            (
+                json!({"symbols": ["NVDA", "AMD"], "range": "2y"}),
+                "invalid_range",
+            ),
+            (
+                json!({"symbols": ["NVDA", "AMD"], "risk_free_annual_rate": true}),
+                "invalid_risk_free_rate",
+            ),
+            (
+                json!({"symbols": ["NVDA", "AMD"], "benchmark_symbol": "SPY"}),
+                "invalid_benchmark_symbol",
+            ),
+        ] {
+            let call = PlannedLiveToolCall {
+                tool: LIVE_TOOL_COMPARE_TICKERS.to_owned(),
+                arguments: args,
+            };
+            let out = execute_live_tool(&call, &tools, &offline, &[]).await;
+            assert!(!out.ok);
+            assert_eq!(out.status_code, expected_code);
+        }
+    }
+
+    #[tokio::test]
+    async fn quant_metrics_returns_formula_ids_and_handles_short_series_cleanly() {
+        use axum::{Router, routing::get};
+        use tokio::net::TcpListener;
+
+        // 2026-01-02T16:00:00Z = 1767369600
+        let start_ts = 1_767_369_600_i64;
+        let full_sessions: Vec<(i64, f64, f64, f64, f64, u64)> = (0..60_i64)
+            .map(|i| {
+                let ts = start_ts + i * 86_400;
+                let base = 100.0 + (i as f64) * 0.5 + if i % 2 == 0 { 1.2 } else { -0.8 };
+                (ts, base - 0.5, base + 1.5, base - 1.2, base, 1_000_000)
+            })
+            .collect();
+        let short_sessions: Vec<(i64, f64, f64, f64, f64, u64)> =
+            full_sessions.iter().take(10).copied().collect();
+
+        let full_body =
+            build_yahoo_chart_fixture("NVDA", "NVIDIA Corp.", "3mo", "USD", &full_sessions);
+        let short_body =
+            build_yahoo_chart_fixture("TINY", "Tiny Corp.", "1mo", "USD", &short_sessions);
+
+        let app = Router::new()
+            .route(
+                "/v8/finance/chart/NVDA",
+                get(move || async move { full_body.clone() }),
+            )
+            .route(
+                "/v8/finance/chart/TINY",
+                get(move || async move { short_body.clone() }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let policy = BotEgressPolicy::local_only();
+
+        let full = execute_quant_metrics_with_base(
+            &json!({"symbol": "nvda", "range": "3mo", "risk_free_annual_rate": 0.04}),
+            &policy,
+            &base,
+            true,
+            Instant::now(),
+        )
+        .await;
+        assert!(full.ok, "full quant_metrics failed: {}", full.summary);
+        assert!(full.content.contains("window 2026-01-02 to 2026-03-02"));
+        assert!(full.content.contains("risk_free_annual_rate=0.0400"));
+        for formula_id in [
+            "sma.v1",
+            "ema.v1",
+            "wilder_rsi.v1",
+            "macd.v1",
+            "bollinger_bands.v1",
+            "atr.v1",
+            "annualized_volatility.v1",
+            "max_drawdown.v1",
+            "sharpe_ratio.v1",
+            "sortino_ratio.v1",
+        ] {
+            assert!(
+                full.content.contains(formula_id),
+                "missing {formula_id} in:\n{}",
+                full.content
+            );
+        }
+        assert!(full.content.contains(PRICE_RETURN_DISCLAIMER));
+        assert!(!full.content.contains("insufficient_data"));
+        assert!(!full.content.contains("NaN"));
+        assert!(!full.content.contains("inf"));
+
+        let short = execute_quant_metrics_with_base(
+            &json!({"symbol": "TINY", "range": "1mo"}),
+            &policy,
+            &base,
+            true,
+            Instant::now(),
+        )
+        .await;
+        assert!(short.ok, "short quant_metrics failed: {}", short.summary);
+        assert!(
+            short
+                .content
+                .contains("insufficient_data (required 20, actual 10)")
+        );
+        assert!(
+            short
+                .content
+                .contains("insufficient_data (required 50, actual 10)")
+        );
+        assert!(
+            short
+                .content
+                .contains("insufficient_data (required 12, actual 10)")
+        );
+        assert!(
+            short
+                .content
+                .contains("insufficient_data (required 26, actual 10)")
+        );
+        assert!(
+            short
+                .content
+                .contains("insufficient_data (required 15, actual 10)")
+        );
+        assert!(
+            short
+                .content
+                .contains("insufficient_data (required 34, actual 10)")
+        );
+        assert!(short.content.contains("annualized_volatility.v1"));
+        assert!(short.content.contains("max_drawdown.v1"));
+        assert!(short.content.contains(PRICE_RETURN_DISCLAIMER));
+        assert!(!short.content.contains("NaN"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn compare_tickers_aligns_mismatched_sessions_and_reports_omitted_counts() {
+        use axum::{Router, routing::get};
+        use tokio::net::TcpListener;
+
+        // 2026-01-02T16:00:00Z = 1767369600
+        let d = |offset: i64| 1_767_369_600_i64 + offset * 86_400;
+        let bar =
+            |offset: i64, close: f64| (d(offset), close, close + 1.0, close - 1.0, close, 500_000);
+
+        // Union (6 days): d0, d1, d2, d3, d4, d5
+        // Intersection (4 days): d0, d2, d3, d5 (omitted_sessions_count=2)
+        let nvda_body = build_yahoo_chart_fixture(
+            "NVDA",
+            "NVIDIA Corp.",
+            "3mo",
+            "USD",
+            &[
+                bar(0, 100.0),
+                bar(1, 105.0), // omitted: missing in AMD
+                bar(2, 110.0),
+                bar(3, 99.0),
+                bar(5, 121.0),
+            ],
+        );
+        let amd_body = build_yahoo_chart_fixture(
+            "AMD",
+            "Advanced Micro Devices",
+            "3mo",
+            "USD",
+            &[
+                bar(0, 200.0),
+                bar(2, 210.0),
+                bar(3, 210.0),
+                bar(4, 215.0), // omitted: missing in NVDA
+                bar(5, 180.0),
+            ],
+        );
+        let spy_body = build_yahoo_chart_fixture(
+            "SPY",
+            "SPDR S&P 500",
+            "3mo",
+            "USD",
+            &[
+                bar(0, 500.0),
+                bar(2, 510.0),
+                bar(3, 500.0),
+                bar(4, 505.0), // omitted: missing in NVDA
+                bar(5, 525.0),
+            ],
+        );
+
+        let app = Router::new()
+            .route(
+                "/v8/finance/chart/NVDA",
+                get(move || async move { nvda_body.clone() }),
+            )
+            .route(
+                "/v8/finance/chart/AMD",
+                get(move || async move { amd_body.clone() }),
+            )
+            .route(
+                "/v8/finance/chart/SPY",
+                get(move || async move { spy_body.clone() }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let policy = BotEgressPolicy::local_only();
+        let out = execute_compare_tickers_with_base(
+            &json!({
+                "symbols": ["nvda", "AMD", "SPY", "amd"],
+                "range": "3mo",
+                "risk_free_annual_rate": 0.04,
+                "benchmark_symbol": "spy"
+            }),
+            &policy,
+            &base,
+            true,
+            Instant::now(),
+        )
+        .await;
+        assert!(out.ok, "compare_tickers failed: {}", out.summary);
+        assert!(out.content.contains("tq.compare.base100.v1"));
+        assert!(out.content.contains("union_sessions=6"));
+        assert!(out.content.contains("aligned_sessions=4"));
+        assert!(out.content.contains("omitted_sessions_count=2"));
+        assert!(out.content.contains("window 2026-01-02 to 2026-01-07"));
+        assert!(
+            out.content
+                .contains("Series NVDA | original=5 aligned=4 omitted=1")
+        );
+        assert!(out.content.contains("index_end=121.00 | return=+21.00%"));
+        assert!(out.content.contains("index_end=90.00 | return=−10.00%"));
+        assert!(out.content.contains("Beta [beta.v1]"));
+        assert!(out.content.contains("correlation_matrix.v1"));
+        assert!(out.content.contains(PRICE_RETURN_DISCLAIMER));
+        assert!(!out.content.contains("NaN"));
+        assert!(!out.content.contains("inf"));
+
+        let env = out.to_supplemental_evidence(
+            0,
+            1,
+            RoomId::parse("room_test").expect("room"),
+            PrincipalId::parse("owner_test").expect("owner"),
+        );
+        assert_eq!(env.kind, UntrustedEvidenceKind::ToolResult);
+        assert!(env.content.contains("LIVE TOOL RESULT: compare_tickers"));
+
+        server.abort();
+    }
+
+    #[test]
+    fn parse_yahoo_ohlcv_bars_preserves_subunit_currency_casing() {
+        let raw = r#"{
+          "chart": {
+            "result": [{
+              "meta": {
+                "symbol": "SHEL.L",
+                "instrumentType": "EQUITY",
+                "currency": "GBp",
+                "range": "1mo",
+                "dataGranularity": "1d",
+                "gmtoffset": 0,
+                "priceHint": 2
+              },
+              "timestamp": [1767312000, 1767398400],
+              "indicators": {
+                "quote": [{
+                  "open": [2500.0, 2510.0],
+                  "high": [2520.0, 2530.0],
+                  "low": [2490.0, 2500.0],
+                  "close": [2515.0, 2525.0],
+                  "volume": [1000, 1200]
+                }]
+              }
+            }],
+            "error": null
+          }
+        }"#;
+        let fetched = DateTime::parse_from_rfc3339("2026-12-31T00:00:00Z")
+            .expect("ts")
+            .with_timezone(&Utc);
+        let parsed = parse_yahoo_ohlcv_bars("SHEL.L", "1mo", raw, fetched).expect("parse GBp");
+        assert_eq!(parsed.currency, "GBp");
+        assert_ne!(parsed.currency, "GBP");
     }
 }
