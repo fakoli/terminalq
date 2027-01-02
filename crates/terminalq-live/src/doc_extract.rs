@@ -53,9 +53,9 @@ pub struct ExtractedChunk {
     pub locator_label: String,
     /// Optional section heading (Markdown) or CSV column header summary.
     pub section_title: Option<String>,
-    /// Inclusive UTF-8 char offset within the source page/row/document.
+    /// Inclusive UTF-8 char offset within the trimmed unit text (`page_or_row`).
     pub char_start: usize,
-    /// Exclusive UTF-8 char offset within the source page/row/document.
+    /// Exclusive UTF-8 char offset within the trimmed unit text (`page_or_row`).
     pub char_end: usize,
     /// Bounded extracted text.
     pub text: String,
@@ -134,18 +134,26 @@ fn push_bounded_chunks(
                 end = pos;
             }
         }
-        let slice: String = chars[start..end].iter().collect();
-        let piece = slice.trim();
-        if !piece.is_empty() {
+        let slice_chars = &chars[start..end];
+        let lead = slice_chars.iter().take_while(|c| c.is_whitespace()).count();
+        let trail = slice_chars
+            .iter()
+            .rev()
+            .take_while(|c| c.is_whitespace())
+            .count();
+        let piece_start = start + lead;
+        let piece_end = end.saturating_sub(trail);
+        if piece_start < piece_end {
+            let piece: String = chars[piece_start..piece_end].iter().collect();
             let chunk_seq = out.len();
             out.push(ExtractedChunk {
                 chunk_seq,
                 page_or_row,
                 locator_label: locator_label.to_owned(),
                 section_title: section_title.clone(),
-                char_start: start,
-                char_end: end,
-                text: piece.to_owned(),
+                char_start: piece_start,
+                char_end: piece_end,
+                text: piece,
             });
         }
         start = end;
@@ -331,7 +339,7 @@ pub fn parse_rfc4180_csv(input: &str) -> Result<Vec<Vec<String>>, DocExtractErro
             reason: "unterminated quoted field",
         });
     }
-    if !field.is_empty() || !row.is_empty() {
+    if !field.is_empty() || !row.is_empty() || !at_field_start {
         row.push(field);
         rows.push(row);
     }
@@ -399,6 +407,37 @@ fn extract_csv(
 // Pure safe-Rust text PDF extractor (zero OCR, zero subprocesses)
 // ============================================================================
 
+fn has_pdf_encrypt_entry(bytes: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let next_stream = find_subslice(&bytes[pos..], b"stream").map(|rel| pos + rel);
+        let scan_end = next_stream.unwrap_or(bytes.len());
+        let region = &bytes[pos..scan_end];
+        let mut off = 0usize;
+        while let Some(rel) = find_subslice(&region[off..], b"/Encrypt") {
+            let after = off + rel + b"/Encrypt".len();
+            let is_delim = after >= region.len()
+                || matches!(
+                    region[after],
+                    b' ' | b'\t' | b'\r' | b'\n' | b'<' | b'>' | b'/' | b'[' | b']' | b'(' | b')'
+                );
+            if is_delim {
+                return true;
+            }
+            off = after;
+        }
+        let Some(stream_start) = next_stream else {
+            break;
+        };
+        let after_kw = stream_start + b"stream".len();
+        let Some(end_rel) = find_subslice(&bytes[after_kw..], b"endstream") else {
+            break;
+        };
+        pos = after_kw + end_rel + b"endstream".len();
+    }
+    false
+}
+
 fn extract_pdf(
     bytes: &[u8],
     max_chunk_chars: usize,
@@ -406,21 +445,24 @@ fn extract_pdf(
     if !bytes.starts_with(b"%PDF-") {
         return Err(DocExtractError::InvalidPdfHeader);
     }
-    if bytes.windows(8).any(|w| w == b"/Encrypt") {
+    if has_pdf_encrypt_entry(bytes) {
         return Err(DocExtractError::EncryptedPdf);
     }
 
-    // Parse streams in document order; each content stream bearing BT..ET text
-    // operators maps to a 1-based page slot (matching standard single-stream
-    // per-page PDFs cleanly without inventing OCR output).
+    // Parse streams in document order, retaining empty page slots across
+    // textless streams so later pages keep their true 1-based page numbers.
     let mut total_decompressed = 0usize;
-    let mut pages_text: Vec<String> = Vec::new();
+    let mut pages_text: Vec<Option<String>> = Vec::new();
     let mut search_from = 0usize;
 
     while let Some(stream_rel) = find_subslice(&bytes[search_from..], b"stream") {
         let stream_kw = search_from + stream_rel;
-        let dict_start = stream_kw.saturating_sub(512);
-        let dict_slice = &bytes[dict_start..stream_kw];
+        let lookback = stream_kw.saturating_sub(512).max(search_from);
+        let raw_dict = &bytes[lookback..stream_kw];
+        let dict_slice = match find_last_subslice(raw_dict, b"<<") {
+            Some(open) => &raw_dict[open..],
+            None => raw_dict,
+        };
         let is_flate = dict_slice.windows(12).any(|w| w == b"/FlateDecode");
 
         let mut data_start = stream_kw + b"stream".len();
@@ -450,23 +492,34 @@ fn extract_pdf(
             if limit == 0 {
                 return Err(DocExtractError::StreamDecompressionLimit);
             }
-            let Ok(decompressed) = decompress_zlib_bounded(raw_stream, limit) else {
-                continue;
-            };
-            total_decompressed += decompressed.len();
-            decoded_owned = decompressed;
-            &decoded_owned
+            match decompress_zlib_bounded(raw_stream, limit) {
+                Ok(decompressed) => {
+                    total_decompressed += decompressed.len();
+                    decoded_owned = decompressed;
+                    &decoded_owned
+                }
+                Err(StreamDecodeError::SizeLimit) => {
+                    return Err(DocExtractError::StreamDecompressionLimit);
+                }
+                Err(StreamDecodeError::Corrupt) => {
+                    pages_text.push(None);
+                    continue;
+                }
+            }
         } else {
             raw_stream
         };
 
         let extracted = parse_pdf_text_operators(stream_bytes);
-        if !extracted.trim().is_empty() {
-            pages_text.push(extracted);
+        if extracted.trim().is_empty() {
+            pages_text.push(None);
+        } else {
+            pages_text.push(Some(extracted));
         }
     }
 
-    if pages_text.is_empty() {
+    let has_any_text = pages_text.iter().any(Option::is_some);
+    if !has_any_text {
         return Ok(DocumentExtractionResult {
             kind: DocumentKind::Pdf,
             status: DocumentExtractionStatus::ImageOnlyNoText,
@@ -480,7 +533,10 @@ fn extract_pdf(
     }
 
     let mut chunks = Vec::new();
-    for (idx, page_text) in pages_text.iter().enumerate() {
+    for (idx, maybe_text) in pages_text.iter().enumerate() {
+        let Some(page_text) = maybe_text.as_deref() else {
+            continue;
+        };
         let page_num = idx + 1;
         push_bounded_chunks(
             &mut chunks,
@@ -501,19 +557,24 @@ fn extract_pdf(
     })
 }
 
-fn decompress_zlib_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, DocExtractError> {
+enum StreamDecodeError {
+    SizeLimit,
+    Corrupt,
+}
+
+fn decompress_zlib_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, StreamDecodeError> {
     let mut decoder = ZlibDecoder::new(input);
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
         let n = decoder
             .read(&mut buf)
-            .map_err(|_| DocExtractError::StreamDecompressionLimit)?;
+            .map_err(|_| StreamDecodeError::Corrupt)?;
         if n == 0 {
             break;
         }
         if out.len() + n > max_bytes {
-            return Err(DocExtractError::StreamDecompressionLimit);
+            return Err(StreamDecodeError::SizeLimit);
         }
         out.extend_from_slice(&buf[..n]);
     }
@@ -522,6 +583,10 @@ fn decompress_zlib_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, Do
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn find_last_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).rposition(|w| w == needle)
 }
 
 fn parse_pdf_text_operators(stream: &[u8]) -> String {
@@ -776,6 +841,40 @@ mod tests {
             extract_document(DocumentKind::PlainText, &[0xff, 0xfe, 0xfd], 128),
             Err(DocExtractError::InvalidUtf8)
         );
+    }
+
+    #[test]
+    fn preserves_page_numbers_across_blank_pages_and_clamps_flate_lookback() {
+        let pdf = make_pdf_with_streams(&[
+            (b"q 100 0 0 100 0 0 cm /Im0 Do Q", true),
+            (
+                b"BT /F1 12 Tf (Page two mentions /Encrypt safely.) Tj ET",
+                false,
+            ),
+        ]);
+        let res = extract_document(DocumentKind::Pdf, &pdf, DEFAULT_CHUNK_MAX_CHARS).unwrap();
+        assert_eq!(res.status, DocumentExtractionStatus::Extracted);
+        assert_eq!(res.unit_count, 2);
+        assert_eq!(res.chunks.len(), 1);
+        assert_eq!(res.chunks[0].page_or_row, 2);
+        assert_eq!(res.chunks[0].locator_label, "p.2");
+        assert!(
+            res.chunks[0]
+                .text
+                .contains("Page two mentions /Encrypt safely.")
+        );
+    }
+
+    #[test]
+    fn enforces_flate_decompression_size_limit_and_trailing_empty_csv_quote() {
+        let big = vec![b'A'; MAX_DECOMPRESSED_STREAM_BYTES + 1024];
+        let pdf = make_pdf_with_streams(&[(&big, true)]);
+        assert_eq!(
+            extract_document(DocumentKind::Pdf, &pdf, DEFAULT_CHUNK_MAX_CHARS),
+            Err(DocExtractError::StreamDecompressionLimit)
+        );
+        let parsed = parse_rfc4180_csv("\"\"").unwrap();
+        assert_eq!(parsed, vec![vec!["".to_owned()]]);
     }
 
     #[test]
