@@ -290,9 +290,10 @@ async fn authorize_room_member(
 }
 
 /// Checks whether the room has an explicitly enabled, connected, unrevoked,
-/// unexpired PRD-13 `portfolio` `ServiceBinding` grant.
+/// unexpired PRD-13 `portfolio` `ServiceBinding` grant carrying a positions-read
+/// scope (`portfolio:positions:read` or `portfolio:read`).
 ///
-/// Fails closed (`None`) whenever no active grant exists.
+/// Fails closed (`None`) whenever no qualifying active grant exists.
 async fn active_portfolio_grant_owner(
     pool: &SqlitePool,
     room_id: &str,
@@ -308,6 +309,11 @@ async fn active_portfolio_grant_owner(
            AND sb.vault_status = 'available'
            AND sb.revoked_at IS NULL
            AND (sb.expires_at IS NULL OR sb.expires_at > ?2)
+           AND EXISTS (
+               SELECT 1
+               FROM json_each(sb.granted_scopes_json) AS scope
+               WHERE scope.value IN ('portfolio:positions:read', 'portfolio:read')
+           )
          ORDER BY sb.updated_at DESC, sb.binding_id ASC
          LIMIT 1",
     )
@@ -369,18 +375,25 @@ async fn load_granted_portfolio_tickers(
     }
 }
 
-fn load_optional_byo_entries(state: &CatalystsRoutesState) -> Vec<ByoCatalystInput> {
+fn load_optional_byo_entries(
+    state: &CatalystsRoutesState,
+    instance: &str,
+) -> Result<Vec<ByoCatalystInput>, Response> {
     let mut entries = state.extra_byo_entries.clone();
     if let Some(ref path) = state.byo_calendar_path {
-        if path.exists() {
-            if let Ok(raw) = read_bounded_utf8_file(path, path.parent(), MAX_BYO_CALENDAR_BYTES) {
-                if let Ok(parsed) = parse_byo_calendar_json(&raw) {
-                    entries.extend(parsed);
-                }
+        match std::fs::symlink_metadata(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(ProblemDetails::unavailable(instance).into_response()),
+            Ok(_) => {
+                let raw = read_bounded_utf8_file(path, path.parent(), MAX_BYO_CALENDAR_BYTES)
+                    .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
+                let parsed = parse_byo_calendar_json(&raw)
+                    .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
+                entries.extend(parsed);
             }
         }
     }
-    entries
+    Ok(entries)
 }
 
 async fn list_room_catalysts(
@@ -463,7 +476,10 @@ async fn list_room_catalysts(
 
     let release_events = match &state.custom_release_events {
         Some(custom) => custom.clone(),
-        None => synthetic_official_release_calendar(),
+        None => match state.mode {
+            Mode::Synthetic => synthetic_official_release_calendar(),
+            Mode::Live => Vec::new(),
+        },
     };
     let sec_filing_history = match &state.custom_sec_history {
         Some(custom) => custom.clone(),
@@ -472,7 +488,10 @@ async fn list_room_catalysts(
             Mode::Live => Vec::new(),
         },
     };
-    let byo_entries = load_optional_byo_entries(&state);
+    let byo_entries = match load_optional_byo_entries(&state, &instance) {
+        Ok(entries) => entries,
+        Err(resp) => return resp,
+    };
 
     let req = CatalystFeedRequest {
         room_id,
@@ -887,5 +906,102 @@ mod tests {
         assert_eq!(feed.total, 1);
         assert_eq!(feed.items[0].ticker.as_deref(), Some("NVDA"));
         assert_eq!(feed.items[0].category, CatalystCategory::SecFilingWindow);
+    }
+
+    #[tokio::test]
+    async fn balances_only_portfolio_binding_does_not_expose_positions() {
+        let (_dir, pool) = setup_test_pool().await;
+
+        sqlx::query(
+            "INSERT INTO service_bindings (
+                binding_id, owner_principal_id, provider, account_ref, account_label,
+                granted_scopes_json, read_only, status, vault_ref, vault_status,
+                processing_policy_json, created_at, updated_at
+             ) VALUES (
+                'bnd_bal_only', 'prn_owner', 'portfolio', 'acct_bal', 'Balances Only',
+                '[\"portfolio:balances:read\"]', 1, 'connected', 'vlt_bal_only', 'available',
+                '{}', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'
+             )",
+        )
+        .execute(&pool)
+        .await
+        .expect("service_binding");
+        sqlx::query(
+            "INSERT INTO service_binding_room_grants (
+                binding_id, room_id, granted_by_principal_id, policy_version, created_at
+             ) VALUES ('bnd_bal_only', 'room_cat_test', 'prn_owner', 1, '2026-12-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("room_grant");
+
+        let (app, owner_cookie) = build_app_for_principal(
+            pool,
+            test_principal("prn_owner", "owner", "Owner"),
+            vec!["NVDA".to_owned()],
+        );
+
+        let (status, _, _, bytes) = get_catalysts(
+            app,
+            "/api/v1/rooms/room_cat_test/catalysts?horizon_days=60",
+            Some(&owner_cookie),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let feed: CatalystFeed = serde_json::from_slice(&bytes).expect("feed");
+        assert!(!feed.portfolio_grant_active);
+        assert!(
+            feed.items
+                .iter()
+                .all(|ev| ev.ticker.as_deref() != Some("AAPL")
+                    && ev.ticker.as_deref() != Some("MSFT"))
+        );
+    }
+
+    #[tokio::test]
+    async fn live_mode_never_falls_back_to_synthetic_fixtures_and_malformed_byo_fails_closed() {
+        let (dir, pool) = setup_test_pool().await;
+        let auth = AuthState::from_bootstrap_secret_for_principal(
+            "test-secret-live-cat",
+            Mode::Live,
+            test_principal("prn_owner", "owner", "Owner"),
+        );
+        let established = auth
+            .exchange("test-secret-live-cat")
+            .expect("exchange session");
+
+        // Live mode without custom_release_events must emit 0 items (never synthetic fixtures).
+        let live_app = router(CatalystsRoutesState::new(
+            auth.clone(),
+            Mode::Live,
+            pool.clone(),
+        ));
+        let (status, cc, _, bytes) = get_catalysts(
+            live_app,
+            "/api/v1/rooms/room_cat_test/catalysts?horizon_days=60",
+            Some(&established.credential),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cc.as_deref(), Some("no-store"));
+        let feed: CatalystFeed = serde_json::from_slice(&bytes).expect("live feed");
+        assert_eq!(feed.mode, CatalystFeedMode::Live);
+        assert_eq!(feed.total, 0);
+        assert!(feed.items.is_empty());
+
+        // Malformed BYO file must fail closed with 503 Unavailable (never silently 200 OK).
+        let bad_byo_path = dir.path().join("byo_catalysts.json");
+        std::fs::write(&bad_byo_path, "{ not valid json").expect("write bad byo");
+        let byo_app = router(
+            CatalystsRoutesState::new(auth, Mode::Live, pool).with_byo_calendar_path(bad_byo_path),
+        );
+        let (bad_status, bad_cc, _, _) = get_catalysts(
+            byo_app,
+            "/api/v1/rooms/room_cat_test/catalysts?horizon_days=60",
+            Some(&established.credential),
+        )
+        .await;
+        assert_eq!(bad_status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(bad_cc.as_deref(), Some("no-store"));
     }
 }

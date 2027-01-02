@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::adapters::release_calendar::{
@@ -274,7 +275,18 @@ pub fn parse_byo_calendar_json(raw_json: &str) -> Result<Vec<ByoCatalystInput>, 
     Ok(validated)
 }
 
-fn validate_byo_entry(entry: &ByoCatalystInput) -> Result<(), CatalystError> {
+struct ValidatedByoEntry {
+    title: String,
+    ticker: Option<String>,
+    category: CatalystCategory,
+    scheduled_dt: DateTime<Utc>,
+    window_start_dt: Option<DateTime<Utc>>,
+    window_end_dt: Option<DateTime<Utc>>,
+    source_url: Option<String>,
+    attribution_text: String,
+}
+
+fn validate_byo_entry(entry: &ByoCatalystInput) -> Result<ValidatedByoEntry, CatalystError> {
     let title = entry.title.trim();
     if title.is_empty() || title.chars().count() > 200 {
         return Err(CatalystError::InvalidByoCalendar(
@@ -289,35 +301,65 @@ fn validate_byo_entry(entry: &ByoCatalystInput) -> Result<(), CatalystError> {
             "BYO category must be earnings_byo or custom_byo".to_owned(),
         ));
     }
-    if let Some(ref ticker) = entry.ticker {
-        normalize_validated_ticker(ticker)?;
-    }
-    let scheduled = parse_rfc3339_utc(&entry.scheduled_at_utc)?;
-    if let Some(ref start) = entry.window_start_at_utc {
-        let start_dt = parse_rfc3339_utc(start)?;
-        if start_dt > scheduled {
-            return Err(CatalystError::InvalidByoCalendar(
-                "window_start_at_utc must be <= scheduled_at_utc".to_owned(),
-            ));
+    let ticker = match entry.ticker.as_deref() {
+        Some(raw) => Some(normalize_validated_ticker(raw)?),
+        None => None,
+    };
+    let scheduled_dt = parse_rfc3339_utc(&entry.scheduled_at_utc)?;
+    let window_start_dt = match entry.window_start_at_utc.as_deref() {
+        Some(start) => {
+            let start_dt = parse_rfc3339_utc(start)?;
+            if start_dt > scheduled_dt {
+                return Err(CatalystError::InvalidByoCalendar(
+                    "window_start_at_utc must be <= scheduled_at_utc".to_owned(),
+                ));
+            }
+            Some(start_dt)
         }
-    }
-    if let Some(ref end) = entry.window_end_at_utc {
-        let end_dt = parse_rfc3339_utc(end)?;
-        if end_dt < scheduled {
-            return Err(CatalystError::InvalidByoCalendar(
-                "window_end_at_utc must be >= scheduled_at_utc".to_owned(),
-            ));
+        None => None,
+    };
+    let window_end_dt = match entry.window_end_at_utc.as_deref() {
+        Some(end) => {
+            let end_dt = parse_rfc3339_utc(end)?;
+            if end_dt < scheduled_dt {
+                return Err(CatalystError::InvalidByoCalendar(
+                    "window_end_at_utc must be >= scheduled_at_utc".to_owned(),
+                ));
+            }
+            Some(end_dt)
         }
-    }
-    if let Some(ref url) = entry.source_url {
-        let trimmed = url.trim();
-        if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
-            return Err(CatalystError::InvalidByoCalendar(
-                "source_url must use http:// or https://".to_owned(),
-            ));
+        None => None,
+    };
+    let source_url = match entry.source_url.as_deref() {
+        Some(url) => {
+            let trimmed = url.trim();
+            if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+                return Err(CatalystError::InvalidByoCalendar(
+                    "source_url must use http:// or https://".to_owned(),
+                ));
+            }
+            Some(trimmed.to_owned())
         }
-    }
-    Ok(())
+        None => None,
+    };
+    let attribution_text = entry
+        .attribution_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(320).collect::<String>())
+        .unwrap_or_else(|| "User-supplied local BYO calendar entry.".to_owned());
+
+    Ok(ValidatedByoEntry {
+        title: title.to_owned(),
+        ticker,
+        category: entry.category,
+        scheduled_dt,
+        window_start_dt,
+        window_end_dt,
+        source_url,
+        attribution_text,
+    })
 }
 
 /// Validates and normalizes an uppercase market symbol (`^[A-Z0-9][A-Z0-9.-]{0,15}$`).
@@ -619,8 +661,7 @@ fn median_i64(values: &mut [i64]) -> i64 {
 /// Portfolio-held tickers are strictly ignored unless
 /// `req.portfolio_grant_active` is `true`.
 pub fn build_catalyst_feed(req: &CatalystFeedRequest) -> Result<CatalystFeed, CatalystError> {
-    if req.horizon_days < MIN_CATALYST_HORIZON_DAYS || req.horizon_days > MAX_CATALYST_HORIZON_DAYS
-    {
+    if !(MIN_CATALYST_HORIZON_DAYS..=MAX_CATALYST_HORIZON_DAYS).contains(&req.horizon_days) {
         return Err(CatalystError::InvalidHorizon(req.horizon_days));
     }
     let filter_ticker = match req.filter_ticker.as_deref() {
@@ -682,20 +723,14 @@ pub fn build_catalyst_feed(req: &CatalystFeedRequest) -> Result<CatalystFeed, Ca
 
     // 3. Optional opt-in BYO calendar entries.
     for byo in &req.byo_entries {
-        if validate_byo_entry(byo).is_err() {
-            continue;
-        }
-        let Ok(scheduled_dt) = parse_rfc3339_utc(&byo.scheduled_at_utc) else {
+        let Ok(validated) = validate_byo_entry(byo) else {
             continue;
         };
-        if scheduled_dt < req.now || scheduled_dt > horizon_end {
+        if validated.scheduled_dt < req.now || validated.scheduled_dt > horizon_end {
             continue;
         }
-        let (ticker, ticker_origin) = match byo.ticker.as_deref() {
-            Some(raw_sym) => {
-                let Ok(sym) = normalize_validated_ticker(raw_sym) else {
-                    continue;
-                };
+        let (ticker, ticker_origin) = match validated.ticker {
+            Some(sym) => {
                 let Some(origin) = authorized_tickers.get(&sym).copied() else {
                     // Ticker is neither room-watched nor portfolio-granted: skip.
                     continue;
@@ -705,25 +740,22 @@ pub fn build_catalyst_feed(req: &CatalystFeedRequest) -> Result<CatalystFeed, Ca
             None => (None, CatalystTickerOrigin::MacroPublic),
         };
 
-        let window_start_at = match byo.window_start_at_utc.as_deref() {
-            Some(raw) => Some(format_utc_rfc3339(parse_rfc3339_utc(raw)?)),
-            None => None,
-        };
-        let window_end_at = match byo.window_end_at_utc.as_deref() {
-            Some(raw) => Some(format_utc_rfc3339(parse_rfc3339_utc(raw)?)),
-            None => None,
-        };
-
-        let date_compact = scheduled_dt.format("%Y%m%d").to_string();
-        let date_iso = scheduled_dt.format("%Y-%m-%d").to_string();
-        let title_slug = slugify_identifier_fragment(&byo.title, 24);
+        let date_compact = validated.scheduled_dt.format("%Y%m%d").to_string();
+        let date_iso = validated.scheduled_dt.format("%Y-%m-%d").to_string();
+        let title_slug = slugify_identifier_fragment(&validated.title, 24);
         let key_scope = ticker.as_deref().unwrap_or("room");
         let id_scope = ticker
             .as_deref()
             .map(|t| slugify_identifier_fragment(t, 12))
             .unwrap_or_else(|| title_slug.clone());
 
-        let recommended_workflow = match byo.category {
+        let dedupe_key = format!(
+            "{}:{key_scope}:{date_iso}:{title_slug}",
+            validated.category.as_str()
+        );
+        let id_hash = short_hex_digest(&dedupe_key);
+
+        let recommended_workflow = match validated.category {
             CatalystCategory::EarningsByo => Some(RecommendedWorkflow::Earnings),
             CatalystCategory::CustomByo => {
                 if ticker.is_some() {
@@ -735,33 +767,22 @@ pub fn build_catalyst_feed(req: &CatalystFeedRequest) -> Result<CatalystFeed, Ca
             _ => None,
         };
 
-        let attribution = byo
-            .attribution_text
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().take(320).collect::<String>())
-            .unwrap_or_else(|| "User-supplied local BYO calendar entry.".to_owned());
-
         raw_items.push(CatalystEvent {
-            catalyst_id: format!("cat_byo_{id_scope}_{date_compact}"),
-            dedupe_key: format!(
-                "{}:{key_scope}:{date_iso}:{title_slug}",
-                byo.category.as_str()
-            ),
-            category: byo.category,
-            title: byo.title.trim().to_owned(),
+            catalyst_id: format!("cat_byo_{id_scope}_{date_compact}_{id_hash}"),
+            dedupe_key,
+            category: validated.category,
+            title: validated.title,
             ticker,
             ticker_origin,
-            scheduled_at: format_utc_rfc3339(scheduled_dt),
-            window_start_at,
-            window_end_at,
+            scheduled_at: format_utc_rfc3339(validated.scheduled_dt),
+            window_start_at: validated.window_start_dt.map(format_utc_rfc3339),
+            window_end_at: validated.window_end_dt.map(format_utc_rfc3339),
             confidence: CatalystConfidence::UserSupplied,
             confidence_label: "User-supplied BYO calendar date".to_owned(),
             source_provider_id: "byo_calendar".to_owned(),
             license_class: LicenseClass::UserSupplied,
-            attribution_text: attribution,
-            source_url: byo.source_url.as_deref().map(|u| u.trim().to_owned()),
+            attribution_text: validated.attribution_text,
+            source_url: validated.source_url,
             filing_cadence_basis: None,
             recommended_workflow,
         });
@@ -816,6 +837,14 @@ pub fn build_catalyst_feed(req: &CatalystFeedRequest) -> Result<CatalystFeed, Ca
             DISCLAIMER_PORTFOLIO_GRANT.to_owned(),
         ],
     })
+}
+
+fn short_hex_digest(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
 }
 
 fn slugify_identifier_fragment(raw: &str, max_len: usize) -> String {
@@ -1192,5 +1221,44 @@ mod tests {
             parse_byo_calendar_json(dup_json),
             Err(CatalystError::InvalidByoCalendar(_))
         ));
+    }
+
+    #[test]
+    fn distinct_byo_events_for_same_ticker_and_date_have_unique_catalyst_ids() {
+        let raw_byo = r#"{
+            "events": [
+                {
+                    "title": "NVDA Q4 Earnings Release (BYO)",
+                    "ticker": "NVDA",
+                    "category": "earnings_byo",
+                    "scheduled_at_utc": "2027-01-20T21:00:00Z"
+                },
+                {
+                    "title": "NVDA Investor Call (BYO)",
+                    "ticker": "NVDA",
+                    "category": "custom_byo",
+                    "scheduled_at_utc": "2027-01-20T22:00:00Z"
+                }
+            ]
+        }"#;
+        let byo = parse_byo_calendar_json(raw_byo).expect("valid BYO JSON");
+        let req = CatalystFeedRequest {
+            room_id: "room_night_wire".to_owned(),
+            mode: CatalystFeedMode::Synthetic,
+            now: synthetic_now(),
+            horizon_days: 60,
+            watched_tickers: vec!["NVDA".to_owned()],
+            portfolio_grant_active: false,
+            portfolio_tickers: Vec::new(),
+            release_events: Vec::new(),
+            sec_filing_history: Vec::new(),
+            byo_entries: byo,
+            filter_ticker: None,
+            filter_category: None,
+        };
+        let feed = build_catalyst_feed(&req).expect("feed");
+        assert_eq!(feed.total, 2);
+        assert_ne!(feed.items[0].catalyst_id, feed.items[1].catalyst_id);
+        assert_ne!(feed.items[0].dedupe_key, feed.items[1].dedupe_key);
     }
 }
