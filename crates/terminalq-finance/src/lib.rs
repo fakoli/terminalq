@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cap_policy;
+pub mod compare;
 pub mod drift;
 pub mod ledger;
 pub mod preset;
@@ -121,6 +122,12 @@ pub enum FinanceError {
 pub use cap_policy::{
     BookCapStatus, CapBreach, CapEvaluation, CapStatusKind, FORCED_TRIM_TOLERANCE_TENTHS_PCT,
     RiskBand, apply_cap_policy, evaluate_cap_policy,
+};
+pub use compare::{
+    BASE_INDEX_VALUE, BREAKEVEN_FORMULA_ID, BreakevenCurve, BreakevenPoint, COMPARE_FORMULA_ID,
+    CompareSymbolInput, ComparisonRiskSummary, MAX_COMPARE_SYMBOLS, MIN_COMPARE_SYMBOLS,
+    NormalizedComparison, NormalizedPoint, NormalizedSeries, YieldPoint,
+    compare_normalized_base_100, compute_treasury_breakevens,
 };
 pub use drift::{
     Coverage, CoverageOption, DEMO_MEGACAP_SYMBOLS, Horizon, HorizonOption, MandateConfig,
