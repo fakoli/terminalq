@@ -81,6 +81,8 @@ pub struct DocumentSearchQuery {
     pub history_visible_from_seq: u64,
     /// Optional single-document filter.
     pub document_id: Option<String>,
+    /// Optional 1-based page/row filter applied before BM25 ranking and `limit`.
+    pub page_or_row: Option<u32>,
     pub query: String,
     pub limit: usize,
 }
@@ -376,6 +378,7 @@ pub async fn search_document_chunks(
          WHERE document_chunks_fts MATCH ?1
            AND d.room_id = ?2
            AND (?6 IS NULL OR c.document_id = ?6)
+           AND (?7 IS NULL OR c.page_or_row = ?7)
            AND (
                (d.scope = 'room_shared' AND d.room_seq >= ?5)
                OR (?4 = 1 AND d.scope = 'owner_private' AND d.owner_principal_id = ?3)
@@ -388,6 +391,7 @@ pub async fn search_document_chunks(
     .bind(i64::from(query.allow_owner_private))
     .bind(history_seq)
     .bind(query.document_id.as_deref())
+    .bind(query.page_or_row.map(i64::from))
     .fetch_all(&mut *conn)
     .await?;
 
@@ -693,6 +697,7 @@ mod tests {
                 allow_owner_private: false,
                 history_visible_from_seq: 10,
                 document_id: None,
+                page_or_row: None,
                 query: "gross margin guidance".to_owned(),
                 limit: 10,
             },
@@ -713,6 +718,7 @@ mod tests {
                 allow_owner_private: false,
                 history_visible_from_seq: 1,
                 document_id: None,
+                page_or_row: None,
                 query: "gross margin guidance".to_owned(),
                 limit: 10,
             },
@@ -736,6 +742,7 @@ mod tests {
                 allow_owner_private: true,
                 history_visible_from_seq: 1,
                 document_id: None,
+                page_or_row: None,
                 query: "gross margin guidance".to_owned(),
                 limit: 10,
             },
@@ -754,6 +761,7 @@ mod tests {
                 allow_owner_private: true,
                 history_visible_from_seq: 1,
                 document_id: None,
+                page_or_row: None,
                 query: "\"gross\" AND NEAR/5 (margin*) :guidance NOT OR".to_owned(),
                 limit: 10,
             },
@@ -939,6 +947,7 @@ mod tests {
                 allow_owner_private: false,
                 history_visible_from_seq: 1,
                 document_id: None,
+                page_or_row: None,
                 query: "alpha beta".to_owned(),
                 limit: 10,
             },
@@ -983,6 +992,7 @@ mod tests {
                 allow_owner_private: false,
                 history_visible_from_seq: 1,
                 document_id: None,
+                page_or_row: None,
                 query: "alpha beta".to_owned(),
                 limit: 10,
             },
@@ -1071,6 +1081,7 @@ mod tests {
                 allow_owner_private: false,
                 history_visible_from_seq: 1,
                 document_id: None,
+                page_or_row: None,
                 query: "confidential".to_owned(),
                 limit: 10,
             },
@@ -1090,6 +1101,58 @@ mod tests {
         .await
         .expect("list");
         assert!(listed.is_empty(), "corrupted chunk scope must not list");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn filters_page_or_row_before_limit_in_fts5_search() {
+        let (dir, pool, vault) = setup_store("page-filter").await;
+        let payload = b"multi-page margin report";
+        let mut chunks = Vec::new();
+        for p in 1..=55u32 {
+            chunks.push(DocumentChunkInput {
+                chunk_id: format!("chk_pg_{p}"),
+                chunk_seq: p - 1,
+                page_or_row: p,
+                char_start: 0,
+                char_end: 20,
+                text: format!("guidance margin page {p}"),
+            });
+        }
+        store_and_index(
+            &vault,
+            &pool,
+            mk_req(
+                "doc_multipage",
+                "room_shared",
+                "prn_owner",
+                DocumentScope::RoomShared,
+                1,
+                payload,
+                1,
+            ),
+            chunks,
+        )
+        .await;
+
+        let hits = search_document_chunks(
+            &pool,
+            &DocumentSearchQuery {
+                room_id: "room_shared".to_owned(),
+                caller_principal_id: "prn_member".to_owned(),
+                allow_owner_private: false,
+                history_visible_from_seq: 1,
+                document_id: Some("doc_multipage".to_owned()),
+                page_or_row: Some(55),
+                query: "margin".to_owned(),
+                limit: 5,
+            },
+        )
+        .await
+        .expect("search page 55");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].page_or_row, 55);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

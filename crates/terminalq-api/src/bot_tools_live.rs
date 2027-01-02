@@ -625,6 +625,7 @@ async fn execute_document_retrieve(
             allow_owner_private: ctx.allow_owner_private,
             history_visible_from_seq: ctx.history_visible_from_seq,
             document_id: None,
+            page_or_row: None,
             query: query.to_owned(),
             limit,
         },
@@ -632,13 +633,13 @@ async fn execute_document_retrieve(
     .await
     {
         Ok(h) => h,
-        Err(err) => {
+        Err(_) => {
             return failed_outcome(
                 LIVE_TOOL_DOCUMENT_RETRIEVE,
                 "document_search_error",
                 "Local Document Vault",
                 "tool://document_retrieve",
-                format!("Local document search failed: {err}"),
+                "Local document search is temporarily unavailable.".to_owned(),
                 started,
             );
         }
@@ -658,29 +659,19 @@ async fn execute_document_retrieve(
         };
     }
 
-    let first_prefix = match hits[0].kind {
-        terminalq_store::documents::DocumentKind::Pdf => 'p',
-        terminalq_store::documents::DocumentKind::Csv
-        | terminalq_store::documents::DocumentKind::Markdown
-        | terminalq_store::documents::DocumentKind::PlainText => 'r',
-    };
+    let first_prefix = hits[0].kind.locator_prefix();
     let primary_locator = format!(
         "{}#{first_prefix}{}",
         hits[0].document_id, hits[0].page_or_row
     );
     let mut lines = Vec::with_capacity(hits.len());
     for hit in &hits {
-        let prefix = match hit.kind {
-            terminalq_store::documents::DocumentKind::Pdf => 'p',
-            terminalq_store::documents::DocumentKind::Csv
-            | terminalq_store::documents::DocumentKind::Markdown
-            | terminalq_store::documents::DocumentKind::PlainText => 'r',
-        };
+        let prefix = hit.kind.locator_prefix();
         let cite = format!("{}#{prefix}{}", hit.document_id, hit.page_or_row);
         lines.push(format!(
-            "- [{cite}] {} ({prefix}.{}, scope={}, license_class={}): {}",
+            "- [{cite}] {} ({}, scope={}, license_class={}): {}",
             hit.filename,
-            hit.page_or_row,
+            hit.kind.locator_label(hit.page_or_row),
             hit.scope.as_str(),
             hit.license_class,
             hit.text.chars().take(1_200).collect::<String>(),

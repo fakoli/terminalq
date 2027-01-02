@@ -68,6 +68,20 @@ impl DocumentKind {
             _ => None,
         }
     }
+
+    /// Canonical citation locator prefix shared across REST excerpts and bot tools
+    /// (`p` for PDF pages; `r` for CSV rows and text/Markdown sections).
+    pub const fn locator_prefix(self) -> char {
+        match self {
+            Self::Pdf => 'p',
+            Self::Csv | Self::Markdown | Self::PlainText => 'r',
+        }
+    }
+
+    /// Human-readable locator label matching `locator_prefix` (`p.<N>` / `r.<N>`).
+    pub fn locator_label(self, page_or_row: u32) -> String {
+        format!("{}.{page_or_row}", self.locator_prefix())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,39 +357,39 @@ impl DocumentVault {
                 .await?;
 
         let mut wrote_new_blob = false;
-        if existing_ref.is_some() {
-            sqlx::query("UPDATE document_blobs SET ref_count = ref_count + 1 WHERE sha256 = ?1")
+        let res: Result<(), DocumentVaultError> = async {
+            if existing_ref.is_some() {
+                sqlx::query("UPDATE document_blobs SET ref_count = ref_count + 1 WHERE sha256 = ?1")
+                    .bind(&sha256)
+                    .execute(&mut *conn)
+                    .await?;
+            } else {
+                let used: i64 =
+                    sqlx::query_scalar("SELECT COALESCE(SUM(byte_size), 0) FROM document_blobs")
+                        .fetch_one(&mut *conn)
+                        .await?;
+                let used_u64 = u64::try_from(used).unwrap_or(u64::MAX);
+                let next_total = used_u64.saturating_add(byte_size);
+                if next_total > self.vault_cap_bytes {
+                    return Err(DocumentVaultError::VaultQuotaExceeded {
+                        used_bytes: used_u64,
+                        cap_bytes: self.vault_cap_bytes,
+                    });
+                }
+                let final_path = prefix_dir.join(&sha256);
+                wrote_new_blob = write_blob_atomic_nofollow(&prefix_dir, &final_path, &req.bytes)?;
+                sqlx::query(
+                    "INSERT INTO document_blobs (sha256, byte_size, ref_count, relative_path, created_at)
+                     VALUES (?1, ?2, 1, ?3, ?4)",
+                )
                 .bind(&sha256)
+                .bind(i64::try_from(byte_size).unwrap_or(i64::MAX))
+                .bind(&rel_path)
+                .bind(&req.created_at)
                 .execute(&mut *conn)
                 .await?;
-        } else {
-            let used: i64 =
-                sqlx::query_scalar("SELECT COALESCE(SUM(byte_size), 0) FROM document_blobs")
-                    .fetch_one(&mut *conn)
-                    .await?;
-            let used_u64 = u64::try_from(used).unwrap_or(u64::MAX);
-            let next_total = used_u64.saturating_add(byte_size);
-            if next_total > self.vault_cap_bytes {
-                return Err(DocumentVaultError::VaultQuotaExceeded {
-                    used_bytes: used_u64,
-                    cap_bytes: self.vault_cap_bytes,
-                });
             }
-            let final_path = prefix_dir.join(&sha256);
-            wrote_new_blob = write_blob_atomic_nofollow(&prefix_dir, &final_path, &req.bytes)?;
-            sqlx::query(
-                "INSERT INTO document_blobs (sha256, byte_size, ref_count, relative_path, created_at)
-                 VALUES (?1, ?2, 1, ?3, ?4)",
-            )
-            .bind(&sha256)
-            .bind(i64::try_from(byte_size).unwrap_or(i64::MAX))
-            .bind(&rel_path)
-            .bind(&req.created_at)
-            .execute(&mut *conn)
-            .await?;
-        }
 
-        let res: Result<(), DocumentVaultError> = async {
             let has_gc_queue: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'document_blob_gc_queue'",
             )
@@ -1320,6 +1334,50 @@ mod tests {
             ));
             assert!(victim_file.exists());
         }
+
+        pool.close().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unlinks_new_blob_when_document_blobs_insert_fails() {
+        let (dir, pool, vault) = setup_vault("insert-fail", DEFAULT_VAULT_CAP_BYTES).await;
+        sqlx::query(
+            "CREATE TRIGGER fail_blob_insert
+             BEFORE INSERT ON document_blobs
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected failure');
+             END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let payload = b"rollback orphan check payload";
+        let sha = sha256_hex(payload);
+        let err = vault
+            .store_document(StoreDocumentRequest {
+                document_id: "doc_fail01".to_owned(),
+                room_id: "room_doc_a".to_owned(),
+                owner_principal_id: "prn_doc_owner".to_owned(),
+                filename: "fail.txt".to_owned(),
+                mime_type: "text/plain".to_owned(),
+                scope: DocumentScope::OwnerPrivate,
+                bytes: payload.to_vec(),
+                room_seq: 1,
+                created_at: "2026-06-01T12:00:00Z".to_owned(),
+                extraction_status: DocumentExtractionStatus::Extracted,
+                unit_count: 1,
+                chunk_count: 1,
+                warnings: Vec::new(),
+            })
+            .await
+            .expect_err("trigger must fail insert");
+        assert!(matches!(err, DocumentVaultError::Database(_)));
+        let blob_path = vault.root_dir().join(blob_relative_path(&sha).unwrap());
+        assert!(
+            !blob_path.exists(),
+            "blob must be unlinked when document_blobs INSERT fails"
+        );
 
         pool.close().await;
         let _ = fs::remove_dir_all(&dir);

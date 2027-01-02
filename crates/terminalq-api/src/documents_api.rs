@@ -26,7 +26,7 @@
 use std::path::PathBuf;
 
 use axum::body::Bytes;
-use axum::extract::rejection::{BytesRejection, PathRejection};
+use axum::extract::rejection::{BytesRejection, PathRejection, QueryRejection};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -254,12 +254,99 @@ fn parse_utc_timestamp(raw: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-fn locator_for(kind: DocumentKind, page_or_row: u32) -> (String, char) {
-    match kind {
-        DocumentKind::Pdf => (format!("p.{page_or_row}"), 'p'),
-        DocumentKind::Csv => (format!("r.{page_or_row}"), 'r'),
-        DocumentKind::Markdown | DocumentKind::PlainText => (format!("s.{page_or_row}"), 's'),
-    }
+fn upload_request_fingerprint(
+    room_id: &str,
+    scope: DocumentScope,
+    filename: &str,
+    mime_type: &str,
+    content_sha256: &str,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"document.upload\0");
+    hasher.update(room_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(scope.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(filename.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(mime_type.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(content_sha256.as_bytes());
+    hasher.finalize().into()
+}
+
+fn decode_document_wire(
+    row: &sqlx::sqlite::SqliteRow,
+    instance: &str,
+) -> Result<DocumentRecordWire, Response> {
+    let kind_raw: String = row
+        .try_get("kind")
+        .map_err(|_| internal_problem(instance))?;
+    let scope_raw: String = row
+        .try_get("scope")
+        .map_err(|_| internal_problem(instance))?;
+    let status_raw: String = row
+        .try_get("extraction_status")
+        .map_err(|_| internal_problem(instance))?;
+    let warnings_json: String = row
+        .try_get("warnings_json")
+        .map_err(|_| internal_problem(instance))?;
+    let warnings: Vec<String> = serde_json::from_str(&warnings_json).unwrap_or_default();
+    let (Some(kind), Some(scope), Some(extraction_status)) = (
+        DocumentKind::parse(&kind_raw),
+        DocumentScope::parse(&scope_raw),
+        DocumentExtractionStatus::parse(&status_raw),
+    ) else {
+        return Err(internal_problem(instance));
+    };
+    let byte_size = u64::try_from(
+        row.try_get::<i64, _>("byte_size")
+            .map_err(|_| internal_problem(instance))?,
+    )
+    .map_err(|_| internal_problem(instance))?;
+    let unit_count = u64::try_from(
+        row.try_get::<i64, _>("unit_count")
+            .map_err(|_| internal_problem(instance))?,
+    )
+    .map_err(|_| internal_problem(instance))?;
+    let chunk_count = u64::try_from(
+        row.try_get::<i64, _>("chunk_count")
+            .map_err(|_| internal_problem(instance))?,
+    )
+    .map_err(|_| internal_problem(instance))?;
+    Ok(DocumentRecordWire {
+        document_id: row
+            .try_get("document_id")
+            .map_err(|_| internal_problem(instance))?,
+        room_id: row
+            .try_get("room_id")
+            .map_err(|_| internal_problem(instance))?,
+        owner_principal_id: row
+            .try_get("owner_principal_id")
+            .map_err(|_| internal_problem(instance))?,
+        filename: row
+            .try_get("filename")
+            .map_err(|_| internal_problem(instance))?,
+        mime_type: row
+            .try_get("mime_type")
+            .map_err(|_| internal_problem(instance))?,
+        kind,
+        scope,
+        sha256: row
+            .try_get("sha256")
+            .map_err(|_| internal_problem(instance))?,
+        byte_size,
+        extraction_status,
+        unit_count,
+        chunk_count,
+        license_class: row
+            .try_get("license_class")
+            .map_err(|_| internal_problem(instance))?,
+        warnings,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|_| internal_problem(instance))?,
+    })
 }
 
 fn to_extract_kind(kind: DocumentKind) -> ExtractKind {
@@ -484,9 +571,9 @@ async fn authorize_room_access_conn(
     let history_visible_from_seq = u64::try_from(
         member_row
             .try_get::<i64, _>("history_visible_from_seq")
-            .unwrap_or(1),
+            .map_err(|_| internal_problem(instance))?,
     )
-    .unwrap_or(1)
+    .map_err(|_| internal_problem(instance))?
     .max(1);
     if status != "active" {
         return Err(ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response());
@@ -555,7 +642,7 @@ async fn next_room_sequence(
     conn: &mut SqliteConnection,
     room_id: &str,
     instance: &str,
-) -> Result<u64, Response> {
+) -> Result<(u64, u64), Response> {
     let head = sqlx::query(
         "SELECT revision, last_event_sequence FROM room_mutation_heads WHERE room_id = ?1",
     )
@@ -566,8 +653,16 @@ async fn next_room_sequence(
     let Some(row) = head else {
         return Err(ProblemDetails::not_found(NotFoundCode::NotFound, instance).into_response());
     };
-    let rev = u64::try_from(row.try_get::<i64, _>("revision").unwrap_or(0)).unwrap_or(0);
-    let seq = u64::try_from(row.try_get::<i64, _>("last_event_sequence").unwrap_or(0)).unwrap_or(0);
+    let rev = u64::try_from(
+        row.try_get::<i64, _>("revision")
+            .map_err(|_| internal_problem(instance))?,
+    )
+    .map_err(|_| internal_problem(instance))?;
+    let seq = u64::try_from(
+        row.try_get::<i64, _>("last_event_sequence")
+            .map_err(|_| internal_problem(instance))?,
+    )
+    .map_err(|_| internal_problem(instance))?;
     let next_rev = rev
         .checked_add(1)
         .ok_or_else(|| internal_problem(instance))?;
@@ -583,7 +678,7 @@ async fn next_room_sequence(
     .execute(&mut *conn)
     .await
     .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
-    Ok(next_seq)
+    Ok((next_rev, next_seq))
 }
 
 /// Checks whether a room has zero other human members (strictly owner-private).
@@ -868,9 +963,13 @@ async fn upload_document(
     let unit_count = extracted.unit_count as u64;
     let chunk_count = extracted.chunks.len() as u64;
     let sha256 = terminalq_store::documents::sha256_hex(&decoded_bytes);
+    let request_fp = req.idempotency_key.as_ref().map(|_| {
+        upload_request_fingerprint(&room_id, req.scope, &req.filename, &req.mime_type, &sha256)
+    });
 
-    // Execute membership check, sequence bump, resource row, vault store, FTS5
-    // chunk inserts, and durable `document.attached` event in ONE transaction.
+    // Execute membership check, idempotency lookup, sequence bump, resource row,
+    // vault store, FTS5 chunk inserts, and durable `document.attached` event in
+    // ONE transaction.
     let vault = state.vault();
     let mut tx = match state.pool.begin_with("BEGIN IMMEDIATE").await {
         Ok(t) => t,
@@ -878,10 +977,60 @@ async fn upload_document(
     };
     let mut written_blob_sha: Option<String> = None;
 
-    let tx_outcome: Result<StoredDocument, Response> = async {
+    let tx_outcome: Result<DocumentRecordWire, Response> = async {
         let _ = authorize_room_access_conn(&mut tx, &room_id, caller_id, true, &instance, &now_utc)
             .await?;
-        let room_seq = next_room_sequence(&mut tx, &room_id, &instance).await?;
+
+        if let (Some(key), Some(fp)) = (req.idempotency_key.as_deref(), request_fp.as_ref()) {
+            let existing = sqlx::query(
+                "SELECT room_id, request_fingerprint, resource_id
+                 FROM idempotency_records
+                 WHERE principal_id = ?1 AND operation = 'document.upload' AND idempotency_key = ?2",
+            )
+            .bind(caller_id)
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
+            if let Some(row) = existing {
+                let stored_room: String = row
+                    .try_get("room_id")
+                    .map_err(|_| internal_problem(&instance))?;
+                let stored_fp: Vec<u8> = row
+                    .try_get("request_fingerprint")
+                    .map_err(|_| internal_problem(&instance))?;
+                let resource_id: String = row
+                    .try_get("resource_id")
+                    .map_err(|_| internal_problem(&instance))?;
+                if stored_room != room_id || stored_fp.as_slice() != fp.as_slice() {
+                    return Err(room_conflict_response(
+                        RoomConflictCode::ConflictingIdempotencyKey,
+                        &instance,
+                    ));
+                }
+                let doc_row = sqlx::query(
+                    "SELECT document_id, room_id, owner_principal_id, filename, mime_type, kind,
+                            scope, sha256, byte_size, extraction_status, unit_count, chunk_count,
+                            license_class, warnings_json, created_at
+                     FROM documents
+                     WHERE room_id = ?1 AND document_id = ?2",
+                )
+                .bind(&room_id)
+                .bind(&resource_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| ProblemDetails::unavailable(&instance).into_response())?;
+                return match doc_row {
+                    Some(d) => decode_document_wire(&d, &instance),
+                    None => Err(room_conflict_response(
+                        RoomConflictCode::ConflictingIdempotencyKey,
+                        &instance,
+                    )),
+                };
+            }
+        }
+
+        let (room_rev, room_seq) = next_room_sequence(&mut tx, &room_id, &instance).await?;
         let document_id = derive_document_id(&room_id, req.scope, &sha256, room_seq);
 
         sqlx::query(
@@ -979,17 +1128,38 @@ async fn upload_document(
         .await
         .map_err(|_| internal_problem(&instance))?;
 
-        Ok(stored)
+        if let (Some(key), Some(fp)) = (req.idempotency_key.as_deref(), request_fp.as_ref()) {
+            sqlx::query(
+                "INSERT INTO idempotency_records (
+                     principal_id, room_id, operation, idempotency_key, request_fingerprint,
+                     resource_id, room_revision, entity_revision, first_event_sequence,
+                     last_event_sequence, created_at
+                 ) VALUES (?1, ?2, 'document.upload', ?3, ?4, ?5, ?6, 1, ?7, ?7, ?8)",
+            )
+            .bind(caller_id)
+            .bind(&stored.room_id)
+            .bind(key)
+            .bind(fp.as_slice())
+            .bind(&stored.document_id)
+            .bind(i64::try_from(room_rev).map_err(|_| internal_problem(&instance))?)
+            .bind(i64::try_from(room_seq).map_err(|_| internal_problem(&instance))?)
+            .bind(&now_utc)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| internal_problem(&instance))?;
+        }
+
+        Ok(DocumentRecordWire::from(stored))
     }
     .await;
 
     match tx_outcome {
-        Ok(stored) => {
+        Ok(wire) => {
             if tx.commit().await.is_err() {
                 vault.cleanup_uncommitted_blob(written_blob_sha.as_deref());
                 return internal_problem(&instance);
             }
-            json_response(StatusCode::CREATED, DocumentRecordWire::from(stored))
+            json_response(StatusCode::CREATED, wire)
         }
         Err(resp) => {
             let _ = tx.rollback().await;
@@ -1003,7 +1173,7 @@ async fn get_document_excerpts(
     State(state): State<DocumentsRoutesState>,
     Extension(caller): Extension<AuthenticatedCaller>,
     path: Result<Path<(String, String)>, PathRejection>,
-    Query(query): Query<ExcerptsQuery>,
+    query: Result<Query<ExcerptsQuery>, QueryRejection>,
 ) -> Response {
     let Path((room_id, document_id)) = match path {
         Ok(p) => p,
@@ -1017,6 +1187,17 @@ async fn get_document_excerpts(
         }
     };
     let instance = format!("/api/v1/rooms/{room_id}/documents/{document_id}/excerpts");
+    let Query(query) = match query {
+        Ok(q) => q,
+        Err(_) => {
+            return validation(
+                &instance,
+                "$query",
+                "invalid_query",
+                "Invalid excerpts query parameters.",
+            );
+        }
+    };
     let caller_id = caller.session.principal.principal_id.as_str();
     if validate_document_id(&document_id).is_err() {
         return validation(
@@ -1074,7 +1255,7 @@ async fn get_document_excerpts(
     }
 
     let allow_owner_private = doc.owner_principal_id == caller_id;
-    let (_, loc_prefix) = locator_for(doc.kind, 1);
+    let loc_prefix = doc.kind.locator_prefix();
 
     let excerpts = if let Some(q) = query.q.as_deref() {
         let hits = match search_document_chunks(
@@ -1085,6 +1266,7 @@ async fn get_document_excerpts(
                 allow_owner_private,
                 history_visible_from_seq: access.history_visible_from_seq,
                 document_id: Some(document_id.clone()),
+                page_or_row: query.page_or_row,
                 query: q.to_owned(),
                 limit: 50,
             },
@@ -1095,10 +1277,9 @@ async fn get_document_excerpts(
             Err(_) => return internal_problem(&instance),
         };
         hits.into_iter()
-            .filter(|h| query.page_or_row.is_none_or(|p| h.page_or_row == p))
             .take(MAX_EXCERPTS_RETURNED)
             .map(|h| {
-                let (locator_label, _) = locator_for(doc.kind, h.page_or_row);
+                let locator_label = doc.kind.locator_label(h.page_or_row);
                 DocumentExcerptWire {
                     chunk_seq: h.chunk_seq,
                     page_or_row: h.page_or_row,
@@ -1130,7 +1311,7 @@ async fn get_document_excerpts(
             .filter(|c| query.page_or_row.is_none_or(|p| c.page_or_row == p))
             .take(MAX_EXCERPTS_RETURNED)
             .map(|c| {
-                let (locator_label, _) = locator_for(doc.kind, c.page_or_row);
+                let locator_label = doc.kind.locator_label(c.page_or_row);
                 DocumentExcerptWire {
                     chunk_seq: c.chunk_seq,
                     page_or_row: c.page_or_row,
@@ -1489,8 +1670,9 @@ mod tests {
                 .unwrap();
         let shared_id = shared_val["document_id"].as_str().unwrap().to_owned();
 
-        // Member sees shared doc excerpts with exact locator.
+        // Member sees shared doc excerpts with exact locator matching bot output (`#r1`).
         let exc_ok = member_app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("GET")
@@ -1509,7 +1691,116 @@ mod tests {
             serde_json::from_slice(&exc_ok.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(exc_val["license_class"], "user_supplied");
-        assert!(!exc_val["excerpts"].as_array().unwrap().is_empty());
+        let excerpts = exc_val["excerpts"].as_array().unwrap();
+        assert!(!excerpts.is_empty());
+        assert_eq!(excerpts[0]["citation_id"], format!("{shared_id}#r1"));
+        assert_eq!(excerpts[0]["locator_label"], "r.1");
+
+        // Malformed excerpts query returns RFC 9457 ProblemDetails (not plain text).
+        let bad_q = member_app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/api/v1/rooms/room_docs_test/documents/{shared_id}/excerpts?page_or_row=abc"
+                    ))
+                    .header("host", "127.0.0.1:7313")
+                    .header("cookie", &member_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_q.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            bad_q
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/problem+json")
+        );
+
+        // Idempotent upload replay returns the original document without advancing room seq;
+        // reusing the same idempotency_key with a different payload returns 409 conflict.
+        let idem_body = serde_json::json!({
+            "filename": "idem.md",
+            "mime_type": "text/markdown",
+            "scope": "room_shared",
+            "content_base64": BASE64_STANDARD.encode(b"# Idem\nReplay check\n"),
+            "idempotency_key": "doc-idem-key-0001",
+        });
+        let idem_1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rooms/room_docs_test/documents")
+                    .header("host", "127.0.0.1:7313")
+                    .header("origin", "http://127.0.0.1:7313")
+                    .header("content-type", "application/json")
+                    .header("cookie", &owner_cookie)
+                    .body(Body::from(idem_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(idem_1.status(), StatusCode::CREATED);
+        let idem_1_val: serde_json::Value =
+            serde_json::from_slice(&idem_1.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let seq_idem_1: i64 = sqlx::query_scalar(
+            "SELECT last_event_sequence FROM room_mutation_heads WHERE room_id = 'room_docs_test'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let idem_2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rooms/room_docs_test/documents")
+                    .header("host", "127.0.0.1:7313")
+                    .header("origin", "http://127.0.0.1:7313")
+                    .header("content-type", "application/json")
+                    .header("cookie", &owner_cookie)
+                    .body(Body::from(idem_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(idem_2.status(), StatusCode::CREATED);
+        let idem_2_val: serde_json::Value =
+            serde_json::from_slice(&idem_2.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(idem_1_val["document_id"], idem_2_val["document_id"]);
+        let seq_idem_2: i64 = sqlx::query_scalar(
+            "SELECT last_event_sequence FROM room_mutation_heads WHERE room_id = 'room_docs_test'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(seq_idem_1, seq_idem_2);
+
+        let mut idem_conflict_body = idem_body.clone();
+        idem_conflict_body["content_base64"] =
+            serde_json::json!(BASE64_STANDARD.encode(b"# Idem\nDifferent payload\n"));
+        let idem_conflict = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rooms/room_docs_test/documents")
+                    .header("host", "127.0.0.1:7313")
+                    .header("origin", "http://127.0.0.1:7313")
+                    .header("content-type", "application/json")
+                    .header("cookie", &owner_cookie)
+                    .body(Body::from(idem_conflict_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(idem_conflict.status(), StatusCode::CONFLICT);
 
         // 4. Shared-room bot guard denies owner_private and cites room_shared cleanly.
         let strictly_private = room_is_strictly_owner_private(&pool, "room_docs_test", "prn_owner")

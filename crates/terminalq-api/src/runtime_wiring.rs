@@ -1418,41 +1418,41 @@ impl ServerRuntimeExecutor {
                         .effective_tool_ids
                         .iter()
                         .any(|t| t == "deterministic_calculate");
-                    let caller_pid = initiating_user.id().as_str().to_owned();
-                    let allow_owner_private = if caller_pid == owner_pid.as_str() {
-                        crate::documents_api::room_is_strictly_owner_private(
-                            &self.pool,
-                            ctx.room_id.as_str(),
-                            owner_pid.as_str(),
-                        )
-                        .await
-                        .unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    let history_visible_from_seq = if caller_pid == owner_pid.as_str() {
-                        1
-                    } else {
-                        sqlx::query_scalar::<_, i64>(
-                            "SELECT history_visible_from_seq FROM room_member_details
-                             WHERE room_id = ?1 AND principal_id = ?2 LIMIT 1",
-                        )
-                        .bind(ctx.room_id.as_str())
-                        .bind(&caller_pid)
-                        .fetch_optional(&self.pool)
-                        .await
-                        .ok()
-                        .flatten()
-                        .and_then(|v| u64::try_from(v).ok())
-                        .unwrap_or(u64::MAX)
-                        .max(1)
-                    };
-                    let has_local_doc_tool = if resolved
+                    let document_retrieve_equipped = resolved
                         .effective_tool_ids
                         .iter()
-                        .any(|t| t == "document_retrieve")
-                    {
-                        sqlx::query_scalar::<_, i64>(
+                        .any(|t| t == "document_retrieve");
+                    let (local_doc_ctx, has_local_doc_tool) = if document_retrieve_equipped {
+                        let caller_pid = initiating_user.id().as_str().to_owned();
+                        let allow_owner_private = if caller_pid == owner_pid.as_str() {
+                            crate::documents_api::room_is_strictly_owner_private(
+                                &self.pool,
+                                ctx.room_id.as_str(),
+                                owner_pid.as_str(),
+                            )
+                            .await
+                            .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        let history_visible_from_seq = if caller_pid == owner_pid.as_str() {
+                            1
+                        } else {
+                            sqlx::query_scalar::<_, i64>(
+                                "SELECT history_visible_from_seq FROM room_member_details
+                                 WHERE room_id = ?1 AND principal_id = ?2 LIMIT 1",
+                            )
+                            .bind(ctx.room_id.as_str())
+                            .bind(&caller_pid)
+                            .fetch_optional(&self.pool)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|v| u64::try_from(v).ok())
+                            .unwrap_or(u64::MAX)
+                            .max(1)
+                        };
+                        let has_docs = sqlx::query_scalar::<_, i64>(
                             "SELECT COUNT(*) FROM documents
                              WHERE room_id = ?1
                                AND (
@@ -1468,9 +1468,17 @@ impl ServerRuntimeExecutor {
                         .fetch_one(&self.pool)
                         .await
                         .unwrap_or(0)
-                            > 0
+                            > 0;
+                        let ctx_opt = has_docs.then(|| LocalDocumentToolContext {
+                            pool: self.pool.clone(),
+                            room_id: ctx.room_id.as_str().to_owned(),
+                            caller_principal_id: caller_pid,
+                            allow_owner_private,
+                            history_visible_from_seq,
+                        });
+                        (ctx_opt, has_docs)
                     } else {
-                        false
+                        (None, false)
                     };
                     let should_plan_tools = has_live_web_tool
                         || has_mcp_tools
@@ -1485,13 +1493,6 @@ impl ServerRuntimeExecutor {
                             .iter()
                             .map(|m| m.to_bridge_config())
                             .collect();
-                        let local_doc_ctx = LocalDocumentToolContext {
-                            pool: self.pool.clone(),
-                            room_id: ctx.room_id.as_str().to_owned(),
-                            caller_principal_id: caller_pid,
-                            allow_owner_private,
-                            history_visible_from_seq,
-                        };
                         let planned = plan_live_tool_calls(
                             endpoint_url,
                             bot_definition.model_selection().model_id(),
@@ -1513,7 +1514,7 @@ impl ServerRuntimeExecutor {
                                 &resolved.effective_tool_ids,
                                 &resolved.effective_egress_policy,
                                 &mcp_configs,
-                                Some(&local_doc_ctx),
+                                local_doc_ctx.as_ref(),
                             )
                             .await;
                             supplemental_evidence.push(outcome.to_supplemental_evidence(
