@@ -67,10 +67,18 @@ pub enum SecFilingsError {
 pub struct XmlElement {
     pub local_name: String,
     pub text: String,
+    pub attributes: Vec<(String, String)>,
     pub children: Vec<XmlElement>,
 }
 
 impl XmlElement {
+    pub fn attr(&self, name: &str) -> Option<&str> {
+        self.attributes
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
     pub fn child(&self, name: &str) -> Option<&XmlElement> {
         self.children
             .iter()
@@ -253,9 +261,11 @@ pub(crate) fn parse_safe_xml(
             });
         }
 
+        let attributes = parse_xml_attributes(&trimmed[name_end..])?;
         let elem = XmlElement {
             local_name,
             text: String::new(),
+            attributes,
             children: Vec::new(),
         };
         if self_closing {
@@ -287,6 +297,57 @@ pub(crate) fn parse_safe_xml(
     root.ok_or(SecFilingsError::MalformedXml {
         reason: "empty XML document",
     })
+}
+
+fn parse_xml_attributes(raw: &str) -> Result<Vec<(String, String)>, SecFilingsError> {
+    let mut attrs = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            break;
+        }
+        let name_start = idx;
+        while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() && bytes[idx] != b'=' {
+            idx += 1;
+        }
+        let attr_name = &raw[name_start..idx];
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() || bytes[idx] != b'=' {
+            return Err(SecFilingsError::MalformedXml {
+                reason: "expected '=' in XML attribute",
+            });
+        }
+        idx += 1;
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() || (bytes[idx] != b'"' && bytes[idx] != b'\'') {
+            return Err(SecFilingsError::MalformedXml {
+                reason: "expected quoted XML attribute value",
+            });
+        }
+        let quote = bytes[idx];
+        idx += 1;
+        let val_start = idx;
+        while idx < bytes.len() && bytes[idx] != quote {
+            idx += 1;
+        }
+        if idx >= bytes.len() {
+            return Err(SecFilingsError::MalformedXml {
+                reason: "unterminated XML attribute value",
+            });
+        }
+        let decoded = decode_xml_entities(&raw[val_start..idx])?;
+        attrs.push((local_xml_name(attr_name).to_string(), decoded));
+        idx += 1;
+    }
+    Ok(attrs)
 }
 
 fn find_tag_end(s: &str) -> Option<usize> {

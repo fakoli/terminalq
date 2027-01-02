@@ -19,6 +19,9 @@ use serde_json::{Value, json};
 use terminalq_domain::identity::PrincipalId;
 use terminalq_domain::policy::ObjectVisibility;
 use terminalq_domain::room::RoomId;
+use terminalq_live::adapters::searxng::{
+    DEFAULT_MAX_SEARCH_RESULTS, LoopbackSearxngConfig, execute_searxng_search,
+};
 use terminalq_live::adapters::sec_filings::{
     MAX_SEC_HTML_BYTES, MAX_SEC_XML_BYTES, SecNarrativeSection, extract_8k_item_202,
     extract_10k_10q_section, extract_exhibit_99_1, parse_form4_xml,
@@ -27,6 +30,7 @@ use terminalq_live::adapters::sec_xbrl::{
     DEFAULT_MAX_COMPANYFACTS_BYTES, NormalizedCompanyFacts, NormalizedFinancialPeriod,
     XbrlMetricValue, normalize_companyfacts_json,
 };
+use terminalq_live::http_client::{BoundedHttpClient, HttpClientConfig};
 use terminalq_live::rate_limit::{
     EgressRateLimiter, RateLimitConfig, SEC_USER_AGENT_ENV_VAR, SecUserAgent, is_sec_gov_host,
     parse_retry_after,
@@ -41,6 +45,7 @@ use crate::bot_egress::{
 use crate::mcp_bridge::{McpServerConfig, call_mcp_tool, discover_mcp_tools};
 
 pub const LIVE_TOOL_WEB_SEARCH: &str = "web_search";
+pub const SEARXNG_URL_ENV_VAR: &str = "TERMINALQ_SEARXNG_URL";
 pub const LIVE_TOOL_WEB_FETCH: &str = "web_fetch";
 pub const LIVE_TOOL_MARKET_QUOTES: &str = "market_quotes";
 pub const LIVE_TOOL_MARKET_HISTORY: &str = "market_history";
@@ -604,9 +609,48 @@ async fn hardened_https_get(
     ))
 }
 
+fn resolve_searxng_config_from_raw(
+    raw: Option<&str>,
+    started: Instant,
+) -> Result<Option<LoopbackSearxngConfig>, Box<LiveToolExecutionOutcome>> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    // Parse up to SearXNG's full cap (25) so per-bot egress filtering does
+    // not hide permitted results that appear after disallowed ones.
+    LoopbackSearxngConfig::parse(trimmed, 25)
+        .map(Some)
+        .map_err(|err| {
+            Box::new(failed_outcome(
+                LIVE_TOOL_WEB_SEARCH,
+                "searxng_endpoint_invalid",
+                "SearXNG (loopback)",
+                "http://127.0.0.1",
+                format!(
+                    "Invalid {SEARXNG_URL_ENV_VAR} configuration (loopback IP http://127.0.0.1 or http://[::1] only): {err}"
+                ),
+                started,
+            ))
+        })
+}
+
 async fn execute_web_search(
     args: &Value,
     policy: &BotEgressPolicy,
+    started: Instant,
+) -> LiveToolExecutionOutcome {
+    let raw = std::env::var(SEARXNG_URL_ENV_VAR).ok();
+    execute_web_search_with_searxng(args, policy, raw.as_deref(), started).await
+}
+
+async fn execute_web_search_with_searxng(
+    args: &Value,
+    policy: &BotEgressPolicy,
+    searxng_raw: Option<&str>,
     started: Instant,
 ) -> LiveToolExecutionOutcome {
     let query = args
@@ -634,6 +678,97 @@ async fn execute_web_search(
             "Internet access is disabled for this bot.".to_owned(),
             started,
         );
+    }
+
+    // Opt-in loopback-only SearXNG meta-search takes priority when configured,
+    // failing closed on any non-loopback or disallowed URL with zero outbound calls.
+    match resolve_searxng_config_from_raw(searxng_raw, started) {
+        Err(outcome) => return *outcome,
+        Ok(Some(searxng_cfg)) => {
+            let http = match BoundedHttpClient::new(HttpClientConfig::default()) {
+                Ok(client) => client,
+                Err(err) => {
+                    return failed_outcome(
+                        LIVE_TOOL_WEB_SEARCH,
+                        "searxng_client_error",
+                        "SearXNG (loopback)",
+                        searxng_cfg.base_url().as_str(),
+                        format!("Failed to initialize loopback HTTP client: {err}"),
+                        started,
+                    );
+                }
+            };
+            return match execute_searxng_search(&searxng_cfg, &http, query).await {
+                Ok(resp) => {
+                    let allowed_results: Vec<_> = resp
+                        .results
+                        .into_iter()
+                        .filter(|item| {
+                            evaluate_url_against_policy(&item.url, policy, false).is_ok()
+                        })
+                        .take(DEFAULT_MAX_SEARCH_RESULTS)
+                        .collect();
+                    let elapsed_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    if allowed_results.is_empty() {
+                        LiveToolExecutionOutcome {
+                            tool_id: LIVE_TOOL_WEB_SEARCH.to_owned(),
+                            ok: true,
+                            status_code: "no_results".to_owned(),
+                            source_name: "SearXNG (loopback)".to_owned(),
+                            source_locator: searxng_cfg.base_url().as_str().to_owned(),
+                            summary: format!(
+                                "No permitted loopback SearXNG results found for '{query}'."
+                            ),
+                            content: format!(
+                                "Loopback SearXNG search for '{query}' returned 0 results matching this bot's egress policy."
+                            ),
+                            elapsed_ms,
+                        }
+                    } else {
+                        let mut lines = vec![format!(
+                            "Loopback SearXNG search results for \"{query}\" ({}):",
+                            resp.attribution_text
+                        )];
+                        for (idx, item) in allowed_results.iter().enumerate() {
+                            lines.push(format!(
+                                "{}. {} — {}\n   {}",
+                                idx + 1,
+                                item.title,
+                                item.url,
+                                item.snippet
+                            ));
+                        }
+                        let first_url = allowed_results[0].url.clone();
+                        LiveToolExecutionOutcome {
+                            tool_id: LIVE_TOOL_WEB_SEARCH.to_owned(),
+                            ok: true,
+                            status_code: "ok".to_owned(),
+                            source_name: format!(
+                                "SearXNG (loopback, {} results)",
+                                allowed_results.len()
+                            ),
+                            source_locator: first_url,
+                            summary: format!(
+                                "Found {} loopback SearXNG results for '{query}'.",
+                                allowed_results.len()
+                            ),
+                            content: lines.join("\n"),
+                            elapsed_ms,
+                        }
+                    }
+                }
+                Err(err) => failed_outcome(
+                    LIVE_TOOL_WEB_SEARCH,
+                    "searxng_request_failed",
+                    "SearXNG (loopback)",
+                    searxng_cfg.base_url().as_str(),
+                    format!("Loopback SearXNG query failed: {err}"),
+                    started,
+                ),
+            };
+        }
+        Ok(None) => {}
     }
 
     // Strictly evaluate search hosts against the bot's actual egress policy —
@@ -2798,6 +2933,130 @@ mod tests {
         .await;
         assert!(!outcome.ok);
         assert_eq!(outcome.status_code, "domain_not_allowlisted");
+    }
+
+    #[tokio::test]
+    async fn web_search_searxng_fails_closed_non_loopback_and_returns_sanitized_loopback_results() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let policy = BotEgressPolicy {
+            internet_enabled: true,
+            mode: crate::bot_egress::EgressMode::Allowlist,
+            domains: vec!["sec.gov".to_owned()],
+        };
+        let rejected = execute_web_search_with_searxng(
+            &serde_json::json!({ "query": "treasury curve" }),
+            &policy,
+            Some("http://example.test:8080"),
+            Instant::now(),
+        )
+        .await;
+        assert!(!rejected.ok);
+        assert_eq!(rejected.status_code, "searxng_endpoint_invalid");
+
+        let body = r#"{
+            "query": "sec filings",
+            "results": [
+                {"title": "<b>EDGAR</b> Search", "url": "https://www.sec.gov/edgar/search/", "content": "<p>Allowed filing</p>", "engine": "gov"},
+                {"title": "Disallowed Domain", "url": "https://home.treasury.gov/rates", "content": "drop"},
+                {"title": "Metadata SSRF", "url": "http://169.254.169.254/latest/meta-data/", "content": "drop"},
+                {"title": "Drop Me", "url": "javascript:void(0)", "content": "bad"}
+            ]
+        }"#;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let ok = execute_web_search_with_searxng(
+            &serde_json::json!({ "query": "sec filings" }),
+            &policy,
+            Some(&format!("http://{addr}")),
+            Instant::now(),
+        )
+        .await;
+        assert!(ok.ok);
+        assert_eq!(ok.status_code, "ok");
+        assert!(ok.content.contains("EDGAR Search"));
+        assert!(!ok.content.contains("home.treasury.gov"));
+        assert!(!ok.content.contains("169.254.169.254"));
+        assert!(!ok.content.contains("javascript:"));
+        assert!(!ok.content.contains("<b>"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn web_search_searxng_filters_egress_before_applying_result_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let policy = BotEgressPolicy {
+            internet_enabled: true,
+            mode: crate::bot_egress::EgressMode::Allowlist,
+            domains: vec!["sec.gov".to_owned()],
+        };
+        let mut results = Vec::new();
+        for i in 0..9 {
+            results.push(serde_json::json!({
+                "title": format!("Blocked {i}"),
+                "url": format!("https://home.treasury.gov/doc-{i}"),
+                "content": "drop"
+            }));
+        }
+        for i in 0..10 {
+            results.push(serde_json::json!({
+                "title": format!("Allowed {i}"),
+                "url": format!("https://www.sec.gov/Archives/doc-{i}"),
+                "content": "keep"
+            }));
+        }
+        let body = serde_json::json!({
+            "query": "sec filings",
+            "results": results,
+        })
+        .to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let ok = execute_web_search_with_searxng(
+            &serde_json::json!({ "query": "sec filings" }),
+            &policy,
+            Some(&format!("http://{addr}")),
+            Instant::now(),
+        )
+        .await;
+        assert!(ok.ok);
+        assert_eq!(ok.status_code, "ok");
+        assert!(ok.source_name.contains("8 results"));
+        assert!(ok.content.contains("Allowed 0"));
+        assert!(ok.content.contains("Allowed 7"));
+        assert!(!ok.content.contains("Allowed 8"));
+        assert!(!ok.content.contains("Blocked 0"));
+        server.abort();
     }
 
     #[test]
