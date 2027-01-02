@@ -635,6 +635,17 @@ function mapSnapshotEvidence(
       ...(typeof raw.conflict_group_id === "string" || raw.conflict_group_id === null
         ? { conflict_group_id: raw.conflict_group_id as string | null }
         : {}),
+      ...(typeof raw.license_class === "string"
+        ? {
+            license_class: raw.license_class as InspectorEvidenceItem["license_class"],
+          }
+        : {}),
+      ...(typeof raw.redistribution_allowed === "boolean"
+        ? { redistribution_allowed: raw.redistribution_allowed }
+        : {}),
+      ...(typeof raw.attribution_text === "string" || raw.attribution_text === null
+        ? { attribution_text: raw.attribution_text as string | null }
+        : {}),
     };
   });
 }

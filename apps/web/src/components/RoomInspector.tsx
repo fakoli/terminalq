@@ -1160,7 +1160,9 @@ export function RoomInspectorView({
                           {item.source_name}, {item.source_kind}, observed{" "}
                           {formatUtcClock(item.observation_time)}
                         </span>
-                        {item.license_class || item.attribution_text ? (
+                        {item.license_class ||
+                        item.attribution_text ||
+                        item.redistribution_allowed !== undefined ? (
                           <div className="tq-license-meta">
                             {item.license_class ? (
                               <span
@@ -1168,6 +1170,14 @@ export function RoomInspectorView({
                                 data-license-class={item.license_class}
                               >
                                 {item.license_class}
+                              </span>
+                            ) : null}
+                            {item.redistribution_allowed !== undefined ? (
+                              <span
+                                className="tq-license-badge"
+                                data-redistribution-allowed={String(item.redistribution_allowed)}
+                              >
+                                redistribution_allowed: {String(item.redistribution_allowed)}
                               </span>
                             ) : null}
                             {item.attribution_text ? (
@@ -1215,6 +1225,12 @@ export function RoomInspectorView({
                               <div className="tq-detail-row">
                                 <dt>License class</dt>
                                 <dd>{item.license_class}</dd>
+                              </div>
+                            ) : null}
+                            {item.redistribution_allowed !== undefined ? (
+                              <div className="tq-detail-row">
+                                <dt>Redistribution allowed</dt>
+                                <dd>{String(item.redistribution_allowed)}</dd>
                               </div>
                             ) : null}
                             {item.attribution_text ? (
