@@ -22,6 +22,7 @@ pub mod health;
 pub mod live_night_wire;
 pub mod live_portfolio;
 pub mod live_starter_seed;
+pub mod market_compare;
 mod market_history;
 pub mod market_ticker;
 pub mod mcp_bridge;
@@ -29,6 +30,7 @@ mod member_access;
 pub mod memory_routes;
 pub mod night_wire_mandate;
 pub mod policy_guard;
+pub mod portfolio_positions;
 pub mod privacy_lifecycle_routes;
 pub mod rooms_lifecycle;
 pub mod rooms_membership;
@@ -78,6 +80,17 @@ pub const fn startup_identity() -> StartupIdentity {
 /// Builds the empty API router; routes are registered by later foundation tasks.
 pub fn router() -> Router {
     Router::new()
+}
+
+/// Builds the combined PRD-13 compare, yield-curve, and owner-only portfolio
+/// positions router ready to be merged into the live server router.
+pub fn quant_and_portfolio_router(
+    compare_state: market_compare::MarketCompareRoutesState,
+    portfolio_state: portfolio_positions::PortfolioPositionsRoutesState,
+) -> Router {
+    Router::new()
+        .merge(market_compare::router(compare_state))
+        .merge(portfolio_positions::router(portfolio_state))
 }
 
 /// Lists linked crate identifiers for diagnostics.
