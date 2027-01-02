@@ -17,6 +17,7 @@ pub mod http_client;
 pub mod live_adapters;
 pub mod live_policy;
 pub mod live_smoke;
+pub mod optional_provider;
 pub mod orchestrator;
 pub mod portfolio_ingest;
 pub mod portfolio_store;
@@ -102,6 +103,13 @@ pub use live_smoke::{
     LiveSmokeModelIdentity, LiveSmokeRedactionSummary, LiveSmokeRunConfig,
     ValidatedLiveSmokeAuthorization, build_smoke_observation_batch, canonical_json_sha256,
     run_live_night_wire_smoke, verify_receipt_redaction, write_receipt_atomic,
+};
+pub use optional_provider::{
+    ALLOWED_VAULT_SCHEMES, DisabledOptionalProvider, LicenseClass, LicenseClassOption,
+    MAX_ATTRIBUTION_TEXT_LEN, MAX_VAULT_REF_LEN, OptionalProviderAdapter, OptionalProviderCategory,
+    OptionalProviderConfig, OptionalProviderError, OptionalProviderFuture, OptionalProviderPayload,
+    OptionalProviderQuery, SourceLicensingMetadata, validate_optional_provider_activation,
+    validate_optional_vault_ref,
 };
 pub use orchestrator::{
     AgentFailureDiagnostic, DEFAULT_LIVE_AGENT_TIMEOUT, DEFAULT_LIVE_AGENT_TOKEN_BUDGET,
