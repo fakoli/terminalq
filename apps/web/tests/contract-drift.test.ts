@@ -68,12 +68,14 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "bot-pause.json",
   "catalog-deletion.json",
   "change-required.json",
+  "chart-snapshot.json",
   "events.stream.txt",
   "health.json",
   "heartbeat-pulse.json",
   "invitation-inbox.json",
   "mail-delivery.json",
   "mandate-update.json",
+  "market-compare.json",
   "market-history.json",
   "market-ticker.json",
   "mcp-discovery.json",
@@ -83,6 +85,7 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "mode-status.json",
   "night-wire-snapshot.json",
   "portfolio-import.json",
+  "portfolio-positions.json",
   "preferences.json",
   "problem.json",
   "provider-status.json",
@@ -100,6 +103,7 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "submission.json",
   "test-bed-preview.json",
   "test-bed-reset.json",
+  "yield-curve.json",
 ] as const;
 
 const REQUIRED_CONTRACT_SCRIPTS = [

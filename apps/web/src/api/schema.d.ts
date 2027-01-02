@@ -6338,6 +6338,7 @@ export interface components {
             status: components["schemas"]["QuantMetricStatus"];
         };
         MarketCompareRiskSummary: {
+            /** @description Overall status of core risk outputs (volatility, drawdown, correlation); "ok" may coexist with per-symbol "insufficient_data" ratio rows inside metrics. */
             status: components["schemas"]["QuantMetricStatus"];
             benchmark_symbol?: string | null;
             risk_free_rate_pct?: number | null;
@@ -6476,7 +6477,7 @@ export interface components {
             breaches: components["schemas"]["PortfolioCapBreach"][];
             total_market_value_cents: number;
             total_market_value_display: string;
-            room_bot_read_grants?: components["schemas"]["PortfolioRoomBotReadGrant"][];
+            room_bot_read_grants: components["schemas"]["PortfolioRoomBotReadGrant"][];
             disclaimer: string;
             updated_at: components["schemas"]["Timestamp"];
         };

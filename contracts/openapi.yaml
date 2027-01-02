@@ -15108,7 +15108,7 @@ components:
           maxLength: 120
         currency:
           type: string
-          pattern: '^[A-Za-z]{3}$'
+          pattern: '^[A-Z]{3}$'
         points:
           type: array
           maxItems: 370
@@ -15176,6 +15176,7 @@ components:
       required: [status, metrics, correlation_matrix]
       properties:
         status:
+          description: Overall status of core risk outputs (volatility, drawdown, correlation); "ok" may coexist with per-symbol "insufficient_data" ratio rows inside metrics.
           $ref: '#/components/schemas/QuantMetricStatus'
         benchmark_symbol:
           type: [string, 'null']
@@ -15595,6 +15596,7 @@ components:
       - breaches
       - total_market_value_cents
       - total_market_value_display
+      - room_bot_read_grants
       - disclaimer
       - updated_at
       properties:
