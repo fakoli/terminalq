@@ -3648,3 +3648,264 @@
     min-block-size: 36px;
   }
 }
+
+/* Thesis & Decision Journal (PRD-15 T1506) */
+.tq-thesis-panel {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.tq-thesis-head-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.tq-thesis-summary-meta {
+  font-variant-numeric: tabular-nums;
+}
+.tq-thesis-readonly {
+  margin: 0;
+  padding-block: 8px;
+  padding-inline: 10px;
+  border: 1px solid var(--nw-hairline);
+  border-radius: var(--nw-radius, 8px);
+  background: var(--nw-panel-bg);
+}
+.tq-thesis-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tq-thesis-filter-btn {
+  padding-block: 4px;
+  padding-inline: 10px;
+  border-radius: var(--nw-radius, 8px);
+  border: 1px solid var(--nw-field-edge);
+  background: var(--nw-card-bg);
+  color: var(--nw-copy);
+  font-size: var(--nw-size-label, 13px);
+  cursor: pointer;
+}
+.tq-thesis-filter-btn:hover {
+  background: var(--nw-hover-bg);
+}
+.tq-thesis-filter-btn.is-active {
+  background: var(--nw-accent-tint);
+  border-color: var(--nw-accent);
+  color: var(--nw-accent);
+  font-weight: 700;
+}
+.tq-thesis-filter-btn:focus-visible {
+  outline: 2px solid var(--nw-accent);
+  outline-offset: 2px;
+}
+.tq-thesis-error {
+  padding-block: 8px;
+  padding-inline: 10px;
+  border: 1px solid var(--nw-dissent-border);
+  border-radius: var(--nw-radius, 8px);
+  background: var(--nw-red-card-bg);
+  color: var(--nw-dissent-ink);
+  display: grid;
+  gap: 6px;
+}
+.tq-thesis-form {
+  display: grid;
+  gap: 10px;
+  padding-block: 12px;
+  padding-inline: 12px;
+  border: 1px solid var(--nw-hairline);
+  border-radius: var(--nw-radius, 8px);
+  background: var(--nw-card-bg);
+  min-width: 0;
+}
+.tq-thesis-form--inline {
+  margin-block-start: 8px;
+  background: var(--nw-panel-bg);
+}
+.tq-thesis-form-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+}
+.tq-thesis-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.tq-thesis-field-label {
+  font-size: var(--nw-size-label, 13px);
+  font-weight: 700;
+  color: var(--nw-dim-strong);
+}
+.tq-thesis-input,
+.tq-thesis-textarea {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding-block: 6px;
+  padding-inline: 8px;
+  border: 1px solid var(--nw-field-edge);
+  border-radius: var(--nw-radius, 8px);
+  background: var(--nw-input-bg);
+  color: var(--nw-ink);
+  font-family: inherit;
+  font-size: var(--nw-size-note, 14px);
+}
+.tq-thesis-input:focus-visible,
+.tq-thesis-textarea:focus-visible {
+  outline: 2px solid var(--nw-accent);
+  outline-offset: 1px;
+}
+.tq-thesis-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.tq-thesis-list,
+.tq-overview-due-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+.tq-thesis-card,
+.tq-overview-due-item {
+  display: grid;
+  gap: 6px;
+  padding-block: 10px;
+  padding-inline: 12px;
+  border: 1px solid var(--nw-hairline);
+  border-radius: var(--nw-radius, 8px);
+  background: var(--nw-card-bg);
+  min-width: 0;
+}
+.tq-thesis-card--due,
+.tq-overview-due-item {
+  border-inline-start: 3px solid var(--nw-dissent-red);
+  background: var(--nw-red-card-bg);
+}
+.tq-thesis-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tq-thesis-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tq-thesis-ticker {
+  font-family: var(--nw-font-mono, "Azeret Mono", ui-monospace, monospace);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--nw-accent);
+  background: var(--nw-accent-tint);
+  border: 1px solid var(--nw-hairline-accent);
+  border-radius: 6px;
+  padding-block: 1px;
+  padding-inline: 6px;
+}
+.tq-thesis-stance {
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 6px;
+  padding-block: 1px;
+  padding-inline: 7px;
+  border: 1px solid var(--nw-hairline);
+  color: var(--nw-dim-strong);
+  background: var(--nw-panel-bg);
+}
+.tq-thesis-stance--hold {
+  border-color: var(--nw-positive-border);
+  background: var(--nw-green-card-bg);
+  color: var(--nw-positive-green);
+}
+.tq-thesis-stance--trim,
+.tq-thesis-stance--pass {
+  border-color: var(--nw-dissent-border);
+  background: var(--nw-red-card-bg);
+  color: var(--nw-dissent-ink);
+}
+.tq-thesis-status {
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 6px;
+  padding-block: 2px;
+  padding-inline: 7px;
+  border: 1px solid var(--nw-hairline);
+  color: var(--nw-dim-strong);
+  background: var(--nw-panel-bg);
+}
+.tq-thesis-status--due {
+  border-color: var(--nw-dissent-border);
+  background: var(--nw-card-bg);
+  color: var(--nw-dissent-red);
+}
+.tq-thesis-status--reviewed {
+  border-color: var(--nw-positive-border);
+  background: var(--nw-green-card-bg);
+  color: var(--nw-positive-green);
+}
+.tq-thesis-status--invalidated {
+  border-color: var(--nw-dissent-border);
+  background: var(--nw-red-card-bg);
+  color: var(--nw-dissent-ink);
+}
+.tq-thesis-topic,
+.tq-overview-due-topic {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--nw-ink);
+  overflow-wrap: anywhere;
+}
+.tq-thesis-summary,
+.tq-thesis-invalidation {
+  margin: 0;
+  font-size: var(--nw-size-note, 14px);
+  line-height: 1.45;
+  color: var(--nw-copy);
+  overflow-wrap: anywhere;
+}
+.tq-thesis-ref-price,
+.tq-thesis-dates,
+.tq-overview-due-date {
+  font-variant-numeric: tabular-nums;
+}
+.tq-thesis-utc-exact {
+  font-family: var(--nw-font-mono, "Azeret Mono", ui-monospace, monospace);
+  font-size: 12px;
+  color: var(--nw-dim);
+}
+.tq-thesis-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-block-start: 6px;
+  border-block-start: 1px solid var(--nw-hairline-subtle);
+}
+.tq-thesis-delete-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.tq-overview-due-theses {
+  display: grid;
+  gap: 8px;
+}
+@media (max-width: 768px) {
+  .tq-thesis-filter-btn,
+  .tq-thesis-refresh-btn,
+  .tq-thesis-new-btn {
+    min-block-size: 36px;
+  }
+}

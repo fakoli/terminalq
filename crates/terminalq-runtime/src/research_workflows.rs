@@ -1122,14 +1122,26 @@ fn build_synthetic_step_narrative(
                 let cited = prior_theses
                     .iter()
                     .map(|t| {
+                        let ref_price = t
+                            .reference_price_display
+                            .as_deref()
+                            .map(|p| format!(" @ {p}"))
+                            .unwrap_or_default();
+                        let review_at = t
+                            .target_review_at
+                            .as_deref()
+                            .map(|ts| format!(", target review: {ts}"))
+                            .unwrap_or_default();
                         format!(
-                            "{} prior stance={} (invalidation: {})",
-                            t.ticker, t.stance, t.invalidation_trigger
+                            "{} prior stance={}{ref_price} (invalidation: {}{review_at}; recorded: {})",
+                            t.ticker, t.stance, t.invalidation_trigger, t.recorded_at
                         )
                     })
                     .collect::<Vec<_>>()
                     .join("; ");
-                format!("Prior thesis recall: {cited}")
+                format!(
+                    "Prior thesis recall: {cited}. What changed: compare latest tape, filings, and dissent against the prior stance and invalidation trigger."
+                )
             };
             let summary = truncate_summary(
                 &format!(

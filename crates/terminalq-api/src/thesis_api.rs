@@ -1789,4 +1789,256 @@ mod tests {
         assert_eq!(exp_post, StatusCode::CONFLICT);
         assert_eq!(exp_post_json["code"], "room_expired");
     }
+
+    #[tokio::test]
+    async fn brief_and_earnings_recall_authorized_same_room_theses_without_cross_room_leakage() {
+        let pool = setup_test_pool().await;
+
+        let make_app = |id: &'static str, role: &'static str| {
+            let auth = AuthState::from_bootstrap_secret_for_principal(
+                "test-secret-1234",
+                Mode::Synthetic,
+                SessionPrincipal {
+                    principal_id: id,
+                    kind: "human",
+                    display_name: id,
+                    role,
+                    owner_principal_id: None,
+                },
+            );
+            let established = auth.exchange("test-secret-1234").expect("exchange");
+            let cookie = format!("tq_session={}", established.credential);
+            let app = Router::new()
+                .merge(router(ThesisRoutesState::new(
+                    auth.clone(),
+                    Mode::Synthetic,
+                    pool.clone(),
+                )))
+                .merge(crate::research_workflows_api::router(
+                    crate::research_workflows_api::ResearchWorkflowsRoutesState::new(
+                        auth,
+                        Mode::Synthetic,
+                        pool.clone(),
+                    ),
+                ));
+            (app, cookie)
+        };
+
+        // Create a second room (`room_private_desk`) owned strictly by `prn_owner_human`.
+        sqlx::query(
+            "INSERT INTO rooms (id, owner_principal_id, title, created_at)
+             VALUES ('room_private_desk', 'prn_owner_human', 'Owner Private Desk', '2026-12-30T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (owner_app, owner_cookie) = make_app("prn_owner_human", "owner");
+        let (member_app, member_cookie) = make_app("prn_member_human", "member");
+
+        // 1. Record a PRIVATE-room thesis for NVDA that must NEVER leak into `room_night_wire`.
+        let (priv_st, _, priv_json) = send_json(
+            &owner_app,
+            "POST",
+            "/api/v1/rooms/room_private_desk/theses",
+            &owner_cookie,
+            Some(
+                json!({
+                    "ticker": "NVDA",
+                    "topic": "Private NVDA Trim Plan",
+                    "stance": "trim",
+                    "thesis_summary": "SECRET_PRIVATE_ROOM_SUMMARY_DO_NOT_LEAK",
+                    "invalidation_trigger": "SECRET_PRIVATE_INVALIDATION_TRIGGER_999",
+                    "target_review_at": "2027-01-15T14:00:00Z"
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(priv_st, StatusCode::CREATED);
+        let private_thesis_id = priv_json["thesis_id"].as_str().unwrap().to_owned();
+
+        // 2. Record a SHARED-room thesis for NVDA in `room_night_wire`.
+        let (shared_st, _, shared_json) = send_json(
+            &owner_app,
+            "POST",
+            "/api/v1/rooms/room_night_wire/theses",
+            &owner_cookie,
+            Some(
+                json!({
+                    "ticker": "NVDA",
+                    "topic": "NVDA Data-Center Margin Durability",
+                    "stance": "hold",
+                    "thesis_summary": "Maintain core position while hyperscale inference demand sustains margins.",
+                    "invalidation_trigger": "GAAP gross margin falls below 70% for two consecutive quarters.",
+                    "target_review_at": "2027-01-31T14:00:00Z"
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(shared_st, StatusCode::CREATED);
+        let shared_thesis_id = shared_json["thesis_id"].as_str().unwrap().to_owned();
+
+        // 3. Run `/brief NVDA` in `room_night_wire` as the owner (who is in BOTH rooms)
+        //    and verify ONLY the shared room's thesis is recalled verbatim—never the private room's!
+        let (brief_st, _, brief_json) = send_json(
+            &owner_app,
+            "POST",
+            "/api/v1/rooms/room_night_wire/workflows/run",
+            &owner_cookie,
+            Some(
+                json!({
+                    "command": "brief",
+                    "tickers": ["NVDA"]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(brief_st, StatusCode::CREATED);
+        let recalled = brief_json["prior_theses_recalled"]
+            .as_array()
+            .expect("prior_theses_recalled array");
+        assert_eq!(recalled.len(), 1);
+        assert_eq!(recalled[0]["thesis_id"], shared_thesis_id);
+        assert_eq!(recalled[0]["ticker"], "NVDA");
+        assert_eq!(recalled[0]["stance"], "hold");
+        assert_eq!(
+            recalled[0]["invalidation_trigger"],
+            "GAAP gross margin falls below 70% for two consecutive quarters."
+        );
+        assert_eq!(recalled[0]["target_review_at"], "2027-01-31T14:00:00Z");
+        assert_eq!(recalled[0]["reference_price_display"], "$138.42");
+
+        // Verify ATLAS synthesis cites the shared thesis verbatim and never leaks private text.
+        let serialized_brief = brief_json.to_string();
+        assert!(
+            serialized_brief
+                .contains("GAAP gross margin falls below 70% for two consecutive quarters."),
+            "ATLAS synthesis must cite prior invalidation trigger verbatim"
+        );
+        assert!(
+            serialized_brief.contains("2027-01-31T14:00:00Z"),
+            "ATLAS synthesis must cite target review date verbatim"
+        );
+        assert!(
+            serialized_brief.contains("What changed:"),
+            "ATLAS synthesis must highlight what changed"
+        );
+        assert!(
+            !serialized_brief.contains(&private_thesis_id)
+                && !serialized_brief.contains("SECRET_PRIVATE_INVALIDATION_TRIGGER_999")
+                && !serialized_brief.contains("SECRET_PRIVATE_ROOM_SUMMARY_DO_NOT_LEAK"),
+            "Private-room thesis must NEVER leak into shared room workflow"
+        );
+
+        // 4. Run `/earnings NVDA` in `room_night_wire` as an authorized member and verify recall works.
+        let (earn_st, _, earn_json) = send_json(
+            &member_app,
+            "POST",
+            "/api/v1/rooms/room_night_wire/workflows/run",
+            &member_cookie,
+            Some(
+                json!({
+                    "command": "earnings",
+                    "tickers": ["NVDA"]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(earn_st, StatusCode::CREATED);
+        let earn_recalled = earn_json["prior_theses_recalled"]
+            .as_array()
+            .expect("prior_theses_recalled array");
+        assert_eq!(earn_recalled.len(), 1);
+        assert_eq!(earn_recalled[0]["thesis_id"], shared_thesis_id);
+        assert!(!earn_json.to_string().contains(&private_thesis_id));
+
+        // 5. Disable `memory_recall_enabled` in `room_privacy_policies` for `room_night_wire`
+        //    and verify recall fails closed (returns empty `prior_theses_recalled`).
+        sqlx::query(
+            "UPDATE room_privacy_policies
+             SET memory_recall_enabled = 0
+             WHERE room_id = 'room_night_wire'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (disabled_st, _, disabled_json) = send_json(
+            &owner_app,
+            "POST",
+            "/api/v1/rooms/room_night_wire/workflows/run",
+            &owner_cookie,
+            Some(
+                json!({
+                    "command": "brief",
+                    "tickers": ["NVDA"]
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(disabled_st, StatusCode::CREATED);
+        assert_eq!(
+            disabled_json["prior_theses_recalled"]
+                .as_array()
+                .expect("array")
+                .len(),
+            0,
+            "Prior-thesis recall must fail closed when room memory_recall_enabled is disabled"
+        );
+
+        // 6. Verify `bot_tools_live` helper directly: non-member gets empty, owner in private room gets private thesis.
+        let non_member_recalled = crate::bot_tools_live::recall_authorized_prior_theses(
+            &pool,
+            "room_private_desk",
+            "prn_member_human",
+            &["NVDA".to_owned()],
+            "2026-12-31T22:12:00Z",
+        )
+        .await;
+        assert!(
+            non_member_recalled.is_empty(),
+            "Non-member must never recall private-room theses"
+        );
+
+        let owner_priv_recalled = crate::bot_tools_live::recall_authorized_prior_theses(
+            &pool,
+            "room_private_desk",
+            "prn_owner_human",
+            &["NVDA".to_owned()],
+            "2026-12-31T22:12:00Z",
+        )
+        .await;
+        assert_eq!(owner_priv_recalled.len(), 1);
+        assert_eq!(owner_priv_recalled[0].thesis_id, private_thesis_id);
+
+        let extracted = crate::bot_tools_live::extract_slash_thesis_recall_tickers(
+            "/brief NVDA focus on margins",
+        );
+        assert_eq!(extracted, vec!["NVDA".to_owned()]);
+        assert!(
+            crate::bot_tools_live::extract_slash_thesis_recall_tickers("Tell me about NVDA")
+                .is_empty()
+        );
+        assert!(crate::bot_tools_live::extract_slash_thesis_recall_tickers("/macro").is_empty());
+
+        let evidence = crate::bot_tools_live::format_prior_thesis_recall_evidence(
+            &owner_priv_recalled,
+            42,
+            terminalq_domain::room::RoomId::parse("room_private_desk").unwrap(),
+            terminalq_domain::identity::PrincipalId::parse("prn_owner_human").unwrap(),
+        )
+        .expect("evidence generated");
+        assert!(
+            evidence
+                .content
+                .contains("SECRET_PRIVATE_INVALIDATION_TRIGGER_999")
+        );
+        assert!(evidence.content.contains("2027-01-15T14:00:00Z"));
+        assert!(evidence.content.contains("what changed"));
+    }
 }

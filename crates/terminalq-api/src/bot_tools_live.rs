@@ -76,6 +76,254 @@ pub const LIVE_TOOL_SEC_FILING_SECTION: &str = "sec_filing_section";
 pub const LIVE_TOOL_CALC: &str = "deterministic_calculate";
 pub const LIVE_TOOL_DOCUMENT_RETRIEVE: &str = "document_retrieve";
 
+/// Maximum authorized prior room thesis entries recalled in one workflow or
+/// live turn (matches OpenAPI `prior_theses_recalled` `maxItems: 16`).
+pub const MAX_RECALLED_PRIOR_THESES: usize = 16;
+
+/// Extracts validated uppercase market ticker symbols from a `/brief` or
+/// `/earnings` slash invocation for authorized prior-thesis recall (`T1506`).
+///
+/// Returns an empty list for ordinary messages, other slash commands, or
+/// invalid ticker tokens so recall never triggers unexpectedly.
+pub fn extract_slash_thesis_recall_tickers(message: &str) -> Vec<String> {
+    let trimmed = message.trim();
+    let mut parts = trimmed.split_whitespace();
+    let Some(verb) = parts.next() else {
+        return Vec::new();
+    };
+    if !matches!(verb, "/brief" | "/earnings") {
+        return Vec::new();
+    }
+    let mut seen = BTreeSet::new();
+    let mut tickers = Vec::new();
+    for raw in parts {
+        let candidate = raw.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')'));
+        if candidate.is_empty() {
+            continue;
+        }
+        if terminalq_store::thesis_journal::validate_ticker(candidate).is_ok()
+            && seen.insert(candidate.to_owned())
+        {
+            tickers.push(candidate.to_owned());
+            if tickers.len() >= 5 {
+                break;
+            }
+        } else {
+            // Stop at the first non-ticker argument (e.g. freeform focus note).
+            break;
+        }
+    }
+    tickers
+}
+
+/// Fail-closed authorized prior-thesis recall strictly scoped to `room_id`
+/// (`T1506`, PRD-15 `R006`).
+///
+/// Security invariants:
+/// - Queries ONLY `thesis_entries` belonging to `room_id` (never cross-room,
+///   never leaking owner-private room entries into shared rooms).
+/// - Enforces `04-memory-services` room privacy policy: if `room_privacy_policies`
+///   disables `memory_recall_enabled`, returns empty.
+/// - Enforces active room membership for `caller_principal_id` and rejects
+///   expired rooms.
+/// - Excludes `archived` entries and caps output at [`MAX_RECALLED_PRIOR_THESES`].
+pub async fn recall_authorized_prior_theses_conn(
+    conn: &mut sqlx::SqliteConnection,
+    room_id: &str,
+    caller_principal_id: &str,
+    tickers: &[String],
+    now_utc: &str,
+) -> Result<Vec<terminalq_store::thesis_journal::ThesisEntry>, sqlx::Error> {
+    use sqlx::Row;
+    use terminalq_store::thesis_journal::{
+        ThesisListFilter, ThesisReviewStatus, list_room_theses_tx, validate_ticker,
+    };
+
+    if tickers.is_empty()
+        || !terminalq_store::room_lifecycle::is_contract_identifier(room_id)
+        || caller_principal_id.trim().is_empty()
+    {
+        return Ok(Vec::new());
+    }
+
+    // 1. Check room status and temporary-room expiry (fail closed).
+    let room_row = sqlx::query(
+        "SELECT rs.room_status, rs.room_kind, rs.expires_at
+         FROM rooms r
+         JOIN room_settings rs ON rs.room_id = r.id
+         WHERE r.id = ?1
+         LIMIT 1",
+    )
+    .bind(room_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(room_row) = room_row else {
+        return Ok(Vec::new());
+    };
+    let room_status: String = room_row.try_get("room_status")?;
+    let room_kind: String = room_row.try_get("room_kind")?;
+    let expires_at: Option<String> = room_row.try_get("expires_at")?;
+    if room_status == "expired" {
+        return Ok(Vec::new());
+    }
+    if room_kind == "temporary" {
+        if let Some(exp_raw) = expires_at.as_deref() {
+            if let (Ok(exp_dt), Ok(now_dt)) = (
+                DateTime::parse_from_rfc3339(exp_raw),
+                DateTime::parse_from_rfc3339(now_utc),
+            ) {
+                if now_dt.with_timezone(&Utc) >= exp_dt.with_timezone(&Utc) {
+                    return Ok(Vec::new());
+                }
+            } else {
+                return Ok(Vec::new());
+            }
+        }
+    }
+
+    // 2. Enforce `04-memory-services` room privacy policy (`memory_recall_enabled`).
+    // Default when no explicit policy row exists is `true` (matching
+    // `load_or_default_room_privacy_policy`).
+    let recall_flag: Option<i64> = sqlx::query_scalar(
+        "SELECT memory_recall_enabled
+         FROM room_privacy_policies
+         WHERE room_id = ?1
+         LIMIT 1",
+    )
+    .bind(room_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if matches!(recall_flag, Some(0)) {
+        return Ok(Vec::new());
+    }
+
+    // 3. Enforce active room membership for the initiating principal.
+    let member_status: Option<String> = sqlx::query_scalar(
+        "SELECT rmd.status
+         FROM room_members rm
+         JOIN room_member_details rmd
+           ON rmd.room_id = rm.room_id AND rmd.principal_id = rm.principal_id
+         WHERE rm.room_id = ?1 AND rm.principal_id = ?2
+         LIMIT 1",
+    )
+    .bind(room_id)
+    .bind(caller_principal_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if member_status.as_deref() != Some("active") {
+        return Ok(Vec::new());
+    }
+
+    // 4. Fetch room-scoped theses strictly matching the requested ticker(s).
+    let mut seen_tickers = BTreeSet::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut recalled = Vec::new();
+    for raw_ticker in tickers {
+        if validate_ticker(raw_ticker).is_err() || !seen_tickers.insert(raw_ticker.as_str()) {
+            continue;
+        }
+        let filter = ThesisListFilter {
+            ticker: Some(raw_ticker.clone()),
+            stance: None,
+            due_only: false,
+        };
+        let list = match list_room_theses_tx(conn, room_id, &filter, now_utc).await {
+            Ok(res) => res,
+            Err(terminalq_store::thesis_journal::ThesisJournalError::Database(db_err)) => {
+                return Err(db_err);
+            }
+            Err(_) => continue,
+        };
+        for entry in list.items {
+            if entry.review_status == ThesisReviewStatus::Archived {
+                continue;
+            }
+            if entry.room_id != room_id {
+                continue;
+            }
+            if seen_ids.insert(entry.thesis_id.clone()) {
+                recalled.push(entry);
+                if recalled.len() >= MAX_RECALLED_PRIOR_THESES {
+                    return Ok(recalled);
+                }
+            }
+        }
+    }
+    Ok(recalled)
+}
+
+/// Pool wrapper around [`recall_authorized_prior_theses_conn`] that fails
+/// closed (returns empty) on database errors.
+pub async fn recall_authorized_prior_theses(
+    pool: &sqlx::SqlitePool,
+    room_id: &str,
+    caller_principal_id: &str,
+    tickers: &[String],
+    now_utc: &str,
+) -> Vec<terminalq_store::thesis_journal::ThesisEntry> {
+    let Ok(mut conn) = pool.acquire().await else {
+        return Vec::new();
+    };
+    recall_authorized_prior_theses_conn(&mut conn, room_id, caller_principal_id, tickers, now_utc)
+        .await
+        .unwrap_or_default()
+}
+
+/// Formats recalled authorized room theses verbatim as a fenced
+/// [`SupplementalEvidenceInput`] for `ContextAssembler` during live `/brief`
+/// or `/earnings` turns.
+pub fn format_prior_thesis_recall_evidence(
+    theses: &[terminalq_store::thesis_journal::ThesisEntry],
+    recency_seq: u64,
+    room_id: RoomId,
+    owner: PrincipalId,
+) -> Option<SupplementalEvidenceInput> {
+    if theses.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(theses.len() + 2);
+    lines.push(
+        "[AUTHORIZED PRIOR ROOM THESES — cite verbatim and highlight what changed since prior stance:]"
+            .to_owned(),
+    );
+    for entry in theses.iter().take(MAX_RECALLED_PRIOR_THESES) {
+        let ticker_label = entry.ticker.as_deref().unwrap_or("UNSPECIFIED");
+        let ref_price = entry
+            .reference_price_display
+            .as_deref()
+            .map(|p| format!(" | reference_price: {p}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "- [{}] ticker={} | stance={} ({}){} | review_status={} | target_review_at={} | recorded_at={} | invalidation_trigger={} | summary={}",
+            entry.thesis_id,
+            ticker_label,
+            entry.stance.as_str(),
+            entry.stance_label,
+            ref_price,
+            entry.review_status_label,
+            entry.target_review_at,
+            entry.created_at,
+            entry.invalidation_trigger,
+            entry.thesis_summary,
+        ));
+    }
+    lines.push(
+        "Compare current evidence against each prior stance and invalidation trigger, and state clearly what changed."
+            .to_owned(),
+    );
+
+    Some(SupplementalEvidenceInput {
+        ref_id: format!("prior_thesis_recall_{}", theses[0].thesis_id),
+        kind: UntrustedEvidenceKind::ToolResult,
+        source_locator: format!("room://{}/theses", room_id.as_str()),
+        content: lines.join("\n"),
+        visibility: ObjectVisibility::Room { room_id, owner },
+        mandatory_marker: None,
+        revoked: false,
+        recency_seq,
+    })
+}
+
 /// Caller-scoped local document vault context passed strictly from the server
 /// runtime (never from model arguments or untrusted inputs).
 #[derive(Debug, Clone)]
