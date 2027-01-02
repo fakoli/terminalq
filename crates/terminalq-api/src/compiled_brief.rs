@@ -1099,6 +1099,10 @@ async fn compile_from_room_evidence_tx(
     );
     disclaimers.truncate(MAX_DISCLAIMERS);
 
+    if watermark_seq == 0 && access.room_role != "owner" && access.history_visible_from_seq > 1 {
+        watermark_seq = access.history_visible_from_seq;
+    }
+
     Ok(CompiledEvidence {
         title,
         redaction_mode,
@@ -1408,52 +1412,86 @@ async fn compile_brief(
         }
     }
 
-    // Determine latest version & validate supersedes_brief_id lineage.
-    let latest_row = match sqlx::query(
-        "SELECT brief_id, version
+    // Determine monotonic room-wide next_version while scoping supersedes_brief_id
+    // strictly to briefs visible to the caller (never leaking hidden owner-private
+    // or pre-join brief IDs).
+    let max_version: i64 = match sqlx::query_scalar(
+        "SELECT COALESCE(MAX(version), 0)
          FROM compiled_briefs
-         WHERE room_id = ?1
-         ORDER BY version DESC
-         LIMIT 1",
+         WHERE room_id = ?1",
     )
     .bind(&room_id)
-    .fetch_optional(&mut *tx)
+    .fetch_one(&mut *tx)
     .await
     {
-        Ok(r) => r,
+        Ok(v) => v,
         Err(_) => return ProblemDetails::unavailable(&instance).into_response(),
     };
-    let (latest_brief_id, next_version) = match latest_row {
-        Some(row) => {
-            let prev_id: String = match row.try_get("brief_id") {
-                Ok(v) => v,
-                Err(_) => return internal_problem(&instance),
-            };
-            let prev_ver: i64 = match row.try_get("version") {
-                Ok(v) => v,
-                Err(_) => return internal_problem(&instance),
-            };
-            (Some(prev_id), prev_ver + 1)
-        }
-        None => (None, 1_i64),
-    };
+    let next_version = max_version + 1;
 
     let supersedes_brief_id = match req.supersedes_brief_id {
-        NullableOption::Missing => latest_brief_id,
+        NullableOption::Missing => {
+            let prior_rows = match sqlx::query(
+                "SELECT brief_id, room_id, version, supersedes_brief_id, title,
+                        subject_tickers_json, compiled_by_principal_id, room_visibility,
+                        redaction_mode, verdict, stance_label, bull_case_json,
+                        dissent_bear_case_json, key_numbers_json, cited_sources_json,
+                        open_risks_json, disclaimers_json, source_watermark_seq, compiled_at
+                 FROM compiled_briefs
+                 WHERE room_id = ?1
+                 ORDER BY version DESC, brief_id DESC",
+            )
+            .bind(&room_id)
+            .fetch_all(&mut *tx)
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => return ProblemDetails::unavailable(&instance).into_response(),
+            };
+            let mut visible_latest = None;
+            for row in &prior_rows {
+                let Some(candidate) = decode_compiled_brief_row(row) else {
+                    return internal_problem(&instance);
+                };
+                if brief_visible_to_member(&candidate, &access) {
+                    visible_latest = Some(candidate.brief_id);
+                    break;
+                }
+            }
+            visible_latest
+        }
         NullableOption::Null => None,
         NullableOption::Value(prev_id) => {
-            let exists: i64 = match sqlx::query_scalar(
-                "SELECT COUNT(*) FROM compiled_briefs WHERE brief_id = ?1 AND room_id = ?2",
+            let prev_row = match sqlx::query(
+                "SELECT brief_id, room_id, version, supersedes_brief_id, title,
+                        subject_tickers_json, compiled_by_principal_id, room_visibility,
+                        redaction_mode, verdict, stance_label, bull_case_json,
+                        dissent_bear_case_json, key_numbers_json, cited_sources_json,
+                        open_risks_json, disclaimers_json, source_watermark_seq, compiled_at
+                 FROM compiled_briefs
+                 WHERE brief_id = ?1 AND room_id = ?2
+                 LIMIT 1",
             )
             .bind(&prev_id)
             .bind(&room_id)
-            .fetch_one(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await
             {
-                Ok(c) => c,
+                Ok(r) => r,
                 Err(_) => return ProblemDetails::unavailable(&instance).into_response(),
             };
-            if exists == 0 {
+            let Some(prev_row) = prev_row else {
+                return validation(
+                    &instance,
+                    "supersedes_brief_id",
+                    "invalid_brief_reference",
+                    "Referenced prior brief does not exist in this room.",
+                );
+            };
+            let Some(prev_brief) = decode_compiled_brief_row(&prev_row) else {
+                return internal_problem(&instance);
+            };
+            if !brief_visible_to_member(&prev_brief, &access) {
                 return validation(
                     &instance,
                     "supersedes_brief_id",
@@ -2216,6 +2254,93 @@ mod tests {
             owner_app
                 .clone()
                 .oneshot(owner_md_req)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // 5. Non-owner compiling after sharing does NOT link supersedes_brief_id
+        //    to the hidden unredacted brief, and explicit reference is rejected (400).
+        let (member_app, member_cookie) =
+            app_and_cookie(pool.clone(), "prn_member_human", "human", "member");
+        let explicit_hidden = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/rooms/room_owner_desk/briefs")
+            .header("host", "127.0.0.1:7313")
+            .header("origin", "http://127.0.0.1:7313")
+            .header("cookie", &member_cookie)
+            .header("content-type", "application/json")
+            .body(Body::from(format!(
+                r#"{{"supersedes_brief_id":"{}"}}"#,
+                unredacted.brief_id
+            )))
+            .unwrap();
+        assert_eq!(
+            member_app
+                .clone()
+                .oneshot(explicit_hidden)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Give member a late-join history boundary (seq 10) with no post-join messages yet.
+        sqlx::query(
+            "UPDATE room_member_details
+             SET history_visible_from_seq = 10
+             WHERE room_id = 'room_owner_desk' AND principal_id = 'prn_member_human'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let member_compile = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/rooms/room_owner_desk/briefs")
+            .header("host", "127.0.0.1:7313")
+            .header("origin", "http://127.0.0.1:7313")
+            .header("cookie", &member_cookie)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"title":"Post-Join Shared Brief"}"#))
+            .unwrap();
+        let member_resp = member_app.clone().oneshot(member_compile).await.unwrap();
+        assert_eq!(member_resp.status(), StatusCode::CREATED);
+        let member_brief: CompiledBrief =
+            serde_json::from_slice(&member_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(member_brief.version, 2);
+        assert!(member_brief.supersedes_brief_id.is_none());
+        assert_eq!(member_brief.source_watermark_seq, 10);
+
+        // Late-joining member can immediately list and export the brief they just compiled.
+        let member_list = Request::builder()
+            .method(Method::GET)
+            .uri("/api/v1/rooms/room_owner_desk/briefs")
+            .header("host", "127.0.0.1:7313")
+            .header("cookie", &member_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let list_resp = member_app.clone().oneshot(member_list).await.unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_val: serde_json::Value =
+            serde_json::from_slice(&list_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(list_val["total"], 1);
+        assert_eq!(list_val["items"][0]["brief_id"], member_brief.brief_id);
+
+        let member_md = Request::builder()
+            .method(Method::GET)
+            .uri(&member_brief.markdown_url)
+            .header("host", "127.0.0.1:7313")
+            .header("cookie", &member_cookie)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            member_app
+                .clone()
+                .oneshot(member_md)
                 .await
                 .unwrap()
                 .status(),

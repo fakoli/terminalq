@@ -280,5 +280,10 @@ describe("CompiledBriefView & broadsheet print stylesheet", () => {
     expect(css).toContain(".tq-compiled-brief-dissent");
     expect(css).toContain(".tq-compiled-brief-table");
     expect(css).toContain("display: none !important");
+    const printBlock = css.slice(css.indexOf("@media print {"));
+    expect(printBlock).toContain(".tq-compiled-brief-dialog-host");
+    expect(printBlock).toContain("display: block !important");
+    expect(printBlock).not.toContain("display: flex");
+    expect(printBlock).not.toContain("min(860px");
   });
 });

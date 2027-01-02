@@ -334,14 +334,14 @@
   }
 
   .tq-compiled-brief-dialog-host {
-  position: relative;
-  z-index: 1;
-  width: min(860px, 100%);
-  display: flex;
-  justify-content: center;
-}
+    position: static !important;
+    width: 100% !important;
+    max-width: none !important;
+    display: block !important;
+  }
 
-.tq-compiled-brief-dialog {
+  .tq-compiled-brief-dialog {
+    display: block !important;
     width: 100% !important;
     max-width: none !important;
     max-height: none !important;
