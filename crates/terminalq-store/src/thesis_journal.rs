@@ -587,6 +587,26 @@ pub async fn validate_linked_brief_tx(
         return Ok(());
     }
 
+    let has_compiled_briefs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'compiled_briefs'",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if has_compiled_briefs > 0 {
+        let in_compiled_briefs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)
+             FROM compiled_briefs
+             WHERE brief_id = ?1 AND room_id = ?2",
+        )
+        .bind(brief_id)
+        .bind(room_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if in_compiled_briefs > 0 {
+            return Ok(());
+        }
+    }
+
     Err(ThesisJournalError::Validation {
         field: "linked_brief_id",
         code: "invalid_brief_reference",
@@ -1516,7 +1536,7 @@ mod tests {
             .unwrap();
         let report = migrations::migrate(&pool).await.unwrap();
         assert_eq!(report.to_version, STORE_SCHEMA_VERSION);
-        assert_eq!(STORE_SCHEMA_VERSION, 10);
+        assert!(report.to_version >= 10);
         pool
     }
 
@@ -1610,11 +1630,12 @@ mod tests {
         let inspected = migrations::inspect(&pool).await.unwrap();
         assert_eq!(inspected.version, 9);
 
-        // Migrate V9 -> V10.
+        // Migrate V9 -> latest (STORE_SCHEMA_VERSION).
         let report = migrations::migrate(&pool).await.unwrap();
         assert_eq!(report.from_version, 9);
-        assert_eq!(report.to_version, 10);
-        assert_eq!(report.applied_versions, vec![10]);
+        assert_eq!(report.to_version, STORE_SCHEMA_VERSION);
+        let expected_applied: Vec<u32> = (10..=STORE_SCHEMA_VERSION).collect();
+        assert_eq!(report.applied_versions, expected_applied);
 
         // Ensure startup::ensure_managed_store_ready accepts the upgraded V10 store.
         startup::ensure_managed_store_ready(&pool, true)
@@ -1628,7 +1649,7 @@ mod tests {
             .fetch_one(&reopened)
             .await
             .unwrap();
-        assert_eq!(ver, 10);
+        assert_eq!(ver, i64::from(STORE_SCHEMA_VERSION));
         reopened.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

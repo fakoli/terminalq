@@ -1,0 +1,409 @@
+/* Compiled Investment Brief sheet & broadsheet @media print stylesheet (PRD-15 T1504). */
+
+.tq-compiled-brief-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: var(--nw-scrim, rgba(25, 41, 65, 0.38));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.tq-compiled-brief-dialog-host {
+  position: relative;
+  z-index: 1;
+  width: min(860px, 100%);
+  display: flex;
+  justify-content: center;
+}
+
+.tq-compiled-brief-dialog {
+  width: min(860px, 100%);
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--nw-canvas, #ffffff);
+  color: var(--nw-ink, #192941);
+  border: 1px solid var(--nw-hairline, #dfe5ec);
+  border-radius: 16px;
+  overflow: hidden;
+}
+
+.tq-compiled-brief-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  background: var(--nw-panel-bg, #fcfdff);
+  border-bottom: 1px solid var(--nw-hairline, #dfe5ec);
+}
+
+.tq-compiled-brief-toolbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.tq-compiled-brief-heading {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--nw-ink, #192941);
+}
+
+.tq-compiled-brief-select {
+  min-height: 36px;
+  padding: 4px 10px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--nw-ink, #192941);
+  background: var(--nw-input-bg, #ffffff);
+  border: 1px solid var(--nw-field-edge, #788ca3);
+  border-radius: 8px;
+}
+
+.tq-compiled-brief-btn-primary {
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--nw-action-ink, #ffffff);
+  background: var(--nw-accent, #2851aa);
+  border: 1px solid var(--nw-accent, #2851aa);
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.tq-compiled-brief-btn-primary:hover:not(:disabled) {
+  background: var(--nw-accent-hover, #1b408d);
+}
+
+.tq-compiled-brief-btn-secondary {
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--nw-accent, #2851aa);
+  background: var(--nw-canvas, #ffffff);
+  border: 1px solid var(--nw-hairline-accent, #a5bbe3);
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.tq-compiled-brief-btn-secondary:hover:not(:disabled) {
+  background: var(--nw-hover-bg, #edf2fa);
+}
+
+.tq-compiled-brief-btn-primary:disabled,
+.tq-compiled-brief-btn-secondary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.tq-compiled-brief-btn-primary:focus-visible,
+.tq-compiled-brief-btn-secondary:focus-visible,
+.tq-compiled-brief-select:focus-visible {
+  outline: 2px solid var(--nw-accent, #2851aa);
+  outline-offset: 2px;
+}
+
+.tq-compiled-brief-scroll {
+  overflow-y: auto;
+  padding: 20px 24px 28px;
+}
+
+.tq-compiled-brief-sheet {
+  max-width: 760px;
+  margin: 0 auto;
+  color: var(--nw-ink, #192941);
+  line-height: 1.55;
+}
+
+.tq-compiled-brief-masthead {
+  border-bottom: 2px solid var(--nw-ink, #192941);
+  padding-bottom: 12px;
+  margin-bottom: 18px;
+}
+
+.tq-compiled-brief-title {
+  margin: 0 0 8px;
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+}
+
+.tq-compiled-brief-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 13px;
+  color: var(--nw-dim, #506177);
+  font-variant-numeric: tabular-nums;
+}
+
+.tq-compiled-brief-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  border: 1px solid var(--nw-mast-badge-rule, #bdcce0);
+  background: var(--nw-mast-privacy-bg, #edf2fa);
+  color: var(--nw-ink, #192941);
+}
+
+.tq-compiled-brief-badge-stance {
+  border-color: var(--nw-system-blue-border, #839fce);
+  background: var(--nw-blue-card-bg, #f5f8ff);
+  color: var(--nw-accent, #2851aa);
+}
+
+.tq-compiled-brief-section {
+  margin: 0 0 20px;
+}
+
+.tq-compiled-brief-section-title {
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--nw-dim-strong, #344762);
+  border-bottom: 1px solid var(--nw-hairline, #dfe5ec);
+  padding-bottom: 4px;
+}
+
+.tq-compiled-brief-verdict {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.52;
+  color: var(--nw-ink, #192941);
+}
+
+.tq-compiled-brief-list {
+  margin: 0;
+  padding-inline-start: 20px;
+  font-size: 15px;
+  color: var(--nw-copy, #2d3e53);
+}
+
+.tq-compiled-brief-list li {
+  margin-bottom: 6px;
+}
+
+.tq-compiled-brief-dissent {
+  background: var(--nw-dissent-tint, #fff5f3);
+  border: 1px solid var(--nw-dissent-border, #c68382);
+  border-radius: 8px;
+  padding: 12px 16px;
+}
+
+.tq-compiled-brief-dissent .tq-compiled-brief-section-title {
+  color: var(--nw-dissent-red, #9e383b);
+  border-bottom-color: var(--nw-dissent-border, #c68382);
+}
+
+.tq-compiled-brief-table-wrap {
+  overflow-x: auto;
+}
+
+.tq-compiled-brief-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tq-compiled-brief-table th,
+.tq-compiled-brief-table td {
+  text-align: start;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--nw-hairline, #dfe5ec);
+  vertical-align: top;
+}
+
+.tq-compiled-brief-table th {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--nw-dim, #506177);
+  background: var(--nw-panel-bg, #fcfdff);
+}
+
+.tq-compiled-brief-table td.tq-num-cell,
+.tq-compiled-brief-table th.tq-num-cell {
+  text-align: end;
+}
+
+.tq-compiled-brief-citations {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 13px;
+  color: var(--nw-copy, #2d3e53);
+}
+
+.tq-compiled-brief-citations li {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--nw-hairline-subtle, #e8edf3);
+}
+
+.tq-compiled-brief-citation-id {
+  font-family: "Azeret Mono", ui-monospace, monospace;
+  font-size: 12px;
+  color: var(--nw-accent, #2851aa);
+}
+
+.tq-compiled-brief-disclaimers {
+  margin: 0;
+  padding-inline-start: 18px;
+  font-size: 13px;
+  color: var(--nw-dim, #506177);
+}
+
+.tq-compiled-brief-empty,
+.tq-compiled-brief-error {
+  padding: 14px 16px;
+  border-radius: 8px;
+  font-size: 14px;
+}
+
+.tq-compiled-brief-empty {
+  background: var(--nw-panel-bg, #fcfdff);
+  border: 1px solid var(--nw-hairline, #dfe5ec);
+  color: var(--nw-copy, #2d3e53);
+}
+
+.tq-compiled-brief-error {
+  background: var(--nw-red-card-bg, #fff5f3);
+  border: 1px solid var(--nw-dissent-border, #c68382);
+  color: var(--nw-dissent-ink, #733034);
+  margin-bottom: 14px;
+}
+
+/* Broadsheet @media print: hide workspace chrome, rails, and composer; keep headings, tables, dissent, and citations crisp. */
+@media print {
+  @page {
+    margin: 16mm 14mm;
+  }
+
+  .tq-print-hidden,
+  .tq-skip-links,
+  .tq-rooms-masthead,
+  .tq-rooms-body,
+  .tq-rooms-main,
+  .tq-rooms-wire-scroll,
+  .tq-rooms-rail,
+  .tq-rooms-inspector,
+  .tq-rooms-inspector-pane,
+  .tq-rooms-main-header,
+  .tq-rooms-composer,
+  .tq-composer-dock,
+  .tq-mobile-dock,
+  .tq-ticker-ribbon,
+  .nw-rail,
+  .nw-inspector,
+  .nw-header,
+  .nw-composer,
+  .tq-compiled-brief-toolbar,
+  .tq-rooms-shell:has(.tq-compiled-brief-backdrop) > :not(.tq-compiled-brief-backdrop),
+  nav,
+  aside,
+  header[role="banner"],
+  footer {
+    display: none !important;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  .tq-compiled-brief-backdrop {
+    position: static !important;
+    inset: auto !important;
+    background: transparent !important;
+    padding: 0 !important;
+    display: block !important;
+  }
+
+  .tq-compiled-brief-dialog-host {
+    position: static !important;
+    width: 100% !important;
+    max-width: none !important;
+    display: block !important;
+  }
+
+  .tq-compiled-brief-dialog {
+    display: block !important;
+    width: 100% !important;
+    max-width: none !important;
+    max-height: none !important;
+    border: none !important;
+    border-radius: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  .tq-compiled-brief-scroll {
+    overflow: visible !important;
+    padding: 0 !important;
+  }
+
+  .tq-compiled-brief-sheet {
+    max-width: none !important;
+    color: #000000 !important;
+    font-size: 11pt;
+    line-height: 1.48;
+  }
+
+  .tq-compiled-brief-masthead {
+    border-bottom: 2px solid #000000 !important;
+    break-after: avoid;
+  }
+
+  .tq-compiled-brief-title {
+    font-size: 20pt;
+    color: #000000 !important;
+  }
+
+  .tq-compiled-brief-section {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .tq-compiled-brief-section-title {
+    color: #000000 !important;
+    border-bottom: 1px solid #444444 !important;
+    break-after: avoid;
+  }
+
+  .tq-compiled-brief-dissent {
+    background: #ffffff !important;
+    border: 1.5px solid #733034 !important;
+    border-radius: 0 !important;
+    print-color-adjust: exact;
+  }
+
+  .tq-compiled-brief-table {
+    border: 1px solid #444444 !important;
+    font-size: 10pt;
+  }
+
+  .tq-compiled-brief-table th,
+  .tq-compiled-brief-table td {
+    border-bottom: 1px solid #666666 !important;
+    color: #000000 !important;
+  }
+
+  .tq-compiled-brief-citations li {
+    break-inside: avoid;
+    border-bottom: 1px solid #cccccc !important;
+  }
+}
