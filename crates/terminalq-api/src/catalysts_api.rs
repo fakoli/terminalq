@@ -465,13 +465,46 @@ async fn list_room_catalysts(
 
     let watched_tickers = match state.room_watched_tickers.get(&room_id) {
         Some(configured) => configured.clone(),
-        None => match state.mode {
-            Mode::Synthetic => SYNTHETIC_DEFAULT_WATCHED_TICKERS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
-            Mode::Live => Vec::new(),
-        },
+        None => {
+            let persisted = sqlx::query(
+                "SELECT watched_tickers_json, revision
+                 FROM room_catalyst_heartbeats
+                 WHERE room_id = ?1
+                 LIMIT 1",
+            )
+            .bind(&room_id)
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten();
+            match persisted {
+                Some(row) => {
+                    let raw_json: String = row
+                        .try_get("watched_tickers_json")
+                        .unwrap_or_else(|_| "[]".to_owned());
+                    let revision: i64 = row.try_get("revision").unwrap_or(0);
+                    let parsed: Vec<String> = serde_json::from_str(&raw_json).unwrap_or_default();
+                    if !parsed.is_empty() || revision > 0 {
+                        parsed
+                    } else {
+                        match state.mode {
+                            Mode::Synthetic => SYNTHETIC_DEFAULT_WATCHED_TICKERS
+                                .iter()
+                                .map(|s| (*s).to_owned())
+                                .collect(),
+                            Mode::Live => Vec::new(),
+                        }
+                    }
+                }
+                None => match state.mode {
+                    Mode::Synthetic => SYNTHETIC_DEFAULT_WATCHED_TICKERS
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect(),
+                    Mode::Live => Vec::new(),
+                },
+            }
+        }
     };
 
     let release_events = match &state.custom_release_events {
