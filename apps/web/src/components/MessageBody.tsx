@@ -93,7 +93,7 @@ function format(
   nodes: Token[],
   depth = 0,
   contributionId?: string,
-  onSelectCitation?: (citationId: string) => void,
+  onSelectCitation?: (citationId: string, contributionId?: string) => void,
 ): ReactNode {
   if (depth > 24) throw new RangeError("Excessive message nesting");
   const children = (items: Token[]) =>
@@ -187,13 +187,21 @@ function format(
         let url: URL;
         try { url = new URL(part.href); } catch { return part.raw; }
         if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return part.raw;
+        // Suppress interactive citation buttons inside Markdown links (invalid nested interactive content).
         return <a key={i} href={url.href} title={url.hostname} rel="noopener noreferrer" target="_blank">
-          {children(part.tokens)}
+          {format(part.tokens, depth + 1, contributionId, undefined)}
         </a>;
       }
       case "text":
         if (part.tokens) return <Fragment key={i}>{children(part.tokens)}</Fragment>;
-        return <InlineRichText key={i} text={part.text} onSelectCitation={onSelectCitation} />;
+        return (
+          <InlineRichText
+            key={i}
+            text={part.text}
+            contributionId={contributionId}
+            onSelectCitation={onSelectCitation}
+          />
+        );
       case "escape": return part.text;
       default: return part.raw;
     }
@@ -203,7 +211,7 @@ function format(
 export interface MessageBodyProps {
   readonly body: string;
   readonly contributionId?: string;
-  readonly onSelectCitation?: (citationId: string) => void;
+  readonly onSelectCitation?: (citationId: string, contributionId?: string) => void;
 }
 
 export const MessageBody = memo(function MessageBody({

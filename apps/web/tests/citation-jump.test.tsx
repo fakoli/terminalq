@@ -86,15 +86,87 @@ describe("inline citation parser and jump to Inspector Sources (T1407)", () => {
     const onSelect = vi.fn();
     render(
       <MessageBody
-        body={"See [doc_q3memo#p14] and `doc_code#p99`."}
+        body={"See [doc_q3memo#p14], `doc_code#p99`, and [ref doc_link#p2](https://example.com)."}
+        contributionId="ctb_test"
         onSelectCitation={onSelect}
       />,
     );
     const btn = screen.getByRole("button", { name: "Inspect source doc_q3memo p.14" });
     fireEvent.click(btn);
-    expect(onSelect).toHaveBeenCalledWith("doc_q3memo#p14");
-    // Code span must remain plain code, never converted into a button.
+    expect(onSelect).toHaveBeenCalledWith("doc_q3memo#p14", "ctb_test");
+    // Code span and Markdown link labels must never render interactive citation buttons.
     expect(screen.queryByRole("button", { name: /doc_code/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /doc_link/ })).toBeNull();
+  });
+
+  it("reports unavailable when server returns excerpts for a different page_or_row", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            document_id: "doc_q3memo",
+            room_id: "room_cit",
+            scope: "room_shared",
+            filename: "q3-memo.pdf",
+            extraction_status: "extracted",
+            license_class: "user_supplied",
+            excerpts: [
+              {
+                chunk_seq: 0,
+                page_or_row: 1,
+                locator_label: "p.1",
+                section_title: null,
+                char_start: 0,
+                char_end: 20,
+                text: "Unrelated page one text.",
+                citation_id: "doc_q3memo#p1",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      ),
+    );
+
+    render(
+      <RoomsWorkspaceLayout
+        viewportMode="intermediate"
+        rooms={[
+          {
+            room_id: "room_cit",
+            title: "Earnings Desk",
+            role: "owner",
+            room_kind: "persistent",
+            room_status: "active",
+            room_role: "owner",
+            unread_counts: { unread_replies: 0, unread_mentions: 0, unread_approvals: 0 },
+          },
+        ]}
+        activeRoomId="room_cit"
+        activeRoomTitle="Earnings Desk"
+        activeRoomProfile="night_wire"
+        onSelectRoom={() => {}}
+        members={[
+          {
+            principal_id: "prn_owner",
+            kind: "human",
+            display_name: "Owner",
+            room_role: "owner",
+            status: "active",
+          },
+        ]}
+        contributions={[makeContribution("Check [doc_q3memo#p14].")]}
+        evidence={SAMPLE_EVIDENCE}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Inspect source doc_q3memo p.14" }));
+    const card = await screen.findByTestId("inspector-cited-document");
+    await waitFor(() =>
+      expect(card.getAttribute("data-citation-status")).toBe("unavailable"),
+    );
+    expect(card.textContent).not.toContain("Unrelated page one text.");
   });
 
   it("expands collapsed Inspector to Sources, fetches document excerpt, shows license & conflict row, and moves focus", async () => {

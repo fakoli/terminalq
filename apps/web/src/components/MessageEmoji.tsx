@@ -265,7 +265,8 @@ function renderRichSymbols(segment: string, keyPrefix: string): ReactNode {
 function renderTextWithCitations(
   segment: string,
   keyPrefix: string,
-  onSelectCitation?: (citationId: string) => void,
+  onSelectCitation?: (citationId: string, contributionId?: string) => void,
+  contributionId?: string,
 ): ReactNode {
   const tokens = splitInlineCitations(segment);
   if (tokens.length === 1 && typeof tokens[0] === "string") {
@@ -288,7 +289,7 @@ function renderTextWithCitations(
           data-citation-kind={token.kind}
           data-citation-id={token.raw}
           aria-label={`Inspect source ${token.label}`}
-          onClick={() => onSelectCitation(token.raw)}
+          onClick={() => onSelectCitation(token.raw, contributionId)}
         >
           {token.label}
         </button>
@@ -314,7 +315,8 @@ function renderTextWithCitations(
  */
 function renderInlineRichText(
   text: string,
-  onSelectCitation?: (citationId: string) => void,
+  onSelectCitation?: (citationId: string, contributionId?: string) => void,
+  contributionId?: string,
 ): ReactNode {
   const mentionParts = text.split(mentionPattern);
   return mentionParts.map((chunk, index) => {
@@ -327,7 +329,7 @@ function renderInlineRichText(
     }
     return (
       <Fragment key={`p-${index}`}>
-        {renderTextWithCitations(chunk, `p${index}`, onSelectCitation)}
+        {renderTextWithCitations(chunk, `p${index}`, onSelectCitation, contributionId)}
       </Fragment>
     );
   });
@@ -335,12 +337,14 @@ function renderInlineRichText(
 
 export function InlineRichText({
   text,
+  contributionId,
   onSelectCitation,
 }: {
   readonly text: string;
-  readonly onSelectCitation?: (citationId: string) => void;
+  readonly contributionId?: string;
+  readonly onSelectCitation?: (citationId: string, contributionId?: string) => void;
 }) {
-  return <>{renderInlineRichText(text, onSelectCitation)}</>;
+  return <>{renderInlineRichText(text, onSelectCitation, contributionId)}</>;
 }
 
 interface ComposerPickerItem {

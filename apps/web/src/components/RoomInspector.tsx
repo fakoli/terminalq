@@ -229,7 +229,6 @@ export interface InspectorAlertsBannerProps {
 }
 
 export interface InspectorCitedDocumentState {
-  readonly requestId: number;
   readonly status: "loading" | "ready" | "unavailable";
   readonly documentId: string;
   readonly citationId: string;

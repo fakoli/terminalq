@@ -12,13 +12,23 @@ export interface UseCitationJumpOptions {
   readonly client?: RoomDocumentsApiClient;
 }
 
+interface ScopedCitedDocument {
+  readonly roomId: string;
+  readonly state: InspectorCitedDocumentState;
+}
+
+interface ScopedMissingEvidence {
+  readonly roomId: string;
+  readonly evidenceId: string;
+}
+
 export function useCitationJump({ roomId, client: providedClient }: UseCitationJumpOptions) {
   const client = useMemo(
     () => providedClient ?? createRoomDocumentsClient(),
     [providedClient],
   );
-  const [citedDocument, setCitedDocument] = useState<InspectorCitedDocumentState | null>(null);
-  const [missingEvidenceId, setMissingEvidenceId] = useState<string | null>(null);
+  const [scopedDoc, setScopedDoc] = useState<ScopedCitedDocument | null>(null);
+  const [scopedMissing, setScopedMissing] = useState<ScopedMissingEvidence | null>(null);
   const [focusRequestId, setFocusRequestId] = useState(0);
   const requestSeqRef = useRef(0);
   const roomRef = useRef<string | null>(roomId);
@@ -33,8 +43,8 @@ export function useCitationJump({ roomId, client: providedClient }: UseCitationJ
   useEffect(() => {
     requestSeqRef.current += 1;
     abortInFlight();
-    setCitedDocument(null);
-    setMissingEvidenceId(null);
+    setScopedDoc(null);
+    setScopedMissing(null);
     return () => {
       abortInFlight();
     };
@@ -49,20 +59,22 @@ export function useCitationJump({ roomId, client: providedClient }: UseCitationJ
       abortControllerRef.current = controller;
       const seq = requestSeqRef.current + 1;
       requestSeqRef.current = seq;
-      setMissingEvidenceId(null);
+      setScopedMissing(null);
       setFocusRequestId(seq);
-      setCitedDocument({
-        requestId: seq,
-        status: "loading",
-        documentId,
-        citationId,
-        pageOrRow,
-        filename: null,
-        scope: null,
-        licenseClass: null,
-        locatorLabel: null,
-        excerptText: null,
-        unavailableReason: null,
+      setScopedDoc({
+        roomId: requestedRoom,
+        state: {
+          status: "loading",
+          documentId,
+          citationId,
+          pageOrRow,
+          filename: null,
+          scope: null,
+          licenseClass: null,
+          locatorLabel: null,
+          excerptText: null,
+          unavailableReason: null,
+        },
       });
 
       void client
@@ -76,38 +88,40 @@ export function useCitationJump({ roomId, client: providedClient }: UseCitationJ
             return;
           }
           const match =
-            response.excerpts.find((e) => e.page_or_row === pageOrRow) ??
-            response.excerpts[0] ??
-            null;
+            response.excerpts.find((e) => e.page_or_row === pageOrRow) ?? null;
           if (!match) {
-            setCitedDocument({
-              requestId: seq,
-              status: "unavailable",
-              documentId,
-              citationId,
-              pageOrRow,
-              filename: response.filename,
-              scope: response.scope,
-              licenseClass: response.license_class,
-              locatorLabel: null,
-              excerptText: null,
-              unavailableReason:
-                "No extracted text excerpt is available for this cited page or row.",
+            setScopedDoc({
+              roomId: requestedRoom,
+              state: {
+                status: "unavailable",
+                documentId,
+                citationId,
+                pageOrRow,
+                filename: response.filename,
+                scope: response.scope,
+                licenseClass: response.license_class,
+                locatorLabel: null,
+                excerptText: null,
+                unavailableReason:
+                  "No extracted text excerpt is available for this cited page or row.",
+              },
             });
             return;
           }
-          setCitedDocument({
-            requestId: seq,
-            status: "ready",
-            documentId: response.document_id,
-            citationId: match.citation_id,
-            pageOrRow: match.page_or_row,
-            filename: response.filename,
-            scope: response.scope,
-            licenseClass: response.license_class,
-            locatorLabel: match.locator_label,
-            excerptText: match.text,
-            unavailableReason: null,
+          setScopedDoc({
+            roomId: requestedRoom,
+            state: {
+              status: "ready",
+              documentId: response.document_id,
+              citationId: match.citation_id,
+              pageOrRow: match.page_or_row,
+              filename: response.filename,
+              scope: response.scope,
+              licenseClass: response.license_class,
+              locatorLabel: match.locator_label,
+              excerptText: match.text,
+              unavailableReason: null,
+            },
           });
         })
         .catch((err) => {
@@ -124,18 +138,20 @@ export function useCitationJump({ roomId, client: providedClient }: UseCitationJ
               : err instanceof RoomDocumentApiError
                 ? err.detail
                 : "Cited document excerpt is currently unavailable.";
-          setCitedDocument({
-            requestId: seq,
-            status: "unavailable",
-            documentId,
-            citationId,
-            pageOrRow,
-            filename: null,
-            scope: null,
-            licenseClass: null,
-            locatorLabel: null,
-            excerptText: null,
-            unavailableReason,
+          setScopedDoc({
+            roomId: requestedRoom,
+            state: {
+              status: "unavailable",
+              documentId,
+              citationId,
+              pageOrRow,
+              filename: null,
+              scope: null,
+              licenseClass: null,
+              locatorLabel: null,
+              excerptText: null,
+              unavailableReason,
+            },
           });
         });
     },
@@ -144,31 +160,30 @@ export function useCitationJump({ roomId, client: providedClient }: UseCitationJ
 
   const markMissingEvidence = useCallback(
     (evidenceId: string) => {
+      if (!roomId) return;
       abortInFlight();
       const seq = requestSeqRef.current + 1;
       requestSeqRef.current = seq;
-      setCitedDocument(null);
-      setMissingEvidenceId(evidenceId);
+      setScopedDoc(null);
+      setScopedMissing({ roomId, evidenceId });
       setFocusRequestId(seq);
     },
-    [abortInFlight],
+    [abortInFlight, roomId],
   );
 
   const focusEvidence = useCallback(() => {
     abortInFlight();
     const seq = requestSeqRef.current + 1;
     requestSeqRef.current = seq;
-    setCitedDocument(null);
-    setMissingEvidenceId(null);
+    setScopedDoc(null);
+    setScopedMissing(null);
     setFocusRequestId(seq);
   }, [abortInFlight]);
 
-  const clearCitation = useCallback(() => {
-    abortInFlight();
-    requestSeqRef.current += 1;
-    setCitedDocument(null);
-    setMissingEvidenceId(null);
-  }, [abortInFlight]);
+  // Derive null synchronously on room switch so prior-room excerpts never commit.
+  const citedDocument = scopedDoc && scopedDoc.roomId === roomId ? scopedDoc.state : null;
+  const missingEvidenceId =
+    scopedMissing && scopedMissing.roomId === roomId ? scopedMissing.evidenceId : null;
 
   return {
     citedDocument,
@@ -177,6 +192,5 @@ export function useCitationJump({ roomId, client: providedClient }: UseCitationJ
     jumpToDocument,
     markMissingEvidence,
     focusEvidence,
-    clearCitation,
   };
 }
