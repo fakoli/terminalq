@@ -20,7 +20,8 @@ use crate::auth::{LOCAL_OWNER_DISPLAY_NAME, LOCAL_OWNER_PRINCIPAL_ID};
 use crate::bot_extensions_store::BotExtensionsStore;
 use crate::bot_heartbeat::spawn_bot_heartbeat_supervisor;
 use crate::bot_tools_live::{
-    LocalDocumentToolContext, execute_live_tool_with_context, plan_live_tool_calls,
+    LocalDocumentToolContext, execute_live_tool_with_context, extract_slash_thesis_recall_tickers,
+    format_prior_thesis_recall_evidence, plan_live_tool_calls, recall_authorized_prior_theses,
 };
 use crate::config::Mode;
 use crate::runtime_routes::{ActiveHarnessEntry, ActiveWorkerEntry, RuntimeCancellationRegistry};
@@ -1396,6 +1397,26 @@ impl ServerRuntimeExecutor {
                         .or_else(|| messages.last())
                         .map(|m| m.body.as_str())
                         .unwrap_or("");
+                    let recall_tickers = extract_slash_thesis_recall_tickers(trigger_body);
+                    if !recall_tickers.is_empty() && !lifecycle.is_cancelled() {
+                        let caller_pid = initiating_user.id().as_str();
+                        let recalled_theses = recall_authorized_prior_theses(
+                            &self.pool,
+                            ctx.room_id.as_str(),
+                            caller_pid,
+                            &recall_tickers,
+                            &now_str,
+                        )
+                        .await;
+                        if let Some(evidence) = format_prior_thesis_recall_evidence(
+                            &recalled_theses,
+                            ctx.input_cutoff_seq,
+                            ctx.room_id.clone(),
+                            owner_pid.clone(),
+                        ) {
+                            supplemental_evidence.push(evidence);
+                        }
+                    }
                     let has_live_web_tool = resolved.effective_egress_policy.internet_enabled
                         && resolved.effective_tool_ids.iter().any(|t| {
                             matches!(

@@ -567,12 +567,45 @@ async fn commit_workflow_tx(
         .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
     }
 
+    let prior_theses_recalled: Vec<RecalledPriorThesis> = if matches!(
+        plan.command,
+        ResearchWorkflowCommand::Brief | ResearchWorkflowCommand::Earnings
+    ) && !plan.tickers.is_empty()
+    {
+        let recalled_entries = crate::bot_tools_live::recall_authorized_prior_theses_conn(
+            conn,
+            room_id,
+            caller_id,
+            &plan.tickers,
+            now_utc,
+        )
+        .await
+        .map_err(|_| ProblemDetails::unavailable(instance).into_response())?;
+        recalled_entries
+            .into_iter()
+            .filter_map(|entry| {
+                let ticker = entry.ticker?;
+                Some(RecalledPriorThesis {
+                    thesis_id: entry.thesis_id,
+                    ticker,
+                    stance: entry.stance.as_str().to_owned(),
+                    reference_price_display: entry.reference_price_display,
+                    invalidation_trigger: entry.invalidation_trigger,
+                    recorded_at: entry.created_at,
+                    target_review_at: Some(entry.target_review_at),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let first_seq = access.last_event_seq + 1;
     let execution = execute_synthetic_workflow(
         room_id,
         plan,
         first_seq,
-        Vec::<RecalledPriorThesis>::new(),
+        prior_theses_recalled,
         Some(now_utc),
     );
 

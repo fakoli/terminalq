@@ -53,7 +53,9 @@ import {
 } from "./RoomComposer";
 import { useCatalysts } from "../hooks/useCatalysts";
 import { useCitationJump } from "../hooks/useCitationJump";
+import { useThesisJournal } from "../hooks/useThesisJournal";
 import type { CatalystsPanelProps } from "./CatalystsPanel";
+import type { ThesisJournalPanelProps } from "./ThesisJournalPanel";
 import { parseDocumentCitationString } from "./citationParser";
 import {
   InspectorAlertsBanner,
@@ -172,6 +174,7 @@ export interface RoomsWorkspaceLayoutProps {
   readonly rebriefProps?: RebriefComparisonProps | null;
   readonly searchPinsProps?: RoomSearchPinsPanelProps | null;
   readonly catalystsProps?: CatalystsPanelProps | null;
+  readonly thesisJournalProps?: ThesisJournalPanelProps | null;
   readonly composerPolicy?: ComposerPolicy | null;
   readonly composerMembers?: readonly ComposerMember[];
   readonly composerStarters?: readonly ComposerScenarioStarter[];
@@ -766,6 +769,7 @@ export function RoomsWorkspaceLayoutView({
   rebriefProps = null,
   searchPinsProps = null,
   catalystsProps = null,
+  thesisJournalProps = null,
   composerPolicy = null,
   composerMembers,
   composerStarters = [],
@@ -1026,6 +1030,7 @@ export function RoomsWorkspaceLayoutView({
       rebriefProps={enhancedRebriefProps}
       searchPinsProps={enhancedSearchPinsProps}
       catalystsProps={catalystsProps}
+      thesisJournalProps={thesisJournalProps}
       onClose={effectiveViewport === "mobile" ? undefined : onCollapseInspector}
       closeLabel="Collapse inspector"
     />
@@ -1738,7 +1743,12 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     roomId: props.activeRoomId,
     enabled: false,
   });
-  // Synchronize catalyst fetching from the single source of truth for inspector visibility and active tab.
+  const thesisJournal = useThesisJournal({
+    roomId: props.activeRoomId,
+    enabled: false,
+    canMutate: props.sharedRole !== "viewer",
+  });
+  // Synchronize catalyst and thesis journal fetching from the single source of truth for inspector visibility and active tab.
   useEffect(() => {
     const mode = props.viewportMode ?? detectedViewport;
     const inspectorVisible =
@@ -1747,6 +1757,11 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
         : !props.sharedRole && !inspectorCollapsed;
     catalysts.setActive(
       props.catalystsProps === undefined && inspectorVisible && inspectorTab === "catalysts",
+    );
+    thesisJournal.setActive(
+      props.thesisJournalProps === undefined &&
+        inspectorVisible &&
+        (inspectorTab === "overview" || inspectorTab === "theses"),
     );
   });
   const [highlightedContributionId, setHighlightedContributionId] = useState<string | null>(null);
@@ -2547,6 +2562,11 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       citationFocusRequestId={citationJump.focusRequestId}
       catalystsProps={
         props.catalystsProps !== undefined ? props.catalystsProps : catalysts.panelProps
+      }
+      thesisJournalProps={
+        props.thesisJournalProps !== undefined
+          ? props.thesisJournalProps
+          : thesisJournal.panelProps
       }
       highlightedContributionId={highlightedContributionId}
       highlightedArtifactId={highlightedArtifactId}

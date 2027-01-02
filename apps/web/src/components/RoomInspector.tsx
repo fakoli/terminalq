@@ -13,6 +13,7 @@ import {
   BotIcon,
   CalendarIcon,
   ChevronIcon,
+  JournalIcon,
   PanelRightIcon,
   EvidenceIcon,
   OverviewIcon,
@@ -24,6 +25,10 @@ import {
   CatalystsPanel,
   type CatalystsPanelProps,
 } from "./CatalystsPanel";
+import {
+  ThesisJournalPanel,
+  type ThesisJournalPanelProps,
+} from "./ThesisJournalPanel";
 import {
   RebriefComparison,
   type RebriefComparisonProps,
@@ -229,7 +234,8 @@ export type InspectorTab =
   | "receipts"
   | "rebrief"
   | "search"
-  | "catalysts";
+  | "catalysts"
+  | "theses";
 
 export interface InspectorAlertsBannerProps {
   readonly ledger?: InspectorLedgerData | null;
@@ -283,6 +289,7 @@ export interface RoomInspectorProps {
   readonly rebriefProps?: RebriefComparisonProps | null;
   readonly searchPinsProps?: RoomSearchPinsPanelProps | null;
   readonly catalystsProps?: CatalystsPanelProps | null;
+  readonly thesisJournalProps?: ThesisJournalPanelProps | null;
   readonly onClose?: () => void;
   readonly closeLabel?: string;
 }
@@ -329,6 +336,21 @@ function formatUtcClock(iso: string | null | undefined, includeDate = true): str
     return time;
   }
   return `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())} ${time}`;
+}
+
+function formatLocaleReviewDate(iso: string, locale?: string): string {
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) {
+    return iso;
+  }
+  try {
+    return new Intl.DateTimeFormat(locale, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    }).format(new Date(parsed));
+  } catch {
+    return iso;
+  }
 }
 
 function missingReasonWords(reason: string): string {
@@ -498,6 +520,7 @@ export function RoomInspectorView({
   rebriefProps = null,
   searchPinsProps = null,
   catalystsProps = null,
+  thesisJournalProps = null,
   closeLabel = "Collapse inspector",
   onRootElement,
   onTabListElement,
@@ -530,6 +553,24 @@ export function RoomInspectorView({
       label: catalystCount > 0 ? `Catalysts (${catalystCount})` : "Catalysts",
     });
   }
+  if (thesisJournalProps) {
+    const dueCount = thesisJournalProps.data?.due_count ?? 0;
+    const totalCount = thesisJournalProps.data?.total ?? 0;
+    tabs.push({
+      id: "theses",
+      label:
+        dueCount > 0
+          ? `Thesis journal (${dueCount} due)`
+          : totalCount > 0
+            ? `Thesis journal (${totalCount})`
+            : "Thesis journal",
+    });
+  }
+
+  const dueTheses = (thesisJournalProps?.data?.items ?? []).filter(
+    (entry) => entry.review_status === "due",
+  );
+  const dueThesesCount = thesisJournalProps?.data?.due_count ?? 0;
 
   const desiredTab = activeTab ?? uncontrolledTab;
   const resolvedTab: InspectorTab = tabs.some((tab) => tab.id === desiredTab)
@@ -588,7 +629,9 @@ export function RoomInspectorView({
                 ? toolReceipts.length
                 : tab.id === "catalysts"
                   ? (catalystsProps?.data?.total ?? 0)
-                  : null;
+                  : tab.id === "theses"
+                    ? (dueThesesCount > 0 ? dueThesesCount : (thesisJournalProps?.data?.total ?? 0))
+                    : null;
           const tabIcon =
             tab.id === "overview" ? (
               <OverviewIcon size={18} />
@@ -602,6 +645,8 @@ export function RoomInspectorView({
               <RebriefIcon size={18} />
             ) : tab.id === "catalysts" ? (
               <CalendarIcon size={18} />
+            ) : tab.id === "theses" ? (
+              <JournalIcon size={18} />
             ) : (
               <SearchPinIcon size={18} />
             );
@@ -643,7 +688,71 @@ export function RoomInspectorView({
       >
         {resolvedTab === "overview" ? (
           <>
-            {!selectedMessage && !briefing && !missingVoices.length && !ledger && !showFinanceBookPanel ? (
+            {dueTheses.length > 0 || dueThesesCount > 0 ? (
+              <section
+                className="tq-inspector-section tq-overview-due-theses"
+                aria-label="Theses due for review"
+                data-testid="inspector-due-theses"
+              >
+                <div className="tq-inspector-section-head">
+                  <h3 className="tq-inspector-section-title">Due for review</h3>
+                  <span className="tq-thesis-status tq-thesis-status--due" data-testid="inspector-due-theses-count">
+                    {dueThesesCount} due
+                  </span>
+                </div>
+                {dueTheses.length > 0 ? (
+                  <ul className="tq-overview-due-list">
+                    {dueTheses.map((entry) => (
+                      <li
+                        key={entry.thesis_id}
+                        className="tq-overview-due-item"
+                        data-due-thesis-id={entry.thesis_id}
+                      >
+                        <div className="tq-thesis-card-head">
+                          <div className="tq-thesis-badges">
+                            {entry.ticker ? (
+                              <span className="tq-thesis-ticker">{entry.ticker}</span>
+                            ) : null}
+                            <span className="tq-thesis-stance">{entry.stance_label}</span>
+                          </div>
+                          <span className="tq-thesis-status tq-thesis-status--due">
+                            {entry.review_status_label}
+                          </span>
+                        </div>
+                        <p className="tq-overview-due-topic">{entry.topic}</p>
+                        <p className="tq-meta-line tq-overview-due-date">
+                          Target review:{" "}
+                          <time dateTime={entry.target_review_at}>
+                            {formatLocaleReviewDate(entry.target_review_at, thesisJournalProps?.locale)}
+                          </time>{" "}
+                          <span className="tq-thesis-utc-exact">({entry.target_review_at})</span>
+                        </p>
+                        <p className="tq-meta-line">
+                          Invalidation: {entry.invalidation_trigger}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                {thesisJournalProps ? (
+                  <button
+                    type="button"
+                    className="tq-button"
+                    onClick={() => onChooseTab("theses")}
+                    data-testid="inspector-open-thesis-journal"
+                  >
+                    Open thesis journal
+                  </button>
+                ) : null}
+              </section>
+            ) : null}
+            {!selectedMessage &&
+            !briefing &&
+            !missingVoices.length &&
+            !ledger &&
+            !showFinanceBookPanel &&
+            dueTheses.length === 0 &&
+            dueThesesCount === 0 ? (
               <section className="tq-inspector-section">
                 <h3 className="tq-inspector-section-title">Room overview</h3>
                 <p className="tq-status-note">
@@ -1548,6 +1657,17 @@ export function RoomInspectorView({
           hidden={resolvedTab !== "catalysts"}
         >
           {resolvedTab === "catalysts" ? <CatalystsPanel {...catalystsProps} /> : null}
+        </div>
+      ) : null}
+
+      {thesisJournalProps ? (
+        <div
+          id={`${baseId}-panel-theses`}
+          role="tabpanel"
+          aria-labelledby={`${baseId}-tab-theses`}
+          hidden={resolvedTab !== "theses"}
+        >
+          {resolvedTab === "theses" ? <ThesisJournalPanel {...thesisJournalProps} /> : null}
         </div>
       ) : null}
     </aside>

@@ -460,3 +460,13 @@ export function CalendarIcon({ size = 15, className, style }: IconProps) {
     </svg>
   );
 }
+
+/** Journal icon for the Thesis & Decision Journal in the room inspector. */
+export function JournalIcon({ size = 15, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <path d="M3.5 2.25h8.25a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 1-1.5 1.5H3.5a1 1 0 0 1-1-1V3.25a1 1 0 0 1 1-1Z" />
+      <path d="M5.5 2.25v11.5M7.75 5.5h3.25M7.75 8.25h3.25" />
+    </svg>
+  );
+}
