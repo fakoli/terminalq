@@ -450,3 +450,13 @@ export function TrashIcon({ size = 15, className, style }: IconProps) {
     </svg>
   );
 }
+
+/** Calendar icon for upcoming catalysts in the room inspector. */
+export function CalendarIcon({ size = 15, className, style }: IconProps) {
+  return (
+    <svg {...baseProps(size, className, style)}>
+      <rect x="2.25" y="3.5" width="11.5" height="10.25" rx="1.75" />
+      <path d="M5.25 2V4.5M10.75 2V4.5M2.25 7H13.75" />
+    </svg>
+  );
+}

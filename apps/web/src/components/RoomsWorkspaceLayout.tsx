@@ -51,7 +51,9 @@ import {
   type ComposerPreviewTransport,
   type ComposerScenarioStarter,
 } from "./RoomComposer";
+import { useCatalysts } from "../hooks/useCatalysts";
 import { useCitationJump } from "../hooks/useCitationJump";
+import type { CatalystsPanelProps } from "./CatalystsPanel";
 import { parseDocumentCitationString } from "./citationParser";
 import {
   InspectorAlertsBanner,
@@ -169,6 +171,7 @@ export interface RoomsWorkspaceLayoutProps {
   readonly onRefreshDisclosure?: (disclosureId: string) => Promise<unknown> | void;
   readonly rebriefProps?: RebriefComparisonProps | null;
   readonly searchPinsProps?: RoomSearchPinsPanelProps | null;
+  readonly catalystsProps?: CatalystsPanelProps | null;
   readonly composerPolicy?: ComposerPolicy | null;
   readonly composerMembers?: readonly ComposerMember[];
   readonly composerStarters?: readonly ComposerScenarioStarter[];
@@ -762,6 +765,7 @@ export function RoomsWorkspaceLayoutView({
   toolReceipts = [],
   rebriefProps = null,
   searchPinsProps = null,
+  catalystsProps = null,
   composerPolicy = null,
   composerMembers,
   composerStarters = [],
@@ -1021,6 +1025,7 @@ export function RoomsWorkspaceLayoutView({
       onJumpToQuestion={(contributionId) => onJumpToTarget("contribution", contributionId)}
       rebriefProps={enhancedRebriefProps}
       searchPinsProps={enhancedSearchPinsProps}
+      catalystsProps={catalystsProps}
       onClose={effectiveViewport === "mobile" ? undefined : onCollapseInspector}
       closeLabel="Collapse inspector"
     />
@@ -1729,6 +1734,21 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("overview");
   const [highlightedEvidenceId, setHighlightedEvidenceId] = useState<string | null>(null);
   const citationJump = useCitationJump({ roomId: props.activeRoomId });
+  const catalysts = useCatalysts({
+    roomId: props.activeRoomId,
+    enabled: false,
+  });
+  // Synchronize catalyst fetching from the single source of truth for inspector visibility and active tab.
+  useEffect(() => {
+    const mode = props.viewportMode ?? detectedViewport;
+    const inspectorVisible =
+      mode === "mobile"
+        ? openMobileDrawer === "inspector"
+        : !props.sharedRole && !inspectorCollapsed;
+    catalysts.setActive(
+      props.catalystsProps === undefined && inspectorVisible && inspectorTab === "catalysts",
+    );
+  });
   const [highlightedContributionId, setHighlightedContributionId] = useState<string | null>(null);
   const [highlightedArtifactId, setHighlightedArtifactId] = useState<string | null>(null);
   const [contributionFocusRequest, setContributionFocusRequest] = useState<{
@@ -2525,6 +2545,9 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       citedDocument={citationJump.citedDocument}
       missingEvidenceId={citationJump.missingEvidenceId}
       citationFocusRequestId={citationJump.focusRequestId}
+      catalystsProps={
+        props.catalystsProps !== undefined ? props.catalystsProps : catalysts.panelProps
+      }
       highlightedContributionId={highlightedContributionId}
       highlightedArtifactId={highlightedArtifactId}
       contributionFocusRequest={contributionFocusRequest}
