@@ -23,13 +23,19 @@
 
 use std::fmt;
 use std::net::IpAddr;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use chrono::{DateTime, Utc};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, USER_AGENT};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method, Url};
 use thiserror::Error;
 use tokio::time::{Instant as TokioInstant, sleep, timeout_at};
+
+use crate::rate_limit::{
+    AcquireSlotError, EgressRateLimiter, SecUserAgent, compute_jittered_backoff,
+    effective_retry_delay, is_sec_gov_host, parse_retry_after,
+};
 
 /// Default TCP/TLS connect timeout (2 seconds).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -477,6 +483,17 @@ pub enum HttpTransportError {
     #[error("invalid request header {header_name:?}")]
     InvalidHeader { header_name: String },
 
+    #[error("SEC EDGAR User-Agent rejected for {safe_target}: {reason}")]
+    InvalidSecUserAgent { safe_target: String, reason: String },
+
+    #[error("circuit breaker open for {safe_target} (retry after {retry_after_ms}ms)")]
+    CircuitBreakerOpen {
+        safe_target: String,
+        retry_after_ms: u64,
+        attempts: u32,
+        elapsed_ms: u64,
+    },
+
     #[error("invalid per-request bound for {field}")]
     InvalidRequestBound { field: &'static str },
 
@@ -585,6 +602,8 @@ impl HttpTransportError {
             Self::InvalidUrl { .. } => "http_invalid_url",
             Self::DisallowedScheme { .. } => "http_disallowed_scheme",
             Self::InvalidHeader { .. } => "http_invalid_header",
+            Self::InvalidSecUserAgent { .. } => "http_invalid_sec_user_agent",
+            Self::CircuitBreakerOpen { .. } => "http_circuit_breaker_open",
             Self::InvalidRequestBound { .. } => "http_invalid_request_bound",
             Self::RedirectRejected { .. } => "http_redirect_rejected",
             Self::TotalDeadlineExceeded { .. } => "http_total_deadline_exceeded",
@@ -606,6 +625,7 @@ impl HttpTransportError {
             self,
             Self::TotalDeadlineExceeded { .. }
                 | Self::ConnectTimeout { .. }
+                | Self::CircuitBreakerOpen { .. }
                 | Self::RateLimited { .. }
                 | Self::UpstreamServerError { .. }
                 | Self::Transport { .. }
@@ -618,8 +638,10 @@ impl HttpTransportError {
             Self::InvalidUrl { .. }
             | Self::DisallowedScheme { .. }
             | Self::InvalidHeader { .. }
+            | Self::InvalidSecUserAgent { .. }
             | Self::InvalidRequestBound { .. } => 0,
-            Self::RedirectRejected { attempts, .. }
+            Self::CircuitBreakerOpen { attempts, .. }
+            | Self::RedirectRejected { attempts, .. }
             | Self::TotalDeadlineExceeded { attempts, .. }
             | Self::ConnectTimeout { attempts, .. }
             | Self::ResponseTooLarge { attempts, .. }
@@ -638,12 +660,16 @@ impl HttpTransportError {
 pub struct BoundedHttpClient {
     client: Client,
     config: HttpClientConfig,
+    rate_limiter: Option<EgressRateLimiter>,
+    sec_user_agent: Option<SecUserAgent>,
 }
 
 impl fmt::Debug for BoundedHttpClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BoundedHttpClient")
             .field("config", &self.config)
+            .field("has_rate_limiter", &self.rate_limiter.is_some())
+            .field("sec_user_agent", &self.sec_user_agent)
             .finish()
     }
 }
@@ -660,7 +686,35 @@ impl BoundedHttpClient {
             .user_agent(config.user_agent.trim())
             .build()
             .map_err(|_| HttpConfigError::ClientBuildFailed)?;
-        Ok(Self { client, config })
+        Ok(Self {
+            client,
+            config,
+            rate_limiter: None,
+            sec_user_agent: None,
+        })
+    }
+
+    /// Attaches a shared [`EgressRateLimiter`] and per-host circuit breaker.
+    pub fn with_rate_limiter(mut self, rate_limiter: EgressRateLimiter) -> Self {
+        self.rate_limiter = Some(rate_limiter);
+        self
+    }
+
+    /// Attaches a validated operator [`SecUserAgent`] sent exclusively to
+    /// `*.sec.gov` hosts.
+    pub fn with_sec_user_agent(mut self, sec_user_agent: SecUserAgent) -> Self {
+        self.sec_user_agent = Some(sec_user_agent);
+        self
+    }
+
+    /// Returns the attached rate limiter, if configured.
+    pub fn rate_limiter(&self) -> Option<&EgressRateLimiter> {
+        self.rate_limiter.as_ref()
+    }
+
+    /// Returns the attached SEC `User-Agent`, if configured.
+    pub fn sec_user_agent(&self) -> Option<&SecUserAgent> {
+        self.sec_user_agent.as_ref()
     }
 
     /// Returns the immutable client configuration.
@@ -702,7 +756,46 @@ impl BoundedHttpClient {
             None => self.config.total_deadline,
         };
 
-        let headers = build_validated_headers(&request.headers)?;
+        let mut headers = build_validated_headers(&request.headers)?;
+        let target_host = parsed_url.host_str().unwrap_or("").to_string();
+
+        // Fail closed on `*.sec.gov` hosts before checking rate limits or opening any socket.
+        if is_sec_gov_host(&target_host) {
+            let ua_values: Vec<_> = headers.get_all(USER_AGENT).iter().collect();
+            if ua_values.len() > 1 {
+                return Err(HttpTransportError::InvalidSecUserAgent {
+                    safe_target,
+                    reason: "multiple User-Agent headers are not permitted for sec.gov".to_string(),
+                });
+            }
+            if let Some(hdr) = ua_values.first() {
+                let raw = hdr
+                    .to_str()
+                    .map_err(|_| HttpTransportError::InvalidSecUserAgent {
+                        safe_target: safe_target.clone(),
+                        reason: "User-Agent header must be valid ASCII".to_string(),
+                    })?;
+                SecUserAgent::parse(raw).map_err(|e| HttpTransportError::InvalidSecUserAgent {
+                    safe_target: safe_target.clone(),
+                    reason: e.to_string(),
+                })?;
+            } else if let Some(configured) = &self.sec_user_agent {
+                let value = HeaderValue::from_str(configured.as_str()).map_err(|_| {
+                    HttpTransportError::InvalidSecUserAgent {
+                        safe_target: safe_target.clone(),
+                        reason: "configured SEC User-Agent is not a valid header value".to_string(),
+                    }
+                })?;
+                headers.insert(USER_AGENT, value);
+            } else {
+                SecUserAgent::parse(&self.config.user_agent).map_err(|e| {
+                    HttpTransportError::InvalidSecUserAgent {
+                        safe_target: safe_target.clone(),
+                        reason: e.to_string(),
+                    }
+                })?;
+            }
+        }
 
         let mut combined_params: Vec<QueryParam> = parsed_url
             .query_pairs()
@@ -728,8 +821,34 @@ impl BoundedHttpClient {
 
         let mut attempt_idx = 0u32;
         loop {
+            if let Some(limiter) = &self.rate_limiter {
+                if let Err(slot_err) = limiter.acquire(&target_host, deadline).await {
+                    return Err(match slot_err {
+                        AcquireSlotError::CircuitOpen { retry_after_ms, .. } => {
+                            HttpTransportError::CircuitBreakerOpen {
+                                safe_target,
+                                retry_after_ms,
+                                attempts: attempt_idx,
+                                elapsed_ms: elapsed_ms_u64(start),
+                            }
+                        }
+                        AcquireSlotError::DeadlineExceeded { .. } => {
+                            HttpTransportError::TotalDeadlineExceeded {
+                                safe_target,
+                                deadline_ms,
+                                attempts: attempt_idx,
+                                elapsed_ms: elapsed_ms_u64(start),
+                            }
+                        }
+                    });
+                }
+            }
+
             let now = TokioInstant::now();
             if now >= deadline {
+                if let Some(limiter) = &self.rate_limiter {
+                    limiter.cancel_half_open_probe(&target_host);
+                }
                 return Err(HttpTransportError::TotalDeadlineExceeded {
                     safe_target,
                     deadline_ms,
@@ -748,6 +867,9 @@ impl BoundedHttpClient {
 
             let response = match timeout_at(deadline, req_builder.send()).await {
                 Err(_) => {
+                    if let Some(limiter) = &self.rate_limiter {
+                        limiter.cancel_half_open_probe(&target_host);
+                    }
                     return Err(HttpTransportError::TotalDeadlineExceeded {
                         safe_target,
                         deadline_ms,
@@ -758,12 +880,18 @@ impl BoundedHttpClient {
                 Ok(Err(err)) => {
                     let elapsed_ms = elapsed_ms_u64(start);
                     if TokioInstant::now() >= deadline {
+                        if let Some(limiter) = &self.rate_limiter {
+                            limiter.cancel_half_open_probe(&target_host);
+                        }
                         return Err(HttpTransportError::TotalDeadlineExceeded {
                             safe_target,
                             deadline_ms,
                             attempts,
                             elapsed_ms,
                         });
+                    }
+                    if let Some(limiter) = &self.rate_limiter {
+                        limiter.record_failure(&target_host, None, None, TokioInstant::now());
                     }
                     let transport_err =
                         classify_reqwest_error(&err, &safe_target, attempts, elapsed_ms);
@@ -775,6 +903,7 @@ impl BoundedHttpClient {
                         &safe_target,
                         deadline_ms,
                         start,
+                        None,
                     )
                     .await?;
                     attempt_idx += 1;
@@ -784,8 +913,16 @@ impl BoundedHttpClient {
             };
 
             let status = response.status().as_u16();
+            let retry_after = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|raw| parse_retry_after(raw, DateTime::<Utc>::from(SystemTime::now())));
 
             if (300..=399).contains(&status) {
+                if let Some(limiter) = &self.rate_limiter {
+                    limiter.record_success(&target_host);
+                }
                 return Err(HttpTransportError::RedirectRejected {
                     safe_target,
                     status,
@@ -796,6 +933,14 @@ impl BoundedHttpClient {
 
             if (400..=499).contains(&status) {
                 if status == 429 {
+                    if let Some(limiter) = &self.rate_limiter {
+                        limiter.record_failure(
+                            &target_host,
+                            Some(429),
+                            retry_after,
+                            TokioInstant::now(),
+                        );
+                    }
                     let err = HttpTransportError::RateLimited {
                         safe_target: safe_target.clone(),
                         attempts,
@@ -810,12 +955,16 @@ impl BoundedHttpClient {
                             &safe_target,
                             deadline_ms,
                             start,
+                            retry_after,
                         )
                         .await?;
                         attempt_idx += 1;
                         continue;
                     }
                     return Err(err);
+                }
+                if let Some(limiter) = &self.rate_limiter {
+                    limiter.record_success(&target_host);
                 }
                 return Err(HttpTransportError::UpstreamClientError {
                     safe_target,
@@ -826,6 +975,14 @@ impl BoundedHttpClient {
             }
 
             if (500..=599).contains(&status) {
+                if let Some(limiter) = &self.rate_limiter {
+                    limiter.record_failure(
+                        &target_host,
+                        Some(status),
+                        retry_after,
+                        TokioInstant::now(),
+                    );
+                }
                 let err = HttpTransportError::UpstreamServerError {
                     safe_target: safe_target.clone(),
                     status,
@@ -841,6 +998,7 @@ impl BoundedHttpClient {
                         &safe_target,
                         deadline_ms,
                         start,
+                        if status == 503 { retry_after } else { None },
                     )
                     .await?;
                     attempt_idx += 1;
@@ -850,6 +1008,9 @@ impl BoundedHttpClient {
             }
 
             if !(200..=299).contains(&status) {
+                if let Some(limiter) = &self.rate_limiter {
+                    limiter.record_success(&target_host);
+                }
                 return Err(HttpTransportError::UnexpectedStatus {
                     safe_target,
                     status,
@@ -867,6 +1028,9 @@ impl BoundedHttpClient {
                 .map(|s| s.chars().take(128).collect::<String>());
 
             if request.method == ReadOnlyMethod::Head {
+                if let Some(limiter) = &self.rate_limiter {
+                    limiter.record_success(&target_host);
+                }
                 return Ok(BoundedHttpResponse {
                     status,
                     safe_locator: safe_target,
@@ -880,6 +1044,9 @@ impl BoundedHttpClient {
 
             if let Some(cl) = response.content_length() {
                 if cl > max_response_bytes as u64 {
+                    if let Some(limiter) = &self.rate_limiter {
+                        limiter.record_success(&target_host);
+                    }
                     return Err(HttpTransportError::ResponseTooLarge {
                         safe_target,
                         max_bytes: max_response_bytes,
@@ -902,8 +1069,20 @@ impl BoundedHttpClient {
             .await
             {
                 Ok(bytes) => bytes,
-                Err(BodyReadError::Fatal(err)) => return Err(err),
+                Err(BodyReadError::Fatal(err)) => {
+                    if let Some(limiter) = &self.rate_limiter {
+                        if matches!(err, HttpTransportError::TotalDeadlineExceeded { .. }) {
+                            limiter.cancel_half_open_probe(&target_host);
+                        } else {
+                            limiter.record_success(&target_host);
+                        }
+                    }
+                    return Err(err);
+                }
                 Err(BodyReadError::Transient(err)) => {
+                    if let Some(limiter) = &self.rate_limiter {
+                        limiter.record_failure(&target_host, None, None, TokioInstant::now());
+                    }
                     self.sleep_or_fail_retry(
                         err,
                         attempt_idx,
@@ -912,6 +1091,7 @@ impl BoundedHttpClient {
                         &safe_target,
                         deadline_ms,
                         start,
+                        None,
                     )
                     .await?;
                     attempt_idx += 1;
@@ -920,13 +1100,21 @@ impl BoundedHttpClient {
             };
 
             let byte_len = body_bytes.len();
-            let body =
-                String::from_utf8(body_bytes).map_err(|_| HttpTransportError::InvalidUtf8 {
+            let body = String::from_utf8(body_bytes).map_err(|_| {
+                if let Some(limiter) = &self.rate_limiter {
+                    limiter.record_success(&target_host);
+                }
+                HttpTransportError::InvalidUtf8 {
                     safe_target: safe_target.clone(),
                     byte_len,
                     attempts,
                     elapsed_ms: elapsed_ms_u64(start),
-                })?;
+                }
+            })?;
+
+            if let Some(limiter) = &self.rate_limiter {
+                limiter.record_success(&target_host);
+            }
 
             return Ok(BoundedHttpResponse {
                 status,
@@ -950,12 +1138,14 @@ impl BoundedHttpClient {
         safe_target: &str,
         deadline_ms: u64,
         start: Instant,
+        retry_after: Option<Duration>,
     ) -> Result<(), HttpTransportError> {
         if attempt_idx + 1 >= max_attempts {
             return Err(err);
         }
-        let backoff = self.compute_backoff(attempt_idx);
-        if !sleep_within_deadline(backoff, deadline).await {
+        let jittered = self.compute_backoff(attempt_idx, start);
+        let delay = effective_retry_delay(jittered, retry_after);
+        if !sleep_within_deadline(delay, deadline).await {
             return Err(HttpTransportError::TotalDeadlineExceeded {
                 safe_target: safe_target.to_string(),
                 deadline_ms,
@@ -966,12 +1156,15 @@ impl BoundedHttpClient {
         Ok(())
     }
 
-    fn compute_backoff(&self, retry_index: u32) -> Duration {
-        let initial_ms = duration_ms_u64(self.config.initial_backoff).max(1);
-        let max_ms = duration_ms_u64(self.config.max_backoff).max(initial_ms);
-        let factor = 1u64.checked_shl(retry_index.min(16)).unwrap_or(u64::MAX);
-        let delay_ms = initial_ms.saturating_mul(factor).min(max_ms);
-        Duration::from_millis(delay_ms)
+    fn compute_backoff(&self, retry_index: u32, start: Instant) -> Duration {
+        let entropy = (start.elapsed().as_nanos() as u64)
+            ^ u64::from(retry_index).wrapping_mul(0x517c_c1b7_2722_0a95);
+        compute_jittered_backoff(
+            self.config.initial_backoff,
+            self.config.max_backoff,
+            retry_index,
+            entropy,
+        )
     }
 }
 
