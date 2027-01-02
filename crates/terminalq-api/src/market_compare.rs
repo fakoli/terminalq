@@ -787,23 +787,25 @@ fn build_synthetic_yield_curve(
         .format("%Y-%m-%d")
         .to_string();
     let as_of_rfc3339 = format!("{today_date}T22:00:00Z");
-    let (prior_year, prior_month) = if base_date.month() == 1 {
-        (base_date.year() - 1, 12)
-    } else {
-        (base_date.year(), base_date.month() - 1)
+    let prev_month_ym = |year: i32, month: u32| -> (i32, u32) {
+        if month == 1 {
+            (year - 1, 12)
+        } else {
+            (year, month - 1)
+        }
     };
-    let prior_month_label = NaiveDate::from_ymd_opt(prior_year, prior_month, 1)
-        .expect("valid prior month date")
+    let (release_year, release_month) = if base_date.day() >= 10 {
+        (base_date.year(), base_date.month())
+    } else {
+        prev_month_ym(base_date.year(), base_date.month())
+    };
+    let (period_year, period_month) = prev_month_ym(release_year, release_month);
+    let prior_month_label = NaiveDate::from_ymd_opt(period_year, period_month, 1)
+        .expect("valid period month date")
         .format("%b %Y")
         .to_string();
-    let cpi_released_at = format!(
-        "{}T13:30:00Z",
-        (base_date - Duration::days(21)).format("%Y-%m-%d")
-    );
-    let unrate_released_at = format!(
-        "{}T13:30:00Z",
-        (base_date - Duration::days(27)).format("%Y-%m-%d")
-    );
+    let cpi_released_at = format!("{release_year:04}-{release_month:02}-10T13:30:00Z");
+    let unrate_released_at = format!("{release_year:04}-{release_month:02}-04T13:30:00Z");
 
     let nominal_today = vec![
         YieldPoint::new("2Y", 24, 4.24).unwrap(),
@@ -1517,16 +1519,36 @@ mod tests {
         assert_eq!(yc.recent_macro_prints[0].period_label, "May 2025");
         assert_eq!(
             yc.recent_macro_prints[0].released_at,
-            "2025-05-25T13:30:00Z"
+            "2025-06-10T13:30:00Z"
         );
         assert_eq!(yc.recent_macro_prints[1].period_label, "May 2025");
         assert_eq!(
             yc.recent_macro_prints[1].released_at,
-            "2025-05-19T13:30:00Z"
+            "2025-06-04T13:30:00Z"
         );
         assert_eq!(
             yc.source_attributions[0].observed_at,
             "2025-06-15T22:00:00Z"
+        );
+
+        let app_early = router(MarketCompareRoutesState::new(auth.clone(), Mode::Synthetic));
+        let (s_early, _, body_early) = send_get(
+            app_early,
+            "/api/v1/macro/yield-curve?as_of=2025-01-05",
+            &cookie,
+        )
+        .await;
+        assert_eq!(s_early, StatusCode::OK);
+        let yc_early: YieldCurveResponse = serde_json::from_slice(&body_early).unwrap();
+        assert_eq!(yc_early.recent_macro_prints[0].period_label, "Nov 2024");
+        assert_eq!(
+            yc_early.recent_macro_prints[0].released_at,
+            "2024-12-10T13:30:00Z"
+        );
+        assert_eq!(yc_early.recent_macro_prints[1].period_label, "Nov 2024");
+        assert_eq!(
+            yc_early.recent_macro_prints[1].released_at,
+            "2024-12-04T13:30:00Z"
         );
 
         let app_default = router(MarketCompareRoutesState::new(auth.clone(), Mode::Synthetic));
