@@ -11,7 +11,9 @@ pub mod cap_policy;
 pub mod drift;
 pub mod ledger;
 pub mod preset;
+pub mod risk;
 pub mod scenarios;
+pub mod technicals;
 pub mod valuation;
 
 use thiserror::Error;
@@ -137,6 +139,12 @@ pub use preset::{
     instantiate_night_wire_preset, night_wire_specialist_remits, night_wire_starters,
     night_wire_starters_for_room, validate_activity_len,
 };
+pub use risk::{
+    ClosePoint, CorrelationMatrix, LabeledReturnSeries, MaxDrawdownSummary, ReturnPoint,
+    RiskMetricParams, RiskMetricResult, TRADING_DAYS_PER_YEAR, compute_annualized_volatility,
+    compute_beta, compute_correlation_matrix, compute_max_drawdown, compute_sharpe_ratio,
+    compute_simple_returns, compute_simple_returns_from_bars, compute_sortino_ratio,
+};
 pub use scenarios::{
     DispatchStance, DissentLabel, EvidenceSourceKind, LinkedDissent, MAX_REBRIEF_DELTA_BADGE_CHARS,
     MAX_REBRIEF_DELTA_LABEL_CHARS, MAX_REBRIEF_DELTA_VALUE_CHARS, ParticipantActivity,
@@ -145,6 +153,13 @@ pub use scenarios::{
     ScenarioId, ScopeFallback, SourceRef, VerdictStrip, build_scope_fallback,
     compute_rebrief_comparison_summary, compute_scenario_rebrief_comparison,
     match_synthetic_prompt, resolve_all_nine_cells, resolve_prompt, resolve_scenario,
+};
+pub use technicals::{
+    BollingerBandValue, DEFAULT_BOLLINGER_PERIOD, DEFAULT_BOLLINGER_STD_DEV, DEFAULT_MACD_FAST,
+    DEFAULT_MACD_SIGNAL, DEFAULT_MACD_SLOW, IndicatorParams, IndicatorPoint, IndicatorSeries,
+    MacdValue, OhlcvBar, PRICE_RETURN_DISCLAIMER, QuantError, SeriesSummaryStatus,
+    SeriesValueStatus, compute_atr, compute_bollinger_bands, compute_ema, compute_macd,
+    compute_sma, compute_wilder_rsi, ensure_finite, validate_bars, validate_iso_date,
 };
 pub use valuation::{
     AssetClass, HoldingInput, ValuedHolding, ValuedPortfolio, currency_minor_unit_exponent,
