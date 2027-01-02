@@ -102,7 +102,7 @@ export interface MessageThreadListProps {
   readonly cancellingTurnId?: string | null;
   readonly cancellingRunIds?: ReadonlySet<string>;
   readonly onReply?: (contribution: ThreadContribution) => void;
-  readonly onSelectEvidence?: (evidenceId: string, contributionId: string) => void;
+  readonly onSelectEvidence?: (evidenceId: string, contributionId?: string) => void;
   readonly onStopBranch?: (runId: string, turnId: string) => void;
   readonly onCancelTurn?: (turnId: string) => void;
   readonly onDecideApproval?: (
@@ -1114,7 +1114,11 @@ export function MessageThreadListView({
                 </button>
               ) : null}
             </div>
-            <MessageBody body={item.body} contributionId={item.contribution_id} />
+            <MessageBody
+            body={item.body}
+            contributionId={item.contribution_id}
+            onSelectCitation={onSelectEvidence}
+          />
           </div>
         </article>
       );
@@ -1288,7 +1292,11 @@ export function MessageThreadListView({
             </p>
           ) : null}
 
-          <MessageBody body={item.body} contributionId={item.contribution_id} />
+          <MessageBody
+            body={item.body}
+            contributionId={item.contribution_id}
+            onSelectCitation={onSelectEvidence}
+          />
 
           {renderInlineApprovalsAndDisclosures(item)}
           {renderInlineReceipts(item)}

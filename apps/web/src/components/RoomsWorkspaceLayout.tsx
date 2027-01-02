@@ -51,11 +51,14 @@ import {
   type ComposerPreviewTransport,
   type ComposerScenarioStarter,
 } from "./RoomComposer";
+import { useCitationJump } from "../hooks/useCitationJump";
+import { parseDocumentCitationString } from "./citationParser";
 import {
   InspectorAlertsBanner,
   RoomInspector,
   type InspectorBookData,
   type InspectorBriefingData,
+  type InspectorCitedDocumentState,
   type InspectorClaimLink,
   type InspectorEvidenceItem,
   type InspectorLedgerData,
@@ -225,6 +228,9 @@ export interface RoomsWorkspaceLayoutViewProps extends RoomsWorkspaceLayoutProps
   readonly mobileMenuOpen: boolean;
   readonly inspectorTab: InspectorTab;
   readonly highlightedEvidenceId: string | null;
+  readonly citedDocument?: InspectorCitedDocumentState | null;
+  readonly missingEvidenceId?: string | null;
+  readonly citationFocusRequestId?: number;
   readonly highlightedContributionId: string | null;
   readonly highlightedArtifactId: string | null;
   readonly contributionFocusRequest: {
@@ -783,6 +789,9 @@ export function RoomsWorkspaceLayoutView({
   mobileMenuOpen,
   inspectorTab,
   highlightedEvidenceId,
+  citedDocument = null,
+  missingEvidenceId = null,
+  citationFocusRequestId = 0,
   highlightedContributionId,
   highlightedArtifactId,
   contributionFocusRequest,
@@ -1003,6 +1012,9 @@ export function RoomsWorkspaceLayoutView({
       onCancelRun={onCancelRun}
       onRefreshRuntimeState={onRefreshRuntimeState}
       highlightedEvidenceId={highlightedEvidenceId}
+      citedDocument={citedDocument}
+      missingEvidenceId={missingEvidenceId}
+      citationFocusRequestId={citationFocusRequestId}
       activeTab={inspectorTab}
       onSelectTab={onSelectInspectorTab}
       onSelectEvidence={(evidenceId) => onHighlightEvidence(evidenceId)}
@@ -1716,6 +1728,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("overview");
   const [highlightedEvidenceId, setHighlightedEvidenceId] = useState<string | null>(null);
+  const citationJump = useCitationJump({ roomId: props.activeRoomId });
   const [highlightedContributionId, setHighlightedContributionId] = useState<string | null>(null);
   const [highlightedArtifactId, setHighlightedArtifactId] = useState<string | null>(null);
   const [contributionFocusRequest, setContributionFocusRequest] = useState<{
@@ -2235,12 +2248,26 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   };
 
   const handleSelectEvidenceFromWire = (evidenceId: string, contributionId?: string) => {
-    setHighlightedEvidenceId(evidenceId);
     if (contributionId) {
       const found = props.contributions.find((c) => c.contribution_id === contributionId);
       if (found) {
         setSelectedMessage(toSelectedInspectorMessage(found));
       }
+    }
+    const docCite = parseDocumentCitationString(evidenceId);
+    if (docCite) {
+      setHighlightedEvidenceId(null);
+      citationJump.jumpToDocument(docCite.documentId, docCite.pageOrRow, docCite.citationId);
+      openInspectorToTab("evidence");
+      return;
+    }
+    const existsInEvidence = props.evidence.some((item) => item.evidence_id === evidenceId);
+    if (existsInEvidence) {
+      citationJump.focusEvidence();
+      setHighlightedEvidenceId(evidenceId);
+    } else {
+      setHighlightedEvidenceId(null);
+      citationJump.markMissingEvidence(evidenceId);
     }
     openInspectorToTab("evidence");
   };
@@ -2495,6 +2522,9 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       mobileMenuOpen={mobileMenuOpen}
       inspectorTab={inspectorTab}
       highlightedEvidenceId={highlightedEvidenceId}
+      citedDocument={citationJump.citedDocument}
+      missingEvidenceId={citationJump.missingEvidenceId}
+      citationFocusRequestId={citationJump.focusRequestId}
       highlightedContributionId={highlightedContributionId}
       highlightedArtifactId={highlightedArtifactId}
       contributionFocusRequest={contributionFocusRequest}

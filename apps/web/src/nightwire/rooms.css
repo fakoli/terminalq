@@ -2213,6 +2213,52 @@
   color: var(--nw-dissent-red);
   flex-shrink: 0;
 }
+.tq-inline-citation-btn,
+.tq-inline-citation-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  margin-inline: 1px;
+  border-radius: 6px;
+  border: 1px solid var(--nw-hairline-accent);
+  background: var(--nw-accent-tint);
+  color: var(--nw-accent);
+  font-family: var(--nw-font-mono, ui-monospace, monospace);
+  font-size: 0.85em;
+  line-height: 1.45;
+  vertical-align: baseline;
+}
+.tq-inline-citation-btn {
+  cursor: pointer;
+}
+.tq-inline-citation-btn:hover {
+  background: var(--nw-agent-selected-bg);
+  border-color: var(--nw-accent);
+}
+.tq-inline-citation-btn:focus-visible {
+  outline: 2px solid var(--nw-accent);
+  outline-offset: 2px;
+}
+.tq-cited-doc-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--nw-radius);
+  border: 1px solid var(--nw-hairline-accent);
+  background: var(--nw-blue-card-bg);
+  color: var(--nw-ink);
+}
+.tq-cited-doc-card:focus-visible,
+.tq-cited-doc-card:focus {
+  outline: 2px solid var(--nw-accent);
+  outline-offset: 2px;
+}
+.tq-cited-doc-unavailable {
+  border-color: var(--nw-dissent-border);
+  background: var(--nw-dissent-tint);
+  color: var(--nw-dissent-ink);
+}
 .tq-humans-only-badge {
   display: inline-flex;
   align-items: center;

@@ -228,6 +228,19 @@ export interface InspectorAlertsBannerProps {
   readonly onSelectEvidence?: (evidenceId: string) => void;
 }
 
+export interface InspectorCitedDocumentState {
+  readonly status: "loading" | "ready" | "unavailable";
+  readonly documentId: string;
+  readonly citationId: string;
+  readonly pageOrRow: number;
+  readonly filename: string | null;
+  readonly scope: "owner_private" | "room_shared" | null;
+  readonly licenseClass: string | null;
+  readonly locatorLabel: string | null;
+  readonly excerptText: string | null;
+  readonly unavailableReason: string | null;
+}
+
 export interface RoomInspectorProps {
   readonly roomProfile: "night_wire" | "general";
   readonly briefing?: InspectorBriefingData | null;
@@ -248,6 +261,9 @@ export interface RoomInspectorProps {
   readonly onCancelRun?: (runId: string, expectedRevision?: number) => Promise<unknown> | void;
   readonly onRefreshRuntimeState?: () => Promise<unknown> | void;
   readonly highlightedEvidenceId?: string | null;
+  readonly citedDocument?: InspectorCitedDocumentState | null;
+  readonly missingEvidenceId?: string | null;
+  readonly citationFocusRequestId?: number;
   readonly activeTab?: InspectorTab;
   readonly onSelectTab?: (tab: InspectorTab) => void;
   readonly onSelectEvidence?: (evidenceId: string) => void;
@@ -459,6 +475,8 @@ export function RoomInspectorView({
   onCancelRun,
   onRefreshRuntimeState,
   highlightedEvidenceId,
+  citedDocument = null,
+  missingEvidenceId = null,
   activeTab,
   uncontrolledTab,
   internalHighlightedId,
@@ -1069,6 +1087,108 @@ export function RoomInspectorView({
       >
         {resolvedTab === "evidence" ? (
           <>
+            {citedDocument ? (
+              <section
+                className="tq-inspector-section"
+                aria-label="Cited document excerpt"
+              >
+                <div className="tq-inspector-section-head">
+                  <h3 className="tq-inspector-section-title">Cited document</h3>
+                  <span className="tq-meta-line">{citedDocument.citationId}</span>
+                </div>
+                <div
+                  tabIndex={-1}
+                  data-testid="inspector-cited-document"
+                  data-citation-id={citedDocument.citationId}
+                  data-citation-status={citedDocument.status}
+                  className={
+                    citedDocument.status === "unavailable"
+                      ? "tq-cited-doc-card tq-cited-doc-unavailable"
+                      : "tq-cited-doc-card"
+                  }
+                  role={citedDocument.status === "unavailable" ? "status" : undefined}
+                >
+                  {citedDocument.status === "loading" ? (
+                    <p className="tq-status-note">Loading cited document excerpt…</p>
+                  ) : citedDocument.status === "unavailable" ? (
+                    <>
+                      <strong>Source unavailable</strong>
+                      <p className="tq-status-note">
+                        {citedDocument.unavailableReason ??
+                          "This cited document is no longer available in this room."}
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <div className="tq-inspector-section-head">
+                        <strong>{citedDocument.filename ?? citedDocument.documentId}</strong>
+                        {citedDocument.locatorLabel ? (
+                          <span className="tq-meta-line">{citedDocument.locatorLabel}</span>
+                        ) : null}
+                      </div>
+                      <p className="tq-status-note" style={{ color: "var(--nw-copy)" }}>
+                        {citedDocument.excerptText}
+                      </p>
+                      <div className="tq-license-meta">
+                        {citedDocument.scope ? (
+                          <span className="tq-doc-badge">
+                            {citedDocument.scope === "owner_private"
+                              ? "Owner private"
+                              : "Shared in room"}
+                          </span>
+                        ) : null}
+                        {citedDocument.licenseClass ? (
+                          <span
+                            className="tq-license-badge"
+                            data-license-class={citedDocument.licenseClass}
+                          >
+                            {citedDocument.licenseClass}
+                          </span>
+                        ) : null}
+                      </div>
+                      {(ledger?.entries ?? [])
+                        .filter((entry) =>
+                          entry.evidence_ids?.some(
+                            (id) =>
+                              id === citedDocument.citationId ||
+                              id === citedDocument.documentId,
+                          ),
+                        )
+                        .map((entry) => (
+                          <div
+                            key={entry.entry_id}
+                            className="tq-alert-badge"
+                            data-testid="inspector-cited-conflict-row"
+                          >
+                            {entry.tag}: {entry.text}
+                          </div>
+                        ))}
+                    </>
+                  )}
+                </div>
+              </section>
+            ) : null}
+
+            {missingEvidenceId && !evidenceById.has(missingEvidenceId) ? (
+              <section
+                className="tq-inspector-section"
+                aria-label="Unavailable citation"
+              >
+                <div
+                  tabIndex={-1}
+                  role="status"
+                  data-testid="inspector-missing-evidence"
+                  data-evidence-id={missingEvidenceId}
+                  className="tq-cited-doc-card tq-cited-doc-unavailable"
+                >
+                  <strong>Source unavailable</strong>
+                  <p className="tq-status-note">
+                    Evidence {missingEvidenceId} is unavailable, revoked, or outside your visible room history.
+                  </p>
+                </div>
+              </section>
+            ) : null}
+
             {/* Strictly render only supplied analytical claim links without inventing attribution (F21) */}
             <section className="tq-inspector-section" aria-label="Analytical claims linked to evidence">
               <div className="tq-inspector-section-head">
@@ -1413,6 +1533,7 @@ export function RoomInspector(props: RoomInspectorProps) {
   const rootRef = useRef<HTMLElement | null>(null);
   const tabListRef = useRef<HTMLElement | null>(null);
   const pendingFocusEvidenceIdRef = useRef<string | null>(null);
+  const lastCitationFocusReqRef = useRef<number>(0);
 
   const handleRootElement = (element: HTMLElement | null) => {
     rootRef.current = element;
@@ -1443,17 +1564,49 @@ export function RoomInspector(props: RoomInspectorProps) {
 
   // Transfer focus to the target evidence card only after explicit user evidence navigation (F05).
   useLayoutEffect(() => {
-    const targetId = pendingFocusEvidenceIdRef.current;
-    if (!targetId) {
-      return;
-    }
     const root = rootRef.current;
     if (!root) {
       return;
     }
-    const evidenceCard = root.querySelector<HTMLElement>(`li[data-evidence-id="${targetId}"]`);
+    const citationReqId = props.citationFocusRequestId ?? 0;
+    if (citationReqId > 0 && citationReqId !== lastCitationFocusReqRef.current) {
+      const citedEl = root.querySelector<HTMLElement>('[data-testid="inspector-cited-document"]');
+      if (citedEl) {
+        lastCitationFocusReqRef.current = citationReqId;
+        citedEl.scrollIntoView?.({ block: "nearest" });
+        citedEl.focus();
+        return;
+      }
+      const missingEl = root.querySelector<HTMLElement>('[data-testid="inspector-missing-evidence"]');
+      if (missingEl) {
+        lastCitationFocusReqRef.current = citationReqId;
+        missingEl.scrollIntoView?.({ block: "nearest" });
+        missingEl.focus();
+        return;
+      }
+      const hiId = props.highlightedEvidenceId;
+      if (hiId) {
+        const card = Array.from(
+          root.querySelectorAll<HTMLElement>("li[data-evidence-id]"),
+        ).find((el) => el.dataset.evidenceId === hiId);
+        if (card) {
+          lastCitationFocusReqRef.current = citationReqId;
+          card.scrollIntoView?.({ block: "nearest" });
+          card.focus();
+          return;
+        }
+      }
+    }
+    const targetId = pendingFocusEvidenceIdRef.current;
+    if (!targetId) {
+      return;
+    }
+    const evidenceCard = Array.from(
+      root.querySelectorAll<HTMLElement>("li[data-evidence-id]"),
+    ).find((el) => el.dataset.evidenceId === targetId);
     if (evidenceCard) {
       pendingFocusEvidenceIdRef.current = null;
+      evidenceCard.scrollIntoView?.({ block: "nearest" });
       evidenceCard.focus();
       return;
     }

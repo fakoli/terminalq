@@ -89,9 +89,15 @@ function extractCallout(
 }
 
 // Only tokenize. An author cannot inject HTML, remote images, or executable URLs.
-function format(nodes: Token[], depth = 0, contributionId?: string): ReactNode {
+function format(
+  nodes: Token[],
+  depth = 0,
+  contributionId?: string,
+  onSelectCitation?: (citationId: string, contributionId?: string) => void,
+): ReactNode {
   if (depth > 24) throw new RangeError("Excessive message nesting");
-  const children = (items: Token[]) => format(items, depth + 1, contributionId);
+  const children = (items: Token[]) =>
+    format(items, depth + 1, contributionId, onSelectCitation);
   return nodes.map((node, i) => {
     const part = node as MarkedToken;
     switch (part.type) {
@@ -181,29 +187,46 @@ function format(nodes: Token[], depth = 0, contributionId?: string): ReactNode {
         let url: URL;
         try { url = new URL(part.href); } catch { return part.raw; }
         if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return part.raw;
+        // Suppress interactive citation buttons inside Markdown links (invalid nested interactive content).
         return <a key={i} href={url.href} title={url.hostname} rel="noopener noreferrer" target="_blank">
-          {children(part.tokens)}
+          {format(part.tokens, depth + 1, contributionId, undefined)}
         </a>;
       }
       case "text":
         if (part.tokens) return <Fragment key={i}>{children(part.tokens)}</Fragment>;
-        return <InlineRichText key={i} text={part.text} />;
+        return (
+          <InlineRichText
+            key={i}
+            text={part.text}
+            contributionId={contributionId}
+            onSelectCitation={onSelectCitation}
+          />
+        );
       case "escape": return part.text;
       default: return part.raw;
     }
   });
 }
 
+export interface MessageBodyProps {
+  readonly body: string;
+  readonly contributionId?: string;
+  readonly onSelectCitation?: (citationId: string, contributionId?: string) => void;
+}
+
 export const MessageBody = memo(function MessageBody({
   body,
   contributionId,
-}: {
-  body: string;
-  contributionId?: string;
-}) {
+  onSelectCitation,
+}: MessageBodyProps) {
   let content: ReactNode;
   try {
-    content = format(lexer(body, { gfm: true, breaks: true }), 0, contributionId);
+    content = format(
+      lexer(body, { gfm: true, breaks: true }),
+      0,
+      contributionId,
+      onSelectCitation,
+    );
   } catch {
     // An unparseable post stays readable in its original form.
     content = <pre>{body}</pre>;
