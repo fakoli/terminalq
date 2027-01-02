@@ -11,6 +11,7 @@ import {
 import {
   AlertIcon,
   BotIcon,
+  CalendarIcon,
   ChevronIcon,
   PanelRightIcon,
   EvidenceIcon,
@@ -19,6 +20,10 @@ import {
   ReceiptsIcon,
   SearchPinIcon,
 } from "./Icons";
+import {
+  CatalystsPanel,
+  type CatalystsPanelProps,
+} from "./CatalystsPanel";
 import {
   RebriefComparison,
   type RebriefComparisonProps,
@@ -217,7 +222,14 @@ export interface InspectorSelectedMessage {
   readonly dissent?: boolean;
 }
 
-export type InspectorTab = "overview" | "bot_spec" | "evidence" | "receipts" | "rebrief" | "search";
+export type InspectorTab =
+  | "overview"
+  | "bot_spec"
+  | "evidence"
+  | "receipts"
+  | "rebrief"
+  | "search"
+  | "catalysts";
 
 export interface InspectorAlertsBannerProps {
   readonly ledger?: InspectorLedgerData | null;
@@ -270,6 +282,7 @@ export interface RoomInspectorProps {
   readonly onJumpToQuestion?: (contributionId: string) => void;
   readonly rebriefProps?: RebriefComparisonProps | null;
   readonly searchPinsProps?: RoomSearchPinsPanelProps | null;
+  readonly catalystsProps?: CatalystsPanelProps | null;
   readonly onClose?: () => void;
   readonly closeLabel?: string;
 }
@@ -484,6 +497,7 @@ export function RoomInspectorView({
   expandedReceiptIds,
   rebriefProps = null,
   searchPinsProps = null,
+  catalystsProps = null,
   closeLabel = "Collapse inspector",
   onRootElement,
   onTabListElement,
@@ -508,6 +522,13 @@ export function RoomInspectorView({
   }
   if (searchPinsProps) {
     tabs.push({ id: "search", label: "Search & Pins" });
+  }
+  if (catalystsProps) {
+    const catalystCount = catalystsProps.data?.total ?? 0;
+    tabs.push({
+      id: "catalysts",
+      label: catalystCount > 0 ? `Catalysts (${catalystCount})` : "Catalysts",
+    });
   }
 
   const desiredTab = activeTab ?? uncontrolledTab;
@@ -565,7 +586,9 @@ export function RoomInspectorView({
               ? evidence.length
               : tab.id === "receipts"
                 ? toolReceipts.length
-                : null;
+                : tab.id === "catalysts"
+                  ? (catalystsProps?.data?.total ?? 0)
+                  : null;
           const tabIcon =
             tab.id === "overview" ? (
               <OverviewIcon size={18} />
@@ -577,6 +600,8 @@ export function RoomInspectorView({
               <ReceiptsIcon size={18} />
             ) : tab.id === "rebrief" ? (
               <RebriefIcon size={18} />
+            ) : tab.id === "catalysts" ? (
+              <CalendarIcon size={18} />
             ) : (
               <SearchPinIcon size={18} />
             );
@@ -1512,6 +1537,17 @@ export function RoomInspectorView({
           hidden={resolvedTab !== "search"}
         >
           <RoomSearchPinsPanel {...searchPinsProps} />
+        </div>
+      ) : null}
+
+      {catalystsProps ? (
+        <div
+          id={`${baseId}-panel-catalysts`}
+          role="tabpanel"
+          aria-labelledby={`${baseId}-tab-catalysts`}
+          hidden={resolvedTab !== "catalysts"}
+        >
+          {resolvedTab === "catalysts" ? <CatalystsPanel {...catalystsProps} /> : null}
         </div>
       ) : null}
     </aside>

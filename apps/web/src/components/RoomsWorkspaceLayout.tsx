@@ -51,7 +51,9 @@ import {
   type ComposerPreviewTransport,
   type ComposerScenarioStarter,
 } from "./RoomComposer";
+import { useCatalysts } from "../hooks/useCatalysts";
 import { useCitationJump } from "../hooks/useCitationJump";
+import type { CatalystsPanelProps } from "./CatalystsPanel";
 import { parseDocumentCitationString } from "./citationParser";
 import {
   InspectorAlertsBanner,
@@ -169,6 +171,7 @@ export interface RoomsWorkspaceLayoutProps {
   readonly onRefreshDisclosure?: (disclosureId: string) => Promise<unknown> | void;
   readonly rebriefProps?: RebriefComparisonProps | null;
   readonly searchPinsProps?: RoomSearchPinsPanelProps | null;
+  readonly catalystsProps?: CatalystsPanelProps | null;
   readonly composerPolicy?: ComposerPolicy | null;
   readonly composerMembers?: readonly ComposerMember[];
   readonly composerStarters?: readonly ComposerScenarioStarter[];
@@ -762,6 +765,7 @@ export function RoomsWorkspaceLayoutView({
   toolReceipts = [],
   rebriefProps = null,
   searchPinsProps = null,
+  catalystsProps = null,
   composerPolicy = null,
   composerMembers,
   composerStarters = [],
@@ -1021,6 +1025,7 @@ export function RoomsWorkspaceLayoutView({
       onJumpToQuestion={(contributionId) => onJumpToTarget("contribution", contributionId)}
       rebriefProps={enhancedRebriefProps}
       searchPinsProps={enhancedSearchPinsProps}
+      catalystsProps={catalystsProps}
       onClose={effectiveViewport === "mobile" ? undefined : onCollapseInspector}
       closeLabel="Collapse inspector"
     />
@@ -1729,6 +1734,10 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("overview");
   const [highlightedEvidenceId, setHighlightedEvidenceId] = useState<string | null>(null);
   const citationJump = useCitationJump({ roomId: props.activeRoomId });
+  const catalysts = useCatalysts({
+    roomId: props.activeRoomId,
+    enabled: false,
+  });
   const [highlightedContributionId, setHighlightedContributionId] = useState<string | null>(null);
   const [highlightedArtifactId, setHighlightedArtifactId] = useState<string | null>(null);
   const [contributionFocusRequest, setContributionFocusRequest] = useState<{
@@ -2172,6 +2181,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
     drawerNeedsInitialFocusRef.current = false;
     if (openMobileDrawer === "inspector") {
       setFocusedArtifactRequest(null);
+      catalysts.setActive(false);
     }
     setOpenMobileDrawer(null);
     restoreButton?.focus();
@@ -2188,9 +2198,11 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const handleOpenInspectorDrawer = (tab?: InspectorTab) => {
     mobileMenuOpenRef.current = false;
     setMobileMenuOpen(false);
+    const nextTab = tab ?? inspectorTab;
     if (tab) {
       setInspectorTab(tab);
     }
+    catalysts.setActive(props.catalystsProps === undefined && nextTab === "catalysts");
     if (openMobileDrawer !== "inspector") {
       drawerRestoreFocusRef.current = mobileMenuTriggerRef.current ?? inspectorTriggerRef.current;
       drawerNeedsInitialFocusRef.current = true;
@@ -2438,10 +2450,14 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   };
 
   const handleToggleInspector = () => {
+    const nextCollapsed = !inspectorCollapsed;
     if (!inspectorCollapsed) {
       setFocusedArtifactRequest(null);
     }
-    setInspectorCollapsed((prev) => !prev);
+    setInspectorCollapsed(nextCollapsed);
+    catalysts.setActive(
+      props.catalystsProps === undefined && !nextCollapsed && inspectorTab === "catalysts",
+    );
     if (inspectorCollapsed) {
       requestAnimationFrame(() => mainRef.current?.parentElement
         ?.querySelector<HTMLButtonElement>('.tq-inspector-tab[aria-selected="true"]')?.focus());
@@ -2451,7 +2467,13 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
   const handleCollapseInspector = () => {
     setFocusedArtifactRequest(null);
     setInspectorCollapsed(true);
+    catalysts.setActive(false);
     requestAnimationFrame(() => inspectorTriggerRef.current?.focus());
+  };
+
+  const handleSelectInspectorTab = (tab: InspectorTab) => {
+    setInspectorTab(tab);
+    catalysts.setActive(props.catalystsProps === undefined && tab === "catalysts");
   };
 
   const handleMessageSent = (result: ComposerMessageCreated) => {
@@ -2525,6 +2547,9 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       citedDocument={citationJump.citedDocument}
       missingEvidenceId={citationJump.missingEvidenceId}
       citationFocusRequestId={citationJump.focusRequestId}
+      catalystsProps={
+        props.catalystsProps !== undefined ? props.catalystsProps : catalysts.panelProps
+      }
       highlightedContributionId={highlightedContributionId}
       highlightedArtifactId={highlightedArtifactId}
       contributionFocusRequest={contributionFocusRequest}
@@ -2563,7 +2588,7 @@ export function RoomsWorkspaceLayout(props: RoomsWorkspaceLayoutProps) {
       onSelectRoomFromWorkspace={handleSelectRoomFromWorkspace}
       onSelectPrincipal={handleSelectPrincipal}
       onInspectBotSpec={handleInspectBotSpec}
-      onSelectInspectorTab={setInspectorTab}
+      onSelectInspectorTab={handleSelectInspectorTab}
       onOpenInspectorToTab={openInspectorToTab}
       onHighlightEvidence={setHighlightedEvidenceId}
       onSelectEvidenceFromWire={handleSelectEvidenceFromWire}
