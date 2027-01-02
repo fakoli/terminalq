@@ -244,7 +244,7 @@ fn validate_tenor(raw: &str, tenor_months: u32) -> Result<String, QuantError> {
         });
     }
     let trimmed = raw.trim().to_ascii_uppercase();
-    if trimmed.len() < 2 {
+    if trimmed.len() < 2 || !trimmed.is_ascii() {
         return Err(QuantError::InvalidParameter {
             parameter: "tenor",
             reason: "expected canonical form like 3M, 5Y, 10Y, or 30Y",
@@ -605,12 +605,7 @@ fn index_yield_curve(
                 label: format!("{curve_name} tenor_months {}", pt.tenor_months),
             });
         }
-        let key = (pt.tenor_months, tenor.clone());
-        if by_key.insert(key, pt.yield_pct).is_some() {
-            return Err(QuantError::DuplicateLabel {
-                label: format!("{curve_name} tenor {tenor}"),
-            });
-        }
+        by_key.insert((pt.tenor_months, tenor), pt.yield_pct);
     }
     Ok(by_key)
 }
@@ -1202,6 +1197,8 @@ mod tests {
         assert!(YieldPoint::new("5D", 60, 4.0).is_err());
         assert!(YieldPoint::new("5Y", 120, 4.0).is_err());
         assert!(YieldPoint::new("5Y", 0, 4.0).is_err());
+        assert!(YieldPoint::new("5€", 60, 4.0).is_err());
+        assert!(YieldPoint::new("€", 60, 4.0).is_err());
 
         // Non-finite yield rejected
         let bad_yield = vec![YieldPoint {
