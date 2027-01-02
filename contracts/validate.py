@@ -246,6 +246,15 @@ PROBLEM_SCHEMA_SPECS: dict[str, tuple[int, set[str], bool, int | None]] = {
         False,
         None,
     ),
+    "PortfolioConflictProblem": (
+        409,
+        {
+            "stale_revision",
+            "conflicting_idempotency_key",
+        },
+        False,
+        None,
+    ),
     "InternalProblem": (500, {"internal_error"}, False, None),
     "UnavailableProblem": (503, {"store_unavailable"}, False, None),
 }
@@ -262,6 +271,7 @@ PROBLEM_SAFE_DETAILS: dict[str, str] = {
     "RuntimeConflictProblem": "The runtime operation could not be completed because of a conflict.",
     "PrivacyConflictProblem": "The privacy operation could not be completed because of a conflict.",
     "PortfolioImportConflictProblem": "The portfolio import could not be completed because of a conflict.",
+    "PortfolioConflictProblem": "The portfolio update could not be completed because of a conflict.",
     "InternalProblem": "An internal error occurred.",
     "UnavailableProblem": "The store is temporarily unavailable.",
 }
@@ -278,6 +288,7 @@ PROBLEM_SAFE_TYPE_URIS: dict[str, str] = {
     "RuntimeConflictProblem": "https://terminalq.local/problems/runtime-conflict",
     "PrivacyConflictProblem": "https://terminalq.local/problems/privacy-conflict",
     "PortfolioImportConflictProblem": "https://terminalq.local/problems/portfolio-import-conflict",
+    "PortfolioConflictProblem": "https://terminalq.local/problems/portfolio-conflict",
     "InternalProblem": "https://terminalq.local/problems/internal-error",
     "UnavailableProblem": "https://terminalq.local/problems/unavailable",
 }
@@ -294,6 +305,7 @@ PROBLEM_SAFE_TITLES: dict[str, str] = {
     "RuntimeConflictProblem": "Conflict",
     "PrivacyConflictProblem": "Conflict",
     "PortfolioImportConflictProblem": "Conflict",
+    "PortfolioConflictProblem": "Conflict",
     "InternalProblem": "Internal error",
     "UnavailableProblem": "Service unavailable",
 }
@@ -343,6 +355,8 @@ OPERATION_CONFLICT_VARIANTS: dict[str, set[str]] = {
     "privacyExportCreate": {"PrivacyConflictProblem"},
     "roomPrivacyPolicyUpdate": {"PrivacyConflictProblem"},
     "portfolioImportCreate": {"PortfolioImportConflictProblem"},
+    "portfolioPositionsUpdate": {"PortfolioConflictProblem"},
+    "roomChartSnapshotCreate": {"RoomConflictProblem"},
 }
 for _problem_name, _problem_spec in PROBLEM_SCHEMA_SPECS.items():
     PROBLEM_SCHEMA_BY_STATUS.setdefault(str(_problem_spec[0]), set()).add(_problem_name)
@@ -486,6 +500,10 @@ EXAMPLE_SCHEMA_MAP = {
     "heartbeat-pulse": "HeartbeatPulseResult",
     "market-history": "MarketHistory",
     "market-ticker": "MarketTickerResponse",
+    "market-compare": "MarketCompareResponse",
+    "yield-curve": "YieldCurveResponse",
+    "portfolio-positions": "PortfolioPositionsResponse",
+    "chart-snapshot": "ChartSnapshotCard",
     "room-list-invalidation": "RoomListInvalidation",
     "rooms": "RoomList",
     "room-snapshot": "RoomSnapshot",

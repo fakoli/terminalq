@@ -1,0 +1,101 @@
+{
+  "revision": 2,
+  "base_currency": "USD",
+  "positions": [
+    {
+      "symbol": "NVDA",
+      "name": "NVIDIA Corp.",
+      "asset_class": "single_name_equity",
+      "shares": 140.0,
+      "market_value_cents": 1932000,
+      "last_price_cents": 13800,
+      "cost_basis_cents": 1540000,
+      "sector": "Semiconductors",
+      "weight_tenths_pct": 193,
+      "weight_display": "19.3%",
+      "cap_eligible": true,
+      "cap_status": "over_cap"
+    },
+    {
+      "symbol": "VTI",
+      "name": "Vanguard Total Stock Market ETF",
+      "asset_class": "equity_etf",
+      "shares": 200.0,
+      "market_value_cents": 6568000,
+      "last_price_cents": 32840,
+      "cost_basis_cents": 5900000,
+      "sector": "Broad Market",
+      "weight_tenths_pct": 657,
+      "weight_display": "65.7%",
+      "cap_eligible": false,
+      "cap_status": "not_applicable"
+    },
+    {
+      "symbol": "SGOV",
+      "name": "iShares 0-3 Month Treasury Bond ETF",
+      "asset_class": "fixed_income_etf",
+      "shares": 150.0,
+      "market_value_cents": 1500000,
+      "last_price_cents": 10000,
+      "cost_basis_cents": 1498500,
+      "sector": "Short Treasury",
+      "weight_tenths_pct": 150,
+      "weight_display": "15.0%",
+      "cap_eligible": false,
+      "cap_status": "not_applicable"
+    }
+  ],
+  "target_mix": {
+    "equity_pct": 80.0,
+    "fixed_income_pct": 18.0,
+    "cash_pct": 2.0
+  },
+  "single_name_cap_tenths_pct": 150,
+  "drift": {
+    "max_abs_drift_tenths_pct": 50,
+    "summary_display": "Max drift 5.0 pp (equity overweight)",
+    "rows": [
+      {
+        "asset_class_group": "equity",
+        "actual_tenths_pct": 850,
+        "target_tenths_pct": 800,
+        "drift_tenths_pct": 50,
+        "display": "Equity 85.0% vs 80.0% (+5.0 pp)"
+      },
+      {
+        "asset_class_group": "fixed_income",
+        "actual_tenths_pct": 150,
+        "target_tenths_pct": 180,
+        "drift_tenths_pct": -30,
+        "display": "Fixed Income 15.0% vs 18.0% (-3.0 pp)"
+      },
+      {
+        "asset_class_group": "cash",
+        "actual_tenths_pct": 0,
+        "target_tenths_pct": 20,
+        "drift_tenths_pct": -20,
+        "display": "Cash 0.0% vs 2.0% (-2.0 pp)"
+      }
+    ]
+  },
+  "breaches": [
+    {
+      "symbol": "NVDA",
+      "weight_tenths_pct": 193,
+      "cap_tenths_pct": 150,
+      "over_tenths_pct": 43,
+      "display": "NVDA 19.3% (+4.3 pp over 15.0% cap)"
+    }
+  ],
+  "total_market_value_cents": 10000000,
+  "total_market_value_display": "$100,000.00",
+  "room_bot_read_grants": [
+    {
+      "room_id": "room_night_wire",
+      "bot_read_allowed": false,
+      "disclosure_approval_required": true
+    }
+  ],
+  "disclaimer": "Owner-private model portfolio view. Read-only analytics; not investment advice or trade execution.",
+  "updated_at": "2026-12-31T22:00:00Z"
+}

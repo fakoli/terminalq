@@ -68,12 +68,14 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "bot-pause.json",
   "catalog-deletion.json",
   "change-required.json",
+  "chart-snapshot.json",
   "events.stream.txt",
   "health.json",
   "heartbeat-pulse.json",
   "invitation-inbox.json",
   "mail-delivery.json",
   "mandate-update.json",
+  "market-compare.json",
   "market-history.json",
   "market-ticker.json",
   "mcp-discovery.json",
@@ -83,6 +85,7 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "mode-status.json",
   "night-wire-snapshot.json",
   "portfolio-import.json",
+  "portfolio-positions.json",
   "preferences.json",
   "problem.json",
   "provider-status.json",
@@ -100,6 +103,7 @@ const EXPECTED_GOLDEN_FIXTURES = [
   "submission.json",
   "test-bed-preview.json",
   "test-bed-reset.json",
+  "yield-curve.json",
 ] as const;
 
 const REQUIRED_CONTRACT_SCRIPTS = [
@@ -262,7 +266,12 @@ type ExpectedOperationIds =
   | "voiceStatusGet"
   | "voiceTranscribe"
   | "marketTickerGet"
-  | "liveProvidersStatusGet";
+  | "liveProvidersStatusGet"
+  | "marketCompare"
+  | "macroYieldCurve"
+  | "portfolioPositionsGet"
+  | "portfolioPositionsUpdate"
+  | "roomChartSnapshotCreate";
 
 type ExpectedApiPaths =
   | "/api/v1/health"
@@ -372,7 +381,11 @@ type ExpectedApiPaths =
   | "/api/v1/bots/{bot_id}/heartbeat/pulse"
   | "/api/v1/voice/status"
   | "/api/v1/voice/transcribe"
-  | "/api/v1/live/providers/status";
+  | "/api/v1/live/providers/status"
+  | "/api/v1/market/compare"
+  | "/api/v1/macro/yield-curve"
+  | "/api/v1/portfolio/positions"
+  | "/api/v1/rooms/{room_id}/chart-snapshots";
 
 type _ContractTypeAssertions = [
   AssertTrue<ExactType<keyof operations, ExpectedOperationIds>>,
