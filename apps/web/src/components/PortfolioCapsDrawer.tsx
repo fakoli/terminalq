@@ -1,6 +1,5 @@
 import {
   useId,
-  useRef,
   useState,
   type DragEvent,
 } from "react";
@@ -225,12 +224,10 @@ export function PortfolioCapsDialog({
   dismiss: () => void;
 }) {
   const titleId = useId();
-  const refreshBtnRef = useRef<HTMLButtonElement>(null);
-  const controls = usePortfolioCapsDialog(true, roomId);
+  const controls = usePortfolioCapsDialog(roomId);
   return (
     <PortfolioCapsDialogView
       titleId={titleId}
-      refreshBtnRef={refreshBtnRef}
       controls={controls}
       roomId={roomId}
       roomTitle={roomTitle}
@@ -242,7 +239,6 @@ export function PortfolioCapsDialog({
 
 function PortfolioCapsDialogView({
   titleId,
-  refreshBtnRef,
   controls,
   roomId,
   roomTitle,
@@ -250,7 +246,6 @@ function PortfolioCapsDialogView({
   dismiss,
 }: {
   titleId: string;
-  refreshBtnRef: { readonly current: HTMLButtonElement | null };
   controls: PortfolioCapsDialogControls;
   roomId: string | null;
   roomTitle: string;
@@ -259,6 +254,7 @@ function PortfolioCapsDialogView({
 }) {
   const {
     desk,
+    refreshBtnRef,
     baseCurrency,
     setBaseCurrency,
     capTenths,
@@ -281,6 +277,8 @@ function PortfolioCapsDialogView({
     setCsvCurrency,
     csvText,
     setCsvText,
+    fileReadError,
+    reportFileReadError,
     dragActive,
     setDragActive,
     applyCsvContent,
@@ -290,18 +288,14 @@ function PortfolioCapsDialogView({
   } = controls;
   const toggleDisabled =
     !roomId || !desk.portfolioBinding || desk.togglingRoomGrant || Boolean(desk.bindingLoadError);
-  const refreshBtnCallback = (node: HTMLButtonElement | null) => {
-    (refreshBtnRef as { current: HTMLButtonElement | null }).current = node;
-    if (node && desk.conflictMessage) {
-      node.focus();
-    }
-  };
   function handleDrop(event: DragEvent<HTMLDivElement>) {
     event.preventDefault();
     setDragActive(false);
     const file = event.dataTransfer.files?.[0];
     if (file) {
-      void file.text().then(applyCsvContent);
+      void file.text().then(applyCsvContent).catch(() => {
+        reportFileReadError("Could not read the selected CSV file.");
+      });
     }
   }
 
@@ -315,7 +309,7 @@ function PortfolioCapsDialogView({
           </div>
           <div className="tq-portfolio-header-actions">
             <button
-              ref={refreshBtnCallback}
+              ref={refreshBtnRef}
               type="button"
               className="tq-button"
               disabled={desk.loading}
@@ -424,7 +418,9 @@ function PortfolioCapsDialogView({
                       onChange={(event) => {
                         const file = event.target.files?.[0];
                         if (file) {
-                          void file.text().then(applyCsvContent);
+                          void file.text().then(applyCsvContent).catch(() => {
+                            reportFileReadError("Could not read the selected CSV file.");
+                          });
                         }
                       }}
                     />
@@ -457,6 +453,9 @@ function PortfolioCapsDialogView({
                     />
                   </label>
                 </div>
+                {fileReadError && (
+                  <p className="tq-portfolio-inline-warn" role="alert">{fileReadError}</p>
+                )}
                 <label className="tq-form-field">
                   <span>Holdings CSV</span>
                   <textarea
@@ -464,7 +463,9 @@ function PortfolioCapsDialogView({
                     data-testid="portfolio-csv-textarea"
                     placeholder="symbol,asset_class,quantity,market_value,currency"
                     value={csvText}
-                    onChange={(event) => setCsvText(event.target.value)}
+                    onChange={(event) => {
+                      setCsvText(event.target.value);
+                    }}
                   />
                 </label>
                 <button

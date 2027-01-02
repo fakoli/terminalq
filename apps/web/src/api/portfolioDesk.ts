@@ -9,7 +9,7 @@ import {
   isRecord,
   isSafeIntegerAtLeast,
   isUtcTimestamp,
-  parseProblemResponse,
+  parseProblemText,
   type ContractSchemas,
   type FetchImplementation,
   type ProblemFieldError,
@@ -71,9 +71,25 @@ export interface PortfolioDeskApiClient {
 }
 
 const MAX_PORTFOLIO_RESPONSE_BYTES = 1024 * 1024;
+const MAX_PROBLEM_PAYLOAD_BYTES = 64 * 1024;
 const CURRENCY_PATTERN = /^[A-Z]{3}$/;
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const PORTFOLIO_CONFLICT_TYPE = "https://terminalq.local/problems/portfolio-conflict";
+const PORTFOLIO_IMPORT_CONFLICT_TYPE =
+  "https://terminalq.local/problems/portfolio-import-conflict";
+const PORTFOLIO_CONFLICT_KEYS = ["type", "title", "status", "detail", "code", "instance"] as const;
+const PORTFOLIO_CONFLICT_CODES: ReadonlySet<string> = new Set([
+  "stale_revision",
+  "conflicting_idempotency_key",
+]);
+const PORTFOLIO_IMPORT_CONFLICT_CODES: ReadonlySet<string> = new Set([
+  "stale_revision",
+  "conflicting_idempotency_key",
+  "mode_mismatch",
+  "binding_revoked",
+  "policy_changed",
+]);
 const ASSET_CLASSES: ReadonlySet<string> = new Set<PortfolioAssetClass>([
   "single_name_equity",
   "equity_etf",
@@ -86,11 +102,50 @@ const CAP_STATUSES: ReadonlySet<string> = new Set([
   "over_cap",
   "not_applicable",
 ]);
+const BOOK_CAP_STATUSES: ReadonlySet<string> = new Set([
+  "over",
+  "inside",
+  "not_evaluated",
+]);
 const DRIFT_GROUPS: ReadonlySet<string> = new Set([
   "equity",
   "fixed_income",
   "cash",
 ]);
+const POSITION_REQUIRED_KEYS = [
+  "symbol",
+  "name",
+  "asset_class",
+  "shares",
+  "market_value_cents",
+  "last_price_cents",
+  "weight_tenths_pct",
+  "weight_display",
+  "cap_eligible",
+  "cap_status",
+] as const;
+const POSITION_OPTIONAL_KEYS = ["cost_basis_cents", "sector"] as const;
+const IMPORT_HOLDING_REQUIRED_KEYS = [
+  "symbol",
+  "name",
+  "asset_class",
+  "cap_eligible",
+  "quantity",
+  "market_value",
+  "market_value_display",
+  "weight_pct",
+  "weight_display",
+  "currency",
+  "flags",
+] as const;
+const IMPORT_HOLDING_OPTIONAL_KEYS = [
+  "cost_basis",
+  "sector",
+  "source_currency",
+  "source_market_value",
+  "fx_rate_applied",
+  "fx_as_of",
+] as const;
 const IMPORT_REQUIRED_KEYS = [
   "import_id",
   "owner_principal_id",
@@ -116,11 +171,7 @@ const IMPORT_REQUIRED_KEYS = [
   "warnings",
   "imported_at",
 ] as const;
-const IMPORT_ALLOWED_KEYS = [
-  ...IMPORT_REQUIRED_KEYS,
-  "target_mix",
-  "idempotency_replayed",
-] as const;
+const IMPORT_OPTIONAL_KEYS = ["target_mix", "idempotency_replayed"] as const;
 
 const PORTFOLIO_INTEGER_KEYS = new Set([
   "revision",
@@ -146,30 +197,95 @@ function isFiniteNonNegative(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
-function isPositionEntry(value: unknown): value is PortfolioPositionEntry {
+function isNullableFiniteNumberOrAbsent(value: unknown): boolean {
+  return value === undefined || value === null || (typeof value === "number" && Number.isFinite(value));
+}
+
+function isNullableStringOrAbsent(value: unknown): boolean {
+  return value === undefined || value === null || typeof value === "string";
+}
+
+function isBookCapStatus(value: unknown): boolean {
   if (
     !isRecord(value) ||
-    !hasAllowedKeys(value, [
-      "symbol",
-      "name",
-      "asset_class",
-      "shares",
-      "market_value_cents",
-      "last_price_cents",
-      "cost_basis_cents",
-      "sector",
-      "weight_tenths_pct",
-      "weight_display",
-      "cap_eligible",
-      "cap_status",
-    ])
+    !hasAllowedKeys(value, ["status", "text"], ["symbol", "weight_pct", "cap_pct", "over_pts"])
   ) {
+    return false;
+  }
+  return (
+    typeof value.status === "string" &&
+    BOOK_CAP_STATUSES.has(value.status) &&
+    typeof value.text === "string" &&
+    isNullableStringOrAbsent(value.symbol) &&
+    isNullableFiniteNumberOrAbsent(value.weight_pct) &&
+    isNullableFiniteNumberOrAbsent(value.cap_pct) &&
+    isNullableFiniteNumberOrAbsent(value.over_pts)
+  );
+}
+
+function isTargetMixSummary(value: unknown): boolean {
+  if (
+    !isRecord(value) ||
+    !hasAllowedKeys(
+      value,
+      ["equity_pct", "fixed_income_pct", "cash_pct", "total_pct", "display"],
+      ["single_name_cap_pct"],
+    )
+  ) {
+    return false;
+  }
+  return (
+    isFiniteNonNegative(value.equity_pct) &&
+    isFiniteNonNegative(value.fixed_income_pct) &&
+    isFiniteNonNegative(value.cash_pct) &&
+    isFiniteNonNegative(value.total_pct) &&
+    typeof value.display === "string" &&
+    isNullableFiniteNumberOrAbsent(value.single_name_cap_pct)
+  );
+}
+
+function isImportedHolding(value: unknown): boolean {
+  if (!isRecord(value) || !hasAllowedKeys(value, IMPORT_HOLDING_REQUIRED_KEYS, IMPORT_HOLDING_OPTIONAL_KEYS)) {
+    return false;
+  }
+  return (
+    typeof value.symbol === "string" &&
+    value.symbol.length >= 1 &&
+    value.symbol.length <= 16 &&
+    typeof value.name === "string" &&
+    value.name.length >= 1 &&
+    typeof value.asset_class === "string" &&
+    ASSET_CLASSES.has(value.asset_class) &&
+    typeof value.cap_eligible === "boolean" &&
+    isFiniteNonNegative(value.quantity) &&
+    typeof value.market_value === "number" &&
+    Number.isFinite(value.market_value) &&
+    typeof value.market_value_display === "string" &&
+    isFiniteNonNegative(value.weight_pct) &&
+    typeof value.weight_display === "string" &&
+    typeof value.currency === "string" &&
+    CURRENCY_PATTERN.test(value.currency) &&
+    Array.isArray(value.flags) &&
+    value.flags.every((f) => typeof f === "string") &&
+    isNullableFiniteNumberOrAbsent(value.cost_basis) &&
+    isNullableStringOrAbsent(value.sector) &&
+    (value.source_currency === undefined ||
+      value.source_currency === null ||
+      (typeof value.source_currency === "string" && CURRENCY_PATTERN.test(value.source_currency))) &&
+    isNullableFiniteNumberOrAbsent(value.source_market_value) &&
+    isNullableFiniteNumberOrAbsent(value.fx_rate_applied) &&
+    (value.fx_as_of === undefined ||
+      value.fx_as_of === null ||
+      (typeof value.fx_as_of === "string" && DATE_PATTERN.test(value.fx_as_of)))
+  );
+}
+
+function isPositionEntry(value: unknown): value is PortfolioPositionEntry {
+  if (!isRecord(value) || !hasAllowedKeys(value, POSITION_REQUIRED_KEYS, POSITION_OPTIONAL_KEYS)) {
     return false;
   }
   const hasNullableIntOrAbsent = (v: unknown) =>
     v === undefined || v === null || isSafeIntegerAtLeast(v, 0);
-  const hasNullableStringOrAbsent = (v: unknown) =>
-    v === undefined || v === null || typeof v === "string";
   return (
     typeof value.symbol === "string" &&
     value.symbol.length >= 1 &&
@@ -183,7 +299,7 @@ function isPositionEntry(value: unknown): value is PortfolioPositionEntry {
     isSafeIntegerAtLeast(value.market_value_cents, 0) &&
     isSafeIntegerAtLeast(value.last_price_cents, 0) &&
     hasNullableIntOrAbsent(value.cost_basis_cents) &&
-    hasNullableStringOrAbsent(value.sector) &&
+    isNullableStringOrAbsent(value.sector) &&
     isSafeIntegerAtLeast(value.weight_tenths_pct, 0) &&
     value.weight_tenths_pct <= 1000 &&
     typeof value.weight_display === "string" &&
@@ -304,11 +420,8 @@ function isPositionsResponse(value: unknown): value is PortfolioPositionsRespons
 }
 
 function isImportRecord(value: unknown): value is PortfolioImportRecord {
-  if (!isRecord(value) || !hasAllowedKeys(value, IMPORT_ALLOWED_KEYS)) {
+  if (!isRecord(value) || !hasAllowedKeys(value, IMPORT_REQUIRED_KEYS, IMPORT_OPTIONAL_KEYS)) {
     return false;
-  }
-  for (const key of IMPORT_REQUIRED_KEYS) {
-    if (!(key in value)) return false;
   }
   return (
     isIdentifier(value.import_id) &&
@@ -332,7 +445,10 @@ function isImportRecord(value: unknown): value is PortfolioImportRecord {
     typeof value.total_market_value_display === "string" &&
     value.read_only === true &&
     value.auto_granted_bot_count === 0 &&
+    isBookCapStatus(value.cap_status) &&
     Array.isArray(value.holdings) &&
+    value.holdings.every(isImportedHolding) &&
+    (value.target_mix === undefined || isTargetMixSummary(value.target_mix)) &&
     Array.isArray(value.watchlist_symbols) &&
     value.watchlist_symbols.every((s) => typeof s === "string") &&
     Array.isArray(value.warnings) &&
@@ -359,27 +475,82 @@ function extractFieldErrors(value: unknown): ProblemFieldError[] {
   return parsed;
 }
 
-async function toPortfolioApiError(response: Response): Promise<PortfolioDeskApiError> {
+function parsePortfolioConflict(
+  status: number,
+  rawText: string,
+): PortfolioDeskApiError | null {
+  if (status !== 409) return null;
   try {
-    const err = await parseProblemResponse(response);
-    if (err instanceof ApiProblemError) {
-      const problem = err.problem;
-      if (problem && isRecord(problem)) {
-        const code = typeof problem.code === "string" ? problem.code : "request_failed";
-        const detail =
-          typeof problem.detail === "string" && problem.detail.trim().length > 0
-            ? problem.detail
-            : err.message;
-        const fieldErrors = extractFieldErrors(problem.errors);
-        return new PortfolioDeskApiError(err.status, code, detail, fieldErrors);
-      }
-      return new PortfolioDeskApiError(err.status, "request_failed", err.message);
+    const { parsed } = parseStrictJsonPayload(rawText, MAX_PROBLEM_PAYLOAD_BYTES, {
+      integerKeys: new Set(["status"]),
+    });
+    if (!isRecord(parsed) || !hasExactKeys(parsed, PORTFOLIO_CONFLICT_KEYS)) return null;
+    if (parsed.status !== 409 || typeof parsed.detail !== "string" || typeof parsed.code !== "string") {
+      return null;
+    }
+    const isPortfolioConflict =
+      parsed.type === PORTFOLIO_CONFLICT_TYPE && PORTFOLIO_CONFLICT_CODES.has(parsed.code);
+    const isImportConflict =
+      parsed.type === PORTFOLIO_IMPORT_CONFLICT_TYPE &&
+      PORTFOLIO_IMPORT_CONFLICT_CODES.has(parsed.code);
+    if (!isPortfolioConflict && !isImportConflict) return null;
+    return new PortfolioDeskApiError(409, parsed.code, parsed.detail);
+  } catch {
+    return null;
+  }
+}
+
+async function toPortfolioApiError(response: Response): Promise<PortfolioDeskApiError> {
+  if (!hasMediaType(response.headers.get("content-type"), "application/problem+json")) {
+    return new PortfolioDeskApiError(
+      response.status,
+      "request_failed",
+      `Portfolio request failed (HTTP ${response.status}).`,
+    );
+  }
+
+  let rawText: string;
+  try {
+    rawText = await readBoundedResponseText(response, MAX_PROBLEM_PAYLOAD_BYTES);
+  } catch {
+    return new PortfolioDeskApiError(
+      response.status,
+      "request_failed",
+      `Portfolio request failed (HTTP ${response.status}).`,
+    );
+  }
+
+  const conflict = parsePortfolioConflict(response.status, rawText);
+  if (conflict) return conflict;
+
+  try {
+    const problem = parseProblemText(rawText, response.status);
+    if (isRecord(problem)) {
+      const code = typeof problem.code === "string" ? problem.code : "request_failed";
+      const detail =
+        typeof problem.detail === "string" && problem.detail.trim().length > 0
+          ? problem.detail
+          : `Portfolio request failed (HTTP ${response.status}).`;
+      const fieldErrors = "errors" in problem ? extractFieldErrors(problem.errors) : [];
+      return new PortfolioDeskApiError(response.status, code, detail, fieldErrors);
+    }
+  } catch (err) {
+    if (err instanceof ApiProblemError && isRecord(err.problem)) {
+      const code = typeof err.problem.code === "string" ? err.problem.code : "request_failed";
+      const detail =
+        typeof err.problem.detail === "string" && err.problem.detail.trim().length > 0
+          ? err.problem.detail
+          : err.message;
+      return new PortfolioDeskApiError(
+        err.status,
+        code,
+        detail,
+        extractFieldErrors(err.problem.errors),
+      );
     }
     if (err instanceof ApiResponseError) {
       return new PortfolioDeskApiError(err.status, "request_failed", err.message);
     }
-  } catch {
-    // Fall through to generic status error below.
   }
   return new PortfolioDeskApiError(
     response.status,

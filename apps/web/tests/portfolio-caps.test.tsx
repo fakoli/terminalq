@@ -273,12 +273,113 @@ describe("Portfolio & Caps desk UI (T1306)", () => {
     await screen.findByText("$100,000.00");
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
-    expect(await screen.findByTestId("portfolio-conflict-banner")).toBeTruthy();
+    const banner = await screen.findByTestId("portfolio-conflict-banner");
+    expect(banner.textContent).toContain("Another update changed this portfolio");
     await waitFor(() => {
       expect(document.activeElement).toBe(
         screen.getByRole("button", { name: "Refresh portfolio" }),
       );
     });
+  });
+
+  it("rejects blank or invalid numeric inputs before saving and accepts optional-omitted positions", async () => {
+    let putCalled = false;
+    const omittedOptionals: PortfolioPositionsResponse = {
+      ...SAMPLE_POSITIONS,
+      positions: [
+        {
+          symbol: "NVDA",
+          name: "NVIDIA Corp.",
+          asset_class: "single_name_equity",
+          shares: 140,
+          market_value_cents: 1932000,
+          last_price_cents: 13800,
+          weight_tenths_pct: 193,
+          weight_display: "19.3%",
+          cap_eligible: true,
+          cap_status: "over_cap",
+        },
+      ],
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/v1/portfolio/positions") && (!init?.method || init.method === "GET")) {
+        return jsonResponse(omittedOptionals);
+      }
+      if (url.includes("/api/v1/portfolio/positions") && init?.method === "PUT") {
+        putCalled = true;
+        return jsonResponse(omittedOptionals);
+      }
+      if (url.includes("/api/v1/me/services")) {
+        return jsonResponse({ principal_id: "usr_owner_01", items: [], next_cursor: null, total: 0 });
+      }
+      return jsonResponse({});
+    });
+
+    render(
+      <PortfolioCapsDialog
+        roomId="room_night_wire"
+        roomTitle="Night Wire"
+        mode="live"
+        dismiss={vi.fn()}
+      />,
+    );
+
+    await screen.findByText("$100,000.00");
+    const sharesInput = await screen.findByLabelText("Shares");
+    fireEvent.change(sharesInput, { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Cost basis (cents)"), { target: { value: "$15,400" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    const alert = await screen.findByTestId("portfolio-error-banner");
+    expect(alert.textContent).toContain("positions[0].shares");
+    expect(alert.textContent).toContain("positions[0].cost_basis_cents");
+    expect(putCalled).toBe(false);
+  });
+
+  it("clears previously loaded private holdings when refresh returns HTTP 403", async () => {
+    let getCount = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/api/v1/portfolio/positions")) {
+        getCount += 1;
+        if (getCount === 1) return jsonResponse(SAMPLE_POSITIONS);
+        return jsonResponse(
+          {
+            type: "https://terminalq.local/problems/forbidden",
+            title: "Forbidden",
+            status: 403,
+            code: "forbidden",
+            detail: "Owner access is required.",
+            instance: "/api/v1/portfolio/positions",
+          },
+          403,
+          "application/problem+json",
+        );
+      }
+      if (url.includes("/api/v1/me/services")) {
+        return jsonResponse({ principal_id: "usr_owner_01", items: [], next_cursor: null, total: 0 });
+      }
+      return jsonResponse({});
+    });
+
+    render(
+      <PortfolioCapsDialog
+        roomId="room_night_wire"
+        roomTitle="Night Wire"
+        mode="live"
+        dismiss={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText("$100,000.00")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh portfolio" }));
+    await waitFor(() => {
+      expect(screen.queryByText("$100,000.00")).toBeNull();
+    });
+    expect(screen.getByTestId("portfolio-error-banner").textContent).toContain(
+      "Owner access is required",
+    );
   });
 
   it("updates permitted_room_ids via the ServiceBinding API when toggling bot read access", async () => {
