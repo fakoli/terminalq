@@ -3412,6 +3412,12 @@ export interface components {
             provider_id?: components["schemas"]["LiveProviderId"];
             /** @description Optional additive conflict-group identifier linking cross-provider evidence observations that disagree on a metric. */
             conflict_group_id?: string | null;
+            /** @description Optional additive source-licensing classification for this evidence record. */
+            license_class?: components["schemas"]["SourceLicenseClass"];
+            /** @description Optional additive flag stating whether the underlying source permits redistribution in shared rooms or exports. */
+            redistribution_allowed?: boolean;
+            /** @description Optional additive verbatim attribution notice emitted by the source engine. */
+            attribution_text?: string | null;
         };
         FilingStep: {
             step_id: components["schemas"]["Identifier"];
@@ -5830,6 +5836,43 @@ export interface components {
          * @enum {string}
          */
         LiveProviderEndpointKind: "local_store" | "loopback_local" | "external_readonly";
+        /**
+         * @description Explicit source-licensing classification attached to live evidence and provider status payloads.
+         * @enum {string}
+         */
+        SourceLicenseClass: "open_government" | "open_reference" | "personal_free_tier" | "byo_commercial" | "user_supplied";
+        /**
+         * @description Per-host circuit breaker state reported for live upstream adapters.
+         * @enum {string}
+         */
+        CircuitBreakerState: "closed" | "open" | "half_open";
+        /** @description Credential-free disk usage and entry counts for the local two-tier archival cache. */
+        ArchivalCacheTelemetry: {
+            /** @description Total bytes accounted for by local archival cache blobs. */
+            used_bytes: number;
+            /** @description Configured hard disk cap for the local archival cache (default 10 GiB). */
+            cap_bytes: number;
+            /** @description Count of write-once immutable historical cache entries. */
+            immutable_entry_count: number;
+            /** @description Count of TTL-bounded conditional-GET volatile cache entries. */
+            volatile_entry_count: number;
+        };
+        /** @description Per-host pacing, retry, and circuit-breaker telemetry snapshot. */
+        ProviderHostTelemetry: {
+            /** @description Normalized upstream hostname. */
+            host: string;
+            /** @description Shared rate-limit domain family key (for example `*.sec.gov`). */
+            domain_family: string;
+            /** @description Configured effective request rate limit in requests per second. */
+            effective_rps: number;
+            circuit_state: components["schemas"]["CircuitBreakerState"];
+            /** @description Total requests delayed by GCRA pacing or Retry-After cooldowns. */
+            delayed_requests: number;
+            /** @description Total HTTP 429 responses observed for this host. */
+            throttled_429_count: number;
+            /** @description Total upstream HTTP 5xx or transport errors observed for this host. */
+            server_error_count: number;
+        };
         /** @description Credential-free operational readiness summary for a live read-only provider shared by Health.live_providers and GET /api/v1/live/providers/status. */
         ProviderHealthSummary: {
             provider_id: components["schemas"]["LiveProviderId"];
@@ -5870,6 +5913,20 @@ export interface components {
             diagnostic_code?: string | null;
             /** @description Safe redacted status explanation free of holdings, prompts and credentials. */
             diagnostic_summary?: string | null;
+            /** @description Optional additive source-licensing classification for this provider. */
+            license_class?: components["schemas"]["SourceLicenseClass"];
+            /** @description Optional additive flag indicating whether outputs permit redistribution in shared rooms or exports. */
+            redistribution_allowed?: boolean;
+            /** @description Optional additive verbatim attribution notice emitted by this provider. */
+            attribution_text?: string | null;
+            /** @description Optional additive current circuit-breaker state for external upstream requests. */
+            circuit_breaker_state?: components["schemas"]["CircuitBreakerState"];
+            /** @description Optional additive configured ceiling in requests per minute for this provider. */
+            rate_limit_rpm?: number | null;
+            /** @description Optional additive UTC daily request quota consumed so far. */
+            daily_quota_used?: number | null;
+            /** @description Optional additive UTC daily request quota ceiling. */
+            daily_quota_limit?: number | null;
         } & (unknown & unknown & unknown & unknown);
         /** @description Credential-free live provider readiness, freshness and conflict overview for the authenticated principal. */
         LiveProvidersStatus: {
@@ -5901,6 +5958,10 @@ export interface components {
             /** @description Safe actionable remediation steps when live providers or local book are unconfigured or degraded. */
             remediation: string[];
             generated_at: components["schemas"]["Timestamp"];
+            /** @description Optional additive local two-tier archival cache usage and entry counts. */
+            archival_cache?: components["schemas"]["ArchivalCacheTelemetry"];
+            /** @description Optional additive per-host rate limiting and circuit-breaker telemetry snapshots. */
+            host_telemetry?: components["schemas"]["ProviderHostTelemetry"][];
         };
         /**
          * @description Input serialization format for a local live portfolio import request.

@@ -457,6 +457,13 @@ type _ContractTypeAssertions = [
       | "conflict_count"
       | "diagnostic_code"
       | "diagnostic_summary"
+      | "license_class"
+      | "redistribution_allowed"
+      | "attribution_text"
+      | "circuit_breaker_state"
+      | "rate_limit_rpm"
+      | "daily_quota_used"
+      | "daily_quota_limit"
     >
   >,
 ];

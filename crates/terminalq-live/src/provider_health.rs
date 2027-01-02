@@ -24,7 +24,34 @@ use crate::adapters::{
 use crate::cache::validate_provider_id;
 use crate::conflict_ledger::{format_utc_z, is_valid_contract_identifier};
 use crate::http_client::{is_sensitive_param_name, looks_like_secret_value};
+use crate::optional_provider::LicenseClass;
 use crate::portfolio_store::validate_vault_ref;
+use crate::rate_limit::CircuitState;
+
+/// Credential-free disk usage and entry counts for the local two-tier archival cache
+/// matching `components.schemas.ArchivalCacheTelemetry` in `contracts/openapi.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchivalCacheTelemetry {
+    pub used_bytes: u64,
+    pub cap_bytes: u64,
+    pub immutable_entry_count: u64,
+    pub volatile_entry_count: u64,
+}
+
+/// Per-host pacing, retry, and circuit-breaker telemetry snapshot
+/// matching `components.schemas.ProviderHostTelemetry` in `contracts/openapi.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderHostTelemetry {
+    pub host: String,
+    pub domain_family: String,
+    pub effective_rps: u64,
+    pub circuit_state: CircuitState,
+    pub delayed_requests: u64,
+    pub throttled_429_count: u64,
+    pub server_error_count: u64,
+}
 
 /// Maximum UTF-8 character length of `ProviderHealthSummary.diagnostic_summary`
 /// and `LiveProvidersStatus.remediation` entries (`contracts/openapi.yaml`).
@@ -73,6 +100,20 @@ pub struct ProviderHealthSummary {
     pub conflict_count: u32,
     pub diagnostic_code: Option<String>,
     pub diagnostic_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_class: Option<LicenseClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redistribution_allowed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_breaker_state: Option<CircuitState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_rpm: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_quota_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_quota_limit: Option<u64>,
 }
 
 impl ProviderHealthSummary {
@@ -106,6 +147,14 @@ impl ProviderHealthSummary {
             if summary.trim().is_empty()
                 || summary.chars().count() > MAX_DIAGNOSTIC_SUMMARY_LEN
                 || contains_forbidden_diagnostic_content(summary, &[])
+            {
+                return false;
+            }
+        }
+        if let Some(text) = &self.attribution_text {
+            if text.trim().is_empty()
+                || text.chars().count() > 320
+                || contains_forbidden_diagnostic_content(text, &[])
             {
                 return false;
             }
@@ -147,6 +196,10 @@ pub struct LiveProvidersStatus {
     pub providers: Vec<ProviderHealthSummary>,
     pub remediation: Vec<String>,
     pub generated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archival_cache: Option<ArchivalCacheTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_telemetry: Option<Vec<ProviderHostTelemetry>>,
 }
 
 impl LiveProvidersStatus {
@@ -172,6 +225,18 @@ impl LiveProvidersStatus {
                 || contains_forbidden_diagnostic_content(step, &[])
             {
                 return false;
+            }
+        }
+        if let Some(entries) = &self.host_telemetry {
+            for entry in entries {
+                if entry.host.trim().is_empty()
+                    || entry.host.chars().count() > 253
+                    || entry.domain_family.trim().is_empty()
+                    || entry.domain_family.chars().count() > 253
+                    || entry.effective_rps < 1
+                {
+                    return false;
+                }
             }
         }
         true
@@ -371,6 +436,13 @@ pub fn evaluate_provider_health(
             conflict_count: 0,
             diagnostic_code: Some(code),
             diagnostic_summary: Some(summary),
+            license_class: None,
+            redistribution_allowed: None,
+            attribution_text: None,
+            circuit_breaker_state: None,
+            rate_limit_rpm: None,
+            daily_quota_used: None,
+            daily_quota_limit: None,
         });
     }
 
@@ -420,6 +492,13 @@ pub fn evaluate_provider_health(
             conflict_count: input.conflict_count,
             diagnostic_code: Some(code),
             diagnostic_summary: Some(summary),
+            license_class: None,
+            redistribution_allowed: None,
+            attribution_text: None,
+            circuit_breaker_state: None,
+            rate_limit_rpm: None,
+            daily_quota_used: None,
+            daily_quota_limit: None,
         });
     }
 
@@ -479,6 +558,13 @@ pub fn evaluate_provider_health(
             conflict_count: input.conflict_count,
             diagnostic_code,
             diagnostic_summary,
+            license_class: None,
+            redistribution_allowed: None,
+            attribution_text: None,
+            circuit_breaker_state: None,
+            rate_limit_rpm: None,
+            daily_quota_used: None,
+            daily_quota_limit: None,
         });
     }
 
@@ -504,6 +590,13 @@ pub fn evaluate_provider_health(
         diagnostic_summary: Some(
             "Provider is configured but has no verified observations yet.".to_string(),
         ),
+        license_class: None,
+        redistribution_allowed: None,
+        attribution_text: None,
+        circuit_breaker_state: None,
+        rate_limit_rpm: None,
+        daily_quota_used: None,
+        daily_quota_limit: None,
     })
 }
 
@@ -660,6 +753,13 @@ fn evaluate_from_observations(
         conflict_count: input.conflict_count,
         diagnostic_code,
         diagnostic_summary,
+        license_class: None,
+        redistribution_allowed: None,
+        attribution_text: None,
+        circuit_breaker_state: None,
+        rate_limit_rpm: None,
+        daily_quota_used: None,
+        daily_quota_limit: None,
     })
 }
 
@@ -736,6 +836,8 @@ pub fn build_live_providers_status(
         providers,
         remediation,
         generated_at: format_utc_z(generated_at),
+        archival_cache: None,
+        host_telemetry: None,
     };
     debug_assert!(status.invariants_hold());
     Ok(status)

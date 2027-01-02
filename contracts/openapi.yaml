@@ -7343,6 +7343,17 @@ components:
           type: [string, 'null']
           pattern: '^[a-z][a-z0-9]*_[a-z0-9][a-z0-9_.-]*$'
           description: Optional additive conflict-group identifier linking cross-provider evidence observations that disagree on a metric.
+        license_class:
+          $ref: '#/components/schemas/SourceLicenseClass'
+          description: Optional additive source-licensing classification for this evidence record.
+        redistribution_allowed:
+          type: boolean
+          description: Optional additive flag stating whether the underlying source permits redistribution in shared rooms or exports.
+        attribution_text:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 320
+          description: Optional additive verbatim attribution notice emitted by the source engine.
       additionalProperties: false
     FilingStep:
       type: object
@@ -13956,6 +13967,81 @@ components:
       type: string
       enum: [local_store, loopback_local, external_readonly]
       description: Transport boundary classification for a live provider.
+    SourceLicenseClass:
+      type: string
+      enum: [open_government, open_reference, personal_free_tier, byo_commercial, user_supplied]
+      description: Explicit source-licensing classification attached to live evidence and provider status payloads.
+    CircuitBreakerState:
+      type: string
+      enum: [closed, open, half_open]
+      description: Per-host circuit breaker state reported for live upstream adapters.
+    ArchivalCacheTelemetry:
+      type: object
+      additionalProperties: false
+      description: Credential-free disk usage and entry counts for the local two-tier archival cache.
+      required:
+      - used_bytes
+      - cap_bytes
+      - immutable_entry_count
+      - volatile_entry_count
+      properties:
+        used_bytes:
+          type: integer
+          minimum: 0
+          description: Total bytes accounted for by local archival cache blobs.
+        cap_bytes:
+          type: integer
+          minimum: 0
+          description: Configured hard disk cap for the local archival cache (default 10 GiB).
+        immutable_entry_count:
+          type: integer
+          minimum: 0
+          description: Count of write-once immutable historical cache entries.
+        volatile_entry_count:
+          type: integer
+          minimum: 0
+          description: Count of TTL-bounded conditional-GET volatile cache entries.
+    ProviderHostTelemetry:
+      type: object
+      additionalProperties: false
+      description: Per-host pacing, retry, and circuit-breaker telemetry snapshot.
+      required:
+      - host
+      - domain_family
+      - effective_rps
+      - circuit_state
+      - delayed_requests
+      - throttled_429_count
+      - server_error_count
+      properties:
+        host:
+          type: string
+          minLength: 1
+          maxLength: 253
+          description: Normalized upstream hostname.
+        domain_family:
+          type: string
+          minLength: 1
+          maxLength: 253
+          description: Shared rate-limit domain family key (for example `*.sec.gov`).
+        effective_rps:
+          type: integer
+          minimum: 1
+          description: Configured effective request rate limit in requests per second.
+        circuit_state:
+          $ref: '#/components/schemas/CircuitBreakerState'
+        delayed_requests:
+          type: integer
+          minimum: 0
+          description: Total requests delayed by GCRA pacing or Retry-After cooldowns.
+        throttled_429_count:
+          type: integer
+          minimum: 0
+          description: Total HTTP 429 responses observed for this host.
+        server_error_count:
+          type: integer
+          minimum: 0
+          description: Total upstream HTTP 5xx or transport errors observed for this host.
     ProviderHealthSummary:
       type: object
       additionalProperties: false
@@ -14033,6 +14119,32 @@ components:
           minLength: 1
           maxLength: 240
           description: Safe redacted status explanation free of holdings, prompts and credentials.
+        license_class:
+          $ref: '#/components/schemas/SourceLicenseClass'
+          description: Optional additive source-licensing classification for this provider.
+        redistribution_allowed:
+          type: boolean
+          description: Optional additive flag indicating whether outputs permit redistribution in shared rooms or exports.
+        attribution_text:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 320
+          description: Optional additive verbatim attribution notice emitted by this provider.
+        circuit_breaker_state:
+          $ref: '#/components/schemas/CircuitBreakerState'
+          description: Optional additive current circuit-breaker state for external upstream requests.
+        rate_limit_rpm:
+          type: [integer, 'null']
+          minimum: 0
+          description: Optional additive configured ceiling in requests per minute for this provider.
+        daily_quota_used:
+          type: [integer, 'null']
+          minimum: 0
+          description: Optional additive UTC daily request quota consumed so far.
+        daily_quota_limit:
+          type: [integer, 'null']
+          minimum: 0
+          description: Optional additive UTC daily request quota ceiling.
       allOf:
       - if:
           properties:
@@ -14133,6 +14245,14 @@ components:
             maxLength: 240
         generated_at:
           $ref: '#/components/schemas/Timestamp'
+        archival_cache:
+          $ref: '#/components/schemas/ArchivalCacheTelemetry'
+          description: Optional additive local two-tier archival cache usage and entry counts.
+        host_telemetry:
+          type: array
+          description: Optional additive per-host rate limiting and circuit-breaker telemetry snapshots.
+          items:
+            $ref: '#/components/schemas/ProviderHostTelemetry'
     PortfolioImportSourceFormat:
       type: string
       enum: [json, csv]
