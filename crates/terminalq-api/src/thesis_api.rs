@@ -46,8 +46,8 @@ use terminalq_store::room_lifecycle::{RoomConflictCode, is_contract_identifier};
 use terminalq_store::thesis_journal::{
     CreateThesisInput, PatchField, PersistedThesisReviewStatus, ReferencePriceSnapshot,
     ThesisEntry, ThesisJournalError, ThesisListFilter, ThesisStance, UpdateThesisInput,
-    create_thesis_tx, delete_thesis_tx, list_room_theses_tx, normalize_rfc3339_utc,
-    update_thesis_tx, validate_thesis_id, validate_ticker,
+    create_thesis_tx, delete_thesis_tx, list_room_theses_tx, lookup_idempotency_tx,
+    normalize_rfc3339_utc, update_thesis_tx, validate_thesis_id, validate_ticker,
 };
 
 use crate::auth::AuthState;
@@ -142,6 +142,17 @@ where
     }
 }
 
+/// Deserializes an optional field that is NOT nullable in OpenAPI: omitting the
+/// key yields `None` (via `#[serde(default)]`), whereas an explicit JSON `null`
+/// fails deserialization cleanly so the endpoint returns `400 ValidationProblem`.
+fn deserialize_non_null_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 impl<T> From<PatchOption<T>> for PatchField<T> {
     fn from(value: PatchOption<T>) -> Self {
         match value {
@@ -166,7 +177,7 @@ struct ThesisCreateRequestWire {
     linked_brief_id: Option<String>,
     #[serde(default)]
     linked_artifact_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     idempotency_key: Option<String>,
 }
 
@@ -174,17 +185,17 @@ struct ThesisCreateRequestWire {
 #[serde(deny_unknown_fields)]
 struct ThesisUpdateRequestWire {
     expected_revision: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     topic: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     stance: Option<ThesisStance>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     thesis_summary: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     invalidation_trigger: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     target_review_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     review_status: Option<PersistedThesisReviewStatus>,
     #[serde(default, deserialize_with = "deserialize_patch_option")]
     outcome_note: PatchOption<String>,
@@ -192,7 +203,7 @@ struct ThesisUpdateRequestWire {
     linked_brief_id: PatchOption<String>,
     #[serde(default, deserialize_with = "deserialize_patch_option")]
     linked_artifact_id: PatchOption<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     idempotency_key: Option<String>,
 }
 
@@ -440,33 +451,35 @@ async fn authorize_room_access_conn(
     if require_writer && !matches!(room_role.as_str(), "owner" | "member") {
         return Err(ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response());
     }
-    if require_writer {
-        if room_status == "expired" {
-            return Err(room_conflict_response(
-                RoomConflictCode::RoomExpired,
-                instance,
-            ));
-        }
-        if room_status == "archived" {
-            return Err(room_conflict_response(
-                RoomConflictCode::RoomReadOnly,
-                instance,
-            ));
-        }
-        if room_kind == "temporary" {
-            if let Some(exp_raw) = expires_at.as_deref() {
-                let exp_dt =
-                    parse_utc_timestamp(exp_raw).ok_or_else(|| internal_problem(instance))?;
-                let now_dt =
-                    parse_utc_timestamp(now_utc).ok_or_else(|| internal_problem(instance))?;
-                if now_dt >= exp_dt {
-                    return Err(room_conflict_response(
-                        RoomConflictCode::RoomExpired,
-                        instance,
-                    ));
-                }
+
+    // Expired temporary rooms must become inaccessible on BOTH reads (403) and
+    // writes (409 room_expired), even before a background purge runs.
+    let mut is_expired = room_status == "expired";
+    if !is_expired && room_kind == "temporary" {
+        if let Some(exp_raw) = expires_at.as_deref() {
+            let exp_dt = parse_utc_timestamp(exp_raw).ok_or_else(|| internal_problem(instance))?;
+            let now_dt = parse_utc_timestamp(now_utc).ok_or_else(|| internal_problem(instance))?;
+            if now_dt >= exp_dt {
+                is_expired = true;
             }
         }
+    }
+    if is_expired {
+        return if require_writer {
+            Err(room_conflict_response(
+                RoomConflictCode::RoomExpired,
+                instance,
+            ))
+        } else {
+            Err(ProblemDetails::forbidden(ForbiddenCode::Forbidden, instance).into_response())
+        };
+    }
+
+    if require_writer && room_status == "archived" {
+        return Err(room_conflict_response(
+            RoomConflictCode::RoomReadOnly,
+            instance,
+        ));
     }
     Ok(RoomAccessContext { room_role })
 }
@@ -745,9 +758,14 @@ async fn create_thesis(
 
     let caller_id = caller.session.principal.principal_id.as_str();
     let now_utc = now_utc_rfc3339(&state);
+    let request_sha = req
+        .idempotency_key
+        .as_ref()
+        .map(|_| create_request_sha256(&room_id, &req, &normalized_target));
 
-    // Pre-check room write authorization before any optional Live quote fetch so
-    // unauthorized callers never trigger outbound network requests.
+    // Pre-check room write authorization and idempotent replay before any
+    // optional Live quote fetch so unauthorized callers and idempotent retries
+    // never issue avoidable outbound network requests.
     {
         let mut conn = match state.pool.acquire().await {
             Ok(c) => c,
@@ -759,12 +777,15 @@ async fn create_thesis(
         {
             return resp;
         }
+        if let (Some(key), Some(sha)) = (req.idempotency_key.as_deref(), request_sha.as_deref()) {
+            match lookup_idempotency_tx(&mut conn, &room_id, caller_id, "create", key, sha).await {
+                Ok(Some(replayed)) => return json_response(StatusCode::CREATED, replayed),
+                Ok(None) => {}
+                Err(err) => return map_store_error(err, &instance),
+            }
+        }
     }
 
-    let request_sha = req
-        .idempotency_key
-        .as_ref()
-        .map(|_| create_request_sha256(&room_id, &req, &normalized_target));
     let reference_price =
         resolve_reference_price(&state, caller_id, req.ticker.as_deref(), &now_utc).await;
 
@@ -1602,5 +1623,170 @@ mod tests {
         .await;
         assert_eq!(arch_status, StatusCode::CONFLICT);
         assert_eq!(arch_json["code"], "room_read_only");
+
+        // Archived room remains readable via GET.
+        let (arch_get, _, _) = send_json(
+            &app,
+            "GET",
+            "/api/v1/rooms/room_night_wire/theses",
+            &owner_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(arch_get, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn rejects_explicit_null_on_non_nullable_fields_and_blocks_expired_temp_room_reads() {
+        let pool = setup_test_pool().await;
+        let (app, owner_cookie) = principal_router(
+            pool.clone(),
+            "prn_owner_human",
+            "human",
+            "owner",
+            Some("2026-12-31T22:12:00Z"),
+        );
+
+        // Explicit null on non-nullable `idempotency_key` in POST must return 400.
+        let null_idem_post = json!({
+            "topic": "Null Idem Test",
+            "stance": "watch",
+            "thesis_summary": "Summary.",
+            "invalidation_trigger": "Trigger.",
+            "target_review_at": "2027-01-31T14:00:00Z",
+            "idempotency_key": null
+        })
+        .to_string();
+        let (bad_post, _, _) = send_json(
+            &app,
+            "POST",
+            "/api/v1/rooms/room_night_wire/theses",
+            &owner_cookie,
+            Some(null_idem_post),
+        )
+        .await;
+        assert_eq!(bad_post, StatusCode::BAD_REQUEST);
+
+        // Create a valid thesis entry.
+        let create_body = json!({
+            "ticker": "MSFT",
+            "topic": "MSFT Cloud Margin",
+            "stance": "hold",
+            "thesis_summary": "Azure demand supports margins.",
+            "invalidation_trigger": "Azure growth slows below 20%.",
+            "target_review_at": "2027-01-31T14:00:00Z"
+        })
+        .to_string();
+        let (created_status, _, created) = send_json(
+            &app,
+            "POST",
+            "/api/v1/rooms/room_night_wire/theses",
+            &owner_cookie,
+            Some(create_body),
+        )
+        .await;
+        assert_eq!(created_status, StatusCode::CREATED);
+        let thesis_id = created["thesis_id"].as_str().unwrap().to_owned();
+        let item_path = format!("/api/v1/rooms/room_night_wire/theses/{thesis_id}");
+
+        // Explicit null on any non-nullable PATCH field must return 400 without bumping revision.
+        for bad_patch in [
+            json!({"expected_revision": 1, "topic": null}),
+            json!({"expected_revision": 1, "stance": null}),
+            json!({"expected_revision": 1, "thesis_summary": null}),
+            json!({"expected_revision": 1, "invalidation_trigger": null}),
+            json!({"expected_revision": 1, "target_review_at": null}),
+            json!({"expected_revision": 1, "review_status": null}),
+            json!({"expected_revision": 1, "idempotency_key": null}),
+        ] {
+            let (st, _, _) = send_json(
+                &app,
+                "PATCH",
+                &item_path,
+                &owner_cookie,
+                Some(bad_patch.to_string()),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "payload={bad_patch}");
+        }
+
+        // Confirm revision was NOT incremented by rejected null patches.
+        let (list_st, _, list_json) = send_json(
+            &app,
+            "GET",
+            "/api/v1/rooms/room_night_wire/theses",
+            &owner_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(list_st, StatusCode::OK);
+        assert_eq!(list_json["items"][0]["revision"], 1);
+
+        // Temporary room past expires_at (even while room_status is still 'active') must return
+        // 403 Forbidden on GET and 409 room_expired on POST.
+        sqlx::query(
+            "INSERT INTO rooms (id, owner_principal_id, title, created_at)
+             VALUES ('room_temp_exp', 'prn_owner_human', 'Temp Exp', '2026-12-30T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE room_settings
+             SET room_kind = 'temporary',
+                 room_status = 'active',
+                 expires_at = '2026-12-31T22:00:00Z',
+                 backup_excluded = 1,
+                 durable_memory_enabled = 0,
+                 updated_at = '2026-12-30T00:00:00Z'
+             WHERE room_id = 'room_temp_exp'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO thesis_entries (
+                 thesis_id, room_id, author_principal_id, ticker, topic, stance,
+                 thesis_summary, invalidation_trigger, target_review_at,
+                 review_status, revision, created_at, updated_at
+             ) VALUES (
+                 'ths_temp_leak_01', 'room_temp_exp', 'prn_owner_human', 'NVDA', 'Secret Temp',
+                 'watch', 'Must not leak after expiry', 'Trigger', '2027-01-31T14:00:00Z',
+                 'upcoming', 1, '2026-12-30T00:00:00Z', '2026-12-30T00:00:00Z'
+             )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (exp_get, _, _) = send_json(
+            &app,
+            "GET",
+            "/api/v1/rooms/room_temp_exp/theses",
+            &owner_cookie,
+            None,
+        )
+        .await;
+        assert_eq!(exp_get, StatusCode::FORBIDDEN);
+
+        let (exp_post, _, exp_post_json) = send_json(
+            &app,
+            "POST",
+            "/api/v1/rooms/room_temp_exp/theses",
+            &owner_cookie,
+            Some(
+                json!({
+                    "topic": "Blocked",
+                    "stance": "watch",
+                    "thesis_summary": "S",
+                    "invalidation_trigger": "T",
+                    "target_review_at": "2027-01-31T14:00:00Z"
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(exp_post, StatusCode::CONFLICT);
+        assert_eq!(exp_post_json["code"], "room_expired");
     }
 }

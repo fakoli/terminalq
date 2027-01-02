@@ -1327,7 +1327,10 @@ pub(crate) async fn purge_room_theses_tx(
 // Internal helpers
 // ============================================================================
 
-async fn lookup_idempotency_tx(
+/// Looks up an existing principal-scoped idempotency record for a room thesis
+/// operation, returning the recorded entry on exact fingerprint match or
+/// [`ThesisJournalError::ConflictingIdempotencyKey`] on fingerprint mismatch.
+pub async fn lookup_idempotency_tx(
     conn: &mut SqliteConnection,
     room_id: &str,
     principal_id: &str,
