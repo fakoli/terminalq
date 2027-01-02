@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -230,12 +230,7 @@ pub async fn fetch_treasury_xml_cached(
             "year {year} outside supported range 1990..=2100"
         )));
     }
-    let today_year = now
-        .date_naive()
-        .format("%Y")
-        .to_string()
-        .parse::<i32>()
-        .unwrap_or(year);
+    let today_year = now.year();
     let is_past_year = year < today_year;
     let tier = if is_past_year {
         CacheTier::Immutable
@@ -315,9 +310,23 @@ fn parse_new_date(props: &XmlElement) -> Result<Option<String>, TreasuryError> {
     let Some(raw) = props.child_text("NEW_DATE") else {
         return Ok(None);
     };
-    let date_prefix = raw.trim().get(..10).unwrap_or(raw.trim());
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 10
+        || (bytes.len() > 10 && bytes[10] != b'T')
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || bytes[4] != b'-'
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || bytes[7] != b'-'
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return Err(TreasuryError::InvalidDate {
+            raw: trimmed.to_owned(),
+        });
+    }
+    let date_prefix = &trimmed[..10];
     NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d").map_err(|_| TreasuryError::InvalidDate {
-        raw: raw.trim().to_owned(),
+        raw: trimmed.to_owned(),
     })?;
     Ok(Some(date_prefix.to_owned()))
 }
@@ -447,6 +456,19 @@ mod tests {
                 ..
             })
         ));
+
+        for bad_date in ["2026-2-5", "2026-02-05garbage", "2026/02/05"] {
+            let xml = format!(
+                r#"<feed><entry><content><properties><NEW_DATE>{bad_date}</NEW_DATE><BC_10YEAR>4.5</BC_10YEAR></properties></content></entry></feed>"#
+            );
+            assert!(
+                matches!(
+                    parse_treasury_nominal_xml(&xml),
+                    Err(TreasuryError::InvalidDate { .. })
+                ),
+                "must reject non-canonical date {bad_date}"
+            );
+        }
     }
 
     #[tokio::test]

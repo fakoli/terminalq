@@ -150,6 +150,11 @@ pub fn parse_frankfurter_range_json(
     let mut out = Vec::with_capacity(raw.rates.len());
     for (date_str, rates) in raw.rates {
         let ecb_date = validate_iso_date(&date_str)?;
+        if ecb_date < start || ecb_date > end {
+            return Err(FrankfurterFxError::MalformedPayload {
+                reason: format!("rate date {ecb_date} outside declared range {start}..={end}"),
+            });
+        }
         let observations = build_observations(&base, raw.amount, &ecb_date, &rates)?;
         out.push(FrankfurterFxSnapshot {
             base_currency: base.clone(),
@@ -254,10 +259,18 @@ fn build_observations(
                 reason: format!("invalid FX rate {raw_rate} for {base}/{quote} on {ecb_date}"),
             });
         }
+        let normalized_rate = raw_rate / amount;
+        if !normalized_rate.is_finite() || normalized_rate <= 0.0 {
+            return Err(FrankfurterFxError::MalformedPayload {
+                reason: format!(
+                    "normalized FX rate overflowed/underflowed for {base}/{quote} on {ecb_date}"
+                ),
+            });
+        }
         out.push(FrankfurterFxObservation {
             base_currency: base.to_owned(),
             quote_currency: quote,
-            rate: raw_rate / amount,
+            rate: normalized_rate,
             ecb_date: ecb_date.to_owned(),
             license_class: FRANKFURTER_LICENSE_CLASS.to_owned(),
             redistribution_allowed: true,
@@ -357,6 +370,26 @@ mod tests {
         let bad_rate = r#"{"amount":1.0,"base":"USD","date":"2026-12-30","rates":{"EUR":0.0}}"#;
         assert!(matches!(
             parse_frankfurter_latest_json(bad_rate),
+            Err(FrankfurterFxError::MalformedPayload { .. })
+        ));
+
+        let overflow =
+            r#"{"amount":1e-308,"base":"USD","date":"2026-12-30","rates":{"EUR":1e200}}"#;
+        assert!(matches!(
+            parse_frankfurter_latest_json(overflow),
+            Err(FrankfurterFxError::MalformedPayload { .. })
+        ));
+
+        let underflow =
+            r#"{"amount":1e308,"base":"USD","date":"2026-12-30","rates":{"EUR":1e-200}}"#;
+        assert!(matches!(
+            parse_frankfurter_latest_json(underflow),
+            Err(FrankfurterFxError::MalformedPayload { .. })
+        ));
+
+        let out_of_range = r#"{"amount":1.0,"base":"EUR","start_date":"2026-12-29","end_date":"2026-12-30","rates":{"2026-12-28":{"USD":1.09}}}"#;
+        assert!(matches!(
+            parse_frankfurter_range_json(out_of_range),
             Err(FrankfurterFxError::MalformedPayload { .. })
         ));
     }
